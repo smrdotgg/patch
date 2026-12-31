@@ -15,11 +15,17 @@ pub layer Clipboard.Tools(move env: Vec<(str, str)>): Clipboard needs { std.sys.
 /// A picture on its way to GitHub, by the number of its errand, and what stands for it in the text.
 pub struct Upload { pub errand: u64, pub placeholder: str }
 
+/// Somebody looking at the clipboard for a picture, by the number of the errand, and what they found.
+pub struct Reading { pub errand: u64, pub found: Option<patch.ClipboardRead> = .None }
+
 /// What the banner over a failed one says.
 pub const UPLOAD_FAILED: str = "Couldn't upload the image"
 
-/// Whether pictures for a pad are on their way. Until they are there, nothing sends its text.
 pub fn Writing.is_uploading(w: Writing) -> bool { w.uploads.len() > 0 }
+
+/// Whether something that was pasted isn't in the text yet, or stands there for a picture that GitHub doesn't have.
+/// Until then, nothing sends the text.
+pub fn Writing.is_waiting(w: Writing) -> bool { w.body.is_waiting() || w.is_uploading() }
 
 /// What a pad's composer says meanwhile, or nothing.
 pub fn Writing.upload_note(w: Writing) -> str {
@@ -27,12 +33,13 @@ pub fn Writing.upload_note(w: Writing) -> str {
 }
 
 /// What stands for a picture. No two in a text are the same, also when one of them was deleted and may
-/// come back with undo.
+/// come back with undo. Nor is it anything that the person wrote, now or before, as `Pad.substitute` would take that
+/// for the picture.
 priv fn Writing.new_placeholder(w: Writing, name: str) -> str {
     let n: u64 = 1
     loop {
         let mark = pad_clean(if n == 1 { "![Uploading $name…]()" } else { "![Uploading $name ($n)…]()" })
-        let is_taken = w.body.text.contains(mark)
+        let is_taken = w.body.has_had(mark)
         for u in w.uploads { if u.placeholder == mark { is_taken = true } }
         if !is_taken { return mark }
         n += 1
@@ -44,17 +51,44 @@ pub fn App.writing_repo(a: App, target: PadTarget) -> Option<patch.RepoId> {
     if target == .NewIssue { a.draft.repo.clone() } else { a.compose.repo.clone() }
 }
 
-/// Has a worker look for a picture on the clipboard, for a pad that can take one.
+/// Has a worker look for a picture on the clipboard, for the first slot of a pad that nobody looks for yet.
 pub fn App.look_for_image(mut a: App, target: PadTarget, seq: u64) -> bool {
-    if a.is_locked(target) || a.writing_repo(target) is .None { return false }
-    let _ = a.run(.ReadClipboardImage { target, seq })
+    if a.writing_repo(target) is .None { a.drop_slot(target, 0); return false }
+    let errand = a.run(.ReadClipboardImage { target, seq })
+    let w = a.swap_writing(target, Writing {})
+    w.body.name_slot(errand)
+    w.readings.push(Reading { errand })
+    let _ = a.swap_writing(target, move w)
     true
 }
 
+/// Has a pad wait for nothing more at a slot.
+pub fn App.drop_slot(mut a: App, target: PadTarget, key: u64) {
+    let w = a.swap_writing(target, Writing {})
+    w.body.drop_slot(key)
+    let _ = a.swap_writing(target, move w)
+}
+
 /// Takes what was on the clipboard for the pad that asked, unless another one took its place in the
-/// meantime or its text is being sent.
-pub fn App.take_image(mut a: App, target: PadTarget, seq: u64, move read: patch.ClipboardRead) {
-    if seq == 0 || a.writing(target).seq != seq || a.is_locked(target) { return }
+/// meantime. One that was asked for later waits for those before it, so that they come in that order.
+pub fn App.take_image(mut a: App, target: PadTarget, seq: u64, errand: u64, move read: patch.ClipboardRead) {
+    if seq == 0 || a.writing(target).seq != seq { return }
+    let w = a.swap_writing(target, Writing {})
+    for r in mut w.readings { if r.errand == errand { r.found = .Some(move read); break } }
+    let ready: Vec<Reading> = []
+    while w.readings.len() > 0 && w.readings[0].found is .Some(_) { if (try w.readings.remove(0)).ok() is .Some(r) { ready.push(move r) } }
+    let _ = a.swap_writing(target, move w)
+    for r in move ready {
+        let Reading { errand: key, found } = move r
+        if move found is .Some(read) { a.place_image(target, seq, key, move read) }
+    }
+}
+
+/// Puts what stands for a picture where it was pasted, and sends the picture to GitHub.
+priv fn App.place_image(mut a: App, target: PadTarget, seq: u64, key: u64, move read: patch.ClipboardRead) {
+    // It still has its slot here when nothing was put there.
+    defer a.drop_slot(target, key)
+    if a.is_locked(target) { return }
     let .Some(repo) = a.writing_repo(target) else { return }
     match move read {
         .Empty => return
@@ -68,7 +102,7 @@ pub fn App.take_image(mut a: App, target: PadTarget, seq: u64, move read: patch.
             let patch.ClipboardImage { name, bytes, .. } = move img
             if bytes.len() > patch.MAX_UPLOAD_IMAGE_BYTES { a.fail_upload(target, "Image is larger than 10 MB."); return }
             let placeholder = a.writing(target).new_placeholder(name)
-            a.write(target, .Insert { text: placeholder.clone() })
+            a.write(target, .Fill { key, text: placeholder.clone() })
             let errand = a.run(.UploadImage { target, seq, repo, name, bytes: move bytes })
             let w = a.swap_writing(target, Writing {})
             w.uploads.push(Upload { errand, placeholder })

@@ -44,6 +44,9 @@ pub enum Stroke {
     Insert { text: str }
     /// Puts `text` in the place of what is between two places.
     Replace { lo: u64, hi: u64, text: str }
+    /// Puts `text` where the first `Slot` of `key` is, and leaves the caret and the selection where they are in the
+    /// rest of the text.
+    Fill { key: u64, text: str }
     Edit { key: ui.EditKey }
     /// Up or down, by a row, a windowful, or as far as it goes.
     Climb { down: bool, by: Climb, extend: bool }
@@ -65,6 +68,11 @@ pub enum PadAsk { None, Copy { text: str }, Paste }
 /// One step of undo: `old` became `new` at `at`. The rest is the selection before it.
 priv struct Change { at: u64, old: str, new: str, anchor: u64, caret: u64 }
 
+/// Where something that was pasted goes once it is there: what was selected when it was asked for. It moves with the
+/// text around it. `key` is the errand that looks for it, or 0 while the window hasn't said yet what there is.
+@derive(Copy, Eq, Show)
+priv struct Slot { key: u64, lo: u64, hi: u64 }
+
 priv const MOST_UNDO: u64 = 500
 priv const MOST_UNDO_BYTES: u64 = 1_048_576
 
@@ -81,6 +89,8 @@ pub struct Pad {
     priv redo: Vec<Change> = []
     /// Whether the last change may still grow, so that a typed word is undone at once.
     priv grows: bool = false
+    /// In the order that they were asked for.
+    priv slots: Vec<Slot> = []
     pub composing: str = ""
     priv composing_at: u64 = 0
     pub focused: bool = false
@@ -212,7 +222,7 @@ priv fn line_around(s: str, at: u64) -> (u64, u64) {
 
 /// Whether it writes something, and doesn't only move about or copy.
 pub fn Stroke.changes(s: Stroke) -> bool {
-    s is .Insert { .. } | .Replace { .. } | .Compose { .. } | .Edit { key: .Delete { .. } } | .Edit { key: .Cut } | .Edit { key: .Paste } | .Edit { key: .Undo } | .Edit { key: .Redo }
+    s is .Insert { .. } | .Replace { .. } | .Fill { .. } | .Compose { .. } | .Edit { key: .Delete { .. } } | .Edit { key: .Cut } | .Edit { key: .Paste } | .Edit { key: .Undo } | .Edit { key: .Redo }
 }
 
 /// Does what was asked. A `locked` one can be read and copied from, and not changed.
@@ -223,6 +233,8 @@ pub fn Pad.take(mut p: Pad, move s: Stroke, g: Sheet, locked: bool) -> PadAsk {
     match move s {
         .Insert { text } => { p.dragging = false; p.stop_composing(); p.put(pad_clean(text)) }
         .Replace { lo, hi, text } => { p.dragging = false; p.stop_composing(); if lo <= hi && hi <= p.text.len() { p.swap(lo, hi, pad_clean(text)) } }
+        // It may come at any time, so it disturbs nothing else that is being done.
+        .Fill { key, text } => { follow = p.sees_caret(g); p.fill(key, pad_clean(text)) }
         .Compose { text, caret } => {
             p.dragging = false
             p.composing_at = if caret > text.len() { text.len() } else { caret }
@@ -286,6 +298,7 @@ priv fn Pad.put(mut p: Pad, text: str) {
         if last == lo && !p.undo[n - 1].new.is_empty() && !(was_space && !is_space(text.byte(0))) {
             p.undo[n - 1].new.push(text)
             p.trim_undo()
+            p.shift_slots(lo, 0, text.len())
             p.text = "${p.text[0..lo]}$text${p.text[lo..p.text.len()]}"
             p.move_to(lo + text.len(), false)
             p.grows = true
@@ -303,8 +316,95 @@ priv fn Pad.swap(mut p: Pad, lo: u64, hi: u64, with: str) {
     p.undo.push(Change { at: lo, old: p.text[lo..hi].clone(), new: with.clone(), anchor: p.anchor, caret: p.caret })
     p.trim_undo()
     p.redo.clear()
+    p.shift_slots(lo, hi - lo, with.len())
     p.text = "${p.text[0..lo]}$with${p.text[hi..p.text.len()]}"
     p.move_to(lo + with.len(), false)
+}
+
+/// Where a slot is after `gone` bytes at `at` became `comes` others. What is written right at it goes behind it,
+/// unless that was `first`, as something that was pasted earlier is. One whose own text was changed takes no text's place.
+priv fn Slot.shifted(s: Slot, at: u64, gone: u64, comes: u64, first: bool) -> Slot {
+    let end = at + gone
+    if s.lo == s.hi {
+        if s.lo < at || s.lo == at && !(first && gone == 0) { return s }
+        let to = if s.lo >= end { s.lo - gone + comes } else if first { at + comes } else { at }
+        return Slot { lo: to, hi: to, ..s }
+    }
+    if end <= s.lo { return Slot { lo: s.lo - gone + comes, hi: s.hi - gone + comes, ..s } }
+    if at >= s.hi { return s }
+    if first {
+        // What is left of it is still to be replaced, together with what came into it.
+        let lo = if s.lo < at { s.lo } else { at + comes }
+        return Slot { lo, hi: std.num.max(s.hi, end) - gone + comes, ..s }
+    }
+    let to = std.num.min(at, s.lo)
+    Slot { lo: to, hi: to, ..s }
+}
+
+priv fn Pad.shift_slots(mut p: Pad, at: u64, gone: u64, comes: u64) { for s in mut p.slots { s = s.shifted(at, gone, comes, false) } }
+
+/// Keeps the place of the selection for what was asked for just now.
+pub fn Pad.hold(mut p: Pad) { let (lo, hi) = p.selection(); p.slots.push(Slot { key: 0, lo, hi }) }
+
+priv fn Pad.slot_at(p: Pad, key: u64) -> Option<u64> {
+    for i in 0..p.slots.len() { if p.slots[i].key == key { return .Some(i) } }
+    .None
+}
+
+pub fn Pad.has_slot(p: Pad, key: u64) -> bool { p.slot_at(key) is .Some(_) }
+
+/// Whether something that was asked for isn't there yet.
+pub fn Pad.is_waiting(p: Pad) -> bool { p.slots.len() > 0 }
+
+/// Has an errand look for what goes to the first slot that nobody looks for yet.
+pub fn Pad.name_slot(mut p: Pad, key: u64) { if p.slot_at(0) is .Some(i) { p.slots[i].key = key } }
+
+/// Nothing comes there any more.
+pub fn Pad.drop_slot(mut p: Pad, key: u64) { if p.slot_at(key) is .Some(i) { let _ = try p.slots.remove(i) } }
+
+/// Where a place in the text is once `text` is in a slot. One right at it is behind it then, unless it `stays`.
+priv fn Slot.moves(s: Slot, x: u64, n: u64, stays: bool) -> u64 {
+    if x < s.lo || x == s.lo && (stays || s.lo < s.hi) { x } else if x >= s.hi { x - (s.hi - s.lo) + n } else { s.lo + n }
+}
+
+/// Where the character at `at` is once `text` is in a slot.
+pub fn Pad.moved_by_fill(p: Pad, key: u64, text: str, at: u64) -> u64 {
+    if p.slot_at(key) is .Some(i) { p.slots[i].moves(at, text.len(), false) } else { at }
+}
+
+priv fn Pad.fill(mut p: Pad, key: u64, text: str) {
+    let .Some(i) = p.slot_at(key) else { return }
+    let s = p.slots[i]
+    let n = text.len()
+    // Those that were asked for later come after this one.
+    let later: Vec<Slot> = []
+    while p.slots.len() > i + 1 { if (try p.slots.pop()).ok() is .Some(x) { later.push(x.shifted(s.lo, s.hi - s.lo, n, true)) } }
+    let _ = try p.slots.pop()
+    let (lo, hi) = p.selection()
+    // What ends right before the slot doesn't take in what comes.
+    let stays = lo < hi && hi == s.lo
+    p.from = s.moves(p.from, n, stays)
+    p.from_end = s.moves(p.from_end, n, stays)
+    if lo == s.lo && hi == s.hi { p.put(text) } else {
+        let (anchor, caret) = (s.moves(p.anchor, n, stays), s.moves(p.caret, n, stays))
+        p.swap(s.lo, s.hi, text)
+        p.anchor = anchor
+        p.caret = caret
+    }
+    while (try later.pop()).ok() is .Some(x) { p.slots.push(x) }
+}
+
+/// Whether `what` is in the text, or in one that undo leads to.
+pub fn Pad.has_had(p: Pad, what: str) -> bool {
+    let s = p.text.clone()
+    let i = p.undo.len()
+    loop {
+        if s.contains(what) { return true }
+        if i == 0 { return false }
+        i -= 1
+        let c = p.undo[i]
+        s = "${s[0..c.at]}${c.old}${s[c.at + c.new.len()..s.len()]}"
+    }
 }
 
 /// Where `at` is in `s` once every `what` in it is `with`, and whether it was inside one of them: then
@@ -339,6 +439,7 @@ pub fn Pad.substitute(mut p: Pad, what: str, with: str, g: Sheet) {
         p.caret = moved_to(now, p.caret, what, with).0
         p.from = moved_to(now, p.from, what, with).0
         p.from_end = moved_to(now, p.from_end, what, with).0
+        for s in mut p.slots { s = Slot { lo: moved_to(now, s.lo, what, with).0, hi: moved_to(now, s.hi, what, with).0, ..s } }
         p.tail = false
         p.aim = .None
     }
@@ -427,14 +528,16 @@ priv fn Pad.edit(mut p: Pad, key: ui.EditKey, g: Sheet) -> PadAsk {
             p.swap(lo, hi, "")
             return .Copy { text }
         }
-        .Paste => return .Paste
+        .Paste => { p.hold(); return .Paste }
         .Undo => if (try p.undo.pop()).ok() is .Some(c) {
+            p.shift_slots(c.at, c.new.len(), c.old.len())
             p.text = "${p.text[0..c.at]}${c.old}${p.text[c.at + c.new.len()..p.text.len()]}"
             p.move_to(c.caret, false)
             p.anchor = c.anchor
             p.redo.push(move c)
         }
         .Redo => if (try p.redo.pop()).ok() is .Some(c) {
+            p.shift_slots(c.at, c.old.len(), c.new.len())
             p.text = "${p.text[0..c.at]}${c.new}${p.text[c.at + c.old.len()..p.text.len()]}"
             p.move_to(c.at + c.new.len(), false)
             p.undo.push(move c)
@@ -452,6 +555,7 @@ priv fn Pad.erase(mut p: Pad, to: u64) {
         p.undo[n - 1].old = "${p.text[lo..hi]}${p.undo[n - 1].old}"
         p.undo[n - 1].at = lo
         p.trim_undo()
+        p.shift_slots(lo, hi - lo, 0)
         p.text = "${p.text[0..lo]}${p.text[hi..p.text.len()]}"
         p.move_to(lo, false)
     } else { p.swap(lo, hi, "") }

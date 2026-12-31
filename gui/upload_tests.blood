@@ -83,8 +83,8 @@ test "a clipboard without a picture changes nothing" {
         let n = seq(a, t)
         assert a.paste(t, n, "") && a.running == 1 && a.errands.len() == 1
         assert a.errands[0].work is .ReadClipboardImage { target, seq: s } && target == t && s == n
-        // Looking isn't uploading.
-        assert !a.writing(t).is_uploading() && is_ready(a, t)
+        // Looking isn't uploading, but there may be something to upload.
+        assert !a.writing(t).is_uploading() && a.writing(t).upload_note() == "" && !is_ready(a, t)
         for e in a.take_errands() { work(mut a, e) }
         assert a.running == 0 && a.errands.len() == 0 && text(a, t) == "words" && error(a, t) == "" && !a.writing(t).is_uploading() && is_ready(a, t)
         // Another editor, or none, has nobody look at all.
@@ -211,7 +211,7 @@ test "a picture that is too large isn't sent" {
 
 /// Whether none of the pads has or waits for anything.
 fn is_clean(a: patch_gui.App) -> bool {
-    for t in PADS { if a.writing(t).is_uploading() || !text(a, t).is_empty() || !error(a, t).is_empty() { return false } }
+    for t in PADS { if a.writing(t).is_waiting() || !text(a, t).is_empty() || !error(a, t).is_empty() { return false } }
     a.running == 0 && a.errands.len() == 0
 }
 
@@ -244,6 +244,7 @@ test "what comes too late touches nothing" {
             let _ = a.paste(t, n, "")
             let look = a.take_errands()
             leave(mut a, t, how)
+            assert !a.writing(t).is_waiting()
             work(mut a, look[0], some_picture())
             assert is_clean(a)
             // Before a worker had it.
@@ -257,17 +258,213 @@ test "what comes too late touches nothing" {
     }
 }
 
-test "a picture that is found while the text is being sent is left out" {
+/// Presses the keys that paste, while there is no text on the clipboard. What is left to do is to look for a picture.
+fn press_paste(mut a: patch_gui.App, target: patch_gui.PadTarget) -> patch_gui.Errand {
+    a.chores.clear()
+    a.write(target, .Edit { key: .Paste })
+    assert a.chores.len() == 1 && a.chores[0] is .Paste { target: t, seq: n } && t == target && a.paste(t, n, "")
+    a.chores.clear()
+    let look = a.take_errands()
+    assert look.len() == 1 && look[0].work is .ReadClipboardImage { .. }
+    look[0].clone()
+}
+fn select_all(mut a: patch_gui.App, target: patch_gui.PadTarget) { a.write(target, .Edit { key: .SelectAll }) }
+fn selected(a: patch_gui.App, target: patch_gui.PadTarget) -> str { a.writing(target).body.selected() }
+
+/// Tries everything that sends a pad's text.
+fn send_all(mut a: patch_gui.App, target: patch_gui.PadTarget) {
+    send(mut a, target)
+    if target == .Reply { a.act(.TurnThread) }
+}
+
+test "nothing sends the text while somebody looks for a picture" {
     for t in PADS {
         let a = open(t)
-        insert(mut a, t, "words")
+        insert(mut a, t, "words ")
+        assert is_ready(a, t)
+        // Also before the window said what is on the clipboard.
+        a.write(t, .Edit { key: .Paste })
+        send_all(mut a, t)
+        assert !is_ready(a, t) && !a.is_locked(t) && a.errands.len() == 0
         let n = seq(a, t)
-        let _ = a.paste(t, n, "")
+        assert a.paste(t, n, "")
         let look = a.take_errands()
-        send(mut a, t)
-        assert a.is_locked(t) && !a.paste(t, n, "")
+        send_all(mut a, t)
+        assert !is_ready(a, t) && !a.is_locked(t) && a.errands.len() == 0
+        // There is one, so it goes on waiting.
         work(mut a, look[0], some_picture())
-        assert text(a, t) == "words" && a.errands.len() == 1 && !a.writing(t).is_uploading()
+        let up = a.take_errands()
+        send_all(mut a, t)
+        assert text(a, t) == "words $MARK" && up.len() == 1 && !is_ready(a, t) && !a.is_locked(t) && a.errands.len() == 0
+        work(mut a, up[0])
+        send(mut a, t)
+        assert text(a, t) == "words $TAG" && a.is_locked(t) && a.errands.len() == 1 && !a.paste(t, n, "") && !a.writing(t).is_waiting()
+        // There is none, or none that can be sent.
+        for read in [patch.ClipboardRead.Empty, .TooLarge { name: "huge.png", size: patch.MAX_UPLOAD_IMAGE_BYTES + 1 }] {
+            let a = open(t)
+            insert(mut a, t, "words")
+            let look = press_paste(mut a, t)
+            assert !is_ready(a, t)
+            work(mut a, look, read)
+            assert is_ready(a, t) && error(a, t) == (if read is .Empty { "" } else { "Image is larger than 10 MB." })
+            send(mut a, t)
+            assert a.is_locked(t) && text(a, t) == "words" && error(a, t) == ""
+        }
+        // Text was there all along.
+        let a = open(t)
+        a.write(t, .Edit { key: .Paste })
+        let n = seq(a, t)
+        assert a.paste(t, n, "words") && text(a, t) == "words" && is_ready(a, t)
+    }
+}
+
+test "both buttons of a comment are off while somebody looks for a picture" {
+    let box = patch_gui.thread_actions_tests.BOX
+    let d = patch_gui.thread_actions_tests.open(patch_gui.thread_actions_tests.issue())
+    d.click("$box/write/Comment")
+    d.type_in("words")
+    let look = press_paste(mut d.a, .Reply)
+    d.show()
+    d.click("$box/end/acts/turn/go")
+    d.click("$box/end/acts/Comment")
+    d.click("$box/write/Comment")
+    d.key(.Enter, CMD)
+    assert d.a.compose.sending == .None && d.a.errands.len() == 0 && d.a.turns.len() == 0
+    work(mut d.a, look)
+    d.show()
+    d.click("$box/end/acts/Comment")
+    assert d.a.compose.sending == .Comment && d.a.errands.len() == 1
+}
+
+test "a picture doesn't take the place of what was selected after the paste" {
+    for t in PADS {
+        // Before the window looked at the clipboard, and after.
+        for early in [true, false] {
+            let a = open(t)
+            insert(mut a, t, "keep this")
+            a.write(t, .Edit { key: .Paste })
+            if early { select_all(mut a, t) }
+            let n = seq(a, t)
+            assert a.paste(t, n, "")
+            let look = a.take_errands()
+            if !early { select_all(mut a, t) }
+            work(mut a, look[0], some_picture())
+            assert text(a, t) == "keep this$MARK" && selected(a, t) == "keep this"
+            for e in a.take_errands() { work(mut a, e) }
+            assert text(a, t) == "keep this$TAG" && selected(a, t) == "keep this" && is_ready(a, t)
+            undo(mut a, t)
+            assert text(a, t) == "keep this" && selected(a, t) == "keep this"
+        }
+        // The same for text.
+        let a = open(t)
+        insert(mut a, t, "keep this")
+        a.write(t, .Edit { key: .Paste })
+        select_all(mut a, t)
+        let n = seq(a, t)
+        assert a.paste(t, n, ", too") && text(a, t) == "keep this, too" && selected(a, t) == "keep this"
+    }
+}
+
+test "a picture takes the place of what was selected when it was pasted, wherever the caret is now" {
+    for t in PADS {
+        let a = open(t)
+        insert(mut a, t, "one two")
+        a.write(t, .Edit { key: .Move { unit: .Word, right: false, extend: true } })
+        let look = press_paste(mut a, t)
+        a.write(t, .Climb { down: false, by: .All, extend: false })
+        a.write(t, .Edit { key: .Move { unit: .Word, right: true, extend: true } })
+        let was = selected(a, t)
+        insert(mut a, t, "1 ")
+        work(mut a, look, some_picture())
+        assert was.starts_with("one") && text(a, t).ends_with(MARK) && !text(a, t).contains("two") && text(a, t).starts_with("1 ")
+        // Typed over meanwhile, it stays gone, and what was typed stays there.
+        let a = open(t)
+        insert(mut a, t, "one two")
+        a.write(t, .Edit { key: .Move { unit: .Word, right: false, extend: true } })
+        let look = press_paste(mut a, t)
+        insert(mut a, t, "three")
+        work(mut a, look, some_picture())
+        assert text(a, t) == "one ${MARK}three"
+        insert(mut a, t, "!")
+        assert text(a, t) == "one ${MARK}three!"
+    }
+}
+
+test "pictures come in the order that they were pasted in, whichever is found first" {
+    for t in PADS {
+        for between in ["", " and "] {
+            let a = open(t)
+            let one = press_paste(mut a, t)
+            if between != "" { insert(mut a, t, between) }
+            let two = press_paste(mut a, t)
+            work(mut a, two, some_picture("two.png"))
+            // It waits for the other one.
+            assert text(a, t) == between && a.errands.len() == 0 && !is_ready(a, t)
+            work(mut a, one, some_picture("one.png"))
+            assert text(a, t) == "![Uploading one.png…]()$between![Uploading two.png…]()" && a.errands.len() == 2
+            for e in a.take_errands() { work(mut a, e) }
+            insert(mut a, t, "!")
+            assert text(a, t) == "$TAG$between$TAG!" && is_ready(a, t) && a.running == 0
+        }
+        // The first one may be nothing.
+        for read in [patch.ClipboardRead.Empty, .TooLarge { name: "huge.png", size: patch.MAX_UPLOAD_IMAGE_BYTES + 1 }] {
+            let a = open(t)
+            let one = press_paste(mut a, t)
+            let two = press_paste(mut a, t)
+            work(mut a, two, some_picture())
+            work(mut a, one, read)
+            assert text(a, t) == MARK && a.errands.len() == 1
+            for e in a.take_errands() { work(mut a, e) }
+            assert text(a, t) == TAG && is_ready(a, t)
+        }
+        // Both were pasted over the same words.
+        let a = open(t)
+        insert(mut a, t, "words")
+        select_all(mut a, t)
+        let one = press_paste(mut a, t)
+        let two = press_paste(mut a, t)
+        work(mut a, two, some_picture("two.png"))
+        work(mut a, one, some_picture("one.png"))
+        assert text(a, t) == "![Uploading one.png…]()![Uploading two.png…]()"
+        // Text doesn't wait, and is behind a picture that was pasted before it.
+        let a = open(t)
+        let one = press_paste(mut a, t)
+        a.write(t, .Edit { key: .Paste })
+        let n = seq(a, t)
+        assert a.paste(t, n, "text") && text(a, t) == "text"
+        work(mut a, one, some_picture())
+        assert text(a, t) == "${MARK}text"
+    }
+}
+
+test "words that look like what stands for a picture stay words" {
+    for t in PADS {
+        for why in [Option<patch.ApiError>.None, .Some(.Offline)] {
+            let a = open(t)
+            insert(mut a, t, MARK)
+            select_all(mut a, t)
+            a.write(t, .Edit { key: .Delete { unit: .Grapheme, right: false } })
+            assert text(a, t) == ""
+            let up = paste(mut a, t, some_picture())
+            assert text(a, t) != MARK && text(a, t).contains("Uploading")
+            work(mut a, up[0], .Empty, why)
+            assert text(a, t) == (if why is .None { TAG } else { "" })
+            // The step with the picture, when there is one, and then the one that deleted the words.
+            if why is .None { undo(mut a, t); assert text(a, t) == "" }
+            undo(mut a, t)
+            assert text(a, t) == MARK
+            undo(mut a, t)
+            assert text(a, t) == ""
+            for _ in 0..4 { a.write(t, .Edit { key: .Redo }) }
+            assert text(a, t) == (if why is .None { TAG } else { "" })
+        }
+        // Also when no single change has all of them.
+        let a = open(t)
+        for x in ["![Uploading ", "image.png…]", "()"] { insert(mut a, t, x) }
+        for _ in 0..4 { a.write(t, .Edit { key: .Delete { unit: .Grapheme, right: false } }) }
+        for e in paste(mut a, t, some_picture()) { work(mut a, e) }
+        for _ in 0..2 { undo(mut a, t) }
+        assert text(a, t) == MARK
     }
 }
 
@@ -391,6 +588,34 @@ test "undo and redo lead to the same texts, with the picture in them" {
                 assert walk(q, key) == want
             }
         }
+    }
+}
+
+test "whatever is done meanwhile, what comes to a slot takes nothing else away" {
+    for run in 0..400u64 {
+        let rng = run * 7919 + 13
+        let p = pad("né a é")
+        for i in 0..24u64 {
+            if i == 8 { p.anchor = p.caret; p.hold() }
+            rng = (rng * 1_103_515_245 + 12_345) % 2_147_483_648
+            let pick = (rng / 65_536) % 11
+            let stroke: patch_gui.Stroke = match pick {
+                0 | 1 => .Insert { text: "é" }
+                2 => .Insert { text: "a b" }
+                3 | 4 => .Edit { key: .Delete { unit: .Grapheme, right: pick == 4 } }
+                5 | 6 => .Edit { key: .Move { unit: .Grapheme, right: pick == 6, extend: false } }
+                7 | 8 => .Edit { key: .Move { unit: .Word, right: pick == 8, extend: true } }
+                9 => .Edit { key: .Undo }
+                _ => .Edit { key: .Redo }
+            }
+            let _ = p.take(move stroke, SHEET, false)
+        }
+        if run % 2 == 0 { p.substitute("é", "<e>", SHEET) }
+        let q = p.clone()
+        let _ = q.take(.Fill { key: 0, text: "§" }, SHEET, false)
+        assert !q.is_waiting() && q.text.contains("§") && q.text.replace("§", "") == p.text && q.selected().replace("§", "") == p.selected()
+        let _ = q.take(.Edit { key: .Undo }, SHEET, false)
+        assert q.text == p.text && q.selected() == p.selected()
     }
 }
 
