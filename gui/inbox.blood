@@ -289,29 +289,54 @@ pub fn App.unread_words(a: App) -> str {
     "${patch.commas(std.num.max(n, cap))}+"
 }
 
-/// Repositories shown in the sidebar/dropdown for the current view alongside each repository's
-/// **unread** count (matching GitHub's unread badges regardless of `All` or search text).
-pub fn App.repo_unread_counts(a: App, before_repo: Vec<patch.Notification>) -> Vec<(patch.RepoId, u64)> {
+/// Lower-bound display floor for the range label (`1–25 of 300+`) on an unfiltered capped Inbox
+/// feed, matching `unread_words` so in-flight or acknowledged single-item read/done mutations
+/// don't flicker `1–25 of 299+` before refresh while keeping narrower filters and loaded
+/// selection counts exact.
+pub fn App.notif_range_floor(a: App) -> u64 {
     let eff = a.notif_effective()
-    let unread_source: Vec<patch.Notification> = match eff.folder {
-        .Inbox => {
-            let base_unread = a.inbox_unread_items() ?? []
-            if !eff.repo.is_empty() && a.live_notifications(false, eff.repo) is .Some(repo_live) {
-                let repo_unread: Vec<patch.Notification> = [n.clone() for n in a.inbox.ledger.inbox_items(repo_live) if n.unread]
-                merge_notifications(repo_unread, base_unread)
-            } else {
-                base_unread
-            }
-        }
-        .Saved => [n.clone() for n in (a.folder_notifications(.Saved, true, eff.repo) ?? []) if n.unread]
-        .Done => []
+    if eff.folder != .Inbox || eff.reason != .All || !eff.repo.is_empty() || eff.terms.len() > 0 {
+        return 0
     }
-    let repos_source = if eff.folder == .Inbox && eff.reason == .All && eff.terms.len() == 0 {
-        merge_notifications(before_repo, unread_source)
+    if eff.read == .Unread {
+        let (capped, cap) = a.unread_cap_info()
+        return if capped { cap } else { 0 }
+    }
+    if eff.read == .All {
+        if a.store_notifs(true, "") is .Some((_, hm, cap)) && hm { return cap }
+    }
+    0
+}
+
+/// Repositories shown in the sidebar/dropdown alongside each repository's **global Inbox unread**
+/// count (independent of Saved/Done/reason/search filters, supplemented by any active repo-scoped
+/// feed and active repository selection so capped feeds stay navigable).
+pub fn App.repo_unread_counts(a: App, before_repo: Vec<patch.Notification> = []) -> Vec<(patch.RepoId, u64)> {
+    let eff = a.notif_effective()
+    let base_unread = a.inbox_unread_items() ?? []
+    let unread_source: Vec<patch.Notification> = if !eff.repo.is_empty() && a.live_notifications(false, eff.repo) is .Some(repo_live) {
+        let repo_unread: Vec<patch.Notification> = [n.clone() for n in a.inbox.ledger.inbox_items(repo_live) if n.unread]
+        merge_notifications(repo_unread, base_unread)
     } else {
-        before_repo
+        base_unread
     }
-    patch.notification_repo_unread_counts(repos_source, unread_source)
+    let global_inbox: Vec<patch.Notification> = a.folder_notifications(.Inbox, true, "") ?? (a.folder_notifications(.Inbox, false, "") ?? [])
+    let repos_source: Vec<patch.Notification> = if !eff.repo.is_empty() {
+        let scoped_inbox: Vec<patch.Notification> = a.folder_notifications(.Inbox, true, eff.repo) ?? (a.folder_notifications(.Inbox, false, eff.repo) ?? [])
+        merge_notifications(global_inbox, scoped_inbox)
+    } else {
+        global_inbox
+    }
+    let repos_source = merge_notifications(merge_notifications(repos_source, before_repo), unread_source)
+    let out = patch.notification_repo_unread_counts(repos_source, unread_source)
+    let has_loaded = before_repo.len() > 0 || a.live_notifications(false, "") is .Some(_) || a.live_notifications(true, "") is .Some(_)
+    if has_loaded && !eff.repo.is_empty() && patch.RepoId.parse(eff.repo) is .Some(selected_repo) {
+        let want = std.text.ascii_lower_str(selected_repo.slug())
+        if !out.any({ x => std.text.ascii_lower_str(x.0.slug()) == want }) {
+            out.push((selected_repo, 0))
+        }
+    }
+    out
 }
 
 /// Unread count in Inbox matching `reason` (for sidebar reason filter badges across all loaded pages).
@@ -557,6 +582,7 @@ pub fn App.try_reveal_target(mut a: App) {
         }
         .PullReviewComment { id } => {
             let .Thread { repo, number, tab: .Talk } = a.page else { return }
+            if a.store.thread(repo, number) is .None { return }
             if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads }) {
                 for k in 0..threads.len() {
                     let rt = threads[k]
@@ -565,8 +591,8 @@ pub fn App.try_reveal_target(mut a: App) {
                             if !a.talk_open(k, rt) { let _ = a.open.insert("talk/$k") }
                             a.highlighted_comment_id = id
                             a.pending_target = .None
-                            let target_id = ui.key("root").child("page${a.visit}").child("in").child("thread").child("cols").child("main").child("t$k").child("open").child("h$i")
-                            a.chores.push(.Reveal { id: target_id })
+                            let open_id = ui.key("root").child("page${a.visit}").child("in").child("thread").child("cols").child("main").child("t$k").child("open")
+                            a.chores.push(.RevealSpan { id: open_id.child("h$i"), end: open_id.child("b$i") })
                             return
                         }
                     }

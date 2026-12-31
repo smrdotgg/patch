@@ -1167,3 +1167,241 @@ test "L2: Older release notification beyond page 1 shows actionable banner and h
     d.click(triage.child("back_notif"))
     assert d.a.page == everything()
 }
+
+fn check_global_repos(view_d: Desk, read_only_repo: patch.RepoId) needs { std.r#test.Asserts } {
+    assert view_d.words(view_d.id("side/repos").child(blood().slug()).child("n")) == ["3"]
+    assert view_d.words(view_d.id("side/repos").child(own().slug()).child("n")) == ["1"]
+    assert view_d.has_id(view_d.id("side/repos").child(read_only_repo.slug()))
+    assert !view_d.has_id(view_d.id("side/repos").child(read_only_repo.slug()).child("n"))
+}
+
+test "R3-M1: Global repository navigation and Inbox unread badges stay intact in Saved, Done, empty reason filters, and searches" {
+    let read_only_repo = patch.RepoId { owner: "acme", name: "readonly" }
+    let items = mixed()
+    items.push(note("31", read_only_repo.clone(), "Old read item", .Issue, "subscribed", false, 300_000))
+    items.push(note("32", blood(), "Manual thread", .Issue, "manual", true, 50))
+    let d = open(everything(), items.clone())
+
+    // Save a read item in blood() ("13"), and mark an unread item in own() ("21") Done.
+    // Remaining global Inbox unread counts: blood() = 3 (11, 12, 32), own() = 1 (23), acme/readonly = 0.
+    d.click(row_id(d, "13", "acts/Save"))
+    d.click(row_id(d, "21", "acts/Done"))
+    d.drops("21")
+    let _ = d.serve()
+
+    // 1. Inbox (All)
+    check_global_repos(d, read_only_repo)
+
+    // 2. Saved (only read item #13 in blood) — still shows ALL repos with global Inbox unread badges!
+    d.click(d.id("side/Saved"))
+    assert d.has_row("13") && !d.has_row("23")
+    check_global_repos(d, read_only_repo)
+
+    // 3. Done (only dismissed item #21 in own) and Done + Review requested — still shows ALL repos & Inbox unread counts!
+    d.click(d.id("side/Done"))
+    assert d.has_row("21")
+    check_global_repos(d, read_only_repo)
+    d.click(d.id("side/reasons/Review requested"))
+    assert d.has_row("21")
+    check_global_repos(d, read_only_repo)
+
+    // 4. Inbox -> Team mentioned (0 matches) — Repositories section stays visible & clickable!
+    d.click(d.id("side/Inbox"))
+    d.click(d.id("side/reasons/Team mentioned"))
+    assert d.says("No notifications")
+    check_global_repos(d, read_only_repo)
+    // User can still switch repos from the 0-match reason filter state
+    d.click(d.id("side/repos").child(own().slug()))
+    assert d.a.notif_effective().repo == own().slug()
+    check_global_repos(d, read_only_repo)
+
+    // 5. Narrowed search (1 match in blood, then 0 matches) — keeps ALL repos & unread badges!
+    d.click(d.id("side/Inbox"))
+    d.click(d.id("side/repos").child(own().slug()))
+    d.a.act(.Type { field: .Search, text: "Manual" })
+    d.load()
+    assert d.has_row("32") && !d.has_row("11")
+    check_global_repos(d, read_only_repo)
+    d.a.act(.Type { field: .Search, text: "zzzz-no-match-anywhere" })
+    d.load()
+    assert d.says("No notifications")
+    check_global_repos(d, read_only_repo)
+
+    // 6. Narrow viewport (640pt) Repository dropdown also keeps global repos & badges in Team mentioned (0 matches) and Saved
+    let nw = open(.Notifications { reason: .TeamMentioned }, items.clone(), 640.0)
+    nw.click(nw.id("main/filters/repo_pick/btn"))
+    let menu = nw.id("main/filters/repo_pick/repo_menu/in")
+    assert nw.words(menu.child(blood().slug()).child("c")) == ["3"]
+    assert nw.words(menu.child(own().slug()).child("c")) == ["2"]
+    assert nw.has_id(menu.child(read_only_repo.slug()))
+
+    // 7. Capped global feed supplemented by active repo-scoped feed keeps both global & scoped repo visible with unread counts
+    let capped_items: Vec<patch.Notification> = []
+    for i in 1..=305u64 {
+        capped_items.push(note("$i", blood(), "Global $i", .Issue, "mention", true, i.to_i64() * 60))
+    }
+    capped_items.push(note("901", own(), "Older scoped 1", .Issue, "mention", true, 500_000))
+    capped_items.push(note("902", own(), "Older scoped 2", .Issue, "mention", true, 500_100))
+    let cap_d = open(.Notifications { repo: own().slug() }, capped_items)
+    assert cap_d.words(cap_d.id("side/repos").child(blood().slug()).child("n")) == ["300"]
+    assert cap_d.words(cap_d.id("side/repos").child(own().slug()).child("n")) == ["2"]
+}
+
+test "R3-L1: Capped Unread range text stays 1–25 of 300+ through PATCH ack without distorting selection or narrow filters" {
+    let many: Vec<patch.Notification> = [
+        patch.Notification { subject_number: 501, ..note("501", own(), "Special review A", .PullRequest, "review_requested", true, 10) },
+        patch.Notification { subject_number: 502, ..note("502", own(), "Special review B", .PullRequest, "review_requested", true, 20) },
+    ]
+    for i in 1..=340u64 {
+        many.push(patch.Notification { subject_number: i, ..note("$i", blood(), "Item $i", .Issue, "mention", true, i.to_i64() * 60) })
+    }
+
+    let a = patch_gui.App.new(.Notifications { read: .Unread }, true, NOW)
+    a.w = 1280.0
+    a.h = 2200.0
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(16384, 1280.0, 2200.0), sh: ui.FakeShell {}, has: many, details: [], more: false, fault: .None, asked: 0, time: 1 }
+    d.w.prefer(.Instant)
+    d.load()
+
+    // Initial capped Unread view
+    assert d.a.notif_is_capped() && d.a.notif_range_floor() == 300
+    assert d.a.unread_words() == "300+"
+    assert d.words(d.id("main/list/select_bar")).contains("1–25 of 300+")
+    assert d.words(d.id("main/pager")).contains("1–25 of 300+")
+
+    // 1. During in-flight PATCH on first row ("501"): badge, list header, AND pager all stay 300+ (never 299+!)
+    d.click(row_id(d, "501", "acts/Mark as read"))
+    assert d.a.unread_words() == "300+"
+    assert d.words(d.id("main/list/select_bar")).contains("1–25 of 300+")
+    assert d.words(d.id("main/pager")).contains("1–25 of 300+")
+    assert !d.says("1–25 of 299+")
+
+    // 2. After PATCH acknowledgement BEFORE refresh returns: still 1–25 of 300+ in both header and pager!
+    d.reads("501")
+    let sent = std.sync.Channel.new<str>(8)
+    let reps: Vec<patch_gui.Report> = []
+    for e in d.a.take_errands() { provide { Hub(sent, "", .Refused { why: "" }, "{\"subscribed\":true,\"ignored\":false}"), patch_gui.upload_tests.Holding(.Empty) } { reps.push(e.run()) } }
+    let _ = std.sync.Channel.into_vec(move sent)
+    for r in move reps { d.a.report(move r) }
+    d.show()
+    assert d.a.unread_words() == "300+"
+    assert d.words(d.id("main/list/select_bar")).contains("1–25 of 300+")
+    assert d.words(d.id("main/pager")).contains("1–25 of 300+")
+    assert !d.says("1–25 of 299+")
+
+    // 3. Real loaded selection count is preserved ("Select all 299 loaded", NOT "Select all 300 loaded")
+    // while refresh is still held!
+    d.a.act(.NotifToggleSelectPage)
+    d.show()
+    assert d.words(d.id("main/list/select_bar/select_matching")) == ["Select all 299 loaded"]
+    d.a.act(.NotifSelectAllMatching)
+    d.show()
+    assert d.words(d.id("main/list/select_bar")).contains("299 selected")
+    d.a.act(.NotifClearSelection)
+    d.show()
+
+    // 4. Narrower search result does NOT apply the 300 lower bound!
+    d.a.act(.Type { field: .Search, text: "Special" })
+    d.show()
+    assert d.a.notif_range_floor() == 0
+    assert d.words(d.id("main/list/select_bar")).contains("1–1 of 1+")
+    assert !d.says("1–1 of 300+")
+
+    // 5. Narrower reason filter does NOT apply the 300 lower bound!
+    d.a.act(.NotifClearSearch)
+    d.a.act(.Go { page: .Notifications { read: .Unread, reason: .ReviewRequested } })
+    d.show()
+    assert d.a.notif_range_floor() == 0
+    assert d.words(d.id("main/list/select_bar")).contains("1–1 of 1+")
+    assert !d.says("1–1 of 300+")
+
+    // 6. Returning to unfiltered Unread and letting the refresh land replenishes back to 300 loaded seamlessly!
+    d.a.act(.Go { page: .Notifications { read: .Unread } })
+    d.load()
+    assert d.a.notif_is_capped() && d.a.unread_words() == "300+"
+    assert d.words(d.id("main/list/select_bar")).contains("1–25 of 300+")
+    d.a.act(.NotifToggleSelectPage)
+    d.show()
+    assert d.words(d.id("main/list/select_bar/select_matching")) == ["Select all 300 loaded"]
+}
+
+test "R3-L3: Deep-linked inline PR review comment reveals BOTH header and body at 1280x900" {
+    let base = patch_gui.thread_actions_tests.issue()
+    let evs: Vec<patch.Event> = []
+    // Add enough comments above the review thread so that at 1280x900 scroll=0, the 40px author header
+    // `h0` fits inside the viewport while the comment body `b0` lies below the bottom edge!
+    for i in 0..4u64 {
+        evs.push(.Comment { comment: patch.Comment { id: "IC_pad_$i", database_id: 100 + i, raw: "Context comment $i with details.", ..base.opening.clone() } })
+    }
+    let rev = patch.Comment { id: "PRR_1", database_id: 7701, raw: "", ..base.opening.clone() }
+    evs.push(.Review { id: 7701, state: .Commented, comment: rev })
+    let pull = patch.Pull { head: "feat", head_owner: "smrdotgg", base: "main", additions: 1, deletions: 0, files: 1, commits: 1, merged_at: 0, merged_by: "", check: .None, decision: "", mergeable: "MERGEABLE", reviewers: [], required_checks: [] }
+    let tall_pr = patch.Thread { number: 9, pull: .Some(pull), events: evs, ..base }
+
+    let a = patch_gui.App.new(everything(), true, NOW)
+    a.w = 1280.0
+    a.h = 900.0
+    let w = ui.Scene.open<patch_gui.Do>(16384, 1280.0, 900.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = a.store.take_jobs()
+    a.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: patch.Actor { login: "mona", avatar: "" } }), gen: a.store.account_gen })
+    a.land(patch.Landed { key: patch.all_notifications_query().key(), result: .Ok(.Notifications { items: mixed(), has_more: false }), gen: a.store.account_gen })
+    a.land(patch.Landed { key: patch.unread_notifications_query().key(), result: .Ok(.Notifications { items: mixed(), has_more: false }), gen: a.store.account_gen })
+
+    // Open PR #9 inline review comment notification ("21", database_id=9901)
+    a.act(.OpenNotification { item: mixed()[1].clone() })
+    assert a.page == .Thread { repo: own(), number: 9, tab: .Talk }
+
+    // 1. Even if ReviewThreads lands BEFORE Thread, try_reveal_target waits until Thread is present!
+    a.land(patch.Landed { key: patch.Query.ReviewThreads { repo: own(), number: 9 }.key(), result: .Ok(.ReviewThreads { threads: sample_review_threads() }), gen: a.store.account_gen })
+    assert a.pending_target == .PullReviewComment { id: 9901 }
+    assert !a.chores.any { c => c is .RevealSpan { .. } }
+
+    // 2. Once Thread lands, try_reveal_target emits RevealSpan covering BOTH h0 (header) and b0 (body)!
+    a.land(patch.Landed { key: patch.Query.Thread { repo: own(), number: 9 }.key(), result: .Ok(.Thread { thread: tall_pr.clone() }), gen: a.store.account_gen })
+    assert a.highlighted_comment_id == 9901 && a.pending_target == .None
+    let span: Option<(ui.Id, ui.Id)> = .None
+    for c in a.chores { if c is .RevealSpan { id, end } { span = .Some((id, end)) } }
+    let .Some((h0_id, b0_id)) = span else { assert false; return }
+    let open_id = ui.key("root").child("page${a.visit}").child("in").child("thread").child("cols").child("main").child("t0").child("open")
+    assert h0_id == open_id.child("h0") && b0_id == open_id.child("b0")
+
+    // Tune scene viewport height right around h0's bottom edge so h0 fits completely while b0 overflows
+    // below the fold (exact 1280x900 Round 3 failure geometry!).
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let .Some(h0_init) = w.rect_of(h0_id) else { assert false; return }
+    let .Some(b0_init) = w.rect_of(b0_id) else { assert false; return }
+    assert b0_init.h > 20.0
+    // Resize window height so viewport ends right between h0's bottom and b0's bottom
+    let edge_h = h0_init.y + h0_init.h + 4.0
+    a.h = edge_h
+    let w2 = ui.Scene.open<patch_gui.Do>(16384, 1280.0, edge_h)
+    w2.prefer(.Instant)
+    let _ = w2.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let .Some(port) = w2.rect_of(patch_gui.pane(a.visit)) else { assert false; return }
+    let .Some(h0_before) = w2.rect_of(h0_id) else { assert false; return }
+    let .Some(b0_before) = w2.rect_of(b0_id) else { assert false; return }
+    // Precondition: header h0 fits inside the viewport, while body b0 is clipped below the fold!
+    assert h0_before.y >= port.y && h0_before.y + h0_before.h <= port.y + port.h
+    assert b0_before.y + b0_before.h > port.y + port.h
+    // Revealing h0 alone would NOT scroll (reproducing the Round 3 bug)!
+    assert !patch_gui.reveal_page(mut w2, a.visit, h0_id)
+    // Revealing the span (h0..b0) DOES scroll so BOTH header AND body are completely in view!
+    assert patch_gui.reveal_page_span(mut w2, a.visit, h0_id, b0_id)
+    let _ = w2.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let .Some(h0_after) = w2.rect_of(h0_id) else { assert false; return }
+    let .Some(b0_after) = w2.rect_of(b0_id) else { assert false; return }
+    assert h0_after.y >= port.y && h0_after.y + h0_after.h <= port.y + port.h
+    assert b0_after.y >= port.y && b0_after.y + b0_after.h <= port.y + port.h
+
+    // 3. Reopening the same notification (when Thread & ReviewThreads are already cached!) also emits RevealSpan!
+    a.act(.Back)
+    a.chores.clear()
+    a.act(.OpenNotification { item: mixed()[1].clone() })
+    let reopened = false
+    let open2 = ui.key("root").child("page${a.visit}").child("in").child("thread").child("cols").child("main").child("t0").child("open")
+    for c in a.chores { if c is .RevealSpan { id, end } && id == open2.child("h0") && end == open2.child("b0") { reopened = true } }
+    assert reopened
+}
