@@ -259,6 +259,7 @@ test "env_with_gh_token preserves unrelated vars, strips token, GH_HOST & profil
 
 test "auth_token_args builds exact gh auth token arguments" {
     assert patch.auth_token_args("alice") == ["auth", "token", "--hostname", "github.com", "--user", "alice"]
+    assert patch.default_auth_token_args() == ["auth", "token", "--hostname", "github.com"]
 }
 
 test "AuthOverride supports thread-safe set, set_for, get, generation tracking, share, and clear round-trip" {
@@ -315,6 +316,7 @@ test "scrub_secret redacts all occurrences of a non-empty secret and leaves text
     assert patch.scrub_secret("nothing sensitive here", .Some("gho_abc")) == "nothing sensitive here"
     assert patch.scrub_secret("keep as is", .Some("")) == "keep as is"
     assert patch.scrub_secret("keep as is", .None) == "keep as is"
+    assert patch.scrub_secrets("a gho_123456 b gho_123 c", ["gho_123", "gho_123456", ""]) == "a [redacted] b [redacted] c"
 }
 
 test "resolve_account_token validates login, strips inherited token & host env, trims CRLF, and never leaks stderr or stdout in errors" {
@@ -493,4 +495,27 @@ test "Store.reset_for_account_switch(.None, now_ms) clears old account state, bu
     let dispatched = [q.key() for q in s.take_jobs()]
     assert dispatched == [q_me.key(), q_repos.key()]
     assert s.flying == 2
+}
+
+test "resolve_default_token_with_env honors env tokens first, falls back to gh auth token, and never leaks stderr" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        // GH_TOKEN wins over GITHUB_TOKEN without spawning gh.
+        let from_gh_env = try patch.resolve_default_token_with_env("/nowhere/gh", [("GH_TOKEN", "env_gh_tok"), ("GITHUB_TOKEN", "env_github_tok")])
+        assert from_gh_env == .Ok("env_gh_tok")
+        let from_legacy_env = try patch.resolve_default_token_with_env("/nowhere/gh", [("GITHUB_TOKEN", "env_github_tok")])
+        assert from_legacy_env == .Ok("env_github_tok")
+
+        // Without env tokens, runs `gh auth token --hostname github.com`.
+        let ok_gh = stand_in("if [ \"$$*\" = 'auth token --hostname github.com' ]; then printf 'gho_default_456\\r\\n'; else echo 'bad args' >&2; exit 1; fi")
+        defer tidy(ok_gh)
+        let from_cli = try patch.resolve_default_token_with_env(ok_gh, [("PATH", "/usr/bin:/bin")])
+        assert from_cli == .Ok("gho_default_456")
+
+        // Errors map cleanly and never leak stdout/stderr secrets.
+        let err_gh = stand_in("printf 'gho_leak_out\\n'; echo 'keyring gho_leak_err' >&2; exit 1")
+        defer tidy(err_gh)
+        let err_res = try patch.resolve_default_token_with_env(err_gh, [("PATH", "/usr/bin:/bin")])
+        assert err_res is .Err(.Refused { why }) && !why.contains("gho_leak_out") && !why.contains("gho_leak_err")
+    }
 }

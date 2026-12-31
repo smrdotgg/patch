@@ -145,6 +145,34 @@ pub fn scrub_secret(text: str, secret: Option<str>) -> str {
     }
 }
 
+/// Replaces every occurrence of each non-empty secret in `secrets` with `"[redacted]"`.
+/// Redacts longer secrets first so a shorter token cannot break redaction of a longer one.
+pub fn scrub_secrets(text: str, secrets: Vec<str>) -> str {
+    let list: Vec<str> = []
+    for s in secrets {
+        if !s.is_empty() { list.push(s.clone()) }
+    }
+    if list.is_empty() { return text.clone() }
+    list.sort_by { a, b => b.len().cmp(a.len()) }
+    let out = text.clone()
+    for s in list {
+        out = out.replace(s, "[redacted]")
+    }
+    out
+}
+
+priv fn collect_gh_secrets(secret: Option<str>, base_env: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    if secret is .Some(s) && !s.is_empty() { out.push(s.clone()) }
+    for entry in base_env {
+        let upper = std.text.ascii_upper_str(entry.0)
+        if (upper == "GH_TOKEN" || upper == "GITHUB_TOKEN") && !entry.1.is_empty() {
+            out.push(entry.1.clone())
+        }
+    }
+    out
+}
+
 /// Signed by the GitHub CLI: every request is one `gh api` run. `program` is its path.
 pub layer GitHub.Cli(move program: str): GitHub needs { std.sys.Process, std.sys.Fs } {
     fn send(r: Request) -> Vec<u8> fails { ApiError } {
@@ -176,10 +204,11 @@ priv fn send_gh(
     secret: Option<str>,
     base_env: Vec<(str, str)>,
 ) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } fails { ApiError } {
+    let secrets = collect_gh_secrets(secret, base_env)
     match r {
-        .Post { body, .. } | .Patch { body, .. } | .Put { body, .. } => return post_gh(program, r, body, move env, secret)?
-        .Delete { .. } => return post_gh(program, r, "", move env, secret)?
-        .Upload { url, content_type, bytes } => return upload_gh(program, url, content_type, bytes, move env, secret, temp_dir_from_env(base_env))?
+        .Post { body, .. } | .Patch { body, .. } | .Put { body, .. } => return post_gh(program, r, body, move env, secrets)?
+        .Delete { .. } => return post_gh(program, r, "", move env, secrets)?
+        .Upload { url, content_type, bytes } => return upload_gh(program, url, content_type, bytes, move env, secrets, temp_dir_from_env(base_env))?
         _ => {}
     }
     let out = run_gh(program, r, true, env.clone())?
@@ -188,7 +217,7 @@ priv fn send_gh(
     if out.status is .Code(0) { return out.stdout }
     // A query can answer in part and fail in part, such as when one organization needs SSO.
     if r is .Graph { .. } && has_data(out.stdout) { return out.stdout }
-    fail read_error(scrub_secret(std.text.from_utf8_lossy(out.stderr), secret))
+    fail read_error(scrub_secrets(std.text.from_utf8_lossy(out.stderr), secrets))
 }
 
 /// `gh` refuses to print terminal escape sequences, which files and logs can hold, unless told that
@@ -205,7 +234,7 @@ priv fn run_gh(program: str, r: Request, allow_escapes: bool, move env: Option<V
 /// Sends what the person wrote through `gh`'s standard input: other programs can read a command's
 /// arguments, and those have a length limit. It is sent once, whatever happens, so that nothing is
 /// posted twice.
-priv fn post_gh(program: str, r: Request, body: str, move env: Option<Vec<str>>, secret: Option<str>) -> Vec<u8> needs { std.sys.Process } fails { ApiError } {
+priv fn post_gh(program: str, r: Request, body: str, move env: Option<Vec<str>>, secrets: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { ApiError } {
     let cmd = std.sys.command(program)
     for a in gh_args(r) { std.sys.arg(mut cmd, a) }
     cmd.env = move env
@@ -223,7 +252,7 @@ priv fn post_gh(program: str, r: Request, body: str, move env: Option<Vec<str>>,
     let out = gh.close() catch { e => fail if e.kind is .TimedOut { unsure() } else { not_run(e) } }
     if out.timed_out { fail unsure() }
     if !(out.status is .Code(0)) {
-        let stderr = scrub_secret(out.stderr, secret)
+        let stderr = scrub_secrets(out.stderr, secrets)
         let low = std.text.ascii_lower_str(stderr)
         let pre = low.contains("dial tcp") || low.contains("no such host") || low.contains("error connecting")
         if !pre && (low.contains("timeout") || low.contains("timed out") || low.contains("deadline exceeded")) { fail unsure() }
@@ -240,7 +269,7 @@ priv fn post_gh(program: str, r: Request, body: str, move env: Option<Vec<str>>,
 /// Everything was sent, and no answer came: trying again could post it twice.
 priv fn unsure() -> ApiError { .Refused { why: "GitHub didn't answer in time. It may have gone through, so check before you try again." } }
 
-priv fn lookup_env_val(base_env: Vec<(str, str)>, key: str, fold_ascii: bool) -> Option<str> {
+fn lookup_env_val(base_env: Vec<(str, str)>, key: str, fold_ascii: bool) -> Option<str> {
     let want = if fold_ascii { std.text.ascii_upper_str(key) } else { key.clone() }
     for entry in base_env {
         let k = if fold_ascii { std.text.ascii_upper_str(entry.0) } else { entry.0.clone() }
@@ -250,15 +279,17 @@ priv fn lookup_env_val(base_env: Vec<(str, str)>, key: str, fold_ascii: bool) ->
 }
 
 /// Resolves a writable temporary directory using `base_env` when available, falling back to
-/// `std.os.temp_dir_base_in` so shareable layers do not require `std.sys.Env`.
+/// `std.os.temp_dir_base_in` (and `/tmp` on POSIX) so shareable layers do not require `std.sys.Env`.
 fn temp_dir_from_env(base_env: Vec<(str, str)>) -> str {
     if std.os.windows() {
         let temp = lookup_env_val(base_env, "TEMP", true) ?? ""
         let tmp = lookup_env_val(base_env, "TMP", true) ?? ""
-        std.os.temp_dir_base_in(.Windows, "", temp, tmp)
+        let base = std.os.temp_dir_base_in(.Windows, "", temp, tmp)
+        if base.is_empty() || base == "." { "C:\\Windows\\Temp" } else { base }
     } else {
         let tmpdir = lookup_env_val(base_env, "TMPDIR", false) ?? ""
-        std.os.temp_dir_base_in(.Posix, tmpdir, "", "")
+        let base = std.os.temp_dir_base_in(.Posix, tmpdir, "", "")
+        if base.is_empty() || base == "." { "/tmp" } else { base }
     }
 }
 
@@ -316,6 +347,53 @@ priv fn cleanup_temp_file(path: str) needs { std.sys.Fs } {
     if !path.is_empty() { let _ = try std.sys.Fs.remove(path) }
 }
 
+/// Private subdirectory inside `base_temp_dir` used to stage temporary binary upload files.
+pub fn upload_temp_dir(base_temp_dir: str) -> str {
+    std.path.join(base_temp_dir, "patch-uploads")
+}
+
+priv fn ensure_private_upload_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() { fail std.sys.io(.NotFound, dir) }
+    try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch {
+        e => if !(e.kind is .Exists) { fail e }
+    }
+    if !std.os.windows() {
+        if (try std.sys.Fs.open(dir, .ReadNonBlock)) is .Ok(fd) {
+            let _ = try std.sys.set_file_mode(fd, 0o700)
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+}
+
+priv fn is_upload_temp_name(name: str) -> bool {
+    if !name.starts_with("patch-upload-") || !name.ends_with(".tmp") { return false }
+    if name.len() <= 17 || name.contains("..") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Safely removes abandoned `patch-upload-*.tmp` regular files inside `dir`.
+/// Leaves unrelated files, subdirectories, and symlinks untouched, and ignores missing directories.
+pub fn sweep_upload_temps_in(dir: str) needs { std.sys.Fs } {
+    if dir.is_empty() { return }
+    if (try std.sys.Fs.list(dir)) is .Ok(list) {
+        for item in list {
+            if item.kind == .File && is_upload_temp_name(item.name) {
+                let _ = try std.sys.Fs.remove(std.path.join(dir, item.name))
+            }
+        }
+    }
+}
+
+/// Cleans up leftover temporary upload files abandoned in `<temp_dir>/patch-uploads/` after an abrupt exit.
+pub fn sweep_upload_temps() needs { std.sys.Env, std.sys.Fs } {
+    sweep_upload_temps_in(upload_temp_dir(std.sys.temp_dir()))
+}
+
 /// Arguments for `gh` to upload a binary file via `--input <input_path>`.
 pub fn upload_gh_args(url: str, content_type: str, input_path: str) -> Vec<str> {
     let args: Vec<str> = ["api", "--method", "POST"]
@@ -331,21 +409,26 @@ pub fn upload_gh_args(url: str, content_type: str, input_path: str) -> Vec<str> 
     args
 }
 
-/// Uploads binary `bytes` via a unique private temporary file (`--input <tmp_path>`), because
-/// GitHub's uploads server rejects chunked stdin with `HTTP 400 Bad Content-Length`.
+/// Uploads binary `bytes` via a unique private temporary file (`--input <tmp_path>`) inside
+/// `<temp_dir>/patch-uploads/`, because GitHub's uploads server rejects chunked stdin with
+/// `HTTP 400 Bad Content-Length`.
 priv fn upload_gh(
     program: str,
     url: str,
     content_type: str,
     bytes: Vec<u8>,
     move env: Option<Vec<str>>,
-    secret: Option<str>,
+    secrets: Vec<str>,
     temp_dir: str,
 ) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } fails { ApiError } {
     if !is_safe_upload_header(content_type) {
         fail .Refused { why: "Invalid upload content type." }
     }
-    let tmp_path = write_private_temp_file(temp_dir, "patch-upload", bytes) catch {
+    let upload_dir = upload_temp_dir(temp_dir)
+    ensure_private_upload_dir(upload_dir) catch {
+        e => fail .Refused { why: "Could not prepare upload directory (${e.kind})." }
+    }
+    let tmp_path = write_private_temp_file(upload_dir, "patch-upload", bytes) catch {
         e => fail .Refused { why: "Could not prepare upload file (${e.kind})." }
     }
     defer cleanup_temp_file(tmp_path)
@@ -356,7 +439,7 @@ priv fn upload_gh(
     let out = std.sys.run_bytes(cmd, 0) catch { e => fail if e.kind is .TimedOut { unsure() } else { not_run(e) } }
     if out.timed_out { fail unsure() }
     if !(out.status is .Code(0)) {
-        let stderr = scrub_secret(std.text.from_utf8_lossy(out.stderr), secret)
+        let stderr = scrub_secrets(std.text.from_utf8_lossy(out.stderr), secrets)
         let low = std.text.ascii_lower_str(stderr)
         let pre = low.contains("dial tcp") || low.contains("no such host") || low.contains("error connecting")
         if !pre && (low.contains("timeout") || low.contains("timed out") || low.contains("deadline exceeded")) { fail unsure() }
