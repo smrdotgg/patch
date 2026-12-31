@@ -58,7 +58,10 @@ pub enum Work {
     MarkNotificationDone { id: str }
     /// Those that GitHub updated after `last_read_at` stay unread. Empty means all there are.
     MarkAllNotificationsRead { last_read_at: str }
+    /// Marks only notifications in `repo` updated at or before `last_read_at` as read.
+    MarkRepoNotificationsRead { repo: patch.RepoId, last_read_at: str }
     UnsubscribeNotification { id: str }
+    ResubscribeNotification { id: str }
     /// Looks for a picture on the clipboard, for the pad that `seq` says. It asks GitHub nothing.
     ReadClipboardImage { target: PadTarget, seq: u64 }
     UploadImage { target: PadTarget, seq: u64, repo: patch.RepoId, name: str, bytes: Vec<u8> }
@@ -79,8 +82,10 @@ pub enum Outcome {
     NotificationRead { id: str, result: Result<(), patch.ApiError> }
     NotificationDone { id: str, result: Result<(), patch.ApiError> }
     AllNotificationsRead { result: Result<(), patch.ApiError> }
+    RepoNotificationsRead { repo: str, result: Result<(), patch.ApiError> }
     /// `is_ignored` is whether GitHub took the unsubscribing. Where it did, only clearing it from the inbox failed.
     NotificationUnsubscribed { id: str, is_ignored: bool, result: Result<(), patch.ApiError> }
+    NotificationResubscribed { id: str, result: Result<(), patch.ApiError> }
     ClipboardImage { target: PadTarget, seq: u64, image: patch.ClipboardRead }
     /// The picture's address, and how large it is.
     ImageUploaded { target: PadTarget, seq: u64, result: Result<(str, patch.ImageInfo), patch.ApiError> }
@@ -91,7 +96,10 @@ pub fn Outcome.error(o: Outcome) -> Option<patch.ApiError> {
     match o {
         .Created { result: .Err(e), .. } | .Drawn { result: .Err(e), .. } | .Commented { result: .Err(e), .. } | .Turned { result: .Err(e), .. }
             | .Edited { result: .Err(e), .. } | .Deleted { result: .Err(e), .. } | .Reacted { result: .Err(e), .. }
-            | .NotificationRead { result: .Err(e), .. } | .NotificationDone { result: .Err(e), .. } | .AllNotificationsRead { result: .Err(e) } | .NotificationUnsubscribed { result: .Err(e), .. } | .ImageUploaded { result: .Err(e), .. } => .Some(e.clone())
+            | .NotificationRead { result: .Err(e), .. } | .NotificationDone { result: .Err(e), .. }
+            | .AllNotificationsRead { result: .Err(e) } | .RepoNotificationsRead { result: .Err(e), .. }
+            | .NotificationUnsubscribed { result: .Err(e), .. } | .NotificationResubscribed { result: .Err(e), .. }
+            | .ImageUploaded { result: .Err(e), .. } => .Some(e.clone())
         _ => .None
     }
 }
@@ -141,7 +149,9 @@ pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub, Clipboard } {
         .MarkNotificationRead { id } => .NotificationRead { id: id.clone(), result: try patch.mark_notification_read(id) }
         .MarkNotificationDone { id } => .NotificationDone { id: id.clone(), result: try patch.mark_notification_done(id) }
         .MarkAllNotificationsRead { last_read_at } => .AllNotificationsRead { result: try patch.mark_all_notifications_read(last_read_at) }
+        .MarkRepoNotificationsRead { repo, last_read_at } => .RepoNotificationsRead { repo: repo.slug(), result: try patch.mark_repo_notifications_read(repo, last_read_at) }
         .UnsubscribeNotification { id } => run_unsubscribe(id)
+        .ResubscribeNotification { id } => .NotificationResubscribed { id: id.clone(), result: try patch.resubscribe_notification(id) }
         .ReadClipboardImage { target, seq } => .ClipboardImage { target, seq, image: Clipboard.image() }
         .UploadImage { target, seq, repo, name, bytes } => .ImageUploaded { target, seq, result: try patch.upload_image(repo, name, bytes) }
     }
@@ -246,7 +256,9 @@ pub fn App.report(mut a: App, move r: Report) {
         .NotificationRead { id: item, result } => a.report_notification(.Read, item, move result)
         .NotificationDone { id: item, result } => a.report_notification(.Done, item, move result)
         .NotificationUnsubscribed { id: item, is_ignored, result } => a.report_notification(.Unsubscribe, item, move result, is_ignored)
+        .NotificationResubscribed { id: item, result } => a.report_notification(.Resubscribe, item, move result)
         .AllNotificationsRead { result } => a.report_all_read(move result)
+        .RepoNotificationsRead { repo, result } => a.report_repo_read(repo, move result)
         .ClipboardImage { target, seq, image } => a.take_image(target, seq, id, move image)
         .ImageUploaded { target, seq, result } => a.end_upload(target, seq, id, move result)
         other => a.report_thread(id, move other)
@@ -259,7 +271,10 @@ pub fn App.discard(mut a: App) {
     let repo = repo.clone()
     a.draft = Draft {}
     a.close_form(repo)
-    if (try a.back.pop()).ok() is .Some(list) { a.page = list }
+    if (try a.back.pop()).ok() is .Some(list) {
+        a.page = list
+        let _ = try a.back_scroll.pop()
+    }
     a.arrive()
 }
 
@@ -267,12 +282,31 @@ pub fn App.discard(mut a: App) {
 /// is shown, the list of issues comes before it.
 priv fn App.close_form(mut a: App, repo: patch.RepoId) {
     let form = patch.Page.NewIssue { repo: repo.clone() }
-    a.back.retain { p => p != form }
-    a.forward.retain { p => p != form }
+    let next_back: Vec<patch.Page> = []
+    let next_back_scroll: Vec<f32> = []
+    for i in 0..a.back.len() {
+        if a.back[i] != form {
+            next_back.push(a.back[i].clone())
+            next_back_scroll.push(if i < a.back_scroll.len() { a.back_scroll[i] } else { 0.0 })
+        }
+    }
+    a.back = next_back
+    a.back_scroll = next_back_scroll
+    let next_fwd: Vec<patch.Page> = []
+    let next_fwd_scroll: Vec<f32> = []
+    for i in 0..a.forward.len() {
+        if a.forward[i] != form {
+            next_fwd.push(a.forward[i].clone())
+            next_fwd_scroll.push(if i < a.forward_scroll.len() { a.forward_scroll[i] } else { 0.0 })
+        }
+    }
+    a.forward = next_fwd
+    a.forward_scroll = next_fwd_scroll
     if a.page != form { return }
     let n = a.back.len()
     if n > 0 && a.back[n - 1] is .Tickets { repo: r, pulls: false, .. } && r == repo { return }
     a.back.push(.Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 })
+    a.back_scroll.push(0.0)
 }
 
 /// Whether a repository takes issues.
@@ -331,7 +365,7 @@ priv fn words(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
         border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(12.0, 8.0),
     })
     v.field("Title", "Title", d.title, ui.FieldSpec { h: .Fixed(36.0), style: box }) { move text => .Type { field: .Title, text } }
-    on_focus(mut v, .Select { pick: .Clear })
+    on_field_focus(mut v, .Title)
     v.spacer("s", .Fixed(1.0), .Fixed(4.0))
     say(mut v, "Description", bold(14.0), l.fg)
     write_box(a, l, .NewIssue, mut v)

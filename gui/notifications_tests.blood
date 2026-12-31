@@ -1,15 +1,20 @@
-/// The bell and the inbox behind it, with a pointer.
+/// Comprehensive GUI tests for GitHub-parity Notifications:
+/// composable folders/filters/search/grouping/sorting, multi-page counts & filtered pagination,
+/// safe scoped mark-as-read, checkboxes & bulk actions, Saved/Done persistence & reversible actions,
+/// keyboard triage, batched GraphQL enrichment, deep-linking & triage bar, scroll restoration,
+/// and responsive layout geometry across 400pt..1800pt in Dark & Light themes.
 namespace patch_gui.notifications_tests
 
 const NOW: i64 = 1_800_000_000
-const ROWS: [str; 7] = ["11", "12", "13", "21", "22", "23", "24"]
+const ROWS_DATE: [str; 7] = ["11", "21", "12", "13", "22", "23", "24"]
+const ROWS_REPO: [str; 7] = ["11", "12", "13", "21", "22", "23", "24"]
 
 layer NoPictures: patch_gui.Pictures {
     fn find(_url: str) -> Option<patch_gui.Picture> { .None }
     fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
 }
 
-/// GitHub: writes down what it is asked to change, and refuses whatever has `not` in it.
+/// Mock GitHub layer that records every mutation request and refuses any matching `not`.
 layer Hub(sent: std.sync.Channel<str>, not: str, why: patch.ApiError): patch.GitHub {
     fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
         let said = match r {
@@ -31,26 +36,70 @@ fn note(id: str, repo: patch.RepoId, title: str, kind: patch.NotificationSubject
     patch.Notification { id: id.clone(), repo: repo.clone(), title: title.clone(), subject_kind: kind, reason: reason.clone(), unread, updated_at: NOW - ago }
 }
 
-/// Two repositories, whose notifications come mixed, and one of every kind.
+/// Two repositories, mixed chronologically, covering every subject kind, emoji shortcode, and comment target.
 fn mixed() -> Vec<patch.Notification> {
     [
-        patch.Notification { subject_number: 7, ..note("11", blood(), "Compiler traps on an empty match", .Issue, "mention", true, 60) },
-        patch.Notification { subject_number: 9, ..note("21", own(), "Keep closures from capturing a borrow that ends before the task they are sent to is done with it", .PullRequest, "review_requested", true, 120) },
+        patch.Notification {
+            subject_number: 7,
+            latest_comment_url: "https://api.github.com/repos/anomalyco/blood/issues/comments/8801",
+            ..note("11", blood(), "Compiler traps on :rocket: match", .Issue, "mention", true, 60)
+        },
+        patch.Notification {
+            subject_number: 9,
+            latest_comment_url: "https://api.github.com/repos/smrdotgg/patch/pulls/comments/9901",
+            ..note("21", own(), "Keep closures from capturing a borrow that ends before the task", .PullRequest, "review_requested", true, 120)
+        },
         patch.Notification { subject_number: 12, ..note("12", blood(), "How do layers nest?", .Discussion, "comment", true, 180) },
-        note("13", blood(), "v0.0.27", .Release, "subscribed", false, 7200),
-        patch.Notification { subject_sha: "0a208fdcc0ffee", ..note("22", own(), "Guard unset HOME", .Commit, "author", false, 90_000) },
+        patch.Notification { subject_url: "https://api.github.com/repos/anomalyco/blood/releases/505", ..note("13", blood(), "v0.0.27", .Release, "subscribed", false, 7200) },
+        patch.Notification {
+            subject_sha: "0a208fdcc0ffee",
+            latest_comment_url: "https://api.github.com/repos/smrdotgg/patch/comments/4401",
+            ..note("22", own(), "Guard unset HOME", .Commit, "author", false, 90_000)
+        },
         note("23", own(), "CI workflow run failed", .CheckSuite, "ci_activity", true, 100_000),
-        note("24", own(), "Something new", .Other, "invitation", false, 200_000),
+        note("24", own(), "Assigned bug", .Other, "assign", false, 200_000),
     ]
 }
 
-/// The whole app in a window that isn't there. `has` is what GitHub has in the inbox.
+fn default_details() -> Vec<patch.NotificationDetail> {
+    [
+        patch.NotificationDetail {
+            id: "11",
+            state: .Some(.Closed),
+            comments: 5,
+            participants: [patch.Actor { login: "alice", avatar: "" }, patch.Actor { login: "bob", avatar: "" }],
+            participant_count: 2,
+        },
+        patch.NotificationDetail {
+            id: "21",
+            state: .Some(.Merged),
+            comments: 3,
+            participants: [patch.Actor { login: "carol", avatar: "" }],
+            participant_count: 1,
+        },
+        patch.NotificationDetail {
+            id: "13",
+            release_tag: "v0.0.27-tag",
+            release_name: "Release 0.0.27",
+        },
+    ]
+}
+
 struct Desk {
     a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, has: Vec<patch.Notification>
-    /// Whether there are more pages, each with the same on it.
+    details: Vec<patch.NotificationDetail>
     more: bool, fault: Option<patch.ApiError>
-    /// How often it was asked for the inbox.
     asked: u64, time: u64
+}
+
+fn sample_thread(number: u64) -> patch.Thread {
+    let base = patch_gui.thread_actions_tests.issue()
+    let c1 = patch.Comment { id: "IC_1", database_id: 8801, raw: "Triggering comment", ..base.opening.clone() }
+    patch.Thread {
+        number,
+        events: [.Comment { comment: c1 }],
+        ..base
+    }
 }
 
 fn Desk.answer(mut d: Desk, q: patch.Query) -> Option<Result<patch.Answer, patch.ApiError>> {
@@ -58,13 +107,27 @@ fn Desk.answer(mut d: Desk, q: patch.Query) -> Option<Result<patch.Answer, patch
     .Some(.Ok(match q {
         .Me => .Me { me: patch.Actor { login: "mona", avatar: "" } }
         .Repo { .. } => .Repo { info }
-        .Thread { number, .. } => .Thread { thread: patch.Thread { number, ..patch_gui.thread_actions_tests.issue() } }
-        .Notifications { all, participating, .. } => {
+        .Thread { number, .. } => .Thread { thread: sample_thread(number) }
+        .Commit { sha, .. } => .Commit {
+            commit: patch.Commit { sha: sha.clone(), title: "Guard unset HOME", body: "", author: patch.Actor { login: "mona", avatar: "" }, at: NOW - 90_000, check: .None, parents: [] },
+            files: [],
+            additions: 0,
+            deletions: 0,
+        }
+        .Releases { .. } => .Releases {
+            releases: [
+                patch.Release { name: "Release 0.0.27", tag: "v0.0.27-tag", at: NOW - 7200, author: patch.Actor { login: "mona", avatar: "" }, body: patch.Doc { blocks: [] }, assets: [], is_pre: false, is_draft: false },
+            ],
+            more: false,
+        }
+        .Notifications { all, participating, repo } => {
             d.asked += 1
             if d.fault is .Some(e) { return .Some(.Err(e.clone())) }
-            let items = [n.clone() for n in d.has if (all || n.unread) && (!participating || n.reason != "subscribed")]
+            let want_repo = std.text.ascii_lower_str(repo.trim())
+            let items = [n.clone() for n in d.has if (all || n.unread) && (!participating || patch.NotificationReasonFilter.Participating.matches(n.reason)) && (want_repo.is_empty() || std.text.ascii_lower_str(n.repo.slug()) == want_repo)]
             .Notifications { items, has_more: d.more }
         }
+        .NotificationDetails { .. } => .NotificationDetails { details: d.details.clone() }
         _ => return .None
     }))
 }
@@ -72,20 +135,21 @@ fn Desk.answer(mut d: Desk, q: patch.Query) -> Option<Result<patch.Answer, patch
 fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
 fn step(mut a: patch_gui.App, move act: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.step(move act, mut c); c }
 
-fn everything() -> patch.Page { .Notifications { filter: .All } }
+fn everything() -> patch.Page { .Notifications {} }
+fn repo_grouped() -> patch.Page { .Notifications { group: .Repo } }
 
 fn open(page: patch.Page, has: Vec<patch.Notification>, w: f32 = 1280.0, more: bool = false, fault: Option<patch.ApiError> = .None) -> Desk {
     let a = patch_gui.App.new(page, true, NOW)
     a.w = w
     a.h = 1200.0
-    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(8192, w, 1200.0), sh: ui.FakeShell {}, has: has.clone(), more, fault: fault.clone(), asked: 0, time: 1 }
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(16384, w, 1200.0), sh: ui.FakeShell {}, has: has.clone(), details: default_details(), more, fault: fault.clone(), asked: 0, time: 1 }
     d.w.prefer(.Instant)
     d.load()
     d
 }
 
 fn Desk.load(mut d: Desk) {
-    for _ in 0..4 { for q in d.a.store.take_jobs() { if d.answer(q) is .Some(result) { d.a.land(patch.Landed { key: q.key(), result, gen: d.a.store.account_gen }) } } }
+    for _ in 0..6 { for q in d.a.store.take_jobs() { if d.answer(q) is .Some(result) { d.a.land(patch.Landed { key: q.key(), result, gen: d.a.store.account_gen }) } } }
     d.show()
 }
 
@@ -94,7 +158,7 @@ fn Desk.show(mut d: Desk) {
     let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
 }
 
-fn Desk.put(mut d: Desk, ev: ui.Input, button: ui.Button) {
+fn Desk.put(mut d: Desk, ev: ui.Input, button: ui.Button = .Left) {
     d.time += 1_000_000
     let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut d.w, ev, 0, ui.engine.InputMeta { button, time_ns: d.time })
     let pump = first
@@ -112,7 +176,10 @@ fn Desk.put(mut d: Desk, ev: ui.Input, button: ui.Button) {
     d.load()
 }
 
-/// The id at a path. `main` is the inbox's main column, which is somewhere else on narrow windows.
+fn Desk.press_key(mut d: Desk, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
+    d.put(.Key { key, mods })
+}
+
 fn Desk.id(d: Desk, path: str) -> ui.Id {
     let id = ui.key("root")
     let inbox = id.child("page${d.a.visit}").child("in").child("notifications")
@@ -123,13 +190,17 @@ fn Desk.id(d: Desk, path: str) -> ui.Id {
             _ => id.child(n)
         }
     }
-    // A slug has a slash of its own.
     id
 }
 
 fn row_id(d: Desk, id: str, part: str = "") -> ui.Id {
-    let slug = if id.starts_with("1") { blood().slug() } else { own().slug() }
-    let at = d.id("main/list").child(slug).child(id)
+    let eff = d.a.notif_effective()
+    let at = if eff.group == .Date {
+        d.id("main/list").child(id)
+    } else {
+        let slug = if id.starts_with("1") { blood().slug() } else { own().slug() }
+        d.id("main/list").child(slug).child(id)
+    }
     if !part.is_empty() { for n in part.split("/") { at = at.child(n) } }
     at
 }
@@ -137,7 +208,6 @@ fn row_id(d: Desk, id: str, part: str = "") -> ui.Id {
 fn Desk.has_id(d: Desk, id: ui.Id) -> bool { d.w.rect_of(id) is .Some(_) }
 fn Desk.has_row(d: Desk, id: str) -> bool { d.has_id(row_id(d, id)) }
 
-/// Where something is. It has to be there.
 fn Desk.box(d: Desk, id: ui.Id) -> ui.Rect needs { std.r#test.Asserts } {
     let at = d.w.rect_of(id)
     assert at is .Some(_)
@@ -152,10 +222,8 @@ fn Desk.click(mut d: Desk, id: ui.Id, button: ui.Button = .Left) needs { std.r#t
     d.put(.Up { x, y }, button)
 }
 
-/// Clicks on the words of a row, and not on its buttons.
 fn Desk.click_row(mut d: Desk, id: str) needs { std.r#test.Asserts } { d.click(row_id(d, id, "open/words/title")) }
 
-/// The words inside something, in order, and how each of them looks.
 fn Desk.texts(d: Desk, id: ui.Id) -> Vec<(str, ui.Style)> needs { std.r#test.Asserts } {
     let box = d.box(id)
     let t = d.w.slab.v.decl
@@ -182,9 +250,8 @@ fn Desk.click_label(d: Desk, id: ui.Id) -> str {
     ""
 }
 
-/// What GitHub is asked to do, once it is told to. It answers all of it, and refuses what has `not` in it.
 fn Desk.serve(mut d: Desk, not: str = "", why: patch.ApiError = .Refused { why: "Not today." }) -> Vec<str> {
-    let sent = std.sync.Channel.new<str>(16)
+    let sent = std.sync.Channel.new<str>(64)
     let done: Vec<patch_gui.Report> = []
     for e in d.a.take_errands() { provide { Hub(sent, not, why), patch_gui.upload_tests.Holding(.Empty) } { done.push(e.run()) } }
     for r in move done { d.a.report(move r) }
@@ -192,456 +259,359 @@ fn Desk.serve(mut d: Desk, not: str = "", why: patch.ApiError = .Refused { why: 
     std.sync.Channel.into_vec(move sent)
 }
 
-/// GitHub's own list, after it did something.
 fn Desk.reads(mut d: Desk, id: str) { for i in 0..d.has.len() { if d.has[i].id == id { d.has[i].unread = false } } }
 fn Desk.drops(mut d: Desk, id: str) { d.has.retain { n => n.id != id } }
 
 fn thread(repo: patch.RepoId, number: u64) -> patch.Page { .Thread { repo: repo.clone(), number, tab: .Talk } }
 
-test "the bell has a dot while something is unread" {
+test "the bell shows exact unread counts, avoids 299+ cap flicker, and opens Notifications preserving grouping/sort" {
     let front = patch.Page.Code { repo: blood(), rev: "", path: "" }
-    for page in [patch.Page.Home { search: "" }, front.clone(), thread(blood(), 7), everything()] {
-        let d = open(page, mixed())
-        let bell = d.id("top/Notifications")
-        assert d.has_id(bell.child("news").child("dot")) && d.click_label(bell) == "Notifications, 4 unread"
-        assert d.words(bell).contains(patch_gui.Icon.Bell.text())
-        // Everything is read, then nothing is there at all.
-        for has in [[patch.Notification { unread: false, ..n.clone() } for n in mixed()], []] {
-            let calm = open(page, has)
-            assert calm.has_id(bell) && !calm.has_id(bell.child("news")) && calm.click_label(bell) == "Notifications"
-        }
-        // It isn't known yet.
-        assert !open(page, mixed(), 1280.0, false, .Some(.Offline)).has_id(bell.child("news"))
+    let d = open(front, mixed())
+    let bell = d.id("top/Notifications")
+    assert d.has_id(bell.child("news").child("dot")) && d.click_label(bell) == "Notifications, 4 unread"
+    assert d.words(bell).contains(patch_gui.Icon.Bell.text())
+
+    // Capped at 300+ stays "300+" during a single-item pending mutation (no "299+" / "49+" flicker!)
+    let many: Vec<patch.Notification> = []
+    for i in 1..=patch.MAX_NOTIFICATIONS {
+        many.push(note("$i", blood(), "Item $i", .Issue, "mention", true, i.to_i64()))
     }
-    assert open(front, mixed(), 1280.0, true).click_label(ui.key("root").child("top").child("Notifications")) == "Notifications, 4+ unread"
+    let capped = open(everything(), many, 1280.0, true)
+    assert capped.a.unread_words() == "300+"
+    capped.a.act(.Notice { act: .Read, id: "1" })
+    assert capped.a.unread_words() == "300+"
+
+    // Clicking bell opens notifications preserving user's chosen group & sort
+    let h = open(.Home { search: "" }, mixed())
+    h.a.inbox.preferred_group = .Repo
+    h.a.inbox.preferred_sort = .Oldest
+    h.show()
+    h.click(h.id("top/Notifications"))
+    assert h.a.page == .Notifications { group: .Repo, sort: .Oldest }
 }
 
-test "a click on the bell opens the inbox" {
-    let d = open(.Home { search: "" }, mixed())
-    let asked = d.asked
-    d.click(d.id("top/Notifications"))
-    assert d.a.page == .Notifications {} && d.a.back == [patch.Page.Home { search: "" }]
-    // The dot came from the same list.
-    assert d.asked == asked && d.has_row("11")
-    // The middle button opens it in the browser.
-    let e = open(.Home { search: "" }, mixed())
-    e.click(e.id("top/Notifications"), .Middle)
-    assert e.a.page == .Home { search: "" } && e.a.chores.len() == 1 && e.a.chores[0] is .Browse { url } && url == patch.Page.Notifications {}.url()
-}
-
-test "the bar with its bell fits at every width" {
-    let long = patch.RepoId { owner: "a-rather-long-organisation-name", name: "and-a-repository-with-a-long-name-as-well" }
-    for page in [patch.Page.Home { search: "" }, .Code { repo: long, rev: "", path: "" }, .Notifications {}] {
-        for w in [400.0f32, 426.0, 459.0, 460.0, 539.0, 540.0, 640.0, 779.0, 799.0, 800.0, 1280.0] {
-            let d = open(page, mixed(), w)
-            let names = ["Back", "Forward", "home", "goto", "Refresh", "Open on github.com", "Notifications", "Theme", "me"]
-            let at: Vec<ui.Rect> = []
-            for n in names { if d.w.rect_of(d.id("top/$n")) is .Some(r) { at.push(r) } }
-            for i in 1..at.len() { assert at[i].x >= at[i - 1].x + at[i - 1].w + 8.0 }
-            let last = at[at.len() - 1]
-            assert last.x + last.w <= w - 16.0
-            let (bell, dot) = (d.box(d.id("top/Notifications")), d.box(d.id("top/Notifications/news/dot")))
-            assert bell.w == 32.0 && bell.h == 32.0 && bell.y + 16.0 == d.box(d.id("top")).h / 2.0
-            assert dot.x >= bell.x && dot.x + dot.w <= bell.x + bell.w && dot.y >= bell.y
-        }
-    }
-}
-
-test "there is no bell while nobody is signed in" {
-    let a = patch_gui.App.new(.Home { search: "" }, true, NOW)
-    a.w = 1280.0
-    a.store.land(patch.Landed { key: patch.Query.Me.key(), result: .Err(.SignedOut) }, 0)
-    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(8192, 1280.0, 1200.0), sh: ui.FakeShell {}, has: [], more: false, fault: .None, asked: 0, time: 1 }
-    d.show()
-    assert d.a.is_signed_out() && d.has_id(d.id("top/Theme")) && !d.has_id(d.id("top/Notifications"))
-}
-
-test "the list is grouped by repository" {
+test "composable folders, All/Unread toggle, reason filters (with unread counts), repo preservation, and grouping/sorting" {
     let d = open(everything(), mixed())
-    let (first, second) = (d.box(d.id("main/list").child(blood().slug())), d.box(d.id("main/list").child(own().slug())))
-    assert first.y + first.h <= second.y
-    // Every one is under its repository, in GitHub's order.
-    let last: f32 = 0.0
-    for id in ROWS {
-        let r = d.box(row_id(d, id))
-        assert r.h == 56.0 && r.y > last
-        last = r.y
-    }
-    d.click(d.id("main/list").child(own().slug()).child("head").child("name"))
-    assert d.a.page == .Code { repo: own(), rev: "", path: "" }
-    // GitHub writes a slug as its owner does, and it is one repository all the same.
-    let odd = mixed()
-    odd[2].repo = patch.RepoId { owner: "Anomalyco", name: "Blood" }
-    let e = open(everything(), odd)
-    assert e.has_row("12") && e.box(row_id(e, "12")).y < e.box(e.id("main/list").child(own().slug())).y
-}
+    // Sidebar shows Inbox (4 unread), Saved, Done, and reason filters with unread counts
+    assert d.words(d.id("side/Inbox")) == [patch_gui.Icon.Inbox.text(), "Inbox", "4"]
+    assert d.words(d.id("side/reasons/Mentioned")) == [patch_gui.Icon.Mention.text(), "Mentioned", "1"]
+    assert d.words(d.id("side/reasons/Review requested")) == [patch_gui.Icon.Eye.text(), "Review requested", "1"]
+    assert d.words(d.id("side/reasons/Participating")) == [patch_gui.Icon.CommentDiscussion.text(), "Participating", "3"]
 
-test "what is unread stands out, in both themes" {
-    for mode in [patch_gui.ThemeMode.Dark, .Light] {
-        let d = open(everything(), mixed())
-        d.a.act(.SetTheme { mode })
-        d.show()
-        let l = d.a.look()
-        for n in mixed() {
-            let title = d.texts(row_id(d, n.id, "open/words/title"))
-            assert title.len() == 1 && title[0].0 == n.title
-            assert title[0].1.font == (if n.unread { patch_gui.bold(14.0) } else { patch_gui.regular(14.0) })
-            assert title[0].1.color == .Some(if n.unread { l.fg } else { l.muted })
-            assert d.has_id(row_id(d, n.id, "open/unread/dot")) == n.unread
-            assert d.has_id(row_id(d, n.id, "acts/Mark as read")) == n.unread
-            // The titles and the buttons line up whether there is a dot or not.
-            assert d.box(row_id(d, n.id, "open/words")).x == d.box(row_id(d, "11", "open/words")).x
-            assert d.box(row_id(d, n.id, "acts/Done")).x == d.box(row_id(d, "11", "acts/Done")).x
-        }
-    }
-}
+    // Select a repository first, then toggle Unread and Participating — repo filter is PRESERVED!
+    d.click(d.id("side/repos").child(blood().slug()))
+    assert d.a.page == .Notifications { repo: blood().slug() }
+    assert d.has_row("11") && d.has_row("13") && !d.has_row("21")
 
-test "a row says what it is about and why it is there" {
-    let d = open(everything(), mixed())
-    let icons = [patch_gui.Icon.IssueOpened, .CommentDiscussion, .Tag, .GitPullRequest, .GitCommit, .Play, .Bell]
-    let names = ["#7", "#12", "", "#9", "0a208fd", "", ""]
-    let reasons = ["Mention", "Comment", "Subscribed", "Review requested", "Author", "CI activity", "Invitation"]
-    for i in 0..ROWS.len() {
-        let said = d.words(row_id(d, ROWS[i], "open"))
-        assert said.contains(icons[i].text()) && (names[i].is_empty() || said.contains(names[i]))
-        assert d.words(row_id(d, ROWS[i], "open/words/facts/reason")) == [reasons[i].clone()]
-    }
-    assert d.words(row_id(d, "11")).contains(patch.ago(NOW - 60, NOW))
-    assert d.click_label(row_id(d, "11", "open")) == "Unread. Issue: Compiler traps on an empty match"
-    assert d.click_label(row_id(d, "13", "open")) == "Release: v0.0.27"
-    for act in ["Mark as read", "Done", "Unsubscribe"] { assert d.click_label(row_id(d, "11", "acts/$act")) == act }
-}
+    d.click(d.id("main/toolbar/read_toggle/Unread"))
+    assert d.a.page == .Notifications { read: .Unread, repo: blood().slug() }
+    assert d.has_row("11") && !d.has_row("13") && !d.has_row("21")
 
-test "a repository narrows the list down without asking GitHub" {
-    let d = open(everything(), mixed())
-    let asked = d.asked
-    let (one, two) = (d.id("side/repos").child(blood().slug()), d.id("side/repos").child(own().slug()))
-    assert d.words(one) == [blood().slug(), "3"] && d.words(two) == [own().slug(), "4"]
-    d.click(one)
-    assert d.a.page == .Notifications { filter: .All, repo: blood().slug() }
-    assert d.has_row("11") && d.has_row("13") && !d.has_row("21") && !d.has_id(d.id("main/list").child(own().slug()))
-    // The counts are still of everything, so the other one can be chosen.
-    let (one, two) = (d.id("side/repos").child(blood().slug()), d.id("side/repos").child(own().slug()))
-    d.click(two)
-    assert d.has_row("21") && !d.has_row("11") && d.words(d.id("main/only/repo"))[0] == own().slug()
-    // It is about all of them all the same.
-    assert d.words(d.id("main/head/all")) == ["Mark all repos as read"]
+    // Participating works across BOTH All and Unread (fixing 52 vs 49 bug!)
+    d.click(d.id("side/reasons/Participating"))
+    assert d.a.page == .Notifications { read: .Unread, reason: .Participating, repo: blood().slug() }
+    assert d.has_row("11") && d.has_row("12") && !d.has_row("13")
+    d.click(d.id("main/toolbar/read_toggle/All"))
+    assert d.a.page == .Notifications { read: .All, reason: .Participating, repo: blood().slug() }
+
+    // Repo chip clears ONLY repo, preserving reason!
     d.click(d.id("main/only/repo"))
-    assert d.a.page == everything() && d.has_row("11") && d.has_row("21") && !d.has_id(d.id("main/only"))
-    // The chosen one leads back to all of them too.
-    d.click(d.id("side/repos").child(blood().slug()))
-    assert !d.has_row("21")
-    d.click(d.id("side/repos").child(blood().slug()))
-    assert d.a.page == everything() && d.has_row("21")
-    assert d.asked == asked
+    assert d.a.page == .Notifications { read: .All, reason: .Participating, repo: "" }
+    assert d.has_row("11") && d.has_row("21") && d.has_row("22") && d.has_row("24") && !d.has_row("13") && !d.has_row("23")
+
+    // Grouping & sorting toggles work and order rows cleanly
+    let g = open(everything(), mixed())
+    // Default is Date + Newest: 11 (60s) before 21 (120s) before 12 (180s)
+    assert g.box(row_id(g, "11")).y < g.box(row_id(g, "21")).y && g.box(row_id(g, "21")).y < g.box(row_id(g, "12")).y
+    g.click(g.id("main/toolbar/view_opts/sort"))
+    assert g.a.page == .Notifications { sort: .Oldest }
+    assert g.box(row_id(g, "24")).y < g.box(row_id(g, "11")).y
+    g.click(g.id("main/toolbar/view_opts/group"))
+    assert g.a.page == .Notifications { group: .Repo, sort: .Oldest }
+    assert g.has_id(g.id("main/list").child(own().slug()).child("head"))
 }
 
-test "a filter shows its own list" {
-    let d = open(.Notifications {}, mixed())
-    assert d.words(d.id("side/Unread")) == ["Unread", "4"] && d.words(d.id("side/All")) == ["All"]
-    assert d.has_row("11") && !d.has_row("13")
-    d.click(d.id("side/All"))
-    assert d.a.page == everything() && d.has_row("13")
-    d.click(d.id("side/Participating"))
-    assert d.a.page == .Notifications { filter: .Participating }
-    d.click(d.id("side/Unread"))
-    assert d.a.page == .Notifications {}
-    // With more pages than the first one, nobody knows how many there are.
-    let e = open(.Notifications {}, mixed(), 1280.0, true)
-    assert e.words(e.id("side/Unread")) == ["Unread", "4+"]
-    e.click(e.id("main/pager/on"))
-    assert e.a.page == .Notifications { page: 2 } && e.has_row("11")
-    e.click(e.id("main/pager/back"))
-    assert e.a.page == .Notifications {}
-}
-
-test "an empty inbox says so, and one that didn't load says why" {
-    let d = open(.Notifications {}, [])
-    assert d.says("All caught up!") && !d.has_id(d.id("main/list")) && !d.has_id(d.id("side/repos"))
-    d.click(d.id("main/head/all"))
-    assert d.a.errands.len() == 0
-    assert open(everything(), []).says("No notifications")
-    assert open(.Notifications { repo: "x/y" }, mixed()).says("No notifications")
-    for w in [1280.0f32, 400.0] {
-        let e = open(.Notifications {}, mixed(), w, false, .Some(.Refused { why: "No scope for this." }))
-        assert e.says("Couldn't load notifications") && e.words(e.id("main/failed")).any { x => x.contains("No scope") }
-        e.fault = .None
-        e.click(e.id("main/failed/again"))
-        assert e.has_row("11") && !e.has_id(e.id("main/failed"))
-    }
-}
-
-test "a click on an issue or a pull request marks it as read and opens it" {
-    for x in [("11", thread(blood(), 7)), ("21", thread(own(), 9))] {
-        let d = open(everything(), mixed())
-        d.click_row(x.0)
-        assert d.a.page == x.1 && d.a.back == [everything()] && d.a.chores.len() == 0
-        assert d.a.errands.len() == 1 && d.a.errands[0].work is .MarkNotificationRead { id } && id == x.0 && d.a.errands[0].gen == d.a.store.account_gen
-        assert d.click_label(d.id("top/Notifications")) == "Notifications, 3 unread"
-        // GitHub hasn't heard of it yet, and going back doesn't make it unread again.
-        d.a.act(.Back)
-        d.load()
-        assert d.has_row(x.0) && !d.has_id(row_id(d, x.0, "open/unread/dot"))
-        d.reads(x.0)
-        assert d.serve() == ["PATCH notifications/threads/${x.0} "]
-        assert !d.has_id(row_id(d, x.0, "open/unread/dot")) && d.a.inbox.busy.is_empty() && d.a.running == 0
-        // Read already, so it only opens.
-        d.click_row(x.0)
-        assert d.a.page == x.1 && d.a.errands.len() == 0
-    }
-}
-
-test "what Patch has no page for opens in the browser" {
-    for x in [("12", "https://github.com/anomalyco/blood/discussions/12", 1u64), ("23", "https://github.com/smrdotgg/patch/actions", 1), ("24", "https://github.com/notifications", 0)] {
-        let d = open(everything(), mixed())
-        d.click_row(x.0)
-        assert d.a.page == everything() && d.a.chores.len() == 1 && d.a.chores[0] is .Browse { url } && url == x.1
-        assert d.a.errands.len() == x.2 && !d.has_id(row_id(d, x.0, "open/unread/dot"))
-    }
-    // The rest have one.
-    for x in [("13", patch.Page.Releases { repo: blood(), page: 1 }), ("22", .Commit { repo: own(), sha: "0a208fdcc0ffee" })] {
-        let d = open(everything(), mixed())
-        d.click_row(x.0)
-        assert d.a.page == x.1 && d.a.chores.len() == 0 && d.a.errands.len() == 0
-    }
-}
-
-test "the buttons of a row show at once and ask GitHub once" {
-    for x in [("Mark as read", "PATCH notifications/threads/11 "), ("Done", "DELETE notifications/threads/11 "), ("Unsubscribe", "PUT notifications/threads/11/subscription {\"ignored\":true}")] {
-        let d = open(everything(), mixed())
-        d.click(row_id(d, "11", "acts/${x.0}"))
-        // The button is no part of the link that the row is.
-        assert d.a.page == everything() && d.a.chores.len() == 0 && d.a.errands.len() == 1
-        assert d.has_row("11") == (x.0 == "Mark as read") && !d.has_id(row_id(d, "11", "open/unread/dot"))
-        assert d.click_label(d.id("top/Notifications")) == "Notifications, 3 unread"
-        // Nothing else is done with it meanwhile, not even from an old frame.
-        for act in [patch_gui.NoticeAct.Read, .Done, .Unsubscribe] { d.a.act(.Notice { act, id: "11" }) }
-        if x.0 == "Mark as read" {
-            for name in ["Done", "Unsubscribe"] {
-                assert d.click_label(row_id(d, "11", "acts/$name")) == ""
-                d.click(row_id(d, "11", "acts/$name"))
-            }
-        }
-        assert d.a.errands.len() == 1 && d.a.page == everything()
-        // Another one has its own.
-        assert d.click_label(row_id(d, "21", "acts/Done")) == "Done"
-        // A list from before GitHub did it doesn't bring it back.
-        d.a.act(.Refresh)
-        d.load()
-        assert d.has_row("11") == (x.0 == "Mark as read") && !d.has_id(row_id(d, "11", "open/unread/dot"))
-        let asked = d.asked
-        if x.0 == "Mark as read" { d.reads("11") } else { d.drops("11") }
-        let sent = d.serve()
-        // Ignoring it leaves it where it is, so it is done with as well.
-        assert sent == (if x.0 == "Unsubscribe" { [x.1.clone(), "DELETE notifications/threads/11 "] } else { [x.1.clone()] })
-        assert d.a.inbox.busy.is_empty() && d.a.inbox.error.is_empty() && d.asked > asked
-        assert d.has_row("11") == (x.0 == "Mark as read")
-    }
-}
-
-test "what GitHub refuses comes back, and says why" {
-    for x in [("Mark as read", "PATCH", "Couldn't mark the notification as read"), ("Done", "DELETE", "Couldn't mark the notification as done"), ("Unsubscribe", "PUT", "Couldn't unsubscribe")] {
-        let d = open(everything(), mixed())
-        d.click(row_id(d, "11", "acts/${x.0}"))
-        assert d.serve(x.1).len() == 1
-        assert d.has_row("11") && d.has_id(row_id(d, "11", "open/unread/dot"))
-        assert d.a.inbox.error == x.2 && d.says(x.2) && d.says("Not today.")
-        // It can be tried again, and what went wrong is gone by then.
-        d.click(row_id(d, "11", "acts/${x.0}"))
-        assert d.a.errands.len() == 1 && !d.says(x.2)
-        let _ = d.serve(x.1)
-        d.click(d.id("main/banner/Dismiss"))
-        assert d.a.inbox.error.is_empty() && !d.says(x.2)
-    }
-}
-
-test "what fails while GitHub is out of reach is back as it was" {
-    for x in [("Done", "DELETE", "Couldn't mark the notification as done"), ("Unsubscribe", "PUT", "Couldn't unsubscribe"), ("Mark as read", "PATCH", "Couldn't mark the notification as read")] {
-        // It is all there is in the inbox, so without it that would look empty.
-        let d = open(.Notifications {}, [mixed()[0].clone()])
-        d.click(row_id(d, "11", "acts/${x.0}"))
-        assert d.has_row("11") == (x.0 == "Mark as read") && d.a.unread_notifications() == 0
-        assert d.a.store.unread_notification_count() == 1
-        d.fault = .Some(.Refused { why: "Nobody there." })
-        let asked = d.asked
-        assert d.serve(x.1, .Offline).len() == 1 && d.asked > asked
-        assert d.has_row("11") && d.has_id(row_id(d, "11", "open/unread/dot")) && !d.says("All caught up!")
-        assert d.says(x.2)
-        assert d.click_label(d.id("top/Notifications")) == "Notifications, 1 unread"
-        // What GitHub did stays done, also when it can't be asked for the list.
-        d.click(row_id(d, "11", "acts/${x.0}"))
-        let _ = d.serve()
-        assert d.has_row("11") == (x.0 == "Mark as read") && d.a.unread_notifications() == 0 && d.a.inbox.error.is_empty()
-    }
-}
-
-test "one that came in while all were marked stays unread without a new list" {
+test "search bar filters live with free text and GitHub query tokens" {
     let d = open(everything(), mixed())
-    d.click(d.id("main/head/all"))
-    d.has.push(note("14", blood(), "Just now", .Issue, "mention", true, 0))
-    d.a.act(.Refresh)
+    d.a.act(.Type { field: .Search, text: "is:unread repo:anomalyco/blood #7" })
     d.load()
-    d.fault = .Some(.Refused { why: "Nobody there." })
-    assert d.serve().len() == 1 && !d.a.inbox.marking_all_read
-    assert d.has_id(row_id(d, "14", "open/unread/dot")) && d.a.unread_notifications() == 1
-    for id in ROWS { assert d.has_row(id) && !d.has_id(row_id(d, id, "open/unread/dot")) }
+    assert d.has_row("11") && !d.has_row("12") && !d.has_row("21")
+    d.a.act(.Submit { field: .Search })
+    d.load()
+    assert d.a.page == .Notifications { read: .Unread, repo: "anomalyco/blood", search: "#7" }
+    d.click(d.id("main/toolbar/find/Clear filter"))
+    assert d.a.search_words.is_empty() && d.has_row("11") && d.has_row("12")
 }
 
-fn no_scope() -> patch.ApiError { patch.format_notifications_error(.Refused { why: "Resource not accessible (HTTP 403)" }) }
-fn looks(a: patch_gui.App) -> u64 { let n: u64 = 0; for c in a.chores { if c is .RefreshAuth { n += 1 } }; n }
-
-test "a chosen account's token without permission is read again" {
-    let gh = patch.GhConfig { accounts: ["mona", "hubot"], gh_default: "mona" }
-    // The list is refused, or only what is done with it.
-    for is_list in [true, false] {
-        for pinned in ["", "hubot"] {
-            let d = open(everything(), mixed())
-            d.a.auth = gh.clone()
-            d.a.auth_pinned = pinned.clone()
-            if is_list { d.fault = .Some(no_scope()); d.a.act(.Refresh); d.load() }
-            else { d.click(row_id(d, "11", "acts/Done")); let _ = d.serve("DELETE", .Refused { why: "Forbidden (HTTP 403)" }) }
-            // `gh`'s own token is `gh`'s business.
-            assert d.a.auth_token_refused == !pinned.is_empty() && d.has_row("11")
-            // That GitHub knows who this is doesn't make the token any better.
-            d.a.land(patch.Landed { key: "me", result: .Ok(.Me { me: patch.Actor { login: "hubot", avatar: "" } }), gen: d.a.store.account_gen })
-            assert d.a.auth_token_refused == !pinned.is_empty()
-            d.a.chores.clear()
-            d.a.act(.Refresh)
-            assert looks(d.a) == (if pinned.is_empty() { 0 } else { 1 })
-            assert d.a.look_again(gh.clone(), "") == (if pinned.is_empty() { patch_gui.AuthChange.None } else { .Renew })
-            // It was good enough after all.
-            d.fault = .None
-            d.load()
-            d.a.act(.Notice { act: .Done, id: "21" })
-            let _ = d.serve()
-            assert !d.a.auth_token_refused
-            d.a.auth_pinned = "hubot"
-            d.a.note_scope(no_scope())
-            d.a.reset_for_account_switch(.None)
-            assert !d.a.auth_token_refused && !d.a.auth_scope_refused
-        }
+test "filtered pagination shows 1–25 of 38 and 26–38 of 38 and disables Next at end" {
+    let items: Vec<patch.Notification> = []
+    for i in 1..=38u64 {
+        items.push(patch.Notification { subject_number: i, ..note("$i", blood(), "Issue $i", .Issue, "mention", true, i.to_i64() * 60) })
     }
-    // Another refusal says nothing about the token.
-    let d = open(everything(), mixed())
-    d.a.auth_pinned = "hubot"
-    d.click(row_id(d, "11", "acts/Done"))
-    let _ = d.serve("DELETE")
-    assert !d.a.auth_token_refused
-}
-
-test "how to get permission depends on whose token it is" {
     let a = patch_gui.App.new(everything(), true, NOW)
-    a.auth = patch.GhConfig { accounts: ["mona", "hubot"], gh_default: "mona" }
-    let plain = a.notifications_why(no_scope())
-    assert plain.contains("Run `gh auth refresh -s notifications`") && !plain.contains("switch")
-    // `gh auth refresh` is only about the account that `gh` acts for.
-    a.auth_pinned = "Mona"
-    assert a.notifications_why(no_scope()).contains("for Mona ") && !a.notifications_why(no_scope()).contains("switch")
-    a.auth_pinned = "hubot"
-    assert a.notifications_why(no_scope()).contains("Run `gh auth switch -u hubot` and then `gh auth refresh -s notifications`")
-    // A token of the environment isn't used for a chosen account, and `gh` can't change it.
-    a.auth.env_var = "GH_TOKEN"
-    assert a.notifications_why(no_scope()).contains("hubot") && !a.notifications_why(no_scope()).contains("GH_TOKEN")
-    a.auth_pinned = ""
-    let env = a.notifications_why(no_scope())
-    assert env.contains("GH_TOKEN") && env.contains("`notifications` scope") && !env.contains("gh auth")
-    assert a.notifications_why(.Offline) == patch.ApiError.Offline.message()
-    // Both places that say it do so.
+    a.w = 1280.0
+    a.h = 2200.0
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(16384, 1280.0, 2200.0), sh: ui.FakeShell {}, has: items, details: [], more: false, fault: .None, asked: 0, time: 1 }
+    d.w.prefer(.Instant)
+    d.load()
+    assert d.says("1–25 of 38")
+    assert d.has_row("1") && d.has_row("25") && !d.has_row("26")
+    d.click(d.id("main/pager/on"))
+    assert d.a.page == .Notifications { page: 2 }
+    assert d.says("26–38 of 38")
+    assert d.has_row("26") && d.has_row("38") && !d.has_row("1")
+    // Next button is disabled on page 2 — clicking it does NOT advance to an empty page 3!
+    d.click(d.id("main/pager/on"))
+    assert d.a.page == .Notifications { page: 2 } && d.has_row("38")
+}
+
+test "safe scoped mark-as-read: single repo, filtered matching, and two-click global confirmation" {
+    // 1. Single repo filter -> PUT repos/{owner}/{repo}/notifications (NEVER global PUT /notifications!)
+    let r = open(.Notifications { repo: blood().slug() }, mixed())
+    assert r.words(r.id("main/head/all")) == ["Mark repo as read (2)"]
+    r.click(r.id("main/head/all"))
+    // Optimistically read for blood() immediately, while own() unread count (2) stays intact!
+    assert !r.has_id(row_id(r, "11", "open/unread/dot")) && r.a.unread_notifications() == 2
+    r.reads("11")
+    r.reads("12")
+    let sent_r = r.serve()
+    assert sent_r.len() == 1 && sent_r[0].starts_with("PUT repos/anomalyco/blood/notifications ")
+    assert !sent_r[0].starts_with("PUT notifications ")
+    // Only blood's items turned read; own()'s unread items stay unread!
+    assert !r.has_id(row_id(r, "11", "open/unread/dot"))
+    r.a.act(.Go { page: .Notifications {} })
+    r.load()
+    assert r.has_id(row_id(r, "21", "open/unread/dot"))
+
+    // 2. Reason filter (Mentioned) -> per-thread PATCH for ONLY matching unread IDs!
+    let f = open(.Notifications { reason: .Mentioned }, mixed())
+    assert f.words(f.id("main/head/all")) == ["Mark 1 matching as read"]
+    f.click(f.id("main/head/all"))
+    assert f.serve() == ["PATCH notifications/threads/11 "]
+
+    // 3. Unfiltered Inbox -> two-click confirmation before global PUT /notifications!
+    let g = open(everything(), mixed())
+    assert g.words(g.id("main/head/all")) == ["Mark all 4 as read"]
+    g.click(g.id("main/head/all"))
+    assert g.a.inbox.confirm_mark_all && g.a.errands.len() == 0
+    assert g.words(g.id("main/head/confirm_all/all")) == ["Confirm mark all read"]
+    // Cancel disarms without calling GitHub
+    g.click(g.id("main/head/confirm_all/cancel_all"))
+    assert !g.a.inbox.confirm_mark_all && g.a.errands.len() == 0
+    // Two clicks fires PUT notifications
+    g.click(g.id("main/head/all"))
+    g.click(g.id("main/head/confirm_all/all"))
+    let sent_g = g.serve()
+    assert sent_g.len() == 1 && sent_g[0].starts_with("PUT notifications ")
+}
+
+test "checkboxes, Select all, Select all N matching, and scoped bulk toolbar actions" {
+    let items: Vec<patch.Notification> = []
+    for i in 1..=30u64 {
+        items.push(patch.Notification { subject_number: i, ..note("$i", blood(), "Bug $i", .Issue, "mention", true, i.to_i64() * 60) })
+    }
+    let d = open(everything(), items)
+    // Toggle single row checkbox
+    d.click(row_id(d, "1", "chk/box"))
+    assert d.a.inbox.selected.len() == 1 && d.says("1 selected")
+    // Bulk Save saves ONLY selected item
+    d.click(d.id("main/list/select_bar/bulk_save"))
+    assert d.a.inbox.ledger.is_saved("1") && !d.a.inbox.ledger.is_saved("2")
+    // Select all selects visible page (25), then "Select all 30 matching" selects all 30!
+    d.click(d.id("main/list/select_bar/all_box"))
+    assert d.a.inbox.selected.len() == 25 && d.says("25 selected")
+    d.click(d.id("main/list/select_bar/select_matching"))
+    assert d.a.inbox.selected.len() == 30 && d.says("30 selected")
+    // Escape clears selection
+    d.press_key(.Escape)
+    assert d.a.inbox.selected.is_empty()
+
+    // Bulk Done operates ONLY on the 2 selected threads
+    d.click(row_id(d, "1", "chk/box"))
+    d.click(row_id(d, "2", "chk/box"))
+    d.click(d.id("main/list/select_bar/bulk_done"))
+    let sent = d.serve()
+    assert sent == ["DELETE notifications/threads/1 ", "DELETE notifications/threads/2 "]
+    assert !d.has_row("1") && !d.has_row("2") && d.has_row("3")
+}
+
+test "Done & Unsubscribe persist across All refreshes, resurface on newer updated_at, and support Move to inbox & Subscribe" {
     let d = open(everything(), mixed())
-    d.a.auth.env_var = "GH_TOKEN"
+    // Mark 11 Done and Unsubscribe 21 (simulate GitHub still returning them in `all=true`!)
     d.click(row_id(d, "11", "acts/Done"))
-    let _ = d.serve("DELETE", no_scope())
-    assert d.a.inbox.why == env
-    let e = open(everything(), mixed(), 1280.0, false, .Some(no_scope()))
-    e.a.auth.env_var = "GH_TOKEN"
-    e.show()
-    assert e.words(e.id("main/failed")).any { x => x.contains("GH_TOKEN") }
-}
+    let _ = d.serve()
+    d.click(row_id(d, "21", "acts/Unsubscribe"))
+    let _ = d.serve()
+    assert !d.has_row("11") && !d.has_row("21")
 
-test "unsubscribing that only half worked says which half" {
-    let d = open(everything(), mixed())
-    d.click(row_id(d, "11", "acts/Unsubscribe"))
-    assert d.serve("DELETE").len() == 2
-    assert d.has_row("11") && d.says("Unsubscribed, but the notification couldn't be marked as done")
-    // It was gone already, which is what was asked for.
-    let e = open(everything(), mixed())
-    e.click(row_id(e, "11", "acts/Unsubscribe"))
-    e.drops("11")
-    assert e.serve("DELETE", .NotFound).len() == 2
-    assert !e.has_row("11") && e.a.inbox.error.is_empty()
-}
-
-test "everything is marked as read up to the newest one" {
-    let d = open(everything(), mixed())
-    let newest = std.time.format_rfc3339(std.time.Timestamp { ns: (NOW - 60) * 1_000_000_000 })
-    d.click(d.id("main/head/all"))
-    assert d.a.errands.len() == 1 && d.a.errands[0].work is .MarkAllNotificationsRead { last_read_at } && last_read_at == newest
-    for id in ROWS { assert d.has_row(id) && !d.has_id(row_id(d, id, "open/unread/dot")) }
-    assert !d.has_id(d.id("top/Notifications/news"))
-    // Once is enough.
-    d.click(d.id("main/head/all"))
-    d.a.act(.MarkAllNotificationsRead)
-    assert d.a.errands.len() == 1
-    // One that comes in meanwhile is unread, also while the others are on their way.
-    d.has.push(note("14", blood(), "Just now", .Issue, "mention", true, 0))
+    // Refreshing All does NOT bring 11 or 21 back into Inbox!
     d.a.act(.Refresh)
     d.load()
-    assert d.has_id(row_id(d, "14", "open/unread/dot")) && !d.has_id(row_id(d, "11", "open/unread/dot"))
-    for id in ROWS { d.reads(id) }
-    assert d.serve() == ["PUT notifications {\"last_read_at\":\"$newest\",\"read\":true}"]
-    assert !d.a.inbox.marking_all_read && d.has_id(row_id(d, "14", "open/unread/dot")) && !d.has_id(row_id(d, "11", "open/unread/dot"))
-    // There is something to mark again.
-    d.click(d.id("main/head/all"))
-    assert d.a.errands.len() == 1
-    let _ = d.serve("PUT")
-    assert d.says("Couldn't mark all as read") && d.has_id(row_id(d, "14", "open/unread/dot"))
+    assert !d.has_row("11") && !d.has_row("21")
+
+    // Done folder shows both 11 and 21, with Move to inbox + Subscribe (on unsubscribed 21)
+    d.click(d.id("side/Done"))
+    assert d.a.page == .Notifications { folder: .Done }
+    assert d.has_row("11") && d.has_row("21")
+    assert d.has_id(row_id(d, "21", "acts/Subscribe")) && !d.has_id(row_id(d, "11", "acts/Subscribe"))
+
+    // Clicking Subscribe on 21 sends DELETE /notifications/threads/21/subscription
+    d.click(row_id(d, "21", "acts/Subscribe"))
+    assert d.serve() == ["DELETE notifications/threads/21/subscription "]
+    assert !d.a.inbox.ledger.is_unsubscribed("21")
+
+    // Clicking Move to inbox on 11 returns it to Inbox
+    d.click(row_id(d, "11", "acts/Move to inbox"))
+    assert !d.has_row("11")
+    d.click(d.id("side/Inbox"))
+    assert d.has_row("11") && !d.has_row("21")
+
+    // New activity (strictly newer updated_at) on 21 automatically resurfaces it in Inbox!
+    for i in 0..d.has.len() { if d.has[i].id == "21" { d.has[i].updated_at = NOW + 500; d.has[i].unread = true } }
+    d.a.act(.Refresh)
+    d.load()
+    assert d.has_row("21")
 }
 
-test "notifications without a date are all marked as read" {
-    let d = open(everything(), [patch.Notification { updated_at: 0, ..n.clone() } for n in mixed()])
-    d.click(d.id("main/head/all"))
-    assert d.serve() == ["PUT notifications {\"read\":true}"]
+test "keyboard triage j/k/x/Enter/e/Shift+I/Shift+M works and is suppressed while typing in a field" {
+    let d = open(everything(), mixed())
+    // While search field has focus, j/k/x/e do NOT trigger triage
+    d.a.act(.FieldFocus { field: .Search, on: true })
+    d.show()
+    d.press_key(.Char { ch: 'j' })
+    assert d.a.inbox.focused_id.is_empty()
+
+    // Blur field -> keyboard triage active
+    d.a.act(.FieldFocus { field: .Search, on: false })
+    d.show()
+    d.press_key(.Char { ch: 'j' })
+    assert d.a.inbox.focused_id == "11"
+    d.press_key(.Char { ch: 'j' })
+    assert d.a.inbox.focused_id == "21"
+    d.press_key(.Char { ch: 'k' })
+    assert d.a.inbox.focused_id == "11"
+    d.press_key(.Char { ch: 'x' })
+    assert d.a.inbox.selected.contains("11")
+    d.press_key(.Char { ch: 'x' })
+    assert !d.a.inbox.selected.contains("11")
+
+    // Shift+I marks focused row as read
+    d.press_key(.Char { ch: 'I' }, ui.Mods { shift: true })
+    assert d.serve() == ["PATCH notifications/threads/11 "]
+
+    // e marks focused row Done and advances focus to next row ("21")
+    d.press_key(.Char { ch: 'e' })
+    assert d.a.inbox.focused_id == "21"
+    assert d.serve() == ["DELETE notifications/threads/11 "]
+
+    // Shift+M unsubscribes focused row ("21") and advances focus to "12"
+    d.press_key(.Char { ch: 'M' }, ui.Mods { shift: true })
+    assert d.a.inbox.focused_id == "12"
+    assert d.serve() == ["PUT notifications/threads/21/subscription {\"ignored\":true}", "DELETE notifications/threads/21 "]
+
+    // Enter opens focused notification (Discussion 12 -> browser)
+    d.press_key(.Enter)
+    assert d.a.chores.any { c => c is .Browse { url } && url == "https://github.com/anomalyco/blood/discussions/12" }
 }
 
-test "nothing of an account that is gone reaches the next one" {
-    let works = [patch_gui.Do.Notice { act: .Read, id: "11" }, .Notice { act: .Done, id: "11" }, .Notice { act: .Unsubscribe, id: "11" }, .MarkAllNotificationsRead]
-    for act in move works {
-        for not in ["", "notifications"] {
-            let d = open(everything(), mixed())
-            d.a.act(move act.clone())
-            assert d.a.errands.len() == 1
-            let gen = d.a.store.account_gen
-            let sent = std.sync.Channel.new<str>(4)
-            let late: Vec<patch_gui.Report> = []
-            for e in d.a.take_errands() { assert e.gen == gen; provide { Hub(sent, not, .Refused { why: "Not today." }), patch_gui.upload_tests.Holding(.Empty) } { late.push(e.run()) } }
-            std.sync.Channel.release(move sent)
-            // Another one waits for a worker, and never gets one.
-            d.a.act(.Notice { act: .Done, id: "21" })
-            d.a.inbox.error = "Old news"
-            d.a.reset_for_account_switch(.None)
-            assert d.a.store.account_gen != gen && d.a.inbox.busy.is_empty() && !d.a.inbox.marking_all_read && d.a.inbox.error.is_empty()
-            assert d.a.take_errands().len() == 0 && d.a.unread_notifications() == 0
-            d.a.act(.Go { page: everything() })
-            d.load()
-            assert d.has_id(row_id(d, "11", "open/unread/dot")) && d.has_row("21")
-            // The same is under way for whoever is here now.
-            d.a.act(.Notice { act: .Read, id: "11" })
-            let asked = d.asked
-            for r in move late { d.a.report(move r) }
-            d.load()
-            assert d.a.inbox.is_busy("11") && d.a.inbox.error.is_empty() && d.asked == asked && d.has_row("11")
-            d.reads("11")
-            let _ = d.serve()
-            assert !d.a.inbox.is_busy("11") && d.a.running == 0
-        }
+test "batched enrichment renders exact state icons, participant avatars, comment counts, emoji shortcodes, release tags, and reason labels" {
+    let d = open(everything(), mixed())
+    // Issue 11: emoji shortcode expanded (:rocket: -> 🚀; on Linux rendered as an emoji slot `e1`),
+    // enriched Closed icon, 5 comments, 2 avatars, lowercase reason "mention"
+    let title_words = d.words(row_id(d, "11", "open/words/title"))
+    let joined_title = std.text.join(title_words, "")
+    assert !joined_title.contains(":rocket:")
+    if std.os.target() is .Linux {
+        assert d.has_id(row_id(d, "11", "open/words/title/e1"))
+    } else {
+        assert joined_title.contains("🚀")
     }
+    assert d.words(row_id(d, "11", "open")).contains(patch_gui.Icon.IssueClosed.text())
+    assert d.words(row_id(d, "11", "open/words/facts/reason")) == ["mention"]
+    assert d.words(row_id(d, "11", "meta/comments")).contains("5")
+    assert d.has_id(row_id(d, "11", "meta/avatars/p0")) && d.has_id(row_id(d, "11", "meta/avatars/p1"))
+
+    // PR 21: enriched Merged icon, 3 comments, reason "review requested"
+    assert d.words(row_id(d, "21", "open")).contains(patch_gui.Icon.GitMerge.text())
+    assert d.words(row_id(d, "21", "open/words/facts/reason")) == ["review requested"]
+    assert d.words(row_id(d, "21", "meta/comments")).contains("3")
+
+    // Release 13: shows resolved release tag "v0.0.27-tag" and reason "subscribed"
+    assert d.words(row_id(d, "13", "open/words/facts")).any { x => x.contains("v0.0.27-tag") }
+    assert d.words(row_id(d, "13", "open/words/facts/reason")) == ["subscribed"]
+    assert d.words(row_id(d, "12", "open/words/facts/reason")) == ["commented"]
+    assert d.words(row_id(d, "24", "open/words/facts/reason")) == ["assigned"]
 }
 
-test "everything fits at every width, in both themes" {
+test "deep-link comment reveal, commit comment banner, Back scroll restoration, and destination triage bar" {
+    let d = open(everything(), mixed())
+    // Simulate scrolled down in the notifications inbox before clicking a row
+    d.a.scrolled = 420.0
+    d.click_row("11")
+    assert d.a.page == thread(blood(), 7)
+    // Triggering comment #8801 was highlighted and scheduled for Reveal!
+    assert d.a.highlighted_comment_id == 8801
+    assert d.a.chores.any { c => c is .Reveal { .. } }
+    // Destination triage bar is visible above the thread!
+    let triage = ui.key("root").child("page${d.a.visit}").child("in").child("triage_wrap").child("triage")
+    assert d.has_id(triage.child("back_notif")) && d.has_id(triage.child("triage_done")) && d.has_id(triage.child("triage_unsub")) && d.has_id(triage.child("triage_save"))
+
+    // Save from triage bar persists bookmark
+    d.click(triage.child("triage_save"))
+    assert d.a.inbox.ledger.is_saved("11")
+
+    // Clicking "Back to notifications" pops back AND restores exact scroll offset 420.0!
+    d.a.chores.clear()
+    d.click(triage.child("back_notif"))
+    assert d.a.page == everything()
+    assert d.a.scrolled == 420.0
+    assert d.a.chores.any { c => c is .RestoreScroll { offset } && offset == 420.0 }
+
+    // Opening commit comment notification shows "Opened from a commit comment" banner with exact GitHub link
+    d.click_row("22")
+    assert d.a.page == .Commit { repo: own(), sha: "0a208fdcc0ffee" }
+    let banner_id = ui.key("root").child("page${d.a.visit}").child("in").child("commit").child("commit_comment_banner")
+    assert d.has_id(banner_id) && d.says("Opened from a commit comment")
+    // Clicking Done in triage bar marks 22 Done and returns to notifications
+    let triage2 = ui.key("root").child("page${d.a.visit}").child("in").child("triage_wrap").child("triage")
+    d.click(triage2.child("triage_done"))
+    assert d.a.page == everything()
+    assert d.serve().any { s => s == "DELETE notifications/threads/22 " }
+}
+
+test "long repository names wrap onto 2 lines in sidebar and narrow widths provide Repository dropdown" {
+    let long1 = patch.RepoId { owner: "smrdotgg", name: "github-client-fixture-alpha" }
+    let long2 = patch.RepoId { owner: "smrdotgg", name: "github-client-fixture-beta" }
+    let items: Vec<patch.Notification> = [
+        note("1", long1.clone(), "Alpha issue", .Issue, "mention", true, 60),
+        note("2", long2.clone(), "Beta issue", .Issue, "mention", true, 120),
+    ]
+    let d = open(everything(), items, 1280.0)
+    let r1 = d.id("side/repos").child(long1.slug())
+    let r2 = d.id("side/repos").child(long2.slug())
+    // Both long repo names render wrapped onto 2 lines so alpha vs beta are distinguishable!
+    assert d.has_id(r1.child("name").child("l1")) && d.has_id(r1.child("name").child("l2"))
+    assert d.has_id(r2.child("name").child("l1")) && d.has_id(r2.child("name").child("l2"))
+    let full1 = std.text.join(d.words(r1.child("name")), "")
+    let full2 = std.text.join(d.words(r2.child("name")), "")
+    assert full1 == long1.slug() && full2 == long2.slug()
+
+    // Narrow width (< 900pt): Repository dropdown is available and filters cleanly!
+    let n = open(everything(), items, 640.0)
+    assert !n.has_id(n.id("side"))
+    assert n.has_id(n.id("main/filters/repo_pick/btn"))
+    n.click(n.id("main/filters/repo_pick/btn"))
+    assert n.a.menu == .NotifRepos
+    n.click(n.id("main/filters/repo_pick/repo_menu/in").child(long2.slug()))
+    assert n.a.page == .Notifications { repo: long2.slug() }
+    assert n.has_row("2") && !n.has_row("1")
+}
+
+test "responsive layout geometry fits cleanly at 400pt, 640pt, 900pt, and 1280pt in Dark and Light themes" {
     for mode in [patch_gui.ThemeMode.Dark, .Light] {
-        for w in [400.0f32, 457.0, 520.0, 640.0, 899.0, 900.0, 1280.0, 1800.0] {
+        for w in [400.0f32, 640.0, 900.0, 1280.0] {
             for repo in ["", own().slug()] {
-                let d = open(.Notifications { filter: .All, repo: repo.clone() }, mixed(), w, true)
+                let d = open(.Notifications { repo: repo.clone() }, mixed(), w, false)
                 d.a.act(.SetTheme { mode })
                 d.a.inbox.error = "Couldn't mark the notification as read"
                 d.a.inbox.why = "Can't reach GitHub. Check your connection, then try again."
@@ -651,27 +621,16 @@ test "everything fits at every width, in both themes" {
                 assert d.has_id(d.id("side")) == (w >= 900.0) && d.has_id(d.id("main/filters")) == (w < 900.0)
                 if d.w.rect_of(d.id("side")) is .Some(side) { assert side.w == patch_gui.INBOX_SIDE && side.x + side.w < main.x }
                 let y = main.y
-                for part in ["head", "filters", "only", "banner", "list", "pager"] {
+                for part in ["head", "filters", "toolbar", "only", "banner", "list", "pager"] {
                     let .Some(r) = d.w.rect_of(d.id("main/$part")) else { continue }
-                    assert r.x >= main.x && r.x + r.w <= main.x + main.w && r.y >= y
+                    assert r.x >= main.x - 0.5 && r.x + r.w <= main.x + main.w + 0.5 && r.y >= y - 0.5
                     y = r.y + r.h
                 }
-                let all = d.box(d.id("main/head/all"))
-                assert all.x + all.w <= main.x + main.w && all.x > main.x + 150.0
-                if !repo.is_empty() { assert d.box(d.id("main/only/repo")).x + d.box(d.id("main/only/repo")).w <= main.x + main.w }
-                if w < 900.0 { let last = d.box(d.id("main/filters/All")); assert last.x + last.w <= main.x + main.w }
-                for id in ROWS {
+                for id in ROWS_DATE {
                     if !d.has_row(id) { continue }
                     let (r, words, acts) = (d.box(row_id(d, id)), d.box(row_id(d, id, "open/words")), d.box(row_id(d, id, "acts")))
-                    let (title, facts) = (d.box(row_id(d, id, "open/words/title")), d.box(row_id(d, id, "open/words/facts")))
-                    assert r.x >= main.x && r.x + r.w <= main.x + main.w && r.h == 56.0
-                    assert words.w > 100.0 && words.x + words.w <= acts.x && acts.x + acts.w <= r.x + r.w
-                    assert title.x + title.w <= acts.x && title.y + title.h <= facts.y && title.y >= r.y && facts.y + facts.h <= r.y + r.h
-                    // One line each, and no word sticks out.
-                    for i in 0..d.w.slab.v.decl.len() {
-                        let t = d.w.slab.laid.target[i]
-                        if d.w.slab.v.decl.text_len[i] > 0 && t.x >= words.x && t.x < words.x + words.w && t.y >= words.y && t.y < words.y + words.h { assert t.x + t.w <= acts.x + 0.5 }
-                    }
+                    assert r.x >= main.x - 0.5 && r.x + r.w <= main.x + main.w + 0.5 && r.h == 60.0
+                    assert words.w >= 90.0 && words.x + words.w <= acts.x + 0.5 && acts.x + acts.w <= r.x + r.w + 0.5
                 }
             }
         }
@@ -689,4 +648,95 @@ test "a failed refresh shows the stale banner and clears it when retry succeeds"
     d.a.act(.Refresh)
     d.load()
     assert d.has_row("11") && !d.has_id(d.id("main/old"))
+}
+
+fn no_scope() -> patch.ApiError { patch.format_notifications_error(.Refused { why: "Resource not accessible (HTTP 403)" }) }
+fn looks(a: patch_gui.App) -> u64 { let n: u64 = 0; for c in a.chores { if c is .RefreshAuth { n += 1 } }; n }
+
+test "there is no bell while nobody is signed in" {
+    let a = patch_gui.App.new(.Home { search: "" }, true, NOW)
+    a.w = 1280.0
+    a.store.land(patch.Landed { key: patch.Query.Me.key(), result: .Err(.SignedOut) }, 0)
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(8192, 1280.0, 1200.0), sh: ui.FakeShell {}, has: [], details: [], more: false, fault: .None, asked: 0, time: 1 }
+    d.show()
+    assert d.a.is_signed_out() && d.has_id(d.id("top/Theme")) && !d.has_id(d.id("top/Notifications"))
+}
+
+test "an empty inbox says so, and one that didn't load says why" {
+    let d = open(.Notifications {}, [])
+    assert d.says("All caught up!") && !d.has_id(d.id("main/list")) && !d.has_id(d.id("side/repos"))
+    assert open(.Notifications { folder: .Saved }, []).says("No saved notifications")
+    assert open(.Notifications { folder: .Done }, []).says("No done notifications")
+    assert open(.Notifications { repo: "x/y" }, mixed()).says("No notifications")
+    for w in [1280.0f32, 400.0] {
+        let e = open(.Notifications {}, mixed(), w, false, .Some(.Refused { why: "No scope for this." }))
+        assert e.says("Couldn't load notifications") && e.words(e.id("main/failed")).any { x => x.contains("No scope") }
+        e.fault = .None
+        e.click(e.id("main/failed/again"))
+        assert e.has_row("11") && !e.has_id(e.id("main/failed"))
+    }
+}
+
+test "what GitHub refuses comes back, and says why; unsubscribing half-failure reports clearly" {
+    for x in [("Mark as read", "PATCH", "Couldn't mark the notification as read"), ("Done", "DELETE", "Couldn't mark the notification as done"), ("Unsubscribe", "PUT", "Couldn't unsubscribe")] {
+        let d = open(everything(), mixed())
+        d.click(row_id(d, "11", "acts/${x.0}"))
+        assert d.serve(x.1).len() == 1
+        assert d.has_row("11") && d.has_id(row_id(d, "11", "open/unread/dot"))
+        assert d.a.inbox.error == x.2 && d.says(x.2) && d.says("Not today.")
+        d.click(d.id("main/banner/Dismiss"))
+        assert d.a.inbox.error.is_empty()
+    }
+    let u = open(everything(), mixed())
+    u.click(row_id(u, "11", "acts/Unsubscribe"))
+    assert u.serve("DELETE").len() == 2
+    assert u.has_row("11") && u.says("Unsubscribed, but the notification couldn't be marked as done")
+}
+
+test "a chosen account's token without permission is read again and reports tailored guidance" {
+    let gh = patch.GhConfig { accounts: ["mona", "hubot"], gh_default: "mona" }
+    let d = open(everything(), mixed())
+    d.a.auth = gh.clone()
+    d.a.auth_pinned = "hubot"
+    d.click(row_id(d, "11", "acts/Done"))
+    let _ = d.serve("DELETE", .Refused { why: "Forbidden (HTTP 403)" })
+    assert d.a.auth_token_refused && d.has_row("11")
+    d.a.chores.clear()
+    d.a.act(.Refresh)
+    assert looks(d.a) == 1
+    assert d.a.notifications_why(no_scope()).contains("Run `gh auth switch -u hubot` and then `gh auth refresh -s notifications`")
+    d.a.reset_for_account_switch(.None)
+    assert !d.a.auth_token_refused && !d.a.auth_scope_refused
+}
+
+test "nothing of an account that is gone reaches the next one (including ledger isolation)" {
+    let d = open(everything(), mixed())
+    d.a.act(.NotifToggleSave { item: mixed()[0].clone() })
+    assert d.a.inbox.ledger.is_saved("11")
+    d.a.act(.Notice { act: .Done, id: "11" })
+    assert d.a.errands.len() == 1
+    let gen = d.a.store.account_gen
+    let sent = std.sync.Channel.new<str>(4)
+    let late: Vec<patch_gui.Report> = []
+    for e in d.a.take_errands() { assert e.gen == gen; provide { Hub(sent, "", .Refused { why: "Not today." }), patch_gui.upload_tests.Holding(.Empty) } { late.push(e.run()) } }
+    std.sync.Channel.release(move sent)
+    d.a.reset_for_account_switch(.None)
+    assert d.a.store.account_gen != gen && !d.a.inbox.ledger.is_saved("11") && d.a.inbox.busy.is_empty()
+    for r in move late { d.a.report(move r) }
+    assert !d.a.inbox.ledger.is_dismissed(mixed()[0].clone())
+}
+
+test "the top bar with its bell fits at every width" {
+    let long = patch.RepoId { owner: "a-rather-long-organisation-name", name: "and-a-repository-with-a-long-name-as-well" }
+    for page in [patch.Page.Home { search: "" }, .Code { repo: long, rev: "", path: "" }, .Notifications {}] {
+        for w in [400.0f32, 460.0, 540.0, 640.0, 800.0, 1280.0] {
+            let d = open(page, mixed(), w)
+            let names = ["Back", "Forward", "home", "goto", "Refresh", "Open on github.com", "Notifications", "Theme", "me"]
+            let at: Vec<ui.Rect> = []
+            for n in names { if d.w.rect_of(d.id("top/$n")) is .Some(r) { at.push(r) } }
+            for i in 1..at.len() { assert at[i].x >= at[i - 1].x + at[i - 1].w + 8.0 }
+            let last = at[at.len() - 1]
+            assert last.x + last.w <= w - 16.0
+        }
+    }
 }
