@@ -1,4 +1,5 @@
-/// What the end of an open pull request says about its checks, and about required ones that haven't reported.
+/// What the end of an open pull request says about its checks and commit statuses, and about required ones that
+/// haven't reported; and which of them the Checks tab has.
 namespace patch_gui.merge_tests
 
 const NOW: i64 = 1_800_000_000
@@ -10,6 +11,9 @@ fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
 fn check(name: str, state: patch.Check) -> patch.CheckRun {
     patch.CheckRun { name: name.clone(), group: "", check: state, about: "", started: 0, ended: 0, run: 0, job: 0, url: "https://example.com/1" }
 }
+
+/// A commit status, which GitHub keeps out of the Checks tab.
+fn status(name: str, state: patch.Check, about: str = "") -> patch.CheckRun { patch.CheckRun { is_status: true, about: about.clone(), ..check(name, state) } }
 
 fn pull(merge_state: str, check: patch.Check = .None) -> patch.Pull {
     patch.Pull {
@@ -50,6 +54,53 @@ fn says(s: ui.Scene<patch_gui.Do>, words: str) -> bool {
     false
 }
 
+/// What a text on the page reads.
+fn text_of(s: ui.Scene<patch_gui.Do>, id: ui.Id) -> str {
+    let .Some(i) = s.slab.v.decl.find(id) else { return "" }
+    let at = s.slab.v.decl.text_at[i.to_u64()].to_u64()
+    std.text.from_utf8_lossy(s.slab.v.decl.bytes.slice(at, at + s.slab.v.decl.text_len[i.to_u64()].to_u64()))
+}
+
+/// The checks in the merge box from top to bottom, with a `*` after each that is marked as required.
+fn rows(s: ui.Scene<patch_gui.Do>) -> Vec<str> {
+    let found: Vec<(f32, str)> = []
+    for kind in ["x", "q"] {
+        for i in 0..100 {
+            let row = box().child("$kind$i")
+            let .Some(r) = s.rect_of(row) else { break }
+            let need = if s.rect_of(row.child("need")) is .Some(_) { "*" } else { "" }
+            found.push((r.y, "${text_of(s, row.child("w").child("n"))}$need"))
+        }
+    }
+    found.sort_by { a, b => a.0.to_i64().cmp(b.0.to_i64()) }
+    [x.1.clone() for x in found]
+}
+
+/// The number on the Checks tab, or nothing when it has none.
+fn badge(s: ui.Scene<patch_gui.Do>) -> str {
+    let n = ui.key("root").child("page0").child("in").child("thread").child("top").child("tabs").child("b").child("Checks").child("b").child("n")
+    let .Some(i) = s.slab.v.decl.find(n) else { return "" }
+    // The pill holds one text, which comes right after it.
+    let at = i.to_u64() + 1
+    let from = s.slab.v.decl.text_at[at].to_u64()
+    std.text.from_utf8_lossy(s.slab.v.decl.bytes.slice(from, from + s.slab.v.decl.text_len[at].to_u64()))
+}
+
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { patch_gui.thread_tests.NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
+
+fn act(mut a: patch_gui.App, move m: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.act(move m); c }
+
+/// Clicks the middle of something, and gives the page after it.
+fn click(mut a: patch_gui.App, id: ui.Id) -> ui.Scene<patch_gui.Do> needs { std.r#test.Asserts } {
+    let s = show(a)
+    let at = s.rect_of(id)
+    assert at is .Some(_)
+    let r = at ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] { s.input_with(mut a, ev, draw, act) }
+    show(a)
+}
+
 fn merge() -> ui.Id { ui.key("root").child("page0").child("in").child("thread").child("cols").child("main").child("merge") }
 fn box() -> ui.Id { merge().child("box") }
 
@@ -72,9 +123,8 @@ test "a required check that has reported is no longer expected" {
     let s = show(open(pull("BLOCKED", .Passed), .Some([check("Fixture/Validate", .Passed), check("lint", .Passed)])))
     for words in ["All checks have passed", "2 successful checks", "Fixture/Validate", "Required"] { assert says(s, words) }
     assert !says(s, WAITS)
-    assert s.rect_of(box().child("x0")) is .None
-    // The one that a merge doesn't wait for is only counted.
-    assert s.rect_of(box().child("q0")) is .Some(_) && s.rect_of(box().child("q1")) is .None && !says(s, "lint")
+    // The one that a merge doesn't wait for is there too, without the mark.
+    assert rows(s) == ["Fixture/Validate*", "lint"]
 }
 
 test "an expected check counts beside the ones that reported" {
@@ -109,7 +159,7 @@ test "checks that are still loading aren't called missing" {
 
 test "the Checks tab has only what reported" {
     let s = show(open(pull("BLOCKED"), .Some([]), 1280.0, .Open, .Checks))
-    assert says(s, "No checks") && says(s, "Nothing has run on the latest commit.")
+    assert says(s, "No checks") && says(s, "No check runs on the latest commit.")
     for words in [NAME, WAITS, "Required", "1 expected check"] { assert !says(s, words) }
 }
 
@@ -123,33 +173,136 @@ test "the sign is green only when no check is missing" {
     assert sign_fill(show(open(pull("CLEAN"), .Some([])))) == .Some(l.success_fill)
 }
 
-test "a required check fits every width" {
-    let long = "build / a-required-check-with-a-very-long-name (ubuntu-latest, node 22, shard 1 of 12)"
+test "a failed optional status shows above the required one that passed" {
+    // Commit statuses only, so there is nothing for the Checks tab.
+    let list: Vec<patch.CheckRun> = [status(NAME, .Passed, "Everything is valid"), status("fixture/optional", .Failed, "Optional fixture failed")]
+    for dark in [true, false] {
+        let s = show(open(pull("CLEAN", .Failed), .Some(list.clone()), 1280.0, .Open, .Talk, dark))
+        assert rows(s) == ["fixture/optional", "$NAME*"]
+        for words in ["Some checks were not successful", "1 failing, 1 successful checks", "Optional fixture failed", "Everything is valid"] { assert says(s, words) }
+        assert sign_fill(s) == .Some(patch_gui.Look.of(dark, NOW).danger_fill) && badge(s) == ""
+        let s = show(open(pull("CLEAN", .Failed), .Some(list.clone()), 1280.0, .Open, .Checks, dark))
+        assert says(s, "No checks") && badge(s) == ""
+        for words in [NAME, "fixture/optional", "1 failing, 1 successful checks"] { assert !says(s, words) }
+    }
+}
+
+test "the Checks tab leaves out commit statuses, and the merge box doesn't" {
+    let build = patch.CheckRun { group: "CI", run: 5, job: 6, ..check("build", .Passed) }
+    let list: Vec<patch.CheckRun> = [status("deploy", .Failed), build, status(NAME, .Passed), check("lint", .Running)]
+    let s = show(open(pull("CLEAN", .Failed), .Some(list.clone())))
+    assert rows(s) == ["deploy", "lint", "$NAME*", "build"] && badge(s) == "2"
+    assert says(s, "1 failing, 1 in progress, 2 successful checks")
+    let s = show(open(pull("CLEAN", .Failed), .Some(list), 1280.0, .Open, .Checks))
+    assert badge(s) == "2" && says(s, "1 in progress, 1 successful checks")
+    for words in ["CI", "build", "Other checks", "lint"] { assert says(s, words) }
+    for words in ["deploy", NAME, "No checks"] { assert !says(s, words) }
+}
+
+test "what GitHub says of a check goes before the names that are required" {
+    let list: Vec<patch.CheckRun> = [patch.CheckRun { required_known: true, ..check(NAME, .Passed) }, patch.CheckRun { required: true, required_known: true, ..check("lint", .Passed) }]
+    assert rows(show(open(pull("CLEAN", .Passed), .Some(list)))) == ["lint*", NAME]
+}
+
+test "a check in the merge box opens its job or its page, and without either isn't a link" {
+    let odd = patch.CheckRun { url: "", ..status("c-odd", .Failed) }
+    let job = patch.CheckRun { run: 5, job: 6, ..check("b-job", .Failed) }
+    let a = open(pull("CLEAN", .Failed), .Some([status("a-site", .Failed), job, odd]))
+    let s = show(a)
+    assert rows(s) == ["a-site", "b-job", "c-odd"]
+    for (key, links) in [("q0", true), ("q1", true), ("q2", false)] {
+        let .Some(i) = s.slab.v.decl.find(box().child(key)) else { assert false; return }
+        assert (s.slab.v.decl.msg[i.to_u64()] is .Some(_)) == links
+        // Only what can be clicked lights up.
+        let look = s.slab.v.decl.styles[s.slab.v.decl.style[i.to_u64()].to_u64()]
+        assert (look.hover_bg != look.bg) == links
+    }
+    a.chores.clear()
+    let _ = click(mut a, box().child("q2"))
+    assert a.chores.len() == 0 && a.page == .Thread { repo: repo(), number: 7, tab: .Talk }
+    let _ = click(mut a, box().child("q0"))
+    assert a.chores.len() == 1 && a.chores[0] is .Browse { url } && url == "https://example.com/1"
+    let _ = click(mut a, box().child("q1"))
+    assert a.page == .Run { repo: repo(), id: 5, job: 6 }
+}
+
+test "the summary of the checks still leads to their tab" {
+    let a = open(pull("CLEAN", .Passed), .Some([status(NAME, .Passed)]))
+    let _ = click(mut a, box().child("c"))
+    assert a.page == .Thread { repo: repo(), number: 7, tab: .Checks }
+}
+
+test "a long list of checks unfolds and folds" {
+    // Ten rows with the expected one are all there; one more, and only the first eight are.
+    let many: Vec<patch.CheckRun> = [check("ok$i", .Passed) for i in 0..8]
+    many.push(status("bad", .Failed))
+    let s = show(open(pull("BLOCKED", .Failed), .Some(many.clone())))
+    assert rows(s).len() == 10 && s.rect_of(box().child("all")) is .None
+
+    many.push(check("slow", .Running))
+    let a = open(pull("BLOCKED", .Failed), .Some(many))
+    let first: Vec<str> = ["$NAME*", "bad", "slow", "ok0", "ok1", "ok2", "ok3", "ok4"]
+    let s = show(a)
+    assert rows(s) == first && says(s, "Show all 11 checks") && !says(s, "Show fewer checks")
+    // What is folded away still counts.
+    assert says(s, "1 failing, 1 in progress, 1 expected, 8 successful checks")
+
+    let s = click(mut a, box().child("all"))
+    assert rows(s).len() == 11 && rows(s)[10] == "ok7" && says(s, "Show fewer checks") && !says(s, "Show all 11 checks")
+    // It is about this pull request only.
+    assert a.open.len() == 1 && a.is_open("checks/a/b/7")
+
+    let s = click(mut a, box().child("all"))
+    assert rows(s) == first && says(s, "Show all 11 checks") && a.open.len() == 0
+}
+
+test "more expected checks than fit are folded too" {
+    let p = pull("BLOCKED")
+    p.required_checks = ["need$i" for i in 0..12]
+    let a = open(p, .Some([check("lint", .Failed)]))
+    assert rows(show(a)) == ["need$i*" for i in 0..8] && says(show(a), "Show all 13 checks")
+    let s = click(mut a, box().child("all"))
+    assert rows(s).len() == 13 && rows(s)[12] == "lint"
+}
+
+test "a check fits every width" {
+    let long = "build / a-check-with-a-very-long-name (ubuntu-latest, node 22, shard 1 of 12)"
+    let story = "The deployment has failed because the preview environment could not be reached in time"
     for dark in [true, false] {
         for w in [400.0f32, 457.0, 519.0, 560.0, 640.0, 979.0, 980.0, 1280.0] {
             for name in [NAME, long.clone()] {
                 let p = pull("BLOCKED")
                 p.required_checks = [name.clone(), "lint"]
-                let s = show(open(p, .Some([check("lint", .Passed)]), w, .Open, .Talk, dark))
+                // One that is expected, one that isn't required, one that is, and the row that folds the rest.
+                let list: Vec<patch.CheckRun> = [status("other $name", .Failed, story), check("lint", .Passed)]
+                for i in 0..9 { list.push(check("more$i", .Passed)) }
+                let s = show(open(p, .Some(list), w, .Open, .Talk, dark))
                 let .Some(frame) = s.rect_of(box()) else { assert false; return }
                 let end: f32 = 0.0
-                for key in ["x0", "q0"] {
+                for (key, required) in [("x0", true), ("q0", false), ("q1", true), ("q2", false)] {
                     let row = box().child(key)
                     let .Some(r) = s.rect_of(row) else { assert false; return }
                     let .Some(n) = s.rect_of(row.child("w").child("n")) else { assert false; return }
                     let .Some(about) = s.rect_of(row.child("w").child("a")) else { assert false; return }
-                    let .Some(pill) = s.rect_of(row.child("need")) else { assert false; return }
+                    let .Some(words) = s.rect_of(row.child("w")) else { assert false; return }
                     // The rows follow each other, and all of a row is in it.
                     assert r.y >= end && r.x >= frame.x && r.x + r.w <= frame.x + frame.w
                     assert n.y >= r.y && about.y >= r.y && about.y + about.h <= r.y + r.h
-                    // Neither text runs into the pill, which is whole.
-                    assert n.x + n.w <= pill.x && about.x + about.w <= pill.x
-                    assert pill.w >= 60.0 && pill.x + pill.w <= r.x + r.w - 15.0
+                    // The text goes as far as the pill, which is whole, or without one to the row's padding.
+                    let edge = r.x + r.w - 16.0
+                    if s.rect_of(row.child("need")) is .Some(pill) {
+                        assert required && pill.w >= 60.0 && pill.x + pill.w <= edge + 1.0
+                        edge = pill.x - 12.0
+                    } else { assert !required }
+                    assert n.x + n.w <= edge + 1.0 && about.x + about.w <= edge + 1.0
+                    assert std.f32.abs(words.x + words.w - edge) <= 3.0
                     // They are side by side, or one under the other.
                     assert about.x >= n.x + n.w || about.y >= n.y + n.h
                     end = r.y + r.h
                 }
-                assert end <= frame.y + frame.h
+                let .Some(all) = s.rect_of(box().child("all")) else { assert false; return }
+                assert all.y >= end && all.h == 44.0 && all.x >= frame.x && all.x + all.w <= frame.x + frame.w
+                assert all.y + all.h <= frame.y + frame.h
             }
         }
     }
