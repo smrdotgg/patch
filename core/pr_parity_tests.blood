@@ -1,0 +1,227 @@
+/// Core unit & replay regression tests for PR Page Parity Round 1 (H1-H3, M1-M9, Low).
+namespace patch.pr_parity_tests
+
+fn repo(owner: str = "smrdotgg", name: str = "github-client-fixtures-public") -> patch.RepoId {
+    patch.RepoId { owner: owner.clone(), name: name.clone() }
+}
+
+layer QueueGitHub(seen: std.sync.Channel<str>, replies: std.sync.Channel<str>): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let desc = match r {
+            .Graph { query, .. } => query.clone()
+            .Rest { path, .. } => "GET $path"
+            .Post { path, .. } => "POST $path"
+            .Patch { path, .. } => "PATCH $path"
+            .Put { path, .. } => "PUT $path"
+            .Delete { path, .. } => "DELETE $path"
+            .Upload { url, .. } => "UPLOAD $url"
+        }
+        let _ = seen.try_send(desc)
+        match replies.try_recv() {
+            .Ok(body) => std.bytes.of_str(body)
+            .Err(_) => fail .Refused { why: "no more scripted replies" }
+        }
+    }
+}
+
+fn run_scripted(q: patch.Query, bodies: Vec<str>) -> (Vec<str>, Result<patch.Answer, patch.ApiError>) {
+    let seen = std.sync.Channel.new<str>(16)
+    let replies = std.sync.Channel.new<str>(16)
+    for b in bodies { let _ = replies.try_send(b.clone()) }
+    let res: Result<patch.Answer, patch.ApiError> = provide { QueueGitHub(seen, replies) } { try q.run() }
+    let reqs = std.sync.Channel.into_vec(move seen)
+    std.sync.Channel.release(move replies)
+    (reqs, move res)
+}
+
+fn make_pr_payload(extra_pull: str, events_json: str, total_comments: u64 = 4, issue_comments: u64 = 0) -> str {
+    "{\"data\":{\"repository\":{\"issueOrPullRequest\":{\"__typename\":\"PullRequest\",\"id\":\"PR_21\",\"databaseId\":2100,\"number\":21,\"title\":\"Trim whitespace\",\"state\":\"OPEN\",\"isDraft\":false,\"locked\":false,\"viewerCanClose\":true,\"viewerCanReopen\":false,\"viewerCanUpdate\":true,\"viewerCanReact\":true,\"viewerDidAuthor\":false,\"author\":{\"__typename\":\"User\",\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"\"},\"authorAssociation\":\"COLLABORATOR\",\"createdAt\":\"2026-12-31T00:00:00Z\",\"lastEditedAt\":\"2026-12-31T01:00:00Z\",\"body\":\"Opening\",\"bodyHTML\":\"<p>Opening</p>\",\"reactionGroups\":[],\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"milestone\":null,\"participants\":{\"totalCount\":2,\"nodes\":[]},\"comments\":{\"totalCount\":$issue_comments},\"totalCommentsCount\":$total_comments,\"headRefName\":\"sample/changes\",\"baseRefName\":\"main\",\"headRefOid\":\"1a3ba0a2deb2a38367e08c717ec083e4810cdeb1\",\"baseRefOid\":\"2e5a8209bc5510b09b8ea2138655ff9dd6f3f5c7\",\"headRepositoryOwner\":{\"login\":\"smrdotgg\"},\"headRepository\":{\"nameWithOwner\":\"smrdotgg/github-client-fixtures-public\"},\"headRef\":{\"name\":\"sample/changes\"},\"additions\":3,\"deletions\":1,\"changedFiles\":1,\"commits\":{\"totalCount\":1},\"mergedAt\":null,\"mergedBy\":null,\"reviewDecision\":\"CHANGES_REQUESTED\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"BLOCKED\",$extra_pull\"linked\":{\"nodes\":[]},\"reviewRequests\":{\"nodes\":[]},\"latestReviews\":{\"nodes\":[{\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"state\":\"CHANGES_REQUESTED\"}]},\"events\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[$events_json]}}}}}"
+}
+
+test "H1 + H2 + M1 + M4: Thread query parses conversation resolution, totalCommentsCount, checkRunCount, head repo/ref, and blockers" {
+    let extra = "\"baseRef\":{\"branchProtectionRule\":{\"requiresStatusChecks\":true,\"requiredStatusCheckContexts\":[\"fixture/validate\"],\"requiresConversationResolution\":true,\"requiresApprovingReviews\":true,\"requiredApprovingReviewCount\":2},\"refUpdateRule\":null,\"rules\":{\"nodes\":[]}},\"reviewThreads\":{\"totalCount\":2,\"nodes\":[{\"isResolved\":false},{\"isResolved\":true}]},\"last\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"SUCCESS\",\"contexts\":{\"checkRunCount\":13}}}}]},"
+    let (reqs, res) = run_scripted(.Thread { repo: repo(), number: 21 }, [make_pr_payload(extra, "", 4, 0)])
+    assert reqs.len() == 1
+    assert reqs[0].contains("totalCommentsCount")
+    assert reqs[0].contains("requiresConversationResolution")
+    assert reqs[0].contains("requiredReviewThreadResolution")
+    assert reqs[0].contains("checkRunCount")
+    assert reqs[0].contains("headRepository{nameWithOwner}")
+    assert reqs[0].contains("headRef{name}")
+    assert reqs[0].contains("lastEditedAt")
+
+    let .Ok(.Thread { thread }) = res else { assert false; return }
+    assert thread.comments == 4
+    assert thread.opening.edited_at == patch.epoch("2026-12-31T01:00:00Z")
+    let .Some(p) = thread.pull else { assert false; return }
+    assert p.check_runs == 13
+    assert p.head_repo == "smrdotgg/github-client-fixtures-public" && p.head_exists
+    assert p.head_oid == "1a3ba0a2deb2a38367e08c717ec083e4810cdeb1" && p.base_oid == "2e5a8209bc5510b09b8ea2138655ff9dd6f3f5c7"
+    assert p.requires_conversation_resolution && p.required_approving_reviews == 2
+    assert p.review_thread_count == 2 && p.unresolved_threads == 1
+
+    let blockers = patch.merge_blockers(p, [], ["fixture/validate"], 1)
+    assert blockers.len() == 3
+    assert blockers[0] == "All comments must be resolved."
+    assert blockers[1] == "1 review requesting changes by reviewers with write access."
+    assert blockers[2] == "Waiting on 1 required check to report."
+
+    // Without requires_conversation_resolution, open threads do not generate a resolution blocker.
+    let p_no_conv = patch.Pull { requires_conversation_resolution: false, decision: "REVIEW_REQUIRED", ..p.clone() }
+    let b2 = patch.merge_blockers(p_no_conv, [], [], 3)
+    assert b2.len() == 1 && b2[0] == "At least 2 approving reviews is required by reviewers with write access."
+
+    // Deleted fork/head ref sets head_exists = false and head_repo = "".
+    let deleted_json = "{\"data\":{\"repository\":{\"issueOrPullRequest\":{\"__typename\":\"PullRequest\",\"id\":\"PR_9\",\"number\":9,\"title\":\"Deleted head\",\"state\":\"MERGED\",\"isDraft\":false,\"author\":{\"__typename\":\"User\",\"login\":\"alice\",\"avatarUrl\":\"\"},\"authorAssociation\":\"CONTRIBUTOR\",\"createdAt\":\"2026-12-31T00:00:00Z\",\"body\":\"\",\"bodyHTML\":\"\",\"reactionGroups\":[],\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"milestone\":null,\"participants\":{\"totalCount\":1,\"nodes\":[]},\"comments\":{\"totalCount\":0},\"totalCommentsCount\":0,\"headRefName\":\"old-branch\",\"baseRefName\":\"main\",\"headRepositoryOwner\":{\"login\":\"alice\"},\"headRepository\":null,\"headRef\":null,\"additions\":1,\"deletions\":0,\"changedFiles\":1,\"commits\":{\"totalCount\":1},\"mergedAt\":\"2026-12-31T02:00:00Z\",\"mergedBy\":{\"__typename\":\"User\",\"login\":\"smrdotgg\"},\"reviewDecision\":null,\"mergeable\":\"UNKNOWN\",\"mergeStateStatus\":\"UNKNOWN\",\"baseRef\":{\"branchProtectionRule\":null,\"refUpdateRule\":null,\"rules\":{\"nodes\":[{\"type\":\"PULL_REQUEST\",\"repositoryRuleset\":{\"enforcement\":\"ACTIVE\"},\"parameters\":{\"requiredApprovingReviewCount\":1,\"requiredReviewThreadResolution\":true}}]}},\"reviewThreads\":{\"totalCount\":0,\"nodes\":[]},\"linked\":{\"nodes\":[]},\"reviewRequests\":{\"nodes\":[]},\"latestReviews\":{\"nodes\":[]},\"last\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"FAILURE\",\"contexts\":{\"checkRunCount\":0}}}}]},\"events\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[]}}}}}"
+    let (_, res_del) = run_scripted(.Thread { repo: repo(), number: 9 }, [deleted_json])
+    let .Ok(.Thread { thread: t_del }) = res_del else { assert false; return }
+    assert t_del.comments == 0
+    let .Some(p_del) = t_del.pull else { assert false; return }
+    assert !p_del.head_exists && p_del.head_repo == "" && p_del.check_runs == 0
+    assert p_del.requires_conversation_resolution && p_del.required_approving_reviews == 1
+}
+
+test "H2: Store comment add and delete maintain Thread.comments accurately for PRs vs Issues" {
+    let s = patch.Store.new()
+    let r = repo()
+    let q_t = patch.Query.Thread { repo: r.clone(), number: 21 }
+    let q_rt = patch.Query.ReviewThreads { repo: r.clone(), number: 21 }
+    s.sync([q_t.clone(), q_rt.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+
+    let c1 = patch.Comment { by: patch.Actor { login: "a", avatar: "" }, role: "", at: 1, body: patch.Doc.empty(), reactions: [], id: "IC_1", raw: "hi" }
+    let rc1 = patch.Comment { by: patch.Actor { login: "b", avatar: "" }, role: "", at: 2, body: patch.Doc.empty(), reactions: [], id: "PRRC_1", raw: "inline" }
+    let pr_thread = patch.Thread {
+        number: 21, title: "PR", state: .Open, opening: c1.clone(),
+        labels: [], assignees: [], milestone: "", milestone_done: 0, participants: [], participant_count: 1,
+        comments: 4, linked: [],
+        pull: .Some(patch.Pull { head: "feat", base: "main", head_owner: "smrdotgg", additions: 1, deletions: 0, files: 1, commits: 1, check: .None, merged_by: "", merged_at: 0, decision: "", mergeable: "MERGEABLE", reviewers: [] }),
+        events: [.Comment { comment: c1.clone() }], more: "", id: "PR_21",
+    }
+    let rt = patch.ReviewThread { review: 1, path: "a.py", line: 2, is_old: false, is_resolved: false, is_outdated: false, hunk: [], comments: [rc1] }
+    s.land(patch.Landed { key: q_t.key(), result: .Ok(.Thread { thread: pr_thread }) }, 1_010)
+    s.land(patch.Landed { key: q_rt.key(), result: .Ok(.ReviewThreads { threads: [rt] }) }, 1_010)
+
+    // Adding an issue comment increments PR totalCommentsCount.
+    assert s.apply_comment_add(r, 21, patch.Comment { id: "IC_2", ..c1.clone() })
+    assert s.thread(r, 21) is .Some(t) && t.comments == 5
+    // Deleting an inline review comment decrements PR totalCommentsCount.
+    assert s.apply_comment_delete(r, 21, "PRRC_1")
+    assert s.thread(r, 21) is .Some(t) && t.comments == 4
+    // Deleting an issue comment also decrements PR totalCommentsCount.
+    assert s.apply_comment_delete(r, 21, "IC_1")
+    assert s.thread(r, 21) is .Some(t) && t.comments == 3
+}
+
+test "M2 + M5 + Low: PR timeline close/merge suppression, dismissed review context, anonymous team, cross-ref state, clickable SHAs" {
+    let evs = ""
+    evs.push("{\"__typename\":\"ClosedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"alice\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-30T00:00:00Z\",\"stateReason\":\"COMPLETED\",\"closer\":null},")
+    evs.push("{\"__typename\":\"ReopenedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"alice\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-30T01:00:00Z\"},")
+    evs.push("{\"__typename\":\"ReviewRequestedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"alice\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-30T02:00:00Z\",\"requestedReviewer\":null},")
+    evs.push("{\"__typename\":\"ReviewDismissedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-30T03:00:00Z\",\"dismissalMessage\":\"Simulating a superseded review.\",\"previousReviewState\":\"CHANGES_REQUESTED\",\"pullRequestCommit\":{\"commit\":{\"oid\":\"947c792241916d99b15d1ff2d265cdb9d8645c02\",\"abbreviatedOid\":\"947c792\"}},\"review\":{\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"}}},")
+    evs.push("{\"__typename\":\"CrossReferencedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"bob\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-30T04:00:00Z\",\"source\":{\"__typename\":\"PullRequest\",\"number\":8997,\"title\":\"Offline verify\",\"state\":\"MERGED\",\"isDraft\":false,\"repository\":{\"nameWithOwner\":\"cli/cli\"}}},")
+    evs.push("{\"__typename\":\"HeadRefForcePushedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"alice\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-30T05:00:00Z\",\"beforeCommit\":{\"oid\":\"1111111111111111111111111111111111111111\",\"abbreviatedOid\":\"1111111\"},\"afterCommit\":{\"oid\":\"2222222222222222222222222222222222222222\",\"abbreviatedOid\":\"2222222\"}},")
+    evs.push("{\"__typename\":\"MergedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-30T06:00:00Z\",\"mergeRefName\":\"main\",\"commit\":{\"oid\":\"10aeaed4bf0f27f4e15362b85841d6e6bb9a6c27\",\"abbreviatedOid\":\"10aeaed\"}},")
+    evs.push("{\"__typename\":\"ClosedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-30T06:00:01Z\",\"stateReason\":\"COMPLETED\",\"closer\":null}")
+    let extra = "\"baseRef\":null,\"reviewThreads\":{\"totalCount\":0,\"nodes\":[]},\"last\":{\"nodes\":[]},"
+    let (_, res) = run_scripted(.Thread { repo: repo("smrdotgg", "patch"), number: 67 }, [make_pr_payload(extra, evs)])
+    let .Ok(.Thread { thread }) = res else { assert false; return }
+
+    // Genuine close -> reopen -> merge preserved, redundant post-merge ClosedEvent suppressed (7 events, not 8).
+    assert thread.events.len() == 7
+
+    // 0: PR close event uses PullClosed and never says "as completed".
+    let .Note { sign: .PullClosed, text: t0, .. } = thread.events[0] else { assert false; return }
+    assert patch.plain(t0) == "closed this"
+
+    // 2: Anonymous team review request preserved.
+    let .Note { sign: .Eye, text: t2, .. } = thread.events[2] else { assert false; return }
+    assert patch.plain(t2) == "requested review from a team"
+
+    // 3: Dismissed review preserves reviewer, previous state, clickable superseding SHA, and reason.
+    let .Note { sign: .Eye, text: t3, .. } = thread.events[3] else { assert false; return }
+    let p3 = patch.plain(t3)
+    assert p3.contains("smrdotgg") && p3.contains("requested changes") && p3.contains("947c792") && p3.contains("Simulating a superseded review.")
+    assert t3.any { x => x is .Text { text: "947c792", link, .. } && link == "https://github.com/smrdotgg/patch/commit/947c792241916d99b15d1ff2d265cdb9d8645c02" }
+
+    // 4: CrossReferencedEvent includes Inline.State and links to /pull/8997.
+    let .Note { sign: .Link, text: t4, .. } = thread.events[4] else { assert false; return }
+    assert t4.any { x => x is .State { state: .Merged, is_pull: true } }
+    assert t4.any { x => x is .Text { link, .. } && link == "https://github.com/cli/cli/pull/8997" }
+
+    // 5: Force push SHAs are clickable commit links.
+    let .Note { sign: .Push, text: t5, .. } = thread.events[5] else { assert false; return }
+    assert t5.any { x => x is .Text { text: "1111111", link, .. } && link == "https://github.com/smrdotgg/patch/commit/1111111111111111111111111111111111111111" }
+    assert t5.any { x => x is .Text { text: "2222222", link, .. } && link == "https://github.com/smrdotgg/patch/commit/2222222222222222222222222222222222222222" }
+
+    // 6: MergedEvent SHA is a clickable commit link.
+    let .Note { sign: .Merged, text: t6, .. } = thread.events[6] else { assert false; return }
+    assert t6.any { x => x is .Text { text: "10aeaed", link, .. } && link == "https://github.com/smrdotgg/patch/commit/10aeaed4bf0f27f4e15362b85841d6e6bb9a6c27" }
+}
+
+test "M3 + M9: PullChecks paginates contexts across pages, preserves workflowRun.event, and flags truncation" {
+    let p1 = "{\"data\":{\"repository\":{\"pullRequest\":{\"last\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"contexts\":{\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":\"CUR_1\"},\"nodes\":[{\"__typename\":\"CheckRun\",\"databaseId\":1,\"name\":\"commit messages\",\"title\":\"Passed\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"startedAt\":\"2026-12-31T00:00:00Z\",\"completedAt\":\"2026-12-31T00:00:10Z\",\"detailsUrl\":\"\",\"isRequired\":true,\"checkSuite\":{\"app\":{\"name\":\"GitHub Actions\"},\"workflowRun\":{\"databaseId\":10,\"event\":\"push\",\"workflow\":{\"name\":\"CI\"}}}}]}}}}]}}}}}"
+    let p2 = "{\"data\":{\"repository\":{\"pullRequest\":{\"last\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"contexts\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":\"CUR_2\"},\"nodes\":[{\"__typename\":\"CheckRun\",\"databaseId\":2,\"name\":\"commit messages\",\"title\":\"Passed\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"startedAt\":\"2026-12-31T00:00:00Z\",\"completedAt\":\"2026-12-31T00:00:12Z\",\"detailsUrl\":\"\",\"isRequired\":false,\"checkSuite\":{\"app\":{\"name\":\"GitHub Actions\"},\"workflowRun\":{\"databaseId\":11,\"event\":\"pull_request\",\"workflow\":{\"name\":\"CI\"}}}}]}}}}]}}}}}"
+    let (reqs, res) = run_scripted(.PullChecks { repo: repo("smrdotgg", "patch"), number: 52 }, [p1.clone(), p2])
+    assert reqs.len() == 2 && reqs[1].contains("after:\"CUR_1\"")
+    let .Ok(.Checks { checks, is_cut }) = res else { assert false; return }
+    assert !is_cut && checks.len() == 2
+    assert checks[0].group == "CI" && checks[0].event == "push"
+    assert checks[1].group == "CI" && checks[1].event == "pull_request"
+
+    // 5-page cap sets is_cut = true and suppresses false expected_checks.
+    let (reqs5, res5) = run_scripted(.PullChecks { repo: repo("smrdotgg", "patch"), number: 52 }, [p1.clone(), p1.clone(), p1.clone(), p1.clone(), p1])
+    assert reqs5.len() == 5
+    let .Ok(.Checks { checks: c5, is_cut: cut5 }) = res5 else { assert false; return }
+    assert cut5 && c5.len() == 5
+    let pull_req = patch.Pull {
+        head: "f", base: "main", head_owner: "smrdotgg", additions: 1, deletions: 0, files: 1, commits: 1,
+        check: .Passed, merged_by: "", merged_at: 0, decision: "", mergeable: "MERGEABLE", reviewers: [],
+        merge_state: "BLOCKED", required_checks: ["missing/required"],
+    }
+    assert pull_req.expected_checks(c5.clone(), true).len() == 0
+    assert pull_req.expected_checks(c5, false) == ["missing/required"]
+}
+
+test "M6 + M9: ReviewThreads parses multi-line ranges, outdated originalLine, lastEditedAt, and truncation metadata" {
+    let body = "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"totalCount\":5,\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"path\":\"greet.py\",\"line\":2,\"startLine\":2,\"originalLine\":2,\"originalStartLine\":null,\"diffSide\":\"RIGHT\",\"startDiffSide\":null,\"isResolved\":false,\"isOutdated\":false,\"comments\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"id\":\"RC_1\",\"state\":\"SUBMITTED\",\"diffHunk\":\"\",\"databaseId\":10,\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"authorAssociation\":\"OWNER\",\"createdAt\":\"2026-12-31T00:00:00Z\",\"lastEditedAt\":\"2026-12-31T00:05:00Z\",\"body\":\"One\",\"bodyHTML\":\"<p>One</p>\",\"isMinimized\":false,\"minimizedReason\":null,\"viewerCanUpdate\":true,\"viewerCanDelete\":true,\"viewerCanReact\":true,\"viewerDidAuthor\":true,\"reactionGroups\":[],\"pullRequestReview\":{\"databaseId\":100,\"state\":\"CHANGES_REQUESTED\"}}]}},{\"path\":\"greet.py\",\"line\":4,\"startLine\":3,\"originalLine\":4,\"originalStartLine\":3,\"diffSide\":\"RIGHT\",\"startDiffSide\":\"RIGHT\",\"isResolved\":true,\"isOutdated\":false,\"comments\":{\"pageInfo\":{\"hasNextPage\":true},\"nodes\":[{\"id\":\"RC_2\",\"state\":\"SUBMITTED\",\"diffHunk\":\"\",\"databaseId\":11,\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"authorAssociation\":\"OWNER\",\"createdAt\":\"2026-12-31T00:00:00Z\",\"lastEditedAt\":null,\"body\":\"Two\",\"bodyHTML\":\"<p>Two</p>\",\"isMinimized\":false,\"minimizedReason\":null,\"viewerCanUpdate\":false,\"viewerCanDelete\":false,\"viewerCanReact\":true,\"viewerDidAuthor\":false,\"reactionGroups\":[],\"pullRequestReview\":{\"databaseId\":100,\"state\":\"CHANGES_REQUESTED\"}}]}},{\"path\":\"examples/versioned.txt\",\"line\":null,\"startLine\":null,\"originalLine\":2,\"originalStartLine\":null,\"diffSide\":\"RIGHT\",\"startDiffSide\":null,\"isResolved\":false,\"isOutdated\":true,\"comments\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[]}}]}}}}}"
+    let (_, res) = run_scripted(.ReviewThreads { repo: repo(), number: 21 }, [body])
+    let .Ok(.ReviewThreads { threads, is_cut, total }) = res else { assert false; return }
+    assert is_cut && total == 5 && threads.len() == 3
+
+    // Thread 0: single-line (startLine == line normalized to 0) + lastEditedAt.
+    assert threads[0].line == 2 && threads[0].start_line == 0
+    assert threads[0].short_range() == "R2" && threads[0].range_label() == "Comment on line R2"
+    assert threads[0].comments[0].edited_at == patch.epoch("2026-12-31T00:05:00Z")
+
+    // Thread 1: multi-line R3..R4 + has_more_comments.
+    assert threads[1].start_line == 3 && threads[1].line == 4 && threads[1].has_more_comments
+    assert threads[1].short_range() == "R3–R4" && threads[1].range_label() == "Comment on lines R3 to R4"
+
+    // Thread 2: outdated thread keeps original line 2.
+    assert threads[2].is_outdated && threads[2].original_line == 2
+    assert threads[2].short_range() == "R2" && threads[2].range_label() == "Outdated comment on line R2"
+}
+
+test "M7: PullFiles distinguishes empty 0-byte files, binary files, copied files, and large omitted diffs" {
+    let payload = "["
+    payload.push("{\"sha\":\"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\",\"filename\":\"empty.txt\",\"status\":\"added\",\"additions\":0,\"deletions\":0,\"changes\":0,\"blob_url\":\"https://github.com/a/b/blob/abc/empty.txt\"},")
+    payload.push("{\"sha\":\"26a8c68efad2a094e8fe6d850426b651d353c568\",\"filename\":\"pixel.png\",\"status\":\"added\",\"additions\":0,\"deletions\":0,\"changes\":0,\"blob_url\":\"https://github.com/a/b/blob/abc/pixel.png\"},")
+    payload.push("{\"sha\":\"1234567890abcdef1234567890abcdef12345678\",\"filename\":\"copy.txt\",\"previous_filename\":\"orig.txt\",\"status\":\"copied\",\"additions\":0,\"deletions\":0,\"changes\":0,\"blob_url\":\"https://github.com/a/b/blob/abc/copy.txt\"},")
+    payload.push("{\"sha\":\"abcdef1234567890abcdef1234567890abcdef12\",\"filename\":\"huge.json\",\"status\":\"modified\",\"additions\":5000,\"deletions\":2000,\"changes\":7000,\"blob_url\":\"https://github.com/a/b/blob/abc/huge.json\"}")
+    payload.push("]")
+    let (_, res) = run_scripted(.PullFiles { repo: repo("a", "b"), number: 29, page: 1 }, [payload])
+    let .Ok(.Files { files }) = res else { assert false; return }
+    assert files.len() == 4
+    assert files[0].note == "Empty file added." && !files[0].is_large && files[0].blob_url == "https://github.com/a/b/blob/abc/empty.txt"
+    assert files[1].note == "Binary file not shown." && !files[1].is_large
+    assert files[2].status == .Copied && files[2].note == "File copied without changes." && files[2].old_path == "orig.txt"
+    assert files[3].is_large && files[3].note == "This diff is too large to show here." && files[3].blob_url == "https://github.com/a/b/blob/abc/huge.json"
+}
+
+test "M9: PullCommits preserves more=true when hitting 3-page cap" {
+    let page_more = "{\"data\":{\"repository\":{\"pullRequest\":{\"commits\":{\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":\"C\"},\"nodes\":[{\"commit\":{\"oid\":\"aaa1111\",\"messageHeadline\":\"One\",\"messageBody\":\"\",\"committedDate\":\"2026-12-31T00:00:00Z\",\"author\":{\"name\":\"A\",\"email\":\"\",\"avatarUrl\":\"\",\"user\":{\"login\":\"a\",\"avatarUrl\":\"\"}},\"authors\":{\"nodes\":[]},\"statusCheckRollup\":null}}]}}}}}"
+    let (_, res) = run_scripted(.PullCommits { repo: repo(), number: 1 }, [page_more.clone(), page_more.clone(), page_more])
+    let .Ok(.Commits { commits, more }) = res else { assert false; return }
+    assert commits.len() == 3 && more
+}

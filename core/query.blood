@@ -88,9 +88,9 @@ pub enum Answer {
     IssueMeta { meta: IssueMeta }
     Thread { thread: Thread }
     Events { events: Vec<Event>, more: str }
-    ReviewThreads { threads: Vec<ReviewThread> }
+    ReviewThreads { threads: Vec<ReviewThread>, is_cut: bool = false, total: u64 = 0 }
     Files { files: Vec<FileDiff> }
-    Checks { checks: Vec<CheckRun> }
+    Checks { checks: Vec<CheckRun>, is_cut: bool = false }
     Workflows { workflows: Vec<Workflow> }
     Runs { runs: Vec<Run>, total: u64 }
     Run { run: Run }
@@ -666,24 +666,32 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
         .Thread { repo, number } => {
             let v = ask(graph(repo, thread_query(number, "")))?
             let .Some(t) = at(v, "data.repository.issueOrPullRequest") else { fail .NotFound }
-            .Thread { thread: read_thread(t) }
+            .Thread { thread: read_thread(t, repo) }
         }
         .Events { repo, number, after } => {
             let v = ask(graph(repo, thread_query(number, after)))?
             let .Some(t) = at(v, "data.repository.issueOrPullRequest") else { fail .NotFound }
-            .Events { events: read_events(t), more: next_events(t) }
+            let is_pull = text(t, "__typename") == "PullRequest"
+            .Events { events: read_events(t, repo, is_pull), more: next_events(t) }
         }
         .ReviewThreads { repo, number } => {
             let threads: Vec<ReviewThread> = []
             let after = ""
-            // 300 conversations is past what a page can usefully show.
+            let is_cut = false
+            let total: u64 = 0
+            // 300 conversations is past what a page can usefully show; announce truncation if more exist.
             for _ in 0..3 {
                 let v = ask(graph(repo, review_threads_query(number, after)))?
+                if total == 0 { total = count(v, "data.repository.pullRequest.reviewThreads.totalCount") }
                 for t in move each(v, "data.repository.pullRequest.reviewThreads.nodes", { t => read_review_thread(t) }) { threads.push(move t) }
-                if !flag(v, "data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage") { break }
+                let has_next = flag(v, "data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage")
+                if !has_next { is_cut = false; break }
+                is_cut = true
                 after = text(v, "data.repository.pullRequest.reviewThreads.pageInfo.endCursor")
+                if after.is_empty() { break }
             }
-            .ReviewThreads { threads }
+            if total > threads.len() { is_cut = true }
+            .ReviewThreads { threads, is_cut, total }
         }
         .PullFiles { repo, number, page } => {
             let v = ask(rest("repos/${repo.slug()}/pulls/$number/files?per_page=100&page=$page"))?
@@ -692,21 +700,45 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
         .PullCommits { repo, number } => {
             let commits: Vec<Commit> = []
             let after = ""
+            let has_more = false
             for _ in 0..3 {
                 let v = ask(graph(repo, pull_commits_query(number, after)))?
                 for c in move each(v, "data.repository.pullRequest.commits.nodes", { n => read_commit_in(n) }) { commits.push(move c) }
-                if !flag(v, "data.repository.pullRequest.commits.pageInfo.hasNextPage") { break }
+                let has_next = flag(v, "data.repository.pullRequest.commits.pageInfo.hasNextPage")
+                if !has_next { has_more = false; break }
+                has_more = true
                 after = text(v, "data.repository.pullRequest.commits.pageInfo.endCursor")
+                if after.is_empty() { break }
             }
-            .Commits { commits, more: false }
+            .Commits { commits, more: has_more }
         }
         .PullChecks { repo, number } => {
-            let v = ask(graph(repo, checks_query(number)))?
             let checks: Vec<CheckRun> = []
-            for c in move each(v, "data.repository.pullRequest.last.nodes", { n => each(n, "commit.statusCheckRollup.contexts.nodes") { x => read_check(x) } }) {
-                for one in move c { checks.push(move one) }
+            let after = ""
+            let is_cut = false
+            // Up to 5 pages (500 contexts) so large check matrices don't drop failures or required checks.
+            for _ in 0..5 {
+                let v = ask(graph(repo, checks_query(number, after)))?
+                let has_next = false
+                let next_cursor = ""
+                if at(v, "data.repository.pullRequest.last.nodes") is .Some(last_nodes) && last_nodes.is_array() {
+                    for i in 0..last_nodes.len() {
+                        let .Some(n) = last_nodes.at_view(i) else { continue }
+                        for one in move each(n, "commit.statusCheckRollup.contexts.nodes", { x => read_check(x) }) {
+                            checks.push(move one)
+                        }
+                        if flag(n, "commit.statusCheckRollup.contexts.pageInfo.hasNextPage") {
+                            has_next = true
+                            next_cursor = text(n, "commit.statusCheckRollup.contexts.pageInfo.endCursor")
+                        }
+                    }
+                }
+                if !has_next { is_cut = false; break }
+                is_cut = true
+                if next_cursor.is_empty() { break }
+                after = next_cursor
             }
-            .Checks { checks }
+            .Checks { checks, is_cut }
         }
         .Workflows { repo } => {
             let v = ask(rest("repos/${repo.slug()}/actions/workflows?per_page=100"))?
@@ -1416,25 +1448,25 @@ priv fn tickets_query(page: u64) -> str {
 
 priv const EVENT_TYPES: str = "ISSUE_COMMENT,CLOSED_EVENT,REOPENED_EVENT,LABELED_EVENT,UNLABELED_EVENT,ASSIGNED_EVENT,UNASSIGNED_EVENT,CROSS_REFERENCED_EVENT,REFERENCED_EVENT,RENAMED_TITLE_EVENT,MILESTONED_EVENT,DEMILESTONED_EVENT,LOCKED_EVENT,PINNED_EVENT,CONNECTED_EVENT"
 priv const PULL_EVENT_TYPES: str = "PULL_REQUEST_REVIEW,PULL_REQUEST_COMMIT,MERGED_EVENT,HEAD_REF_FORCE_PUSHED_EVENT,HEAD_REF_DELETED_EVENT,HEAD_REF_RESTORED_EVENT,BASE_REF_CHANGED_EVENT,REVIEW_REQUESTED_EVENT,REVIEW_DISMISSED_EVENT,READY_FOR_REVIEW_EVENT,CONVERT_TO_DRAFT_EVENT,AUTO_MERGE_ENABLED_EVENT"
-priv const EVENT_FIELDS: str = "...on IssueComment{id databaseId author{...A} authorAssociation createdAt body bodyHTML isMinimized minimizedReason viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}}} ...on ClosedEvent{actor{...A} createdAt stateReason closer{__typename ...on PullRequest{number} ...on Commit{abbreviatedOid}}} ...on ReopenedEvent{actor{...A} createdAt} ...on LabeledEvent{actor{...A} createdAt label{name color}} ...on UnlabeledEvent{actor{...A} createdAt label{name color}} ...on AssignedEvent{actor{...A} createdAt assignee{...on User{login} ...on Bot{login}}} ...on UnassignedEvent{actor{...A} createdAt assignee{...on User{login} ...on Bot{login}}} ...on CrossReferencedEvent{actor{...A} createdAt source{__typename ...on Issue{number title repository{nameWithOwner}} ...on PullRequest{number title repository{nameWithOwner}}}} ...on ReferencedEvent{actor{...A} createdAt commitRepository{nameWithOwner} commit{oid abbreviatedOid messageHeadline}} ...on RenamedTitleEvent{actor{...A} createdAt previousTitle currentTitle} ...on MilestonedEvent{actor{...A} createdAt milestoneTitle} ...on DemilestonedEvent{actor{...A} createdAt milestoneTitle} ...on LockedEvent{actor{...A} createdAt lockReason} ...on PinnedEvent{actor{...A} createdAt} ...on ConnectedEvent{actor{...A} createdAt subject{...on Issue{number title} ...on PullRequest{number title}}}"
-priv const PULL_EVENT_FIELDS: str = " ...on PullRequestReview{id databaseId author{...A} authorAssociation state createdAt submittedAt body bodyHTML isMinimized minimizedReason viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}}} ...on PullRequestCommit{commit{...C statusCheckRollup{state}}} ...on MergedEvent{actor{...A} createdAt mergeRefName commit{oid abbreviatedOid}} ...on HeadRefForcePushedEvent{actor{...A} createdAt beforeCommit{abbreviatedOid} afterCommit{abbreviatedOid}} ...on HeadRefDeletedEvent{actor{...A} createdAt headRefName} ...on HeadRefRestoredEvent{actor{...A} createdAt} ...on BaseRefChangedEvent{actor{...A} createdAt previousRefName currentRefName} ...on ReviewRequestedEvent{actor{...A} createdAt requestedReviewer{...on User{login} ...on Bot{login} ...on Team{name}}} ...on ReviewDismissedEvent{actor{...A} createdAt} ...on ReadyForReviewEvent{actor{...A} createdAt} ...on ConvertToDraftEvent{actor{...A} createdAt} ...on AutoMergeEnabledEvent{actor{...A} createdAt}"
+priv const EVENT_FIELDS: str = "...on IssueComment{id databaseId author{...A} authorAssociation createdAt lastEditedAt body bodyHTML isMinimized minimizedReason viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}}} ...on ClosedEvent{actor{...A} createdAt stateReason closer{__typename ...on PullRequest{number} ...on Commit{oid abbreviatedOid}}} ...on ReopenedEvent{actor{...A} createdAt} ...on LabeledEvent{actor{...A} createdAt label{name color}} ...on UnlabeledEvent{actor{...A} createdAt label{name color}} ...on AssignedEvent{actor{...A} createdAt assignee{...on User{login} ...on Bot{login}}} ...on UnassignedEvent{actor{...A} createdAt assignee{...on User{login} ...on Bot{login}}} ...on CrossReferencedEvent{actor{...A} createdAt source{__typename ...on Issue{number title state stateReason repository{nameWithOwner}} ...on PullRequest{number title state isDraft repository{nameWithOwner}}}} ...on ReferencedEvent{actor{...A} createdAt commitRepository{nameWithOwner} commit{oid abbreviatedOid messageHeadline}} ...on RenamedTitleEvent{actor{...A} createdAt previousTitle currentTitle} ...on MilestonedEvent{actor{...A} createdAt milestoneTitle} ...on DemilestonedEvent{actor{...A} createdAt milestoneTitle} ...on LockedEvent{actor{...A} createdAt lockReason} ...on PinnedEvent{actor{...A} createdAt} ...on ConnectedEvent{actor{...A} createdAt subject{...on Issue{number title} ...on PullRequest{number title}}}"
+priv const PULL_EVENT_FIELDS: str = " ...on PullRequestReview{id databaseId author{...A} authorAssociation state createdAt submittedAt lastEditedAt body bodyHTML isMinimized minimizedReason viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}}} ...on PullRequestCommit{commit{...C statusCheckRollup{state}}} ...on MergedEvent{actor{...A} createdAt mergeRefName commit{oid abbreviatedOid}} ...on HeadRefForcePushedEvent{actor{...A} createdAt beforeCommit{oid abbreviatedOid} afterCommit{oid abbreviatedOid}} ...on HeadRefDeletedEvent{actor{...A} createdAt headRefName} ...on HeadRefRestoredEvent{actor{...A} createdAt} ...on BaseRefChangedEvent{actor{...A} createdAt previousRefName currentRefName} ...on ReviewRequestedEvent{actor{...A} createdAt requestedReviewer{...on User{login} ...on Bot{login} ...on Team{name}}} ...on ReviewDismissedEvent{actor{...A} createdAt dismissalMessage previousReviewState pullRequestCommit{commit{oid abbreviatedOid}} review{author{...A}}} ...on ReadyForReviewEvent{actor{...A} createdAt} ...on ConvertToDraftEvent{actor{...A} createdAt} ...on AutoMergeEnabledEvent{actor{...A} createdAt}"
 
 /// The thread and its first events, or, with `after`, only the events from there.
 priv fn thread_query(number: u64, after: str) -> str {
     let start = if after.is_empty() { "" } else { ",after:${quoted(after)}" }
     let shared = if after.is_empty() {
-        "id number title state locked viewerCanClose viewerCanReopen viewerCanUpdate viewerCanReact viewerDidAuthor author{...A} authorAssociation createdAt body bodyHTML reactionGroups{content viewerHasReacted reactors{totalCount}} labels(first:30){nodes{name color}} assignees(first:20){nodes{login name avatarUrl(size:80)}} milestone{title progressPercentage} participants(first:30){totalCount nodes{login name avatarUrl(size:80)}} comments{totalCount}"
+        "id databaseId number title state locked viewerCanClose viewerCanReopen viewerCanUpdate viewerCanReact viewerDidAuthor author{...A} authorAssociation createdAt lastEditedAt body bodyHTML reactionGroups{content viewerHasReacted reactors{totalCount}} labels(first:30){nodes{name color}} assignees(first:20){nodes{login name avatarUrl(size:80)}} milestone{title progressPercentage} participants(first:30){totalCount nodes{login name avatarUrl(size:80)}} comments{totalCount}"
     } else { "number" }
     let issue = if after.is_empty() { "stateReason linked:closedByPullRequestsReferences(first:10,includeClosedPrs:true){nodes{number title state isDraft repository{nameWithOwner}}}" } else { "" }
     let pull = if after.is_empty() {
-        "isDraft headRefName baseRefName headRepositoryOwner{login} additions deletions changedFiles commits{totalCount} mergedAt mergedBy{__typename login} reviewDecision mergeable mergeStateStatus baseRef{branchProtectionRule{requiresStatusChecks requiredStatusCheckContexts} refUpdateRule{requiredStatusCheckContexts} rules(first:100){nodes{type repositoryRuleset{enforcement} parameters{...on RequiredStatusChecksParameters{requiredStatusChecks{context}}}}}} linked:closingIssuesReferences(first:10){nodes{number title state stateReason repository{nameWithOwner}}} reviewRequests(first:20){nodes{requestedReviewer{...on User{login userName:name userAvatarUrl:avatarUrl(size:80)} ...on Team{teamName:name teamAvatarUrl:avatarUrl(size:80)}}}} latestReviews(first:20){nodes{author{...A} state}} last:commits(last:1){nodes{commit{statusCheckRollup{state}}}}"
+        "isDraft totalCommentsCount headRefName baseRefName headRefOid baseRefOid headRepositoryOwner{login} headRepository{nameWithOwner} headRef{name} additions deletions changedFiles commits{totalCount} mergedAt mergedBy{__typename login} reviewDecision mergeable mergeStateStatus baseRef{branchProtectionRule{requiresStatusChecks requiredStatusCheckContexts requiresConversationResolution requiresApprovingReviews requiredApprovingReviewCount} refUpdateRule{requiredStatusCheckContexts requiresConversationResolution requiredApprovingReviewCount} rules(first:100){nodes{type repositoryRuleset{enforcement} parameters{...on RequiredStatusChecksParameters{requiredStatusChecks{context}} ...on PullRequestParameters{requiredApprovingReviewCount requiredReviewThreadResolution}}}}} reviewThreads(first:100){totalCount nodes{isResolved}} linked:closingIssuesReferences(first:10){nodes{number title state stateReason repository{nameWithOwner}}} reviewRequests(first:20){nodes{requestedReviewer{...on User{login userName:name userAvatarUrl:avatarUrl(size:80)} ...on Team{teamName:name teamAvatarUrl:avatarUrl(size:80)}}}} latestReviews(first:20){nodes{author{...A} state}} last:commits(last:1){nodes{commit{statusCheckRollup{state contexts{checkRunCount}}}}}"
     } else { "" }
     "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){issueOrPullRequest(number:$number){__typename ...on Issue{$shared $issue events:timelineItems(first:100$start,itemTypes:[$EVENT_TYPES]){pageInfo{hasNextPage endCursor} nodes{__typename $EVENT_FIELDS}}} ...on PullRequest{$shared $pull events:timelineItems(first:100$start,itemTypes:[$EVENT_TYPES,$PULL_EVENT_TYPES]){pageInfo{hasNextPage endCursor} nodes{__typename $EVENT_FIELDS$PULL_EVENT_FIELDS}}}}}} $ACTOR $COMMIT"
 }
 
 priv fn review_threads_query(number: u64, after: str) -> str {
     let start = if after.is_empty() { "" } else { ",after:${quoted(after)}" }
-    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){reviewThreads(first:100$start){pageInfo{hasNextPage endCursor} nodes{path line originalLine diffSide isResolved isOutdated comments(first:50){nodes{id state diffHunk databaseId author{...A} authorAssociation createdAt body bodyHTML isMinimized minimizedReason viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}} pullRequestReview{databaseId state}}}}}}}} $ACTOR"
+    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){reviewThreads(first:100$start){totalCount pageInfo{hasNextPage endCursor} nodes{path line startLine originalLine originalStartLine diffSide startDiffSide isResolved isOutdated comments(first:50){pageInfo{hasNextPage} nodes{id state diffHunk databaseId author{...A} authorAssociation createdAt lastEditedAt body bodyHTML isMinimized minimizedReason viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}} pullRequestReview{databaseId state}}}}}}}} $ACTOR"
 }
 
 priv fn pull_commits_query(number: u64, after: str) -> str {
@@ -1442,6 +1474,7 @@ priv fn pull_commits_query(number: u64, after: str) -> str {
     "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){commits(first:100$start){pageInfo{hasNextPage endCursor} nodes{commit{...C statusCheckRollup{state}}}}}}} $COMMIT"
 }
 
-priv fn checks_query(number: u64) -> str {
-    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){last:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ...on CheckRun{databaseId name title status conclusion startedAt completedAt detailsUrl isRequired(pullRequestNumber:$number) checkSuite{app{name} workflowRun{databaseId workflow{name}}}} ...on StatusContext{context state description targetUrl createdAt isRequired(pullRequestNumber:$number)}}}}}}}}}}"
+priv fn checks_query(number: u64, after: str) -> str {
+    let start = if after.is_empty() { "" } else { ",after:${quoted(after)}" }
+    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){last:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100$start){pageInfo{hasNextPage endCursor} nodes{__typename ...on CheckRun{databaseId name title status conclusion startedAt completedAt detailsUrl isRequired(pullRequestNumber:$number) checkSuite{app{name} workflowRun{databaseId event workflow{name}}}} ...on StatusContext{context state description targetUrl createdAt isRequired(pullRequestNumber:$number)}}}}}}}}}}"
 }

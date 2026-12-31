@@ -37,12 +37,7 @@ pub fn tally_checks(list: Vec<CheckRun>) -> (u64, u64, u64, u64) {
     (good, bad, live, other)
 }
 
-/// Required status check context names that have not yet reported among `reported`.
-/// Matched ASCII case-insensitively against `CheckRun.name`, preserving order and original casing.
-/// Checks explicitly marked `isRequired: false` do not satisfy a required context of the same name,
-/// and a full 100-context page is treated as potentially truncated rather than missing checks.
-pub fn expected_checks(required: Vec<str>, reported: Vec<CheckRun>) -> Vec<str> {
-    if reported.len() >= 100 { return [] }
+priv fn expected_checks_inner(required: Vec<str>, reported: Vec<CheckRun>) -> Vec<str> {
     let have: Set<str> = Set.new()
     for c in reported {
         if !c.name.is_empty() && (!c.required_known || c.required) {
@@ -59,11 +54,86 @@ pub fn expected_checks(required: Vec<str>, reported: Vec<CheckRun>) -> Vec<str> 
     out
 }
 
+/// Required status check context names that have not yet reported among `reported`.
+/// Matched ASCII case-insensitively against `CheckRun.name`, preserving order and original casing.
+/// Checks explicitly marked `isRequired: false` do not satisfy a required context of the same name,
+/// and a full 100-context page is treated as potentially truncated rather than missing checks.
+pub fn expected_checks(required: Vec<str>, reported: Vec<CheckRun>) -> Vec<str> {
+    if reported.len() >= 100 { return [] }
+    expected_checks_inner(required, reported)
+}
+
 /// Required status checks that are still expected (not yet reported) for this pull request.
-/// Returns `[]` when GitHub reports `merge_state == "CLEAN"` (all merge requirements satisfied).
-pub fn Pull.expected_checks(p: Pull, reported: Vec<CheckRun>) -> Vec<str> {
-    if p.merge_state == "CLEAN" { return [] }
-    expected_checks(p.required_checks, reported)
+/// Returns `[]` when GitHub reports `merge_state == "CLEAN"` (all merge requirements satisfied)
+/// or when paginated check loading was truncated (`is_cut == true`).
+pub fn Pull.expected_checks(p: Pull, reported: Vec<CheckRun>, is_cut: bool = false) -> Vec<str> {
+    if p.merge_state == "CLEAN" || is_cut { return [] }
+    expected_checks_inner(p.required_checks, reported)
+}
+
+/// Concrete merge-blocking reasons known for a `BLOCKED` pull request, in GitHub's display order.
+pub fn merge_blockers(p: Pull, reported: Vec<CheckRun>, expected: Vec<str>, unresolved: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.requires_conversation_resolution && unresolved > 0 {
+        out.push("All comments must be resolved.")
+    }
+    match p.decision {
+        "CHANGES_REQUESTED" => {
+            let n: u64 = 0
+            for r in p.reviewers { if r.state == .Some(.ChangesRequested) { n += 1 } }
+            if n == 1 { out.push("1 review requesting changes by reviewers with write access.") }
+            else if n > 1 { out.push("$n reviews requesting changes by reviewers with write access.") }
+            else { out.push("Reviewers with write access have requested changes.") }
+        }
+        "REVIEW_REQUIRED" => {
+            let req = if p.required_approving_reviews > 1 { p.required_approving_reviews } else { 1 }
+            out.push("At least ${plural(req, "approving review", "approving reviews")} is required by reviewers with write access.")
+        }
+        _ => {}
+    }
+    let req_bad = false
+    let req_live = false
+    for c in reported {
+        if is_check_required(c, p.required_checks) {
+            if c.check == .Failed { req_bad = true }
+            else if c.check.is_live() { req_live = true }
+        }
+    }
+    if req_bad { out.push("Required status checks have not passed.") }
+    if req_live { out.push("Required status checks are still in progress.") }
+    if expected.len() > 0 {
+        out.push("Waiting on ${plural(expected.len(), "required check", "required checks")} to report.")
+    }
+    out
+}
+
+/// Short line-range badge for a review thread, such as `"R3–R4"`, `"L12"`, or `"File"`.
+pub fn ReviewThread.short_range(t: ReviewThread) -> str {
+    let end = if t.line > 0 { t.line } else { t.original_line }
+    if end == 0 { return "File" }
+    let end_side = if t.is_old { "L" } else { "R" }
+    let start = if t.line > 0 { t.start_line } else { t.original_start_line }
+    if start > 0 && start != end {
+        let start_side = if t.start_is_old { "L" } else { "R" }
+        "${start_side}${start}–${end_side}${end}"
+    } else {
+        "${end_side}${end}"
+    }
+}
+
+/// Full line-range heading for an inline review thread, such as `"Comment on lines R3 to R4"` or `"Comment on line R2"`.
+pub fn ReviewThread.range_label(t: ReviewThread) -> str {
+    let end = if t.line > 0 { t.line } else { t.original_line }
+    if end == 0 { return "Comment on file" }
+    let end_side = if t.is_old { "L" } else { "R" }
+    let start = if t.line > 0 { t.start_line } else { t.original_start_line }
+    let prefix = if t.is_outdated { "Outdated comment on " } else { "Comment on " }
+    if start > 0 && start != end {
+        let start_side = if t.start_is_old { "L" } else { "R" }
+        "${prefix}lines ${start_side}${start} to ${end_side}${end}"
+    } else {
+        "${prefix}line ${end_side}${end}"
+    }
 }
 
 /// Whether a reported check is required for the pull request, trusting GitHub's explicit
