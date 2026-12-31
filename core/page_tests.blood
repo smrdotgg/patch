@@ -94,7 +94,88 @@ test "every link in a document has a whole address" {
     assert talk.resolve_url("/notifications") == "https://github.com/notifications"
     assert inbox.resolve_url("?participating=1") == "https://github.com/notifications?participating=1"
     assert talk.resolve_url("/a/b/issues?q=is%3Aopen") == "https://github.com/a/b/issues?q=is%3Aopen"
-    assert talk.resolve_url("notes.md") == "" && talk.resolve_url("") == ""
+    assert talk.resolve_url("notes.md") == "https://github.com/a/b/issues/notes.md" && talk.resolve_url("") == ""
+}
+
+test "relative links on non-file pages resolve per RFC 3986 and route to Broken when invalid" {
+    let r = patch.RepoId { owner: "o", name: "r" }
+    let issue = patch.Page.Thread { repo: r.clone(), number: 2, tab: .Talk }
+    let pr_files = patch.Page.Thread { repo: r.clone(), number: 2, tab: .Files }
+    let home = patch.Page.Home { search: "" }
+    let notif = patch.Page.Notifications {}
+    let commit = patch.Page.Commit { repo: r.clone(), sha: "abc123" }
+    let releases = patch.Page.Releases { repo: r.clone(), page: 2 }
+
+    // RFC 3986 relative resolution edge cases.
+    assert patch.resolve_relative("https://github.com/o/r/issues/2", "greet.py") == "https://github.com/o/r/issues/greet.py"
+    assert patch.resolve_relative("https://github.com/o/r/issues/2", "./greet.py") == "https://github.com/o/r/issues/greet.py"
+    assert patch.resolve_relative("https://github.com/o/r/issues/2", "../pulls") == "https://github.com/o/r/pulls"
+    assert patch.resolve_relative("https://github.com/o/r/issues/2", "foo/bar?a=1#b") == "https://github.com/o/r/issues/foo/bar?a=1#b"
+    assert patch.resolve_relative("https://github.com/o/r/issues/2?x=1#y", "a/b/../c/./d") == "https://github.com/o/r/issues/a/c/d"
+    assert patch.resolve_relative("https://github.com/o/r/issues/2", "../../../../../x") == "https://github.com/x"
+    assert patch.resolve_relative("https://github.com/o/r/issues/2", ".") == "https://github.com/o/r/issues/"
+    assert patch.resolve_relative("https://github.com/o/r/issues/2", "..") == "https://github.com/o/r/"
+    assert patch.resolve_relative("https://github.com", "greet.py") == "https://github.com/greet.py"
+    assert patch.resolve_relative("https://github.com/o/r/releases?page=2", "greet.py") == "https://github.com/o/r/greet.py"
+
+    // Broken relative link on Thread routes to Page.Broken with repo preserved.
+    let broken = patch.Page.Broken { repo: .Some(r.clone()), url: "https://github.com/o/r/issues/greet.py" }
+    assert issue.follow("greet.py") == .Some(broken.clone())
+    assert issue.follow("./greet.py") == .Some(broken.clone())
+    assert issue.resolve_url("greet.py") == "https://github.com/o/r/issues/greet.py"
+    assert issue.resolve_url("./greet.py") == "https://github.com/o/r/issues/greet.py"
+    assert issue.follow("foo/bar?a=1#b") == .Some(.Broken { repo: .Some(r.clone()), url: "https://github.com/o/r/issues/foo/bar?a=1#b" })
+    assert issue.resolve_url("foo/bar?a=1#b") == "https://github.com/o/r/issues/foo/bar?a=1#b"
+    assert issue.resolve_url("greet.py#L3") == "https://github.com/o/r/issues/greet.py#L3"
+
+    // Broken relative links on other non-file pages (PR Files, Commit, Releases, Home, Notifications).
+    assert pr_files.follow("greet.py") == .Some(.Broken { repo: .Some(r.clone()), url: "https://github.com/o/r/pull/2/greet.py" })
+    assert pr_files.follow("commits") == .Some(.Thread { repo: r.clone(), number: 2, tab: .Commits })
+    assert commit.follow("greet.py") == .Some(.Broken { repo: .Some(r.clone()), url: "https://github.com/o/r/commit/greet.py" })
+    assert commit.follow("not-a-sha") == .Some(.Broken { repo: .Some(r.clone()), url: "https://github.com/o/r/commit/not-a-sha" })
+    assert commit.follow("deadbeef") == .Some(.Commit { repo: r.clone(), sha: "deadbeef" })
+    let run_job = patch.Page.Run { repo: r.clone(), id: 8, job: 9 }
+    assert run_job.follow("greet.py") == .Some(.Broken { repo: .Some(r.clone()), url: "https://github.com/o/r/actions/runs/8/job/greet.py" })
+    assert releases.follow("greet.py") == .Some(.Broken { repo: .Some(r.clone()), url: "https://github.com/o/r/greet.py" })
+    assert home.follow("greet.py") == .Some(.Broken { repo: .None, url: "https://github.com/greet.py" })
+    assert home.resolve_url("greet.py") == "https://github.com/greet.py"
+    assert notif.follow("greet.py") == .Some(.Broken { repo: .None, url: "https://github.com/greet.py" })
+
+    // Relative links on non-file pages that resolve to valid Patch pages navigate normally.
+    assert issue.follow("../pulls") == .Some(.Tickets { repo: r.clone(), pulls: true, search: patch.OPEN, page: 1 })
+    assert issue.follow("3") == .Some(.Thread { repo: r.clone(), number: 3, tab: .Talk })
+    assert issue.follow("..") == .Some(.Code { repo: r.clone(), rev: "", path: "" })
+    assert issue.follow(".") == .Some(.Tickets { repo: r.clone(), pulls: false, search: patch.OPEN, page: 1 })
+
+    // Legitimate external GitHub pages still open in the browser.
+    assert issue.follow("https://github.com/o/r/discussions/12") is .None
+    assert issue.resolve_url("https://github.com/o/r/discussions/12") == "https://github.com/o/r/discussions/12"
+    assert issue.follow("/orgs/a/people") is .None
+    assert issue.resolve_url("/orgs/a/people") == "https://github.com/orgs/a/people"
+    assert issue.follow("/o/r/wiki") is .None
+    assert issue.follow("/o/r/settings") is .None
+
+    // Code and File pages keep resolving relative links inside the repository untouched.
+    let code = patch.Page.Code { repo: r.clone(), rev: "", path: "" }
+    let file = patch.Page.File { repo: r.clone(), rev: "main", path: "README.md" }
+    assert code.follow("greet.py") == .Some(.File { repo: r.clone(), rev: "", path: "greet.py" })
+    assert file.follow("greet.py") == .Some(.File { repo: r.clone(), rev: "main", path: "greet.py" })
+
+    // Unsafe schemes and empty hrefs stay rejected.
+    assert issue.follow("javascript:alert(1)") is .None && issue.resolve_url("javascript:alert(1)") == ""
+    assert issue.follow("") is .None && issue.resolve_url("") == ""
+    assert home.follow("#12") is .None && home.resolve_url("#12") == ""
+
+    // Page.Broken metadata, wants, and live queries.
+    assert broken.repo() == .Some(r.clone())
+    assert broken.url() == "https://github.com/o/r/issues/greet.py"
+    assert broken.title() == "Unable to load page"
+    assert broken.live().len() == 0
+    let broken_no_repo = patch.Page.Broken { repo: .None, url: "https://github.com/greet.py" }
+    assert broken_no_repo.repo() is .None
+    assert broken_no_repo.url() == "https://github.com/greet.py"
+    assert broken_no_repo.title() == "Unable to load page"
+    assert broken_no_repo.live().len() == 0
 }
 
 test "a workflow's runs have an address" {
@@ -169,6 +250,8 @@ test "Wave-1 parity between Page.wants (minus Me) and Page.prefetch_wants across
         (.Actions { repo: r.clone(), workflow: 5, page: 2 }, ["repo a/b", "workflows a/b", "runs2 a/b 5"]),
         (.Run { repo: r.clone(), id: 8, job: 0 }, ["repo a/b", "run a/b 8", "run-jobs a/b 8", "run-artifacts a/b 8"]),
         (.Run { repo: r.clone(), id: 8, job: 9 }, ["repo a/b", "run a/b 8", "run-jobs a/b 8", "log a/b 9"]),
+        (.Broken { repo: .Some(r.clone()), url: "https://github.com/a/b/issues/greet.py" }, ["repo a/b"]),
+        (.Broken { repo: .None, url: "https://github.com/greet.py" }, []),
     ]
     let s = patch.Store.new()
     for c in cases {
