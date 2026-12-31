@@ -1,0 +1,108 @@
+/// Pasting a picture into a pad: it is read from the clipboard and sent to GitHub by a worker, and a
+/// placeholder keeps its place in the text until GitHub has it.
+namespace patch_gui
+
+/// Where a picture to paste comes from.
+pub shareable service Clipboard {
+    fn image() -> Option<patch.ClipboardImage>
+}
+
+/// The system's own, read with its tools. `env` is what this process started with.
+pub layer Clipboard.Tools(move env: Vec<(str, str)>): Clipboard needs { std.sys.Process, std.sys.Fs } {
+    fn image() -> Option<patch.ClipboardImage> { patch.read_clipboard_image_with_env(env) }
+}
+
+/// A picture on its way to GitHub, by the number of its errand, and what stands for it in the text.
+pub struct Upload { pub errand: u64, pub placeholder: str }
+
+/// What the banner over a failed one says.
+pub const UPLOAD_FAILED: str = "Couldn't upload the image"
+
+/// Whether pictures for a pad are on their way. Until they are there, nothing sends its text.
+pub fn Writing.is_uploading(w: Writing) -> bool { w.uploads.len() > 0 }
+
+/// What a pad's composer says meanwhile, or nothing.
+pub fn Writing.upload_note(w: Writing) -> str {
+    match w.uploads.len() { 0 => "", 1 => "Uploading image…", n => "Uploading $n images…" }
+}
+
+/// What stands for a picture. No two in a text are the same, also when one of them was deleted and may
+/// come back with undo.
+priv fn Writing.new_placeholder(w: Writing, name: str) -> str {
+    let n: u64 = 1
+    loop {
+        let mark = pad_clean(if n == 1 { "![Uploading $name…]()" } else { "![Uploading $name ($n)…]()" })
+        let is_taken = w.body.text.contains(mark)
+        for u in w.uploads { if u.placeholder == mark { is_taken = true } }
+        if !is_taken { return mark }
+        n += 1
+    }
+}
+
+/// The repository that a pad's text is for.
+pub fn App.writing_repo(a: App, target: PadTarget) -> Option<patch.RepoId> {
+    if target == .NewIssue { a.draft.repo.clone() } else { a.compose.repo.clone() }
+}
+
+/// Has a worker look for a picture on the clipboard, for a pad that can take one.
+pub fn App.look_for_image(mut a: App, target: PadTarget, seq: u64) -> bool {
+    if a.is_locked(target) || a.writing_repo(target) is .None { return false }
+    let _ = a.run(.ReadClipboardImage { target, seq })
+    true
+}
+
+/// Takes what was on the clipboard for the pad that asked, unless another one took its place in the
+/// meantime or its text is being sent.
+pub fn App.take_image(mut a: App, target: PadTarget, seq: u64, move image: Option<patch.ClipboardImage>) {
+    let .Some(img) = move image else { return }
+    if seq == 0 || a.writing(target).seq != seq || a.is_locked(target) { return }
+    let .Some(repo) = a.writing_repo(target) else { return }
+    a.forget_upload_error(target)
+    let patch.ClipboardImage { name, bytes, .. } = move img
+    if bytes.len() > patch.MAX_UPLOAD_IMAGE_BYTES { a.fail_upload(target, "Image is larger than 10 MB."); return }
+    let placeholder = a.writing(target).new_placeholder(name)
+    a.write(target, .Insert { text: placeholder.clone() })
+    let errand = a.run(.UploadImage { target, seq, repo, name, bytes: move bytes })
+    let w = a.swap_writing(target, Writing {})
+    w.uploads.push(Upload { errand, placeholder })
+    let _ = a.swap_writing(target, move w)
+    if a.writing(target).preview { a.preview(target, true) }
+}
+
+/// Puts a picture that GitHub has in the place of what stood for it, or takes that away when it failed.
+/// One that the person deleted meanwhile doesn't come back.
+pub fn App.end_upload(mut a: App, target: PadTarget, seq: u64, errand: u64, move result: Result<(str, patch.ImageInfo), patch.ApiError>) {
+    if seq == 0 || a.writing(target).seq != seq { return }
+    let placeholder = ""
+    for u in a.writing(target).uploads { if u.errand == errand { placeholder = u.placeholder.clone() } }
+    if placeholder.is_empty() { return }
+    let with = if result is .Ok(x) { pad_clean(patch.image_markdown(x.0, "Image", x.1.width, x.1.height)) } else { "" }
+    let g = a.sheet(target)
+    let asked = a.mention_query() is .Some(_)
+    // A closed list of people stays closed when its `@` moves.
+    if a.mention.dismissed_at is .Some(x) && x.0 == target { a.mention.dismissed_at = .Some((target, moved_to(a.writing(target).body.text, x.1, placeholder, with).0)) }
+    let w = a.swap_writing(target, Writing {})
+    w.uploads.retain { u => u.errand != errand }
+    w.body.substitute(placeholder, with, g)
+    let _ = a.swap_writing(target, move w)
+    a.ask_mentions(asked)
+    if result is .Err(e) { a.fail_upload(target, e.message()) }
+    if a.writing(target).preview { a.preview(target, true) }
+}
+
+priv fn App.fail_upload(mut a: App, target: PadTarget, why: str) {
+    match target {
+        .NewIssue => { a.draft.error = why.clone(); a.draft.is_upload_error = true }
+        .Reply => { a.compose.error = UPLOAD_FAILED; a.compose.why = why.clone() }
+        .Edit => { a.edit.error = why.clone(); a.edit.is_upload_error = true }
+    }
+}
+
+/// What went wrong with the text itself stays.
+priv fn App.forget_upload_error(mut a: App, target: PadTarget) {
+    match target {
+        .NewIssue => if a.draft.is_upload_error { a.draft.error = ""; a.draft.is_upload_error = false }
+        .Reply => if a.compose.error == UPLOAD_FAILED { a.compose.error = ""; a.compose.why = "" }
+        .Edit => if a.edit.is_upload_error { a.edit.error = ""; a.edit.is_upload_error = false }
+    }
+}

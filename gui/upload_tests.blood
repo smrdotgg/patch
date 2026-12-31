@@ -1,0 +1,496 @@
+/// Pasting pictures into the three pads, with stand-ins for the clipboard and for GitHub.
+namespace patch_gui.upload_tests
+
+const CMD: ui.Mods = ui.Mods { cmd: true }
+const PADS: [patch_gui.PadTarget; 3] = [patch_gui.PadTarget.NewIssue, .Reply, .Edit]
+const URL: str = "https://github.com/user-attachments/assets/1"
+const TAG: str = "<img width=\"640\" height=\"480\" alt=\"Image\" src=\"https://github.com/user-attachments/assets/1\" />"
+const MARK: str = "![Uploading image.png…]()"
+
+/// A clipboard with this on it.
+layer Holding(move image: Option<patch.ClipboardImage>): patch_gui.Clipboard {
+    fn image() -> Option<patch.ClipboardImage> { image.clone() }
+}
+
+/// GitHub, when it takes every picture, or fails with `why`.
+layer Host(move why: Option<patch.ApiError>): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        if why is .Some(e) { fail e.clone() }
+        match r {
+            .Upload { url, .. } => if url.contains("repository_id=5") { std.bytes.of_str("{\"url\":\"$URL\"}") } else { fail .NotFound }
+            .Rest { path: "repos/a/b", .. } => std.bytes.of_str("{\"id\":5}")
+            _ => fail .NotFound
+        }
+    }
+}
+
+/// The start of a PNG, which is all that anybody looks at.
+fn png(w: u8, h: u8) -> Vec<u8> { [0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 2, w, 0, 0, 1, h] }
+fn picture(name: str = "image.png") -> patch.ClipboardImage {
+    patch.ClipboardImage { name: name.clone(), bytes: png(0x80, 0xE0), info: patch.ImageInfo { mime: "image/png", ext: "png", width: 640, height: 480 } }
+}
+
+/// The app with a pad open that has nothing in it.
+fn open(target: patch_gui.PadTarget) -> patch_gui.App {
+    if target == .NewIssue {
+        let d = patch_gui.new_issue_tests.open_form(1280.0)
+        d.a.draft.title = "It breaks"
+        return move d.a
+    }
+    let d = patch_gui.thread_actions_tests.open(patch_gui.thread_actions_tests.issue())
+    if target == .Edit { d.edit("IC_1", "") }
+    move d.a
+}
+
+fn text(a: patch_gui.App, target: patch_gui.PadTarget) -> str { a.writing(target).body.text.clone() }
+fn seq(a: patch_gui.App, target: patch_gui.PadTarget) -> u64 { a.writing(target).seq }
+fn is_ready(a: patch_gui.App, target: patch_gui.PadTarget) -> bool { match target { .NewIssue => a.draft.is_ready(), .Reply => a.compose.is_ready(), .Edit => a.edit.is_ready() } }
+fn error(a: patch_gui.App, target: patch_gui.PadTarget) -> str { match target { .NewIssue => a.draft.error.clone(), .Reply => a.compose.why.clone(), .Edit => a.edit.error.clone() } }
+/// Presses the button that sends a pad's text.
+fn send(mut a: patch_gui.App, target: patch_gui.PadTarget) { a.act(match target { .NewIssue => .Create, .Reply => .Comment, .Edit => .SaveEdit }) }
+fn insert(mut a: patch_gui.App, target: patch_gui.PadTarget, words: str) { a.write(target, .Insert { text: words.clone() }) }
+fn undo(mut a: patch_gui.App, target: patch_gui.PadTarget) { a.write(target, .Edit { key: .Undo }) }
+
+/// Has a worker do one errand, and hands in what came of it.
+fn work(mut a: patch_gui.App, e: patch_gui.Errand, image: Option<patch.ClipboardImage> = .None, why: Option<patch.ApiError> = .None) {
+    let r = provide { Holding(image.clone()), Host(why.clone()) } { e.run() }
+    a.report(move r)
+}
+
+/// Pastes while there is no text on the clipboard. What is left to do is the upload.
+fn paste(mut a: patch_gui.App, target: patch_gui.PadTarget, image: Option<patch.ClipboardImage>) -> Vec<patch_gui.Errand> {
+    let n = seq(a, target)
+    let _ = a.paste(target, n, "")
+    for e in a.take_errands() { work(mut a, e, image) }
+    a.take_errands()
+}
+
+test "text is pasted at once, and nobody looks for a picture" {
+    for t in PADS {
+        let a = open(t)
+        let n = seq(a, t)
+        let out = a.running
+        assert a.paste(t, n, "words") && text(a, t) == "words" && a.errands.len() == 0 && a.running == out && is_ready(a, t)
+    }
+}
+
+test "a clipboard without a picture changes nothing" {
+    for t in PADS {
+        let a = open(t)
+        insert(mut a, t, "words")
+        let n = seq(a, t)
+        assert a.paste(t, n, "") && a.running == 1 && a.errands.len() == 1
+        assert a.errands[0].work is .ReadClipboardImage { target, seq: s } && target == t && s == n
+        // Looking isn't uploading.
+        assert !a.writing(t).is_uploading() && is_ready(a, t)
+        for e in a.take_errands() { work(mut a, e) }
+        assert a.running == 0 && a.errands.len() == 0 && text(a, t) == "words" && error(a, t) == "" && !a.writing(t).is_uploading() && is_ready(a, t)
+        // Another editor, or none, has nobody look at all.
+        assert !a.paste(t, n + 100, "") && !a.paste(t, 0, "") && a.running == 0
+    }
+}
+
+test "a picture has a place in the text until GitHub has it" {
+    for t in PADS {
+        let a = open(t)
+        insert(mut a, t, "one three")
+        a.write(t, .Edit { key: .Move { unit: .Word, right: false, extend: true } })
+        let up = paste(mut a, t, .Some(picture()))
+        // It takes the place of what is selected.
+        assert text(a, t) == "one $MARK" && up.len() == 1 && a.running == 1 && a.writing(t).upload_note() == "Uploading image…"
+        assert up[0].work is .UploadImage { target, name: "image.png", repo, .. } && target == t && repo == patch.RepoId { owner: "a", name: "b" }
+        // Nothing sends it like that.
+        send(mut a, t)
+        if t == .Reply { a.act(.TurnThread) }
+        assert !is_ready(a, t) && !a.is_locked(t) && a.errands.len() == 0
+        // The person goes on writing, behind it and before it.
+        insert(mut a, t, " après")
+        a.write(t, .Climb { down: false, by: .All, extend: false })
+        insert(mut a, t, "zéro ")
+        assert text(a, t) == "zéro one $MARK après"
+        work(mut a, up[0])
+        assert text(a, t) == "zéro one $TAG après" && a.running == 0 && !a.writing(t).is_uploading() && a.writing(t).upload_note() == "" && error(a, t) == ""
+        insert(mut a, t, "|")
+        assert text(a, t) == "zéro |one $TAG après" && is_ready(a, t)
+        send(mut a, t)
+        assert a.is_locked(t) && a.errands.len() == 1
+    }
+}
+
+test "two pictures of one name each find their own place, whichever comes first" {
+    for t in PADS {
+        let a = open(t)
+        let one = paste(mut a, t, .Some(picture()))
+        insert(mut a, t, "\n")
+        let two = paste(mut a, t, .Some(picture()))
+        assert text(a, t) == "$MARK\n![Uploading image.png (2)…]()" && a.writing(t).upload_note() == "Uploading 2 images…"
+        work(mut a, two[0])
+        assert text(a, t) == "$MARK\n$TAG" && a.writing(t).upload_note() == "Uploading image…" && !is_ready(a, t)
+        // The caret stays at the end.
+        insert(mut a, t, "!")
+        work(mut a, one[0])
+        assert text(a, t) == "$TAG\n$TAG!" && is_ready(a, t) && a.running == 0
+        // A report that comes twice does nothing the second time.
+        work(mut a, one[0])
+        assert text(a, t) == "$TAG\n$TAG!"
+    }
+    // Nor does one get the name of one that is deleted and still on its way.
+    let a = open(.Reply)
+    let _ = paste(mut a, .Reply, .Some(picture()))
+    undo(mut a, .Reply)
+    let _ = paste(mut a, .Reply, .Some(picture()))
+    assert text(a, .Reply) == "![Uploading image.png (2)…]()"
+}
+
+test "a picture that fails goes away and says why" {
+    for t in PADS {
+        let a = open(t)
+        insert(mut a, t, "before ")
+        let up = paste(mut a, t, .Some(picture()))
+        insert(mut a, t, " after")
+        work(mut a, up[0], .None, .Some(.Offline))
+        assert text(a, t) == "before  after" && error(a, t) == patch.ApiError.Offline.message() && !a.writing(t).is_uploading() && is_ready(a, t) && a.running == 0
+        // Undo doesn't bring back what stood for it.
+        for _ in 0..8 { undo(mut a, t); assert !text(a, t).contains("Uploading") }
+        assert text(a, t) == ""
+        // The next one starts without the old error, and another error stays.
+        let up = paste(mut a, t, .Some(picture()))
+        assert error(a, t) == "" && a.compose.error == ""
+        work(mut a, up[0])
+        assert text(a, t) == TAG
+        match t { .NewIssue => a.draft.error = "x", .Reply => { a.compose.error = "y"; a.compose.why = "x" }, .Edit => a.edit.error = "x" }
+        let _ = paste(mut a, t, .Some(picture()))
+        assert error(a, t) == "x"
+    }
+}
+
+test "a picture that was deleted meanwhile doesn't come back" {
+    for t in PADS {
+        for why in [Option<patch.ApiError>.None, .Some(.Offline)] {
+            let a = open(t)
+            insert(mut a, t, "words ")
+            let up = paste(mut a, t, .Some(picture()))
+            a.write(t, .Edit { key: .SelectAll })
+            insert(mut a, t, "other")
+            work(mut a, up[0], .None, why)
+            assert text(a, t) == "other" && !a.writing(t).is_uploading() && is_ready(a, t) && a.running == 0
+            // Undo has the picture, or nothing: never what stood for it.
+            undo(mut a, t)
+            assert text(a, t) == (if why is .None { "words $TAG" } else { "words " })
+        }
+    }
+}
+
+test "a part of what stands for a picture is only text" {
+    let a = open(.Reply)
+    let up = paste(mut a, .Reply, .Some(picture()))
+    a.write(.Reply, .Edit { key: .Delete { unit: .Grapheme, right: false } })
+    work(mut a, up[0])
+    assert text(a, .Reply) == "![Uploading image.png…](" && a.compose.is_ready()
+    undo(mut a, .Reply)
+    assert text(a, .Reply) == TAG
+    a.write(.Reply, .Edit { key: .Redo })
+    assert text(a, .Reply) == "![Uploading image.png…]("
+}
+
+test "a picture that is too large isn't sent" {
+    for t in PADS {
+        let a = open(t)
+        insert(mut a, t, "words")
+        let big = patch.ClipboardImage { bytes: std.bytes.of_str("x".repeat(patch.MAX_UPLOAD_IMAGE_BYTES + 1)), ..picture() }
+        assert paste(mut a, t, .Some(big)).len() == 0
+        assert text(a, t) == "words" && error(a, t) == "Image is larger than 10 MB." && a.running == 0 && !a.writing(t).is_uploading() && is_ready(a, t)
+    }
+}
+
+/// Whether none of the pads has or waits for anything.
+fn is_clean(a: patch_gui.App) -> bool {
+    for t in PADS { if a.writing(t).is_uploading() || !text(a, t).is_empty() || !error(a, t).is_empty() { return false } }
+    a.running == 0 && a.errands.len() == 0
+}
+
+/// Goes away from a pad with what is written there.
+fn leave(mut a: patch_gui.App, target: patch_gui.PadTarget, how: u64) {
+    let other = patch.RepoId { owner: "a", name: "c" }
+    if how == 0 { a.reset_for_account_switch(.None); return }
+    match target {
+        .NewIssue => a.act(if how == 1 { .Discard } else { .Go { page: .NewIssue { repo: other } } })
+        .Reply => a.act(.Go { page: .Thread { repo: other, number: if how == 1 { 7 } else { 8 }, tab: .Talk } })
+        .Edit => a.act(if how == 1 { .CancelEdit } else { .EditComment { target: .Issue, id: "I_7", raw: "" } })
+    }
+}
+
+test "what comes too late touches nothing" {
+    for t in PADS {
+        for how in 0..3 {
+            // While the picture is on its way, and what comes of that.
+            for why in [Option<patch.ApiError>.None, .Some(.Offline)] {
+                let a = open(t)
+                let up = paste(mut a, t, .Some(picture()))
+                leave(mut a, t, how)
+                assert !a.writing(t).is_uploading() && a.running == 1
+                work(mut a, up[0], .None, why)
+                assert is_clean(a)
+            }
+            // While somebody still looks at the clipboard.
+            let a = open(t)
+            let n = seq(a, t)
+            let _ = a.paste(t, n, "")
+            let look = a.take_errands()
+            leave(mut a, t, how)
+            work(mut a, look[0], .Some(picture()))
+            assert is_clean(a)
+            // Before a worker had it.
+            let a = open(t)
+            let n = seq(a, t)
+            let _ = a.paste(t, n, "")
+            leave(mut a, t, how)
+            for e in a.take_errands() { work(mut a, e, .Some(picture())) }
+            assert is_clean(a)
+        }
+    }
+}
+
+test "a picture that is found while the text is being sent is left out" {
+    for t in PADS {
+        let a = open(t)
+        insert(mut a, t, "words")
+        let n = seq(a, t)
+        let _ = a.paste(t, n, "")
+        let look = a.take_errands()
+        send(mut a, t)
+        assert a.is_locked(t) && !a.paste(t, n, "")
+        work(mut a, look[0], .Some(picture()))
+        assert text(a, t) == "words" && a.errands.len() == 1 && !a.writing(t).is_uploading()
+    }
+}
+
+test "a picture arrives in its thread while another page is open" {
+    let a = open(.Reply)
+    let up = paste(mut a, .Reply, .Some(picture()))
+    a.act(.Go { page: .Home { search: "" } })
+    work(mut a, up[0])
+    a.act(.Back)
+    assert text(a, .Reply) == TAG && a.compose.is_ready()
+}
+
+/// The addresses of the pictures in a pad's preview.
+fn pictures(a: patch_gui.App, target: patch_gui.PadTarget) -> Vec<str> { if a.writing(target).drawn is .Ready { doc } { doc.images() } else { [] } }
+
+test "a preview shows the picture once it is there" {
+    for t in PADS {
+        let a = open(t)
+        let up = paste(mut a, t, .Some(picture()))
+        a.act(.Preview { target: t, on: true })
+        assert a.writing(t).drawn_of == MARK
+        a.laid.insert(t.paper(), patch_gui.Laid { w: 0.0, h: 0.0, marks: [], has_images: false })
+        work(mut a, up[0])
+        assert a.writing(t).preview && a.writing(t).drawn_of == TAG && !a.laid.contains(t.paper())
+        // One that is pasted just before the text is turned over is in it, too.
+        a.act(.Preview { target: t, on: false })
+        let n = seq(a, t)
+        let _ = a.paste(t, n, "")
+        a.act(.Preview { target: t, on: true })
+        for e in a.take_errands() { if e.work is .ReadClipboardImage { .. } { work(mut a, e, .Some(picture())) } }
+        assert a.writing(t).drawn_of == "$TAG$MARK"
+        for e in a.take_errands() { if e.work is .UploadImage { .. } { work(mut a, e, .None, .Some(.Offline)) } }
+        assert a.writing(t).drawn_of == TAG && a.writing(t).drawn is .Ready { .. }
+    }
+}
+
+test "a closed list of people stays closed when a picture before it arrives" {
+    let a = open(.Reply)
+    a.write(.Reply, .Focus { on: true })
+    let up = paste(mut a, .Reply, .Some(picture()))
+    insert(mut a, .Reply, " @")
+    assert a.mention_query() is .Some(_)
+    let _ = a.dismiss_mention()
+    work(mut a, up[0])
+    assert text(a, .Reply) == "$TAG @" && a.mention_query() is .None
+    assert a.mention.dismissed_at == .Some((patch_gui.PadTarget.Reply, TAG.len() + 1))
+}
+
+const SHEET: patch_gui.Sheet = patch_gui.Sheet { w: 200.0, cols: 20, adv: 8.0 }
+
+fn pad(text: str) -> patch_gui.Pad {
+    let w = patch_gui.Writing {}
+    let _ = w.body.take(.Insert { text: text.clone() }, SHEET, false)
+    move w.body
+}
+
+test "the caret and the selection keep their places in the text" {
+    // The text, the selection before, and the selection after. `#` is replaced by `é<>`, which is longer.
+    for x in [(0u64, 0u64, 0u64, 0u64), (2, 2, 2, 2), (5, 5, 6, 6), (3, 3, 6, 6), (4, 7, 6, 8), (0, 3, 0, 6), (7, 1, 8, 1)] {
+        let p = pad("ab###cd")
+        p.anchor = x.0
+        p.caret = x.1
+        p.substitute("###", "é<>", SHEET)
+        assert p.text == "abé<>cd" && p.anchor == x.2 && p.caret == x.3
+        p.substitute("é<>", "", SHEET)
+        assert p.text == "abcd" && p.anchor <= 4 && p.caret <= 4
+        let _ = p.selected()
+    }
+}
+
+test "a pad that is scrolled away from its caret stays there, and one that isn't keeps it in sight" {
+    let p = pad("$MARK\n${"line\n".repeat(60)}")
+    let _ = p.take(.Climb { down: true, by: .All, extend: false }, SHEET, false)
+    let end = p.top
+    p.substitute(MARK, TAG, SHEET)
+    assert end > 0.0 && p.top > end && p.top == SHEET.most(patch_gui.pad_rows(p.text, SHEET.cols).len())
+    let _ = p.take(.Wheel { dy: -400.0 }, SHEET, false)
+    let at = p.top
+    p.substitute(TAG, MARK, SHEET)
+    assert p.top == at
+}
+
+/// Every text that undo leads to, or redo, without those that are the same as the one before.
+fn walk(p: patch_gui.Pad, key: ui.EditKey) -> Vec<str> {
+    let p = p.clone()
+    let out = [p.text.clone()]
+    for _ in 0..80 {
+        let _ = p.take(.Edit { key }, SHEET, false)
+        let _ = p.selected()
+        if p.text != out[out.len() - 1] { out.push(p.text.clone()) }
+    }
+    out
+}
+
+test "undo and redo lead to the same texts, with the picture in them" {
+    let mark = "[é…]"
+    for with in ["", "<picture é>", "x"] {
+        for run in 0..150u64 {
+            let rng = run * 7919 + 13
+            let p = pad("")
+            for _ in 0..24 {
+                rng = (rng * 1_103_515_245 + 12_345) % 2_147_483_648
+                let pick = (rng / 65_536) % 11
+                let stroke: patch_gui.Stroke = match pick {
+                    0 | 1 => .Insert { text: mark.clone() }
+                    2 => .Insert { text: "é" }
+                    3 => .Insert { text: "a b" }
+                    4 | 5 => .Edit { key: .Delete { unit: .Grapheme, right: pick == 5 } }
+                    6 | 7 => .Edit { key: .Move { unit: .Grapheme, right: pick == 7, extend: false } }
+                    8 => .Edit { key: .Move { unit: .Word, right: false, extend: true } }
+                    9 => .Edit { key: .Undo }
+                    _ => .Edit { key: .Redo }
+                }
+                let _ = p.take(move stroke, SHEET, false)
+            }
+            let q = p.clone()
+            q.substitute(mark, with, SHEET)
+            for key in [ui.EditKey.Undo, .Redo] {
+                let want: Vec<str> = []
+                for s in walk(p, key) { let s = s.replace(mark, with); if want.len() == 0 || want[want.len() - 1] != s { want.push(s) } }
+                assert walk(q, key) == want
+            }
+        }
+    }
+}
+
+fn is_beside(a: ui.Rect, b: ui.Rect) -> bool { a.x + a.w <= b.x || b.x + b.w <= a.x }
+fn is_in(r: ui.Rect, box: ui.Rect) -> bool { r.w > 0.0 && r.x >= box.x && r.x + r.w <= box.x + box.w }
+
+test "a new issue waits for its pictures, at every width" {
+    for dark in [true, false] {
+        for w in [400.0f32, 640.0, 980.0, 1280.0] {
+            let d = patch_gui.new_issue_tests.open_form(w)
+            d.a.dark = dark
+            d.type_in("Crash")
+            d.click("main", ["write", "Description"])
+            let end = d.end()
+            let (.Some(cancel), .Some(create)) = (d.find(end, ["end", "Cancel"]), d.find(end, ["end", "Create"])) else { assert false; return }
+            let one = paste(mut d.a, .NewIssue, .Some(picture()))
+            let two = paste(mut d.a, .NewIssue, .Some(picture()))
+            d.show()
+            assert d.says("Uploading 2 images…")
+            let (.Some(note), .Some(row), .Some(c), .Some(b)) = (d.find(end, ["end", "uploads"]), d.find(end, ["end"]), d.find(end, ["end", "Cancel"]), d.find(end, ["end", "Create"])) else { assert false; return }
+            // Nothing moves sideways, and the pad has room for both.
+            assert is_in(note, row) && note.x + note.w <= c.x && c.x == cancel.x && b.x == create.x && b.w == create.w && note.y >= c.y && note.y + note.h <= c.y + c.h
+            d.click(end, ["end", "Create"])
+            d.key(.Enter, CMD)
+            assert !d.a.draft.sending && d.a.errands.len() == 0
+            work(mut d.a, one[0])
+            work(mut d.a, two[0], .None, .Some(.Offline))
+            d.show()
+            assert d.body() == TAG && d.says(patch_gui.UPLOAD_FAILED) && !d.says("Couldn't create the issue") && d.find(end, ["end", "uploads"]) is .None
+            d.click(end, ["end", "Create"])
+            assert d.a.draft.sending && d.a.draft.error == ""
+            d.answer(.Err(.Offline))
+            assert d.says("Couldn't create the issue") && !d.says(patch_gui.UPLOAD_FAILED)
+        }
+    }
+}
+
+test "a comment waits for its pictures, at every width" {
+    let box = patch_gui.thread_actions_tests.BOX
+    for dark in [true, false] {
+        for w in [400.0f32, 520.0, 543.0, 544.0, 560.0, 640.0, 980.0, 1280.0] {
+            for t in [patch_gui.thread_actions_tests.issue(), patch_gui.thread_actions_tests.pull(.Open)] {
+                let d = patch_gui.thread_actions_tests.open(t, w)
+                d.a.dark = dark
+                d.click("$box/write/Comment")
+                d.type_in("words")
+                let (acts, turn, send_) = (d.box("$box/end/acts"), d.box("$box/end/acts/turn"), d.box("$box/end/acts/Comment"))
+                let one = paste(mut d.a, .Reply, .Some(picture()))
+                let two = paste(mut d.a, .Reply, .Some(picture()))
+                d.show()
+                assert d.says("Uploading 2 images…")
+                let note = d.box("$box/end/below/uploads")
+                let (acts2, turn2, send2) = (d.box("$box/end/acts"), d.box("$box/end/acts/turn"), d.box("$box/end/acts/Comment"))
+                assert acts2.h == acts.h && acts2.w == acts.w && turn2.x == turn.x && send2.x == send_.x && send2.w == send_.w
+                assert is_in(note, d.box("$box/end")) && is_beside(note, send2) && (is_beside(note, turn2) || turn2.y + turn2.h <= note.y) && note.y == send2.y && note.h == send2.h
+                // Closing would leave the picture out, or send what stands for it.
+                d.click("$box/end/acts/turn/go")
+                d.click("$box/end/acts/Comment")
+                d.click("$box/write/Comment")
+                d.key(.Enter, CMD)
+                assert d.a.compose.sending == .None && d.a.errands.len() == 0 && d.a.turns.len() == 0
+                work(mut d.a, one[0])
+                work(mut d.a, two[0], .None, .Some(.Offline))
+                d.show()
+                assert d.reply() == "words$TAG" && d.says(patch_gui.UPLOAD_FAILED) && d.find("$box/end/below") is .None
+                d.key(.Enter, CMD)
+                assert d.a.compose.sending == .Comment && d.a.compose.error == ""
+            }
+        }
+    }
+}
+
+test "an edited comment waits for its pictures, at every width" {
+    let edit = "main/row-e0/box/body/edit"
+    for dark in [true, false] {
+        for w in [400.0f32, 460.0, 500.0, 640.0, 980.0, 1280.0] {
+            let d = patch_gui.thread_actions_tests.open(patch_gui.thread_actions_tests.issue(), w)
+            d.a.dark = dark
+            d.edit("IC_1", "words")
+            d.show()
+            d.click("$edit/write/Edit comment")
+            let (row, update) = (d.box("$edit/end"), d.box("$edit/end/Update"))
+            let up = paste(mut d.a, .Edit, .Some(picture()))
+            d.show()
+            let (row2, cancel2, update2) = (d.box("$edit/end"), d.box("$edit/end/Cancel"), d.box("$edit/end/Update"))
+            assert row2.h == row.h && row2.w == row.w && is_in(cancel2, row2) && is_in(update2, row2) && update2.x + update2.w == update.x + update.w
+            if d.find("$edit/end/uploads") is .Some(note) {
+                assert d.says("Uploading image…") && is_in(note, row2) && note.x + note.w <= cancel2.x && update2 == lower(update, update2.y)
+            } else { assert w <= 460.0 && d.says("Uploading…") }
+            if w >= 640.0 { assert d.says("Uploading image…") }
+            d.click("$edit/end/Update")
+            d.click("$edit/write/Edit comment")
+            d.key(.Enter, CMD)
+            assert !d.a.edit.sending && d.a.errands.len() == 0
+            work(mut d.a, up[0], .None, .Some(.Offline))
+            d.show()
+            assert d.a.edit.text.body.text == "words" && d.says(patch_gui.UPLOAD_FAILED) && !d.says("Couldn't update the comment") && d.says("Update comment")
+            // Cancelling takes a picture that is on its way with it.
+            let up = paste(mut d.a, .Edit, .Some(picture()))
+            d.show()
+            d.click("$edit/end/Cancel")
+            work(mut d.a, up[0])
+            assert d.a.edit.id == "" && d.a.edit.text.body.text == "" && d.a.running == 0
+        }
+    }
+}
+
+/// The same box further down.
+fn lower(r: ui.Rect, y: f32) -> ui.Rect { ui.Rect { y, ..r } }
