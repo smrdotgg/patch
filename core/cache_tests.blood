@@ -23,6 +23,10 @@ fn run_scripted(q: patch.Query, replies: Vec<patch.RecordedReply>) -> Result<(pa
 
 fn ok_str(s: str) -> patch.RecordedReply { .Ok { bytes: std.bytes.of_str(s) } }
 
+fn blob_json(name: str, text: str, mode: u64 = 33188) -> str {
+    "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":${text.len()},\"isBinary\":false,\"isTruncated\":false,\"text\":${patch.quoted(text)},\"oid\":\"0123456789abcdef0123456789abcdef01234567\"},\"tree\":{\"entries\":[{\"name\":${patch.quoted(name)},\"mode\":$mode}]}}}}"
+}
+
 const ME_JSON: str = "{\"login\":\"mona\",\"avatar_url\":\"https://avatars.githubusercontent.com/u/1\"}"
 const REPO_JSON: str = "{\"data\":{\"repository\":{\"name\":\"b\",\"owner\":{\"login\":\"a\",\"avatarUrl\":\"\"},\"description\":\"Hi\",\"homepageUrl\":\"\",\"isPrivate\":false,\"isArchived\":false,\"isFork\":false,\"isTemplate\":false,\"parent\":null,\"stargazerCount\":5,\"forkCount\":1,\"watchers\":{\"totalCount\":2},\"issues\":{\"totalCount\":3},\"pullRequests\":{\"totalCount\":4},\"licenseInfo\":null,\"defaultBranchRef\":{\"name\":\"main\"},\"repositoryTopics\":{\"nodes\":[]},\"languages\":{\"totalSize\":0,\"edges\":[]},\"releases\":{\"totalCount\":0},\"latestRelease\":null,\"branches\":{\"totalCount\":1},\"tags\":{\"totalCount\":0},\"packages\":{\"totalCount\":0},\"deployments\":{\"totalCount\":0},\"codeOfConduct\":null,\"securityPolicyUrl\":null,\"contributingGuidelines\":null,\"viewerHasStarred\":false,\"viewerSubscription\":\"UNSUBSCRIBED\"}}}"
 const DIR_JSON: str = "{\"data\":{\"repository\":{\"tree\":{\"entries\":[{\"name\":\"src\",\"path\":\"src\",\"type\":\"tree\",\"mode\":16384,\"object\":null},{\"name\":\"lib.rs\",\"path\":\"lib.rs\",\"type\":\"blob\",\"mode\":33188,\"object\":{\"byteSize\":12}}]},\"head\":{\"top\":{\"totalCount\":7,\"nodes\":[{\"oid\":\"deadbeef1234\",\"messageHeadline\":\"Init\",\"messageBody\":\"\",\"committedDate\":\"2026-01-01T00:00:00Z\",\"author\":{\"name\":\"Mona\",\"avatarUrl\":\"\",\"user\":{\"login\":\"mona\",\"avatarUrl\":\"\"}},\"statusCheckRollup\":{\"state\":\"SUCCESS\"}}]}}}}}"
@@ -41,8 +45,8 @@ test "record_run and replay_query round-trip Dir, Blob, Thread, Contributors wit
 
     // Blob
     let q_blob = patch.Query.Blob { repo: r.clone(), rev: "main", path: "lib.rs" }
-    let .Ok((_, rec_blob)) = run_scripted(q_blob.clone(), [ok_str("fn main() {}\n")]) else { assert false; return }
-    assert patch.replay_query(q_blob, rec_blob) is .Some(.Blob { blob }) && !blob.is_binary && blob.lines.len() == 1
+    let .Ok((_, rec_blob)) = run_scripted(q_blob.clone(), [ok_str(blob_json("lib.rs", "fn main() {}\n"))]) else { assert false; return }
+    assert patch.replay_query(q_blob, rec_blob) is .Some(.Blob { blob }) && !blob.is_binary && !blob.is_symlink && blob.lines.len() == 1
 
     // Thread
     let q_thread = patch.Query.Thread { repo: r.clone(), number: 42 }
@@ -76,7 +80,8 @@ test "RecordingGitHub bounds cumulative bytes before cloning and skips oversized
     let q_blob = patch.Query.Blob { repo: r, rev: "main", path: "big.bin" }
     let big: Vec<u8> = []
     for _ in 0..(patch.MAX_ENTRY_BYTES + 16) { big.push(65) }
-    let .Ok((ans, recorded)) = run_scripted(q_blob, [.Ok { bytes: big }]) else { assert false; return }
+    let truncated_meta = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":${big.len()},\"isBinary\":false,\"isTruncated\":true,\"text\":null,\"oid\":\"abcdef0123456789abcdef0123456789abcdef01\"},\"tree\":{\"entries\":[{\"name\":\"big.bin\",\"mode\":33188}]}}}}"
+    let .Ok((ans, recorded)) = run_scripted(q_blob, [ok_str(truncated_meta), .Ok { bytes: big }]) else { assert false; return }
     assert ans is .Blob { blob } && blob.size == patch.MAX_ENTRY_BYTES + 16
     assert recorded.len() == 0
 }
@@ -137,7 +142,7 @@ test "disk persistence survives restart with startup Me revalidation, fresh Repo
         let .Ok((_, rec_me)) = run_scripted(q_me.clone(), [ok_str(ME_JSON)]) else { assert false; return }
         let .Ok((_, rec_repo)) = run_scripted(q_repo.clone(), [ok_str(REPO_JSON)]) else { assert false; return }
         let .Ok((_, rec_dir)) = run_scripted(q_dir.clone(), [ok_str(DIR_JSON)]) else { assert false; return }
-        let .Ok((_, rec_blob)) = run_scripted(q_blob.clone(), [ok_str("hello\n")]) else { assert false; return }
+        let .Ok((_, rec_blob)) = run_scripted(q_blob.clone(), [ok_str(blob_json("lib.rs", "hello\n"))]) else { assert false; return }
 
         let .Some(s_me) = patch.write_cache_entry(dir, q_me.key(), wall_t0, rec_me) else { assert false; return }
         let .Some(s_repo) = patch.write_cache_entry(dir, q_repo.key(), wall_t0, rec_repo) else { assert false; return }
@@ -364,8 +369,8 @@ test "staged unique filenames: rejecting a stale response deletes only its own s
         let q = patch.Query.Blob { repo: repo(), rev: "main", path: "a.txt" }
 
         // Two writes for the exact same key and timestamp get distinct staged filenames.
-        let .Some(s_old) = patch.write_cache_entry(dir, q.key(), wall_now, [ok_str("old\n")]) else { assert false; return }
-        let .Some(s_new) = patch.write_cache_entry(dir, q.key(), wall_now, [ok_str("new\n")]) else { assert false; return }
+        let .Some(s_old) = patch.write_cache_entry(dir, q.key(), wall_now, [ok_str(blob_json("a.txt", "old\n"))]) else { assert false; return }
+        let .Some(s_new) = patch.write_cache_entry(dir, q.key(), wall_now, [ok_str(blob_json("a.txt", "new\n"))]) else { assert false; return }
         assert s_old.file != s_new.file
 
         // Commit s_new as the current valid entry.
@@ -388,7 +393,7 @@ test "staged unique filenames: rejecting a stale response deletes only its own s
         assert d.read_and_replay(q.clone(), wall_now) is .Some(.Blob { blob }) && blob.size == 4
 
         // Replacing s_new with s_newest via commit deletes s_new and keeps s_newest.
-        let .Some(s_newest) = patch.write_cache_entry(dir, q.key(), wall_now + 10, [ok_str("newest\n")]) else { assert false; return }
+        let .Some(s_newest) = patch.write_cache_entry(dir, q.key(), wall_now + 10, [ok_str(blob_json("a.txt", "newest\n"))]) else { assert false; return }
         assert d.commit(q.key(), s_newest.clone()).len() == 0
         assert (try std.sys.Fs.exists(std.path.join(dir, s_new.file))).ok() == .Some(false)
         assert (try std.sys.Fs.exists(std.path.join(dir, s_newest.file))).ok() == .Some(true)
@@ -650,13 +655,15 @@ test "disk cache round-trips pending reviews/comments and minimized comments and
         assert threads.len() == 1 && threads[0].comments.len() == 1
         assert threads[0].comments[0].is_pending && threads[0].comments[0].is_minimized && threads[0].comments[0].minimized_reason == "spam"
 
-        // Stale v2 encoded entry is rejected by decode_entry (CACHE_VERSION bumped to 3).
-        let .Some(v3_bytes) = patch.encode_entry(q_thread.key(), wall_t0, rec_t) else { assert false; return }
-        let v2_bytes = v3_bytes.clone()
-        v2_bytes[4] = 2
-        v2_bytes[5] = 0
-        v2_bytes[6] = 0
-        v2_bytes[7] = 0
-        assert patch.decode_entry(v2_bytes, q_thread.key()) is .None
+        // Stale v2 and v3 encoded entries are rejected by decode_entry (CACHE_VERSION bumped to 4).
+        let .Some(v4_bytes) = patch.encode_entry(q_thread.key(), wall_t0, rec_t) else { assert false; return }
+        for old_v in [2u8, 3u8] {
+            let old_bytes = v4_bytes.clone()
+            old_bytes[4] = old_v
+            old_bytes[5] = 0
+            old_bytes[6] = 0
+            old_bytes[7] = 0
+            assert patch.decode_entry(old_bytes, q_thread.key()) is .None
+        }
     }
 }
