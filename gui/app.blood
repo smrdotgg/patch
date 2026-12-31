@@ -274,6 +274,12 @@ pub struct App {
     pub scrolled: f32
     /// Where the page's long text starts, measured from its top.
     pub long_top: f32
+    /// Whether `long_top` has been measured from a scene drawn at the current `layout_gen`.
+    pub long_measured: bool
+    /// Increments whenever layout-affecting data or prepared heights change.
+    pub layout_gen: u64
+    /// Latest `layout_gen` drawn into the scene (updated during non-probe `draw`).
+    pub drawn_gen: std.cell.Cell<u64>
     pub laid: Map<str, Laid>
     pub rows: Map<str, Rows>
     pub pictures: Map<str, Picture>
@@ -404,7 +410,7 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         scale: Scale.default(), prefetch_mode: .Viewport, prefetcher: Prefetcher.new(),
         now, now_ms, visit_epoch: 1, window_focused: false, has_focused: false, last_focus_refetch_ms: .None, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), diff_filter: "", open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
-        scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, auth_scope_refused: false, adv: 7.2, chores: [], visit: 0, copied: "",
+        scroll: 0.0, scrolled: 0.0, long_top: 0.0, long_measured: false, layout_gen: 0, drawn_gen: std.cell.Cell.new(0), laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, auth_scope_refused: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: .None,
         compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, inbox: Inbox.new(), pad_seq: 0, mention: MentionState {}, pad_room: .None, selection: Selection {}, let_go_of: .None, bar: Bar {}, bar_drawn: std.cell.Cell.new(0.0), roll: Roll {}, follows: [], follow_trouble: FollowTrouble {},
         repos: [], repos_found: 0, repo_at: .None, repo_held: false, pressed_search: std.cell.Cell.new(false), keymap: Keymap.default(), recording: .None, record_error: .None, pad_behind: .None,
@@ -465,6 +471,7 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.scroll = 0.0
     a.scrolled = 0.0
     a.long_top = 0.0
+    a.mark_layout_dirty()
     // What was typed was to find something among the other account's repositories.
     a.search_words = words_of(a.page)
     a.leave_repos()
@@ -473,6 +480,12 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     // The search field on the start page is a new one, too.
     a.focus = if a.is_home() && a.go_words.is_empty() { .HomeSearch } else { .None }
     a.ask()
+}
+
+/// Marks the current page layout dirty so pending virtualized jumps wait for a fresh draw + `measure`.
+pub fn App.mark_layout_dirty(mut a: App) {
+    a.layout_gen += 1
+    a.long_measured = false
 }
 
 /// What the main loop is to do now. While the window is `stale`, as it hasn't been drawn since something
@@ -484,7 +497,11 @@ pub fn App.take_chores(mut a: App, stale: bool) -> Vec<Chore> {
     for c in move all {
         if c is .Reveal { .. } | .RevealSpan { .. } | .Hold { .. } | .RestoreScroll { .. } { a.chores.push(move c); continue }
         // This comes after those that wait, so it is the one that counts.
-        if c is .Top { .. } { a.chores.clear() }
+        // Non-zero offsets still wait for layout so they aren't clamped against stale/empty height.
+        if c is .Top { offset } {
+            a.chores.clear()
+            if offset > 0.0 { a.chores.push(.Top { offset }); continue }
+        }
         out.push(move c)
     }
     out
@@ -637,6 +654,7 @@ pub fn App.arrive(mut a: App, keep_notif: bool = false) {
     a.scroll = 0.0
     a.scrolled = 0.0
     a.long_top = 0.0
+    a.mark_layout_dirty()
     a.raw = false
     a.go_words = ""
     a.ref_words = ""
@@ -805,9 +823,17 @@ pub fn App.act(mut a: App, move act: Do) {
             // A fold in a document changes the document; one in a log, how many lines it shows.
             a.laid.clear()
             let _ = a.rows.remove("log")
+            a.mark_layout_dirty()
             a.ask()
         }
-        .Jump { path } => { if a.file_top(path) is .Some(y) { a.chores.push(.Top { offset: y }) } }
+        .Jump { path } => {
+            if a.file_top_ready(path) is .Some(y) {
+                a.pending_file_jump = ""
+                a.chores.push(.Top { offset: y })
+            } else {
+                a.pending_file_jump = path.clone()
+            }
+        }
         .JumpToTalk { repo, number, thread_ix, comment_id } => {
             // Ensure the target review thread is expanded on Conversation.
             if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads, .. }) && thread_ix < threads.len() {
@@ -880,7 +906,7 @@ pub fn App.act(mut a: App, move act: Do) {
             a.copied = text.clone()
             a.chores.push(.Copy { text })
         }
-        .Split { on } => { a.split = on; a.rows.clear(); a.unselect() }
+        .Split { on } => { a.split = on; a.rows.clear(); a.mark_layout_dirty(); a.unselect() }
         .Raw { on } => { a.raw = on; a.unselect() }
         .Redraw { url } => {
             if a.is_broken(url) {
@@ -889,7 +915,7 @@ pub fn App.act(mut a: App, move act: Do) {
             }
             a.act(.Refresh)
         }
-        .Sized { w, h } => { a.w = w; a.h = h; a.settle_pads() }
+        .Sized { w, h } => { if w != a.w || h != a.h { a.w = w; a.h = h; a.mark_layout_dirty(); a.settle_pads() } }
         .Window { w, h, focused } => a.window_changed(w, h, focused)
         .Tick => {}
         .Poll => { for q in move a.page.live() { a.store.poll(move q, a.now_ms) } }
@@ -1046,6 +1072,7 @@ priv fn App.zoom(mut a: App, scale: Scale) {
     a.scale = scale
     a.laid.clear()
     a.rows.clear()
+    a.mark_layout_dirty()
     a.chores.push(.KeepScale { scale })
 }
 
@@ -1076,7 +1103,12 @@ priv fn App.submit(mut a: App, field: Field) {
         }
         .DiffFilter => {
             if a.first_filtered_file() is .Some(path) {
-                if a.file_top(path) is .Some(y) { a.chores.push(.Top { offset: y }) }
+                if a.file_top_ready(path) is .Some(y) {
+                    a.pending_file_jump = ""
+                    a.chores.push(.Top { offset: y })
+                } else {
+                    a.pending_file_jump = path
+                }
             }
         }
         .Ref | .Title | .Pick => {}
@@ -1106,6 +1138,7 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
         a.w = w
         a.h = h
         a.bar.grab = .None
+        a.mark_layout_dirty()
         a.settle_pads()
     }
     let was = a.window_focused
@@ -1143,11 +1176,13 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
     // Nothing on screen waits for a prefetch.
     if a.store.is_prefetching(l.key) { a.store.land(move l, a.now_ms); return }
     // An answer that replaces another may read differently. Other layouts stay.
-    if l.result is .Ok(_) && a.store.holds(l.key) {
+    let was_ok = l.result is .Ok(_)
+    if was_ok && a.store.holds(l.key) {
         a.laid.clear()
         a.rows.clear()
     }
     a.restock(move l)
+    if was_ok { a.mark_layout_dirty() }
     a.drop_hidden_focus()
     a.ask()
     a.try_reveal_target()

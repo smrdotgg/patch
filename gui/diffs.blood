@@ -41,6 +41,8 @@ pub struct ReviewThreadStats {
     pub hidden_unresolved: u64 = 0
     pub is_cut: bool = false
     pub reported_total: u64 = 0
+    pub truncated_replies: u64 = 0
+    pub hidden_truncated_replies: u64 = 0
 }
 
 /// Whether review thread `t` attaches to a displayed line in the currently loaded diff files.
@@ -66,9 +68,14 @@ pub fn App.review_thread_stats(a: App, repo: patch.RepoId, number: u64) -> Revie
     stats.is_cut = is_cut || total > threads.len()
     stats.reported_total = if total > threads.len() { total } else { threads.len() }
     for rt in threads {
+        let attached = a.is_thread_attached(rt)
         if !rt.is_resolved { stats.unresolved += 1 }
         if rt.is_outdated { stats.outdated += 1 }
-        if !rt.is_resolved && !a.is_thread_attached(rt) { stats.hidden_unresolved += 1 }
+        if !rt.is_resolved && !attached { stats.hidden_unresolved += 1 }
+        if rt.has_more_comments {
+            stats.truncated_replies += 1
+            if !attached { stats.hidden_truncated_replies += 1 }
+        }
     }
     stats
 }
@@ -138,6 +145,12 @@ priv fn App.file_h(a: App, f: patch.FileDiff, spots: Vec<(u64, u64)>) -> f32 {
     h
 }
 
+/// Expected diff column count for the current width and Unified/Split mode, matching `App.diff_rows`.
+priv fn App.diff_cols(a: App) -> u64 {
+    let w = a.diff_w()
+    if a.split { columns((w - 1.0) / 2.0 - HALF_GUTTER - 8.0, a.adv) } else { columns(w - DIFF_GUTTER - 10.0, a.adv) }
+}
+
 /// How far down the page a file starts.
 pub fn App.file_top(a: App, path: str) -> Option<f32> {
     let y = a.long_top
@@ -147,6 +160,47 @@ pub fn App.file_top(a: App, path: str) -> Option<f32> {
         if !found { y += a.file_h(f, a.spots(f)) }
     }
     if found { .Some(y) } else { .None }
+}
+
+/// Exact page offset where `path` starts, or `.None` until `"long"` has been measured for the current
+/// layout and all preceding files (and their open inline review threads) have prepared heights.
+pub fn App.file_top_ready(a: App, path: str) -> Option<f32> {
+    if !a.long_measured || a.drawn_gen.get() != a.layout_gen { return .None }
+    let threads_opt: Option<Vec<patch.ReviewThread>> = .None
+    if a.page is .Thread { repo, number, tab: .Files } {
+        let rt_q = patch.Query.ReviewThreads { repo: repo.clone(), number }
+        match a.store.look(rt_q) {
+            .Some(.ReviewThreads { threads, .. }) => threads_opt = .Some(threads.clone())
+            _ => if a.store.is_loading(rt_q) { return .None }
+        }
+    }
+    let cols = a.diff_cols()
+    let y = a.long_top
+    let found = false
+    let ready = true
+    a.store.each_file(a.page) { f =>
+        if !ready || found { return }
+        if !a.is_shut(f) && f.rows.len() > 0 {
+            let .Some(rows) = a.rows.get_view("d/${f.path}") else { ready = false; return }
+            if rows.cols != cols { ready = false; return }
+        }
+        if f.path == path { found = true; return }
+        let spots = a.spots(f)
+        if spots.len() > 0 && threads_opt is .Some(threads) {
+            for s in spots {
+                let ti = s.1
+                let t = threads[ti]
+                if !a.talk_open(ti, t) { continue }
+                for k in 0..t.comments.len() {
+                    let c = t.comments[k]
+                    if a.is_tucked(c, "t$ti/$k") || (!c.id.is_empty() && a.edit.id == c.id) || c.body.is_empty() { continue }
+                    if a.laid.get_view("t$ti/$k") is .None { ready = false; return }
+                }
+            }
+        }
+        y += a.file_h(f, spots)
+    }
+    if found && ready { .Some(y) } else { .None }
 }
 
 /// All the files. It has to be the one called `long` on its page: see `App.long_id`.
@@ -315,8 +369,8 @@ priv fn file_head(a: App, l: Look, f: patch.FileDiff, shut: bool, loose: bool, m
 /// `+12 −3`, and the five squares that say how much of each.
 pub fn stat(l: Look, added: u64, removed: u64, squares: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("stat", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-        say(mut v, "+${patch.commas(added)}", bold(12.0), l.success)
-        say(mut v, "−${patch.commas(removed)}", bold(12.0), l.danger)
+        line(mut v, "add", "+${patch.commas(added)}", bold(12.0), l.success, .Hug)
+        line(mut v, "del", "−${patch.commas(removed)}", bold(12.0), l.danger, .Hug)
         if squares {
             let all = added + removed
             let (g, r): (u64, u64) = if all == 0 { (0, 0) } else if all <= 5 { (added, removed) } else { ((added * 5 + all / 2) / all, 5 - (added * 5 + all / 2) / all) }
@@ -516,7 +570,8 @@ pub fn files_conversations_panel(a: App, l: Look, repo: patch.RepoId, number: u6
                         outline_pill(mut v, "rng", rt.short_range(), l.muted, l.border)
                         if rt.is_outdated { outline_pill(mut v, "old", "Outdated", l.warn, l.warn) }
                         if rt.is_resolved { outline_pill(mut v, "done", "Resolved", l.muted, l.border) }
-                        say(mut v, patch.plural(rt.comments.len(), "comment", "comments"), regular(12.0), l.muted)
+                        let c_label = if rt.has_more_comments { "${rt.comments.len()}+ comments" } else { patch.plural(rt.comments.len(), "comment", "comments") }
+                        say(mut v, c_label, regular(12.0), l.muted)
                     }
                     on_act(mut v, .Flip { key: item_key })
                     if attached {
@@ -551,6 +606,14 @@ pub fn files_conversations_panel(a: App, l: Look, repo: patch.RepoId, number: u6
                                 if a.is_tucked(c, "t$k/$ci") { continue }
                                 v.col("b$ci", ui.Box { gap: 12.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 12.0, specified: true } }) { mut v =>
                                     comment_body(a, l, "t$k/$ci", c, mut v, body_w)
+                                }
+                            }
+                            if rt.has_more_comments {
+                                rule(mut v, "rm", l.soft)
+                                let url = "https://github.com/${repo.slug()}/pull/$number"
+                                v.row("more-replies", ui.Box { h: .Fixed(36.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                                    say(mut v, "Showing first ${patch.plural(rt.comments.len(), "reply", "replies")} ·", regular(12.0), l.muted)
+                                    link(mut v, "gh", "View all on GitHub", medium(12.0), l.accent, l.accent, .Hug, .Web { url })
                                 }
                             }
                         }

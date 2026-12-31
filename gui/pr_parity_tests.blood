@@ -167,14 +167,29 @@ test "H2 + M1: Conversation and Checks tab badges stay accurate across all PR ta
             assert tab_badge(a, s, "Conversation") == "9"
             assert tab_badge(a, s, "Checks") == "13"
         }
-        // StatusContext-only PR (#29) has check_runs = 0 -> no false Checks badge.
+        // StatusContext-only PR (#29) has comments = 0 and check_runs = 0 -> explicit "0" badges on PR tabs.
         let p0 = patch.Pull { check_runs: 0, ..base_pull() }
         let a0 = patch_gui.App.new(.Thread { repo: repo(), number: 29, tab: .Talk }, true, NOW)
         a0.w = 1280.0; a0.h = 1200.0
         a0.land(patch.Landed { key: patch.Query.Thread { repo: repo(), number: 29 }.key(), result: .Ok(.Thread { thread: base_thread(p0, .Open, 0, 29) }) })
         let s0 = show(mut a0)
-        assert tab_badge(a0, s0, "Conversation") == ""
-        assert tab_badge(a0, s0, "Checks") == ""
+        assert tab_badge(a0, s0, "Conversation") == "0"
+        assert tab_badge(a0, s0, "Checks") == "0"
+        assert tab_badge(a0, s0, "Commits") == "1"
+        assert tab_badge(a0, s0, "Files changed") == "1"
+
+        // Repository navigation tabs (Issues/Pull requests with 0) keep hiding zero badges.
+        let repo_info = patch.RepoInfo {
+            id: repo(), owner_avatar: "", about: "", homepage: "", is_private: false, is_archived: false, is_fork: false, is_template: false,
+            parent: "", stars: 0, forks: 0, watchers: 0, issues: 0, pulls: 0, license: "", branch: "main",
+            topics: [], languages: [], releases: 0, latest: .None, branches: 1, tags: 0, packages: 0, deployments: 0,
+            conduct: "", security: "", contributing: "", starred: false, watching: false,
+        }
+        a0.land(patch.Landed { key: patch.Query.Repo { repo: repo() }.key(), result: .Ok(.Repo { info: repo_info }) })
+        let s_repo = show(mut a0)
+        let repo_tabs = ui.key("root").child("tabs")
+        assert s_repo.slab.v.decl.find(repo_tabs.child("Issues").child("b").child("n")) is .None
+        assert s_repo.slab.v.decl.find(repo_tabs.child("Pull requests").child("b").child("n")) is .None
     }
 }
 
@@ -473,5 +488,334 @@ test "M5 + M6 + M9: Conversation review thread View file link, Files Quote switc
         let _ = click(mut a, talk_id.child("h0").child("more").child("menu").child("quote"))
         assert a.page == .Thread { repo: repo(), number: 52, tab: .Talk }
         assert a.compose.text.body.text.contains("> Consider renaming")
+    }
+}
+
+fn text_rect(s: ui.Scene<patch_gui.Do>, words: str) -> Option<ui.Rect> {
+    for i in 0..s.slab.v.decl.len() {
+        let n = s.slab.v.decl.text_len[i].to_u64()
+        if n == 0 { continue }
+        let at = s.slab.v.decl.text_at[i].to_u64()
+        if std.text.from_utf8_lossy(s.slab.v.decl.bytes.slice(at, at + n)) == words {
+            return .Some(s.slab.laid.target[i])
+        }
+    }
+    .None
+}
+
+fn make_long_patch(prefix: str, lines: u64) -> str {
+    let out = "@@ -1,$lines +1,$lines @@\n"
+    for i in 1..=lines {
+        out.push(" $prefix line number $i for layout height\n")
+    }
+    out
+}
+
+fn step_real_runner(mut r: ui.app.Runner<ui.app.Main, patch_gui.Do>, mut a: patch_gui.App, mut ruler: patch_gui.Ruler, mut restoring: patch_gui.ScrollRestore) -> bool needs { ui.WindowHost } {
+    r.invalidate(ui.app.MAIN)
+    let _ = r.next(mut a,
+        { s, mut sh => sh.window_with(ui.app.MAIN, "Patch", patch_gui.window_spec(false, s.w, s.h, s.dark, patch_gui.Scale.default())) },
+        { _, s, mut v => draw(s, mut v) },
+        { mut s, move act, mut c => s.step(move act, mut c) })
+    let changed = false
+    let _ = r.with_window(ui.app.MAIN) { mut w =>
+        if a.prepare(mut ruler, w) { changed = true }
+    }
+    let _ = patch_gui.page_chores_restoring(mut r, mut a, mut changed, mut restoring)
+    if restoring.step(mut r, a) { changed = true }
+    if patch_gui.measure(mut r, mut a) { changed = true }
+    changed || restoring.active || a.chores.len() > 0
+}
+
+test "Round 2 #1: Truncated or failed PullChecks never claim All checks have passed and Checks tab shows truncation notice" {
+    provide { ui.WindowHost } {
+        // Build 500 passing StatusContexts (simulating the 5-page pagination cap).
+        let pass500: Vec<patch.CheckRun> = []
+        for i in 0..500u64 {
+            pass500.push(patch.CheckRun {
+                name: "ctx/$i", group: "", check: .Passed, about: "Passed",
+                started: 0, ended: 0, run: 0, job: 0, url: "https://example.com/$i", is_status: true,
+            })
+        }
+
+        // (a) 500 passing contexts + is_cut: true + FAILING commit rollup -> reports failure, NEVER "All checks have passed".
+        let p_fail = patch.Pull { check: .Failed, ..base_pull("BLOCKED", "MERGEABLE", "REVIEW_REQUIRED") }
+        let a_fail = patch_gui.App.new(.Thread { repo: repo(), number: 29, tab: .Talk }, true, NOW)
+        a_fail.w = 1280.0; a_fail.h = 1800.0
+        a_fail.land(patch.Landed { key: patch.Query.Thread { repo: repo(), number: 29 }.key(), result: .Ok(.Thread { thread: base_thread(p_fail.clone(), .Open, 0, 29) }) })
+        a_fail.land(patch.Landed { key: patch.Query.PullChecks { repo: repo(), number: 29 }.key(), result: .Ok(.Checks { checks: pass500.clone(), is_cut: true }) })
+        let s_fail = show(mut a_fail)
+        assert says(s_fail, "Some checks were not successful")
+        assert !says(s_fail, "All checks have passed")
+        assert says(s_fail, "Showing the first 500 checks.")
+        assert says(s_fail, "View all checks on GitHub")
+        assert has_text_containing(s_fail, "beyond the first 500 loaded")
+        assert !says(s_fail, "Show all 500 checks")
+
+        // (a2) 500 passing contexts + is_cut: true + PENDING rollup -> reports pending, NEVER "All checks have passed".
+        let p_pend = patch.Pull { check: .Queued, ..base_pull("BLOCKED", "MERGEABLE", "") }
+        let a_pend = patch_gui.App.new(.Thread { repo: repo(), number: 29, tab: .Talk }, true, NOW)
+        a_pend.w = 1280.0; a_pend.h = 1800.0
+        a_pend.land(patch.Landed { key: patch.Query.Thread { repo: repo(), number: 29 }.key(), result: .Ok(.Thread { thread: base_thread(p_pend, .Open, 0, 29) }) })
+        a_pend.land(patch.Landed { key: patch.Query.PullChecks { repo: repo(), number: 29 }.key(), result: .Ok(.Checks { checks: pass500.clone(), is_cut: true }) })
+        let s_pend = show(mut a_pend)
+        assert says(s_pend, "Some checks haven’t completed yet")
+        assert !says(s_pend, "All checks have passed")
+
+        // (a3) 500 passing contexts + is_cut: true + PASSING rollup -> reports partial passing, NEVER "All checks have passed".
+        let p_pass = patch.Pull { check: .Passed, ..base_pull("CLEAN", "MERGEABLE", "") }
+        let a_pass = patch_gui.App.new(.Thread { repo: repo(), number: 29, tab: .Talk }, true, NOW)
+        a_pass.w = 1280.0; a_pass.h = 1800.0
+        a_pass.land(patch.Landed { key: patch.Query.Thread { repo: repo(), number: 29 }.key(), result: .Ok(.Thread { thread: base_thread(p_pass, .Open, 0, 29) }) })
+        a_pass.land(patch.Landed { key: patch.Query.PullChecks { repo: repo(), number: 29 }.key(), result: .Ok(.Checks { checks: pass500.clone(), is_cut: true }) })
+        let s_pass = show(mut a_pass)
+        assert says(s_pass, "First 500 checks passed (more checks on GitHub)")
+        assert !says(s_pass, "All checks have passed")
+
+        // (b) Checks tab with 0 CheckRuns in a truncated 500-StatusContext prefix shows truncation notice + GitHub link.
+        let a_tab = patch_gui.App.new(.Thread { repo: repo(), number: 29, tab: .Checks }, true, NOW)
+        a_tab.w = 1280.0; a_tab.h = 1400.0
+        a_tab.land(patch.Landed { key: patch.Query.Thread { repo: repo(), number: 29 }.key(), result: .Ok(.Thread { thread: base_thread(p_fail.clone(), .Open, 0, 29) }) })
+        a_tab.land(patch.Landed { key: patch.Query.PullChecks { repo: repo(), number: 29 }.key(), result: .Ok(.Checks { checks: pass500, is_cut: true }) })
+        let s_tab = show(mut a_tab)
+        assert !says(s_tab, "No checks")
+        assert says(s_tab, "No check runs in loaded results")
+        assert s_tab.rect_of(root(a_tab).child("checks-cut")) is .Some(_)
+        assert says(s_tab, "View all checks on GitHub")
+
+        // (c) Failed PullChecks fetch (503 after retries exhaust) keeps checks row visible in merge box with rollup status + Retry!
+        let a_err = patch_gui.App.new(.Thread { repo: repo(), number: 29, tab: .Talk }, true, NOW)
+        a_err.w = 1280.0; a_err.h = 1400.0
+        a_err.land(patch.Landed { key: patch.Query.Thread { repo: repo(), number: 29 }.key(), result: .Ok(.Thread { thread: base_thread(p_fail, .Open, 0, 29) }) })
+        let checks_key = patch.Query.PullChecks { repo: repo(), number: 29 }.key()
+        for _ in 0..=patch.MAX_RETRIES {
+            a_err.now_ms += 10_000
+            a_err.store.tick(a_err.now_ms)
+            let _ = a_err.store.take_jobs()
+            a_err.land(patch.Landed { key: checks_key.clone(), result: .Err(.Temporary { why: "HTTP 503 Service Unavailable" }) })
+        }
+        let s_err = show(mut a_err)
+        let c_err = root(a_err).child("cols").child("main").child("merge").child("box").child("c-err")
+        assert s_err.rect_of(c_err) is .Some(_)
+        assert says(s_err, "Some checks were not successful")
+        assert has_text_containing(s_err, "Couldn’t load check details")
+        assert s_err.rect_of(c_err.child("retry")) is .Some(_)
+        // Clicking Retry re-enqueues PullChecks.
+        let _ = a_err.store.take_jobs()
+        let _ = click(mut a_err, c_err.child("retry"))
+        assert a_err.store.take_jobs().any { q => q.key() == checks_key }
+
+        // Non-transient error with Pending rollup also stays visible (never silently dropped).
+        let a_err_pend = patch_gui.App.new(.Thread { repo: repo(), number: 29, tab: .Talk }, true, NOW)
+        a_err_pend.w = 1280.0; a_err_pend.h = 1400.0
+        a_err_pend.land(patch.Landed { key: patch.Query.Thread { repo: repo(), number: 29 }.key(), result: .Ok(.Thread { thread: base_thread(p_pend, .Open, 0, 29) }) })
+        let _ = a_err_pend.store.take_jobs()
+        a_err_pend.land(patch.Landed { key: checks_key, result: .Err(.Refused { why: "Forbidden" }) })
+        let s_err_pend = show(mut a_err_pend)
+        assert says(s_err_pend, "Some checks haven’t completed yet")
+        assert has_text_containing(s_err_pend, "Couldn’t load check details")
+    }
+}
+
+test "Round 2 #2: JumpToFile from Conversation lands with target file #4 header inside final viewport" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let ruler = patch_gui.Ruler.new()
+        let restoring = patch_gui.ScrollRestore {}
+
+        let cli_repo = repo("cli", "cli")
+        let files: Vec<patch.FileDiff> = [
+            patch.FileDiff { path: "pkg/cmd/attestation/verify/verify.go", old_path: "", status: .Modified, additions: 40, deletions: 2, rows: patch.read_patch(make_long_patch("verify", 90), "pkg/cmd/attestation/verify/verify.go"), note: "" },
+            patch.FileDiff { path: "pkg/cmd/attestation/verify/verify_test.go", old_path: "", status: .Modified, additions: 30, deletions: 0, rows: patch.read_patch(make_long_patch("verify_test", 70), "pkg/cmd/attestation/verify/verify_test.go"), note: "" },
+            patch.FileDiff { path: "pkg/cmdutil/auth_check.go", old_path: "", status: .Modified, additions: 25, deletions: 0, rows: patch.read_patch(make_long_patch("auth_check", 65), "pkg/cmdutil/auth_check.go"), note: "" },
+            patch.FileDiff { path: "pkg/cmdutil/auth_check_test.go", old_path: "", status: .Added, additions: 35, deletions: 0, rows: patch.read_patch(make_long_patch("auth_check_test", 50), "pkg/cmdutil/auth_check_test.go"), note: "" },
+        ]
+        let target_path = "pkg/cmdutil/auth_check_test.go"
+        let rt = patch.ReviewThread {
+            review: 113, path: target_path.clone(), line: 10, is_old: false, is_resolved: false, is_outdated: false,
+            hunk: patch.read_patch("@@ -1,2 +1,2 @@\n+line 9\n+line 10", target_path.clone()),
+            comments: [comment("RC_113", 11300, "williammartin", "Member", "Check edge case")],
+        }
+        let p = patch.Pull { files: 4, commits: 3, ..base_pull("CLEAN", "MERGEABLE", "APPROVED") }
+        let t = patch.Thread {
+            events: [.Review { id: 113, state: .Commented, comment: comment("PRR_113", 1130, "williammartin", "Member", "") }],
+            ..base_thread(p, .Merged, 9, 9000)
+        }
+
+        // Start on Conversation at 1280x710 (exact CLI #9000 audit dimensions).
+        let a = patch_gui.App.new(.Thread { repo: cli_repo.clone(), number: 9000, tab: .Talk }, true, NOW)
+        a.w = 1280.0; a.h = 710.0
+        a.land(patch.Landed { key: patch.Query.Thread { repo: cli_repo.clone(), number: 9000 }.key(), result: .Ok(.Thread { thread: t }) })
+        a.land(patch.Landed { key: patch.Query.ReviewThreads { repo: cli_repo.clone(), number: 9000 }.key(), result: .Ok(.ReviewThreads { threads: [rt] }) })
+        for _ in 0..3 { let _ = step_real_runner(mut r, mut a, mut ruler, mut restoring) }
+        if !r.is_open(ui.app.MAIN) { return }
+
+        // Dispatch JumpToFile for file #4 BEFORE PullFiles has landed!
+        a.act(.JumpToFile { repo: cli_repo.clone(), number: 9000, path: target_path.clone() })
+        assert a.page == .Thread { repo: cli_repo.clone(), number: 9000, tab: .Files }
+        assert a.pending_file_jump == target_path
+
+        // Land PullFiles on the next tick: pending_file_jump must NOT be prematurely consumed before prepare + layout!
+        a.land(patch.Landed { key: patch.Query.PullFiles { repo: cli_repo.clone(), number: 9000, page: 1 }.key(), result: .Ok(.Files { files }) })
+        assert a.pending_file_jump == target_path
+
+        // Step the real Runner loop until layout, measurement, scroll, and redraw settle.
+        for _ in 0..12 {
+            if !step_real_runner(mut r, mut a, mut ruler, mut restoring) { break }
+        }
+        assert a.pending_file_jump.is_empty()
+
+        // Inspect the final rendered scene viewport: file #4 header MUST be inside the viewport and file #1 scrolled above it!
+        let port_rect: Option<ui.Rect> = .None
+        let target_head_rect: Option<ui.Rect> = .None
+        let file1_head_rect: Option<ui.Rect> = .None
+        if r.find_slot(ui.app.MAIN) is .Some(ix) && move (r.take_slot(ix)) is .Some(lw) {
+            let scene = lw.session.scene
+            let pane_id = patch_gui.pane(a.visit)
+            let long_id = a.long_id(pane_id.child("in"))
+            port_rect = scene.rect_of(pane_id)
+            target_head_rect = scene.rect_of(long_id.child(target_path).child("head"))
+            file1_head_rect = scene.rect_of(long_id.child("pkg/cmd/attestation/verify/verify.go").child("head"))
+            r.restore_slot(ix, move lw)
+        }
+        let .Some(port) = port_rect else { assert false; return }
+        let .Some(head4) = target_head_rect else { assert false; return }
+        assert head4.y >= port.y - 2.0 && head4.y + head4.h <= port.y + port.h + 2.0
+        // File #1 was either virtualized out (None) or scrolled completely above the viewport.
+        if file1_head_rect is .Some(head1) {
+            assert head1.y + head1.h < port.y
+        }
+        // Scrolled far past the 200pt unmeasured stub estimate (> 3,500pt of preceding diff lines!).
+        assert a.scrolled > 2500.0
+
+        // Repeat JumpToFile when PullFiles is ALREADY cached in Store (must also wait for layout + land on file #4).
+        a.act(.Go { page: .Thread { repo: cli_repo.clone(), number: 9000, tab: .Talk } })
+        for _ in 0..3 { let _ = step_real_runner(mut r, mut a, mut ruler, mut restoring) }
+        a.act(.JumpToFile { repo: cli_repo.clone(), number: 9000, path: target_path.clone() })
+        assert a.pending_file_jump == target_path
+        for _ in 0..12 {
+            if !step_real_runner(mut r, mut a, mut ruler, mut restoring) { break }
+        }
+        assert a.pending_file_jump.is_empty()
+        let port_rect2: Option<ui.Rect> = .None
+        let target_head_rect2: Option<ui.Rect> = .None
+        if r.find_slot(ui.app.MAIN) is .Some(ix) && move (r.take_slot(ix)) is .Some(lw) {
+            let scene = lw.session.scene
+            let pane_id = patch_gui.pane(a.visit)
+            let long_id = a.long_id(pane_id.child("in"))
+            port_rect2 = scene.rect_of(pane_id)
+            target_head_rect2 = scene.rect_of(long_id.child(target_path).child("head"))
+            r.restore_slot(ix, move lw)
+        }
+        let .Some(port2) = port_rect2 else { assert false; return }
+        let .Some(head4_2) = target_head_rect2 else { assert false; return }
+        assert head4_2.y >= port2.y - 2.0 && head4_2.y + head4_2.h <= port2.y + port2.h + 2.0
+    }
+}
+
+test "Round 2 #4: PR header branch chips, diffstat, and all 4 PR tabs stay unclipped at 640pt and 680pt" {
+    provide { ui.WindowHost } {
+        // 1. Patch #52: large diffstat (+2,257 -133), 24 files, 8 checks, 0 comments, long branch name.
+        let p52 = patch.Pull {
+            base: "preview", head: "t3/implement-tabs-in-patch", head_owner: "smrdotgg",
+            head_repo: "smrdotgg/patch", head_exists: true,
+            additions: 2257, deletions: 133, files: 24, commits: 2, check_runs: 8,
+            ..base_pull()
+        }
+        // 2. Fork #49: long owner-prefixed fork branch chips (smrdotgg:preview from Loxtir:middle-click-autoscroll).
+        let p49 = patch.Pull {
+            base: "preview", head: "middle-click-autoscroll", head_owner: "Loxtir",
+            head_repo: "Loxtir/patch", head_exists: true,
+            additions: 525, deletions: 71, files: 16, commits: 3, check_runs: 0,
+            ..base_pull()
+        }
+        for (p, num, add_s, del_s, base_s, head_s) in [
+            (p52, 52u64, "+2,257", "−133", "preview", "t3/implement-tabs-in-patch"),
+            (p49, 49u64, "+525", "−71", "smrdotgg:preview", "Loxtir:middle-click-autoscroll"),
+        ] {
+            for w in [640.0f32, 680.0] {
+                let a = patch_gui.App.new(.Thread { repo: repo(), number: num, tab: .Commits }, true, NOW)
+                a.w = w; a.h = 1200.0
+                a.land(patch.Landed { key: patch.Query.Thread { repo: repo(), number: num }.key(), result: .Ok(.Thread { thread: base_thread(p.clone(), .Open, 0, num) }) })
+                let s = show(mut a)
+                let top = root(a).child("top")
+                let tabs = top.child("tabs")
+
+                // Diffstat moved off the tab row onto its own stat-row and did NOT wrap mid-number.
+                assert s.rect_of(tabs.child("stat-row")) is .Some(sr) && sr.h <= 24.0
+                assert s.rect_of(tabs.child("b").child("st")) is .None
+                let .Some(add_r) = text_rect(s, add_s) else { assert false; return }
+                let .Some(del_r) = text_rect(s, del_s) else { assert false; return }
+                assert add_r.h <= 20.0 && del_r.h <= 20.0
+
+                // All 4 PR tabs sit in order inside w - 24.0 without wrapping or clipping labels.
+                let end: f32 = 24.0
+                for name in ["Conversation", "Commits", "Checks", "Files changed"] {
+                    let .Some(tr) = s.rect_of(tabs.child("b").child(name)) else { assert false; return }
+                    assert tr.x >= end - 0.5 && tr.x + tr.w <= w - 24.0 + 0.5
+                    let .Some(lr) = text_rect(s, name) else { assert false; return }
+                    assert lr.h <= 22.0 && lr.w >= name.len().to_f32() * 5.5
+                    end = tr.x + tr.w
+                }
+
+                // Branch summary wrapped cleanly onto "ends" so base, head, and copy button stay readable.
+                let .Some(ends_r) = s.rect_of(top.child("ends")) else { assert false; return }
+                assert ends_r.x >= 23.5 && ends_r.x + ends_r.w <= w - 24.0 + 0.5
+                let .Some(base_r) = s.rect_of(top.child("ends").child("base")) else { assert false; return }
+                let .Some(head_r) = s.rect_of(top.child("ends").child("head")) else { assert false; return }
+                let .Some(copy_r) = s.rect_of(top.child("ends").child("copy-head")) else { assert false; return }
+                assert base_r.x + base_r.w <= w - 24.0 + 0.5 && head_r.x + head_r.w <= w - 24.0 + 0.5 && copy_r.x + copy_r.w <= w - 24.0 + 0.5
+                assert base_r.w >= base_s.len().to_f32() * 6.0 && head_r.w >= head_s.len().to_f32() * 6.0
+            }
+        }
+    }
+}
+
+test "Round 2 #5: Files Changed surfaces truncated review threads (415) and incomplete replies both collapsed and expanded" {
+    provide { ui.WindowHost } {
+        let rows = patch.read_patch("@@ -0,0 +1,2 @@\n+Heading\n+Revised wording", "examples/versioned.txt")
+        let hunk = patch.read_patch("@@ -0,0 +1,2 @@\n+Heading\n+First version", "examples/versioned.txt")
+        let outdated_cut = patch.ReviewThread {
+            review: 100, path: "examples/versioned.txt", line: 0, is_old: false, is_resolved: false, is_outdated: true,
+            original_line: 2, has_more_comments: true, hunk,
+            comments: [comment("RC_cut", 9002, "smrdotgg", "Owner", "First reply of many")],
+        }
+        let a = patch_gui.App.new(.Thread { repo: repo(), number: 34, tab: .Files }, true, NOW)
+        a.w = 1400.0; a.h = 1800.0
+        a.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: actor("smrdotgg") }) })
+        a.land(patch.Landed { key: patch.Query.Thread { repo: repo(), number: 34 }.key(), result: .Ok(.Thread { thread: base_thread(base_pull(), .Open, 2, 34) }) })
+        a.land(patch.Landed { key: patch.Query.PullFiles { repo: repo(), number: 34, page: 1 }.key(), result: .Ok(.Files { files: [patch.FileDiff { path: "examples/versioned.txt", old_path: "", status: .Added, additions: 2, deletions: 0, rows, note: "" }] }) })
+        a.land(patch.Landed { key: patch.Query.ReviewThreads { repo: repo(), number: 34 }.key(), result: .Ok(.ReviewThreads { threads: [outdated_cut.clone()], is_cut: true, total: 415 }) })
+
+        // Collapsed Conversations panel: coverage banner is immediately visible!
+        let s_closed = show(mut a)
+        let diffs_col = root(a).child("cols").child("diffs")
+        assert s_closed.rect_of(diffs_col.child("talks-panel")) is .None
+        assert s_closed.rect_of(diffs_col.child("rt-coverage")) is .Some(_)
+        assert has_text_containing(s_closed, "Showing 1 of 415 review conversations")
+        assert has_text_containing(s_closed, "more replies on GitHub")
+        assert says(s_closed, "View all on GitHub")
+
+        // Expanded Conversations panel: shows per-thread reply truncation AND total coverage notice!
+        let s_open = click(mut a, diffs_col.child("hidden-talks-banner").child("open-talks"))
+        let panel = diffs_col.child("talks-panel")
+        assert s_open.rect_of(panel) is .Some(_)
+        assert s_open.rect_of(panel.child("item0").child("body").child("card").child("more-replies")) is .Some(_)
+        assert says(s_open, "Showing first 1 reply ·")
+        assert says(s_open, "Showing 1 of 415 conversations.")
+        assert says(s_open, "View all on GitHub")
+
+        // Also when is_cut == false (all threads loaded) but an outdated thread has has_more_comments == true,
+        // collapsed Files Changed still warns about incomplete replies!
+        let a2 = patch_gui.App.new(.Thread { repo: repo(), number: 34, tab: .Files }, true, NOW)
+        a2.w = 1400.0; a2.h = 1800.0
+        a2.land(patch.Landed { key: patch.Query.Thread { repo: repo(), number: 34 }.key(), result: .Ok(.Thread { thread: base_thread(base_pull(), .Open, 2, 34) }) })
+        a2.land(patch.Landed { key: patch.Query.PullFiles { repo: repo(), number: 34, page: 1 }.key(), result: .Ok(.Files { files: [] }) })
+        a2.land(patch.Landed { key: patch.Query.ReviewThreads { repo: repo(), number: 34 }.key(), result: .Ok(.ReviewThreads { threads: [outdated_cut], is_cut: false, total: 1 }) })
+        let s2 = show(mut a2)
+        assert s2.rect_of(root(a2).child("cols").child("diffs").child("rt-coverage")) is .Some(_)
+        assert has_text_containing(s2, "more replies on GitHub")
     }
 }
