@@ -1,0 +1,312 @@
+/// Tests for repository release counts, PR list comment counts, and commit co-authors.
+namespace patch.query_tests
+
+fn repo(name: str = "github-client-fixtures-public") -> patch.RepoId {
+    patch.RepoId { owner: "smrdotgg", name: name.clone() }
+}
+
+struct SeenReq {
+    pub desc: str
+    pub vars: Vec<(str, str)>
+}
+
+layer ScriptedGitHub(
+    seen: std.sync.Channel<SeenReq>,
+    replies: std.sync.Channel<patch.RecordedReply>,
+): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let req = match r {
+            .Graph { query, vars } => SeenReq { desc: query.clone(), vars: vars.clone() }
+            .Rest { path, .. } => SeenReq { desc: "GET $path", vars: [] }
+            .Post { path, .. } => SeenReq { desc: "POST $path", vars: [] }
+            .Patch { path, .. } => SeenReq { desc: "PATCH $path", vars: [] }
+            .Put { path, .. } => SeenReq { desc: "PUT $path", vars: [] }
+            .Delete { path, .. } => SeenReq { desc: "DELETE $path", vars: [] }
+        }
+        let _ = seen.try_send(req)
+        match replies.try_recv() {
+            .Ok(.Ok { bytes }) => bytes
+            .Ok(.Err { err }) => fail err
+            .Err(_) => fail .Refused { why: "unexpected request" }
+        }
+    }
+}
+
+fn ok_str(s: str) -> patch.RecordedReply { .Ok { bytes: std.bytes.of_str(s) } }
+
+fn run_scripted(q: patch.Query, replies: Vec<patch.RecordedReply>) -> (Vec<SeenReq>, Result<patch.Answer, patch.ApiError>) {
+    let seen = std.sync.Channel.new<SeenReq>(0)
+    let ch = std.sync.Channel.new<patch.RecordedReply>(0)
+    for r in replies { let _ = ch.try_send(r.clone()) }
+    let res = provide { ScriptedGitHub(seen, ch) } { try q.run() }
+    std.sync.Channel.release(move ch)
+    let reqs = std.sync.Channel.into_vec(move seen)
+    (reqs, res)
+}
+
+fn var_of(req: SeenReq, key: str) -> str {
+    for kv in req.vars {
+        if kv.0 == key { return kv.1.clone() }
+    }
+    ""
+}
+
+fn repo_json(releases_json: str, latest_json: str = "null") -> str {
+    "{\"data\":{\"repository\":{\"name\":\"github-client-fixtures-public\",\"owner\":{\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"description\":\"Fixtures\",\"homepageUrl\":\"\",\"isPrivate\":false,\"isArchived\":false,\"isFork\":false,\"isTemplate\":false,\"parent\":null,\"stargazerCount\":1,\"forkCount\":0,\"watchers\":{\"totalCount\":1},\"issues\":{\"totalCount\":2},\"pullRequests\":{\"totalCount\":3},\"licenseInfo\":null,\"defaultBranchRef\":{\"name\":\"main\"},\"repositoryTopics\":{\"nodes\":[]},\"languages\":{\"totalSize\":0,\"edges\":[]},\"releases\":$releases_json,\"latestRelease\":$latest_json,\"branches\":{\"totalCount\":1},\"tags\":{\"totalCount\":3},\"packages\":{\"totalCount\":0},\"deployments\":{\"totalCount\":0},\"codeOfConduct\":null,\"securityPolicyUrl\":null,\"contributingGuidelines\":null,\"viewerHasStarred\":false,\"viewerSubscription\":\"UNSUBSCRIBED\"}}}"
+}
+
+// --- Finding #3: Repository release count excludes unpublished drafts ---
+
+test "Repo release count excludes unpublished drafts for <=100 releases and preserves latestRelease" {
+    let latest = "{\"name\":\"Stable sample\",\"tagName\":\"v1.0.0\",\"publishedAt\":\"2026-12-31T03:16:39Z\"}"
+    // Matches live smrdotgg/github-client-fixtures-public & -private: 3 published (incl. prerelease) + 1 draft.
+    let rels = "{\"totalCount\":4,\"nodes\":[{\"isDraft\":true},{\"isDraft\":false},{\"isDraft\":false},{\"isDraft\":false}]}"
+    let payload = repo_json(rels, latest)
+    let q = patch.Query.Repo { repo: repo() }
+    let (reqs, res) = run_scripted(q.clone(), [ok_str(payload.clone())])
+    assert reqs.len() == 1
+    assert reqs[0].desc.contains("releases(first:100){totalCount nodes{isDraft}}")
+    assert reqs[0].desc.contains("latestRelease{name tagName publishedAt}")
+    let .Ok(.Repo { info }) = res else { assert false; return }
+    assert info.releases == 3
+    assert info.latest is .Some(r) && r.name == "Stable sample" && r.tag == "v1.0.0"
+
+    // Only drafts -> 0 published releases and latest is .None.
+    let only_drafts = repo_json("{\"totalCount\":2,\"nodes\":[{\"isDraft\":true},{\"isDraft\":true}]}")
+    let (_, res_drafts) = run_scripted(q.clone(), [ok_str(only_drafts)])
+    assert res_drafts is .Ok(.Repo { info: i_d }) && i_d.releases == 0 && i_d.latest is .None
+
+    // Zero releases -> 0.
+    let zero_rels = repo_json("{\"totalCount\":0,\"nodes\":[]}")
+    let (_, res_zero) = run_scripted(q.clone(), [ok_str(zero_rels)])
+    assert res_zero is .Ok(.Repo { info: i_z }) && i_z.releases == 0
+
+    // Cache replay round-trip preserves published release count.
+    assert patch.replay_query(q, [ok_str(payload)]) is .Some(.Repo { info: rep }) && rep.releases == 3
+}
+
+test "Repo release count handles >100 releases, saturates on underflow, and falls back without nodes" {
+    let q = patch.Query.Repo { repo: repo("cli") }
+
+    // Large repo (>100 releases) with 0 drafts in top 100 (like cli/cli: 216).
+    let cli_like = repo_json("{\"totalCount\":216,\"nodes\":[{\"isDraft\":false},{\"isDraft\":false}]}")
+    let (_, r1) = run_scripted(q.clone(), [ok_str(cli_like)])
+    assert r1 is .Ok(.Repo { info: i1 }) && i1.releases == 216
+
+    // Large repo (>100 releases) with 2 recent drafts in top 100 -> 150 - 2 = 148.
+    let large_drafts = repo_json("{\"totalCount\":150,\"nodes\":[{\"isDraft\":true},{\"isDraft\":true},{\"isDraft\":false}]}")
+    let (_, r2) = run_scripted(q.clone(), [ok_str(large_drafts)])
+    assert r2 is .Ok(.Repo { info: i2 }) && i2.releases == 148
+
+    // Malformed payload where drafts > totalCount saturates to 0 cleanly without underflow.
+    let weird = repo_json("{\"totalCount\":1,\"nodes\":[{\"isDraft\":true},{\"isDraft\":true}]}")
+    let (_, r3) = run_scripted(q.clone(), [ok_str(weird)])
+    assert r3 is .Ok(.Repo { info: i3 }) && i3.releases == 0
+
+    // Legacy payload without nodes falls back to totalCount.
+    let legacy = repo_json("{\"totalCount\":5}")
+    let (_, r4) = run_scripted(q, [ok_str(legacy)])
+    assert r4 is .Ok(.Repo { info: i4 }) && i4.releases == 5
+}
+
+// --- Finding #4: PR list comment counts include review comments ---
+
+test "Tickets query uses PullRequest.totalCommentsCount and leaves Issue comments untouched" {
+    // Matches live smrdotgg/github-client-fixtures-public PRs #34 (=2), #28 (=1), #21 (=4), #27 (=0),
+    // plus a PR with combined issue+review comments (=19) and a legacy fallback PR.
+    let pr_nodes = std.text.join([
+        "{\"__typename\":\"PullRequest\",\"number\":34,\"title\":\"Change a line after approval\",\"state\":\"OPEN\",\"isDraft\":false,\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T00:00:00Z\",\"closedAt\":null,\"mergedAt\":null,\"reviewDecision\":null,\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"totalCommentsCount\":2,\"milestone\":null,\"closingIssuesReferences\":{\"totalCount\":0},\"commits\":{\"nodes\":[]}}",
+        "{\"__typename\":\"PullRequest\",\"number\":28,\"title\":\"Revisit an old review\",\"state\":\"OPEN\",\"isDraft\":false,\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T00:00:00Z\",\"closedAt\":null,\"mergedAt\":null,\"reviewDecision\":null,\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"totalCommentsCount\":1,\"milestone\":null,\"closingIssuesReferences\":{\"totalCount\":0},\"commits\":{\"nodes\":[]}}",
+        "{\"__typename\":\"PullRequest\",\"number\":21,\"title\":\"Trim whitespace in names\",\"state\":\"OPEN\",\"isDraft\":false,\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T00:00:00Z\",\"closedAt\":null,\"mergedAt\":null,\"reviewDecision\":\"CHANGES_REQUESTED\",\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"totalCommentsCount\":4,\"milestone\":null,\"closingIssuesReferences\":{\"totalCount\":0},\"commits\":{\"nodes\":[]}}",
+        "{\"__typename\":\"PullRequest\",\"number\":27,\"title\":\"Review in progress\",\"state\":\"OPEN\",\"isDraft\":false,\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T00:00:00Z\",\"closedAt\":null,\"mergedAt\":null,\"reviewDecision\":null,\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"totalCommentsCount\":0,\"milestone\":null,\"closingIssuesReferences\":{\"totalCount\":0},\"commits\":{\"nodes\":[]}}",
+        "{\"__typename\":\"PullRequest\",\"number\":99,\"title\":\"Combined comments\",\"state\":\"OPEN\",\"isDraft\":false,\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T00:00:00Z\",\"closedAt\":null,\"mergedAt\":null,\"reviewDecision\":null,\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"comments\":{\"totalCount\":15},\"totalCommentsCount\":19,\"milestone\":null,\"closingIssuesReferences\":{\"totalCount\":0},\"commits\":{\"nodes\":[]}}",
+        "{\"__typename\":\"PullRequest\",\"number\":100,\"title\":\"Legacy PR\",\"state\":\"OPEN\",\"isDraft\":false,\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T00:00:00Z\",\"closedAt\":null,\"mergedAt\":null,\"reviewDecision\":null,\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"comments\":{\"totalCount\":3},\"milestone\":null,\"closingIssuesReferences\":{\"totalCount\":0},\"commits\":{\"nodes\":[]}}",
+    ], ",")
+    let pr_payload = "{\"data\":{\"found\":{\"issueCount\":6,\"nodes\":[$pr_nodes]},\"open\":{\"issueCount\":6},\"closed\":{\"issueCount\":0}}}"
+    let q_prs = patch.Query.Tickets { repo: repo(), pulls: true, search: patch.OPEN, page: 1 }
+    let (reqs, res) = run_scripted(q_prs.clone(), [ok_str(pr_payload.clone())])
+    assert reqs.len() == 1
+    assert reqs[0].desc.contains("...on Issue{") && reqs[0].desc.contains("comments{totalCount}")
+    assert reqs[0].desc.contains("...on PullRequest{") && reqs[0].desc.contains("totalCommentsCount")
+    let .Ok(.Tickets { tickets, .. }) = res else { assert false; return }
+    assert tickets.len() == 6
+    assert tickets[0].number == 34 && tickets[0].comments == 2
+    assert tickets[1].number == 28 && tickets[1].comments == 1
+    assert tickets[2].number == 21 && tickets[2].comments == 4
+    assert tickets[3].number == 27 && tickets[3].comments == 0
+    assert tickets[4].number == 99 && tickets[4].comments == 19
+    assert tickets[5].number == 100 && tickets[5].comments == 3
+
+    // Normal Issue nodes still use comments.totalCount.
+    let issue_payload = "{\"data\":{\"found\":{\"issueCount\":1,\"nodes\":[{\"__typename\":\"Issue\",\"number\":5,\"title\":\"Normal issue\",\"state\":\"OPEN\",\"stateReason\":null,\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T00:00:00Z\",\"closedAt\":null,\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"comments\":{\"totalCount\":5},\"milestone\":null,\"closedByPullRequestsReferences\":{\"totalCount\":0}}]},\"open\":{\"issueCount\":1},\"closed\":{\"issueCount\":0}}}"
+    let q_issues = patch.Query.Tickets { repo: repo(), pulls: false, search: patch.OPEN, page: 1 }
+    let (_, res_i) = run_scripted(q_issues, [ok_str(issue_payload)])
+    assert res_i is .Ok(.Tickets { tickets: it, .. }) && it.len() == 1 && !it[0].is_pull && it[0].comments == 5
+
+    // Cache replay round-trip preserves PR comment counts.
+    assert patch.replay_query(q_prs, [ok_str(pr_payload)]) is .Some(.Tickets { tickets: rt, .. }) && rt[0].comments == 2 && rt[2].comments == 4
+}
+
+// --- Finding #5: Commit co-authors ---
+
+test "Commit.all_authors and authors_words handle 0, 1, 2, 3+ authors and synthetic fallback" {
+    let a = patch.Actor { login: "johnrobertsimpson", avatar: "https://avatars.githubusercontent.com/u/1" }
+    let b = patch.Actor { login: "smrdotgg", avatar: "https://avatars.githubusercontent.com/u/2" }
+    let c = patch.Actor { login: "alice", avatar: "" }
+    let d = patch.Actor { login: "bob", avatar: "" }
+
+    // Default empty `authors` falls back to `[c.author]`.
+    let synthetic = patch.Commit { sha: "abc", title: "Hi", body: "", author: a.clone(), at: 0, check: .None, parents: [] }
+    assert synthetic.all_authors() == [a.clone()]
+    assert synthetic.authors_words() == "johnrobertsimpson"
+
+    // Empty author and empty authors -> [] / "".
+    let empty = patch.Commit { sha: "abc", title: "Hi", body: "", author: patch.Actor { login: "", avatar: "" }, at: 0, check: .None, parents: [] }
+    assert empty.all_authors().len() == 0
+    assert empty.authors_words() == ""
+
+    // 1, 2, 3, and 4 authors formatting.
+    assert patch.authors_words([]) == ""
+    assert patch.authors_words([b.clone()]) == "smrdotgg"
+    assert patch.authors_words([a.clone(), b.clone()]) == "johnrobertsimpson and smrdotgg"
+    assert patch.authors_words([a.clone(), b.clone(), c.clone()]) == "johnrobertsimpson, smrdotgg, and alice"
+    assert patch.authors_words([a.clone(), b.clone(), c.clone(), d.clone()]) == "johnrobertsimpson, smrdotgg, alice, and bob"
+
+    let two = patch.Commit { sha: "514c26b", title: "Mixed", body: "", author: a.clone(), authors: [a.clone(), b.clone()], at: 0, check: .None, parents: [] }
+    assert two.all_authors() == [a, b]
+    assert two.authors_words() == "johnrobertsimpson and smrdotgg"
+}
+
+test "GraphQL Commit fragment parses co-authors, deduplicates, and supports git-only co-authors across Dir, Latest, PullCommits, and Thread" {
+    let commit_514 = "{\"oid\":\"514c26be843051727b131d4b7bdd6460c3bef5dc\",\"messageHeadline\":\"Exercise mixed file changes\",\"messageBody\":\"Co-authored-by: smrdotgg <49459061+smrdotgg@users.noreply.github.com>\",\"committedDate\":\"2026-12-31T03:14:35Z\",\"author\":{\"name\":\"johnrobertsimpson\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/219334227?s=80&v=4\",\"user\":{\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/219334227?s=80&v=4\"}},\"authors\":{\"nodes\":[{\"name\":\"johnrobertsimpson\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/219334227?s=80&v=4\",\"user\":{\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/219334227?s=80&v=4\"}},{\"name\":\"smrdotgg\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/49459061?s=80&v=4\",\"user\":{\"login\":\"smrdotgg\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/49459061?s=80&u=abc&v=4\"}}]},\"statusCheckRollup\":{\"state\":\"FAILURE\"}}"
+    // 3 authors with duplicate casing, avatar upgrade, and git-only co-author without GitHub account.
+    let commit_dedupe = "{\"oid\":\"1111111111111111111111111111111111111111\",\"messageHeadline\":\"Three authors\",\"messageBody\":\"\",\"committedDate\":\"2026-12-31T03:15:00Z\",\"author\":{\"name\":\"Alice\",\"avatarUrl\":\"\",\"user\":{\"login\":\"alice\",\"avatarUrl\":\"\"}},\"authors\":{\"nodes\":[{\"name\":\"Alice\",\"avatarUrl\":\"\",\"user\":{\"login\":\"ALICE\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/10?s=80\"}},{\"name\":\"Bob\",\"avatarUrl\":\"\",\"user\":{\"login\":\"bob\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/20?s=80\"}},{\"name\":\"bob\",\"avatarUrl\":\"\",\"user\":{\"login\":\"Bob\",\"avatarUrl\":\"\"}},{\"name\":\"Jane Doe\",\"avatarUrl\":\"\",\"user\":null},{\"name\":\"jane doe\",\"avatarUrl\":\"\",\"user\":null}]}}"
+
+    // 1. Query.Dir
+    let dir_json = "{\"data\":{\"repository\":{\"tree\":{\"entries\":[]},\"head\":{\"top\":{\"totalCount\":3,\"nodes\":[$commit_514]}}}}}"
+    let (dir_reqs, dir_res) = run_scripted(.Dir { repo: repo(), rev: "sample/diff", path: "" }, [ok_str(dir_json)])
+    assert dir_reqs[0].desc.contains("authors(first:10){nodes{name avatarUrl(size:80) user{login avatarUrl(size:80)}}}")
+    let .Ok(.Dir { newest: .Some(dn), .. }) = dir_res else { assert false; return }
+    assert dn.author.login == "johnrobertsimpson"
+    assert dn.authors.len() == 2
+    assert dn.authors[0].login == "johnrobertsimpson" && dn.authors[1].login == "smrdotgg"
+    assert dn.authors[1].avatar == "https://avatars.githubusercontent.com/u/49459061?s=80&u=abc&v=4"
+    assert dn.authors_words() == "johnrobertsimpson and smrdotgg"
+
+    // 2. Query.Latest
+    let latest_json = "{\"data\":{\"repository\":{\"object\":{\"top\":{\"totalCount\":3,\"nodes\":[$commit_dedupe]}}}}}"
+    let (lat_reqs, lat_res) = run_scripted(.Latest { repo: repo(), rev: "main", path: "", names: [], part: 0 }, [ok_str(latest_json)])
+    assert lat_reqs[0].desc.contains("authors(first:10)")
+    let .Ok(.Latest { newest: .Some(ln), .. }) = lat_res else { assert false; return }
+    assert ln.authors.len() == 3
+    assert ln.authors[0].login == "alice" && ln.authors[0].avatar == "https://avatars.githubusercontent.com/u/10?s=80"
+    assert ln.authors[1].login == "bob"
+    assert ln.authors[2].login == "Jane Doe" && ln.authors[2].avatar == ""
+    assert ln.authors_words() == "alice, bob, and Jane Doe"
+
+    // 3. Query.PullCommits
+    let pc_json = "{\"data\":{\"repository\":{\"pullRequest\":{\"commits\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"commit\":$commit_514},{\"commit\":$commit_dedupe}]}}}}}"
+    let (pc_reqs, pc_res) = run_scripted(.PullCommits { repo: repo(), number: 29 }, [ok_str(pc_json)])
+    assert pc_reqs[0].desc.contains("authors(first:10)")
+    let .Ok(.Commits { commits: pcs, .. }) = pc_res else { assert false; return }
+    assert pcs.len() == 2
+    assert pcs[0].authors_words() == "johnrobertsimpson and smrdotgg"
+    assert pcs[1].authors_words() == "alice, bob, and Jane Doe"
+
+    // 4. Query.Thread timeline PullRequestCommit event
+    let thread_json = "{\"data\":{\"repository\":{\"issueOrPullRequest\":{\"__typename\":\"PullRequest\",\"id\":\"PR_29\",\"number\":29,\"title\":\"Mixed\",\"state\":\"OPEN\",\"isDraft\":false,\"locked\":false,\"viewerCanClose\":true,\"viewerCanReopen\":false,\"viewerCanUpdate\":true,\"viewerCanReact\":true,\"viewerDidAuthor\":true,\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"authorAssociation\":\"OWNER\",\"createdAt\":\"2026-12-31T00:00:00Z\",\"body\":\"\",\"bodyHTML\":\"\",\"reactionGroups\":[],\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"milestone\":null,\"participants\":{\"totalCount\":2,\"nodes\":[]},\"comments\":{\"totalCount\":0},\"headRefName\":\"sample/diff\",\"baseRefName\":\"main\",\"headRepositoryOwner\":{\"login\":\"smrdotgg\"},\"additions\":1,\"deletions\":0,\"changedFiles\":1,\"commits\":{\"totalCount\":1},\"mergedAt\":null,\"mergedBy\":null,\"reviewDecision\":null,\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\",\"baseRef\":null,\"linked\":{\"nodes\":[]},\"reviewRequests\":{\"nodes\":[]},\"latestReviews\":{\"nodes\":[]},\"last\":{\"nodes\":[]},\"events\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"__typename\":\"PullRequestCommit\",\"commit\":$commit_514}]}}}}}"
+    let (t_reqs, t_res) = run_scripted(.Thread { repo: repo(), number: 29 }, [ok_str(thread_json)])
+    assert t_reqs[0].desc.contains("authors(first:10)")
+    let .Ok(.Thread { thread }) = t_res else { assert false; return }
+    assert thread.events.len() == 1
+    assert thread.events[0] is .Commit { commit: tc } && tc.authors_words() == "johnrobertsimpson and smrdotgg"
+}
+
+test "Query.Commits uses GraphQL history with co-authors, check status, pagination, and path filter" {
+    let page1_json = "{\"data\":{\"repository\":{\"object\":{\"history\":{\"pageInfo\":{\"hasNextPage\":true},\"nodes\":[{\"oid\":\"514c26be843051727b131d4b7bdd6460c3bef5dc\",\"messageHeadline\":\"Exercise mixed file changes\",\"messageBody\":\"Co-authored-by: smrdotgg <49459061+smrdotgg@users.noreply.github.com>\",\"committedDate\":\"2026-12-31T03:14:35Z\",\"author\":{\"name\":\"johnrobertsimpson\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/219334227?s=80&v=4\",\"user\":{\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/219334227?s=80&v=4\"}},\"authors\":{\"nodes\":[{\"name\":\"johnrobertsimpson\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/219334227?s=80&v=4\",\"user\":{\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/219334227?s=80&v=4\"}},{\"name\":\"smrdotgg\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/49459061?s=80&v=4\",\"user\":{\"login\":\"smrdotgg\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/49459061?s=80&v=4\"}}]},\"statusCheckRollup\":{\"state\":\"FAILURE\"},\"parents\":{\"nodes\":[{\"oid\":\"24b8f0d1758c3b99c354de86b48fc7306b4c3a55\"}]}}]}}}}}"
+
+    // Page 1 on branch: single GraphQL request, returns co-authors, status check, parents, and more=true.
+    let q1 = patch.Query.Commits { repo: repo(), rev: "sample/diff", path: "", page: 1 }
+    assert q1.prefetch_cost() == 1
+    let (reqs1, res1) = run_scripted(q1.clone(), [ok_str(page1_json.clone())])
+    assert reqs1.len() == 1
+    assert var_of(reqs1[0], "e") == "sample/diff^{commit}"
+    assert reqs1[0].desc.contains("history(first:35)")
+    assert reqs1[0].desc.contains("authors(first:10)")
+    let .Ok(.Commits { commits: c1, more: m1 }) = res1 else { assert false; return }
+    assert m1 && c1.len() == 1
+    assert c1[0].author.login == "johnrobertsimpson"
+    assert c1[0].authors_words() == "johnrobertsimpson and smrdotgg"
+    assert c1[0].check == .Failed
+    assert c1[0].parents == ["24b8f0d1758c3b99c354de86b48fc7306b4c3a55"]
+
+    // Page 2 on branch with path: resolves head OID first, then requests cursor "<oid> 34" with path filter.
+    let oid_json = "{\"data\":{\"repository\":{\"object\":{\"oid\":\"514c26be843051727b131d4b7bdd6460c3bef5dc\"}}}}"
+    let page2_json = "{\"data\":{\"repository\":{\"object\":{\"history\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"oid\":\"bf9a244f4ee251910d36dbc96f7ae428a4b93e09\",\"messageHeadline\":\"Init\",\"messageBody\":\"\",\"committedDate\":\"2026-12-31T03:13:40Z\",\"author\":{\"name\":\"smrdotgg\",\"avatarUrl\":\"\",\"user\":{\"login\":\"smrdotgg\",\"avatarUrl\":\"\"}},\"authors\":{\"nodes\":[{\"name\":\"smrdotgg\",\"avatarUrl\":\"\",\"user\":{\"login\":\"smrdotgg\",\"avatarUrl\":\"\"}}]},\"statusCheckRollup\":null,\"parents\":{\"nodes\":[]}}]}}}}}"
+    let q2 = patch.Query.Commits { repo: repo(), rev: "sample/diff", path: "src/main.blood", page: 2 }
+    assert q2.prefetch_cost() == 2
+    let (reqs2, res2) = run_scripted(q2.clone(), [ok_str(oid_json.clone()), ok_str(page2_json.clone())])
+    assert reqs2.len() == 2
+    assert var_of(reqs2[0], "e") == "sample/diff^{commit}"
+    assert var_of(reqs2[1], "a") == "514c26be843051727b131d4b7bdd6460c3bef5dc 34"
+    assert reqs2[1].desc.contains("path:\"src/main.blood\"")
+    let .Ok(.Commits { commits: c2, more: m2 }) = res2 else { assert false; return }
+    assert !m2 && c2.len() == 1 && c2[0].author.login == "smrdotgg" && c2[0].authors.len() == 1
+
+    // Page 2 when rev is already a 40-char hex SHA skips OID lookup (1 request).
+    let sha40 = "514c26be843051727b131d4b7bdd6460c3bef5dc"
+    let q2_sha = patch.Query.Commits { repo: repo(), rev: sha40.clone(), path: "", page: 2 }
+    let (reqs2_sha, res2_sha) = run_scripted(q2_sha, [ok_str(page2_json.clone())])
+    assert reqs2_sha.len() == 1
+    assert var_of(reqs2_sha[0], "a") == "$sha40 34"
+    assert res2_sha is .Ok(.Commits { commits: cs, more: false }) && cs.len() == 1
+
+    // Cache replay round-trip for both page 1 and page 2.
+    assert patch.replay_query(q1, [ok_str(page1_json)]) is .Some(.Commits { commits: rc1, more: true }) && rc1[0].authors_words() == "johnrobertsimpson and smrdotgg"
+    assert patch.replay_query(q2, [ok_str(oid_json), ok_str(page2_json)]) is .Some(.Commits { commits: rc2, more: false }) && rc2[0].author.login == "smrdotgg"
+}
+
+test "Query.Commit resolves co-authors via GraphQL, skips extra call for single-author commits, and falls back to trailer parsing" {
+    // 1. Single-author commit (no Co-authored-by trailer) -> 1 REST request only.
+    let single_rest = "{\"sha\":\"bf9a244f4ee251910d36dbc96f7ae428a4b93e09\",\"author\":{\"login\":\"smrdotgg\",\"avatar_url\":\"https://avatars.githubusercontent.com/u/49459061\"},\"commit\":{\"author\":{\"name\":\"smrdotgg\",\"email\":\"49459061+smrdotgg@users.noreply.github.com\"},\"committer\":{\"date\":\"2026-12-31T03:13:40Z\"},\"message\":\"Init repo\\n\\nJust one author.\"},\"parents\":[],\"stats\":{\"additions\":5,\"deletions\":0},\"files\":[]}"
+    let q_single = patch.Query.Commit { repo: repo(), sha: "bf9a244f4ee251910d36dbc96f7ae428a4b93e09" }
+    let (s_reqs, s_res) = run_scripted(q_single.clone(), [ok_str(single_rest.clone())])
+    assert s_reqs.len() == 1 && s_reqs[0].desc.starts_with("GET repos/")
+    let .Ok(.Commit { commit: sc, additions: 5, .. }) = s_res else { assert false; return }
+    assert sc.author.login == "smrdotgg" && sc.authors.len() == 1 && sc.authors_words() == "smrdotgg"
+
+    // 2. Co-authored commit (514c26b) -> REST + GraphQL authors resolution.
+    let co_rest = "{\"sha\":\"514c26be843051727b131d4b7bdd6460c3bef5dc\",\"author\":{\"login\":\"johnrobertsimpson\",\"avatar_url\":\"https://avatars.githubusercontent.com/u/219334227\"},\"commit\":{\"author\":{\"name\":\"johnrobertsimpson\",\"email\":\"219334227+johnrobertsimpson@users.noreply.github.com\"},\"committer\":{\"date\":\"2026-12-31T03:14:35Z\"},\"message\":\"Exercise mixed file changes\\n\\nCo-authored-by: smrdotgg <49459061+smrdotgg@users.noreply.github.com>\"},\"parents\":[{\"sha\":\"24b8f0d1758c3b99c354de86b48fc7306b4c3a55\"}],\"stats\":{\"additions\":12,\"deletions\":3},\"files\":[]}"
+    let co_gql = "{\"data\":{\"repository\":{\"object\":{\"author\":{\"name\":\"johnrobertsimpson\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/219334227?s=80&v=4\",\"user\":{\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/219334227?s=80&v=4\"}},\"authors\":{\"nodes\":[{\"name\":\"johnrobertsimpson\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/219334227?s=80&v=4\",\"user\":{\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/219334227?s=80&v=4\"}},{\"name\":\"smrdotgg\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/49459061?s=80&v=4\",\"user\":{\"login\":\"smrdotgg\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/49459061?s=80&u=ec75&v=4\"}}]}}}}}"
+    let q_co = patch.Query.Commit { repo: repo(), sha: "514c26b" }
+    let (co_reqs, co_res) = run_scripted(q_co.clone(), [ok_str(co_rest.clone()), ok_str(co_gql.clone())])
+    assert co_reqs.len() == 2
+    assert co_reqs[0].desc.starts_with("GET repos/")
+    assert co_reqs[1].desc.contains("authors(first:10)")
+    assert var_of(co_reqs[1], "e") == "514c26be843051727b131d4b7bdd6460c3bef5dc^{commit}"
+    let .Ok(.Commit { commit: cc, additions: 12, deletions: 3, .. }) = co_res else { assert false; return }
+    assert cc.author.login == "johnrobertsimpson"
+    assert cc.authors.len() == 2
+    assert cc.authors[1].login == "smrdotgg" && cc.authors[1].avatar == "https://avatars.githubusercontent.com/u/49459061?s=80&u=ec75&v=4"
+    assert cc.authors_words() == "johnrobertsimpson and smrdotgg"
+    assert cc.parents == ["24b8f0d1758c3b99c354de86b48fc7306b4c3a55"]
+
+    // 3. Soft-error fallback on GraphQL parses Co-authored-by trailers, resolves noreply logins,
+    // keeps git-only co-authors, and deduplicates primary & duplicate co-authors by login and email.
+    let multi_rest = "{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"author\":{\"login\":\"johnrobertsimpson\",\"avatar_url\":\"https://avatars.githubusercontent.com/u/219334227\"},\"commit\":{\"author\":{\"name\":\"John Simpson\",\"email\":\"john@example.com\"},\"committer\":{\"date\":\"2026-12-31T03:14:35Z\"},\"message\":\"Pair work\\r\\n\\r\\nCo-authored-by: John Simpson <john@example.com>\\r\\nCo-Authored-By: Sam R <49459061+smrdotgg@users.noreply.github.com>\\r\\nco-authored-by: SMRDOTGG <smrdotgg@users.noreply.github.com>\\r\\nCo-authored-by: Jane Doe <jane@example.com>\\r\\nCo-authored-by: Jane Doe <jane@example.com>\"},\"parents\":[],\"stats\":{\"additions\":1,\"deletions\":1},\"files\":[]}"
+    let q_fb = patch.Query.Commit { repo: repo(), sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    let (fb_reqs, fb_res) = run_scripted(q_fb.clone(), [ok_str(multi_rest.clone()), .Err { err: .RateLimited }])
+    assert fb_reqs.len() == 2
+    let .Ok(.Commit { commit: fc, .. }) = fb_res else { assert false; return }
+    assert fc.author.login == "johnrobertsimpson"
+    assert fc.authors.len() == 3
+    assert fc.authors[0].login == "johnrobertsimpson"
+    assert fc.authors[1].login == "smrdotgg"
+    assert fc.authors[2].login == "Jane Doe" && fc.authors[2].avatar == ""
+    assert fc.authors_words() == "johnrobertsimpson, smrdotgg, and Jane Doe"
+
+    // 4. Cache replay round-trips single-author, GraphQL-enriched, and soft-fallback commits.
+    assert patch.replay_query(q_single, [ok_str(single_rest)]) is .Some(.Commit { commit: r_s, .. }) && r_s.authors_words() == "smrdotgg"
+    assert patch.replay_query(q_co, [ok_str(co_rest), ok_str(co_gql)]) is .Some(.Commit { commit: r_co, .. }) && r_co.authors_words() == "johnrobertsimpson and smrdotgg"
+    assert patch.replay_query(q_fb, [ok_str(multi_rest), .Err { err: .RateLimited }]) is .Some(.Commit { commit: r_fb, .. }) && r_fb.authors_words() == "johnrobertsimpson, smrdotgg, and Jane Doe"
+}

@@ -160,12 +160,14 @@ pub fn Query.prefetch_cost(q: Query) -> u64 {
         .ReviewThreads { .. } => 3
         .Contributors { .. } => 2
         .Blob { .. } => 2
+        .Commits { page, .. } => if page > 1 { 2 } else { 1 }
         _ => 1
     }
 }
 
 priv const MARKDOWN: str = "application/vnd.github.html"
 priv const TICKETS_PER_PAGE: u64 = 25
+priv const COMMITS_PER_PAGE: u64 = 35
 /// How many names one `Latest` asks about.
 pub const LATEST_PART: u64 = 40
 
@@ -201,6 +203,20 @@ priv fn trim_slashes(path: str) -> str {
     while lo < hi && path.byte(lo) == '/' { lo += 1 }
     while hi > lo && path.byte(hi - 1) == '/' { hi -= 1 }
     path[lo..hi].clone()
+}
+
+/// Git revision expression peeled to a commit (handles branches, lightweight/annotated tags, SHAs, and HEAD).
+priv fn commit_expr(rev: str) -> str {
+    let r = head_or(rev)
+    if r.ends_with("^{commit}") { r } else { "${r}^{commit}" }
+}
+
+priv fn fetch_commit_authors(repo: RepoId, sha: str) -> Option<Vec<Actor>> needs { GitHub } {
+    let query = "query($$o:String!,$$n:String!,$$e:String!){repository(owner:$$o,name:$$n){object(expression:$$e){...on Commit{author{name avatarUrl(size:80) user{login avatarUrl(size:80)}} authors(first:10){nodes{name avatarUrl(size:80) user{login avatarUrl(size:80)}}}}}}}"
+    let v = ask(.Graph { query, vars: [("o", repo.owner.clone()), ("n", repo.name.clone()), ("e", commit_expr(sha))] }) catch { _ => return .None }
+    let .Some(obj) = at(v, "data.repository.object") else { return .None }
+    let authors = read_commit_authors(obj)
+    if authors.len() == 0 { .None } else { .Some(authors) }
 }
 
 priv fn ask(r: Request) -> std.json.Value needs { GitHub } fails { ApiError } {
@@ -424,17 +440,42 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             .Blob { blob: read_blob(body, clean) }
         }
         .Commits { repo, rev, path, page } => {
-            let where_ = ""
-            if !rev.is_empty() { where_.push("&sha=${encoded(rev)}") }
-            if !path.is_empty() { where_.push("&path=${encoded(path)}") }
-            let v = ask(rest("repos/${repo.slug()}/commits?per_page=35&page=$page$where_"))?
-            let commits = each(v, "") { c => read_rest_commit(c) }
-            .Commits { more: commits.len() == 35, commits }
+            let p = if page == 0 { 1 } else { page }
+            let expr = commit_expr(rev)
+            let path_arg = if path.is_empty() { "" } else { ",path:${quoted(path)}" }
+            let v: std.json.Value = if p <= 1 {
+                let query = "query($$o:String!,$$n:String!,$$e:String!){repository(owner:$$o,name:$$n){object(expression:$$e){...on Commit{history(first:$COMMITS_PER_PAGE$path_arg){pageInfo{hasNextPage} nodes{...C statusCheckRollup{state} parents(first:2){nodes{oid}}}}}}}} $COMMIT"
+                ask(.Graph { query, vars: [("o", repo.owner.clone()), ("n", repo.name.clone()), ("e", expr)] })?
+            } else {
+                let oid = if rev.len() == 40 && is_hex_sha(rev) {
+                    rev.clone()
+                } else {
+                    let oid_q = "query($$o:String!,$$n:String!,$$e:String!){repository(owner:$$o,name:$$n){object(expression:$$e){...on Commit{oid}}}}"
+                    let ov = ask(.Graph { query: oid_q, vars: [("o", repo.owner.clone()), ("n", repo.name.clone()), ("e", expr.clone())] })?
+                    let found = text(ov, "data.repository.object.oid")
+                    if found.is_empty() { fail .NotFound }
+                    found
+                }
+                let after = "$oid ${(p - 1) * COMMITS_PER_PAGE - 1}"
+                let query = "query($$o:String!,$$n:String!,$$e:String!,$$a:String!){repository(owner:$$o,name:$$n){object(expression:$$e){...on Commit{history(first:$COMMITS_PER_PAGE,after:$$a$path_arg){pageInfo{hasNextPage} nodes{...C statusCheckRollup{state} parents(first:2){nodes{oid}}}}}}}} $COMMIT"
+                ask(.Graph { query, vars: [("o", repo.owner.clone()), ("n", repo.name.clone()), ("e", expr), ("a", after)] })?
+            }
+            let .Some(obj) = at(v, "data.repository.object") else { fail .NotFound }
+            let commits = each(obj, "history.nodes") { c => read_commit(c) }
+            .Commits { more: flag(obj, "history.pageInfo.hasNextPage"), commits }
         }
         .Commit { repo, sha } => {
             let v = ask(rest("repos/${repo.slug()}/commits/$sha?per_page=100"))?
+            let commit = read_rest_commit(v)
+            if has_coauthor_trailer(text(v, "commit.message")) {
+                let target = if !commit.sha.is_empty() { commit.sha.clone() } else { sha.clone() }
+                if fetch_commit_authors(repo, target) is .Some(resolved) && resolved.len() > 0 {
+                    commit.author = resolved[0].clone()
+                    commit.authors = resolved
+                }
+            }
             .Commit {
-                commit: read_rest_commit(v), files: each(v, "files") { f => read_file(f) },
+                commit, files: each(v, "files") { f => read_file(f) },
                 additions: count(v, "stats.additions"), deletions: count(v, "stats.deletions"),
             }
         }
@@ -650,19 +691,19 @@ priv fn page_cursor(page: u64) -> str {
 // The GraphQL. `A` is an actor, `C` a commit.
 
 priv const ACTOR: str = "fragment A on Actor{__typename login avatarUrl(size:80)}"
-priv const COMMIT: str = "fragment C on Commit{oid messageHeadline messageBody committedDate author{name avatarUrl(size:80) user{login avatarUrl(size:80)}}}"
+priv const COMMIT: str = "fragment C on Commit{oid messageHeadline messageBody committedDate author{name avatarUrl(size:80) user{login avatarUrl(size:80)}} authors(first:10){nodes{name avatarUrl(size:80) user{login avatarUrl(size:80)}}}}"
 priv const CARD: str = "fragment R on Repository{owner{login} name description primaryLanguage{name color} stargazerCount forkCount isPrivate isFork isArchived pushedAt}"
 priv const MY_REPOS: str = "{viewer{repositories(first:60,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){nodes{...R}}}}"
 priv const ALL_MY_REPOS_FIRST: str = "{viewer{repositories(first:100,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){pageInfo{hasNextPage endCursor} nodes{...R}}}}"
 priv const ALL_MY_REPOS_NEXT: str = "query($$cursor:String!){viewer{repositories(first:100,after:$$cursor,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){pageInfo{hasNextPage endCursor} nodes{...R}}}}"
 priv const FIND_REPOS: str = "query($$q:String!){search(query:$$q,type:REPOSITORY,first:30){nodes{...R}}}"
-priv const REPO: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){name owner{login avatarUrl(size:80)} description homepageUrl isPrivate isArchived isFork isTemplate stargazerCount forkCount parent{nameWithOwner} watchers{totalCount} issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount} licenseInfo{name spdxId} defaultBranchRef{name} repositoryTopics(first:20){nodes{topic{name}}} languages(first:20,orderBy:{field:SIZE,direction:DESC}){totalSize edges{size node{name color}}} releases{totalCount} latestRelease{name tagName publishedAt} branches:refs(refPrefix:\"refs/heads/\"){totalCount} tags:refs(refPrefix:\"refs/tags/\"){totalCount} packages{totalCount} deployments{totalCount} codeOfConduct{name} securityPolicyUrl contributingGuidelines{url} viewerHasStarred viewerSubscription}}"
+priv const REPO: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){name owner{login avatarUrl(size:80)} description homepageUrl isPrivate isArchived isFork isTemplate stargazerCount forkCount parent{nameWithOwner} watchers{totalCount} issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount} licenseInfo{name spdxId} defaultBranchRef{name} repositoryTopics(first:20){nodes{topic{name}}} languages(first:20,orderBy:{field:SIZE,direction:DESC}){totalSize edges{size node{name color}}} releases(first:100){totalCount nodes{isDraft}} latestRelease{name tagName publishedAt} branches:refs(refPrefix:\"refs/heads/\"){totalCount} tags:refs(refPrefix:\"refs/tags/\"){totalCount} packages{totalCount} deployments{totalCount} codeOfConduct{name} securityPolicyUrl contributingGuidelines{url} viewerHasStarred viewerSubscription}}"
 priv const ISSUE_META: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){hasIssuesEnabled viewerPermission labels(first:100,orderBy:{field:NAME,direction:ASC}){nodes{name color description}} assignableUsers(first:100){nodes{login avatarUrl(size:80)}}}}"
 priv const REFS: str = "query($$o:String!,$$n:String!,$$q:String!){repository(owner:$$o,name:$$n){branches:refs(refPrefix:\"refs/heads/\",query:$$q,first:100,orderBy:{field:ALPHABETICAL,direction:ASC}){nodes{name}} tags:refs(refPrefix:\"refs/tags/\",query:$$q,first:100,orderBy:{field:TAG_COMMIT_DATE,direction:DESC}){nodes{name}}}}"
 priv const BLOB: str = "query($$o:String!,$$n:String!,$$e:String!,$$p:String!){repository(owner:$$o,name:$$n){blob:object(expression:$$e){__typename ...on Blob{byteSize isBinary isTruncated text oid}} tree:object(expression:$$p){...on Tree{entries{name mode}}}}}"
 
 priv fn tickets_query(page: u64) -> str {
-    "query($$q:String!,$$a:String!,$$b:String!){found:search(query:$$q,type:ISSUE,first:$TICKETS_PER_PAGE${page_cursor(page)}){issueCount nodes{__typename ...on Issue{number title state stateReason author{...A} createdAt closedAt labels(first:12){nodes{name color}} assignees(first:4){nodes{login avatarUrl(size:80)}} comments{totalCount} milestone{title} closedByPullRequestsReferences(first:1){totalCount}} ...on PullRequest{number title state isDraft author{...A} createdAt closedAt mergedAt reviewDecision labels(first:12){nodes{name color}} assignees(first:4){nodes{login avatarUrl(size:80)}} comments{totalCount} milestone{title} closingIssuesReferences(first:1){totalCount} commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}} open:search(query:$$a,type:ISSUE,first:0){issueCount} closed:search(query:$$b,type:ISSUE,first:0){issueCount}} $ACTOR"
+    "query($$q:String!,$$a:String!,$$b:String!){found:search(query:$$q,type:ISSUE,first:$TICKETS_PER_PAGE${page_cursor(page)}){issueCount nodes{__typename ...on Issue{number title state stateReason author{...A} createdAt closedAt labels(first:12){nodes{name color}} assignees(first:4){nodes{login avatarUrl(size:80)}} comments{totalCount} milestone{title} closedByPullRequestsReferences(first:1){totalCount}} ...on PullRequest{number title state isDraft author{...A} createdAt closedAt mergedAt reviewDecision labels(first:12){nodes{name color}} assignees(first:4){nodes{login avatarUrl(size:80)}} totalCommentsCount milestone{title} closingIssuesReferences(first:1){totalCount} commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}} open:search(query:$$a,type:ISSUE,first:0){issueCount} closed:search(query:$$b,type:ISSUE,first:0){issueCount}} $ACTOR"
 }
 
 priv const EVENT_TYPES: str = "ISSUE_COMMENT,CLOSED_EVENT,REOPENED_EVENT,LABELED_EVENT,UNLABELED_EVENT,ASSIGNED_EVENT,UNASSIGNED_EVENT,CROSS_REFERENCED_EVENT,REFERENCED_EVENT,RENAMED_TITLE_EVENT,MILESTONED_EVENT,DEMILESTONED_EVENT,LOCKED_EVENT,PINNED_EVENT,CONNECTED_EVENT"
