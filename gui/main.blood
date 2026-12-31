@@ -281,6 +281,7 @@ priv fn hydrate_disk(mut a: App, disk: patch.DiskCache) -> bool needs { std.sys.
             a.rows.clear()
             a.mark_layout_dirty()
             a.ask()
+            a.try_reveal_target()
         }
     }
     any
@@ -478,7 +479,10 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 hang(mut w, mut a, mut asked, mut anims, move x, ruler.scripts)
                 changed = true
             }
-            if a.prepare(mut ruler, w) { changed = true }
+            if a.prepare(mut ruler, w) {
+                changed = true
+                a.repin_reveal()
+            }
         }
         for c in move page_chores_restoring(mut r, mut a, mut changed, mut restoring) {
             match move c {
@@ -568,10 +572,10 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         if anims.play(mut r, now_ms(), a.window_focused, changed) { changed = true }
         if changed || restoring.active || a.chores.len() > 0 {
             r.invalidate(ui.app.MAIN)
-            if restoring.active || a.chores.len() > 0 || (changed && !a.pending_file_jump.is_empty()) { r.wake_now() }
+            if restoring.active || a.chores.len() > 0 || (changed && (!a.pending_file_jump.is_empty() || a.reveal_pin is .Some(_))) { r.wake_now() }
         }
         if !flags.shot.is_empty() {
-            quiet = if changed || scrolling || a.store.flying > 0 || a.store.next_retry_ms() is .Some(_) || a.running > 0 || painting > 0 || !a.auth_switching.is_empty() { 0 } else { quiet + 1 }
+            quiet = if changed || scrolling || a.chores.len() > 0 || a.store.flying > 0 || a.store.next_retry_ms() is .Some(_) || a.running > 0 || painting > 0 || !a.auth_switching.is_empty() { 0 } else { quiet + 1 }
             if quiet == 6 {
                 let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.screenshot(flags.shot) }
                 return 0
@@ -744,21 +748,40 @@ pub fn page_chores(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut change
 
 /// Like `page_chores`, while also coordinating deferred `RestoreScroll` retries with `restoring`.
 pub fn page_chores_restoring(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut changed: bool, mut restoring: ScrollRestore) -> Vec<Chore> needs { ui.WindowHost } {
+    let _ = a.consume_user_scroll()
     if a.heed_press() { changed = true }
     let stale = changed || !pane_drawn(mut r, a.visit)
     let rest: Vec<Chore> = []
     for c in move a.take_chores(stale) {
         match move c {
-            .Top { offset } => { restoring.cancel(); scroll_to_id(mut r, pane(a.visit), offset); changed = true }
-            .RestoreScroll { offset } => { restoring.arm(a.visit, offset) }
-            .Reveal { id } => { if a.menu == .Shortcuts { let _ = reveal(mut r, shortcuts_pane(), id, ROW_BESIDE) } else { let _ = reveal(mut r, pane(a.visit), id) }; changed = true }
-            .RevealSpan { id, end } => { let _ = reveal_span(mut r, pane(a.visit), id, end); changed = true }
+            .Top { offset } => { a.clear_reveal_pin(); restoring.cancel(); scroll_to_id(mut r, pane(a.visit), offset); changed = true }
+            .RestoreScroll { offset } => { a.clear_reveal_pin(); restoring.arm(a.visit, offset) }
+            .Reveal { id } => {
+                if a.menu == .Shortcuts {
+                    let _ = reveal(mut r, shortcuts_pane(), id, ROW_BESIDE)
+                    changed = true
+                } else if reveal(mut r, pane(a.visit), id) {
+                    changed = true
+                }
+            }
+            .RevealSpan { id, end } => {
+                if reveal_span(mut r, pane(a.visit), id, end) { changed = true }
+            }
             // After a scroll the window has to be drawn again before anything there can get the keyboard.
             .Hold { id } => if changed || stale { a.chores.push(.Hold { id }) } else if a.keys_at() == Option.Some(id) {
                 if reveal(mut r, pane(a.visit), id) { a.chores.push(.Hold { id }) } else { tell(mut r, mut a, .HoldKeys) }
                 changed = true
             }
             other => rest.push(move other)
+        }
+    }
+    // While a deep-link pin is active and layout has settled, re-verify that the pinned target
+    // still sits inside the viewport (recovering from late tall images or reflows above it).
+    if !stale && a.reveal_pin is .Some(pin) {
+        if pin.visit != a.visit {
+            a.reveal_pin = .None
+        } else if reveal_span(mut r, pane(a.visit), pin.id, pin.end) {
+            changed = true
         }
     }
     // An answer took the repository away that had the keyboard. The next key may be there already.
@@ -779,8 +802,10 @@ priv fn scroll_scene(mut w: ui.Scene<Do>, id: ui.Id, y: f32) -> bool {
     let cur = w.eph.scroll_at(id, now_ns).x
     let by = std.num.clamp(y, 0.0, most) - cur
     let moved = w.eph.scroll_by(id, by, most, now_ns)
-    if moved || cancelled { w.scroll_moved = true }
-    w.invalidate()
+    if moved || cancelled {
+        w.scroll_moved = true
+        w.invalidate()
+    }
     moved
 }
 
@@ -837,8 +862,26 @@ priv fn reveal_span_in_box(mut w: ui.Scene<Do>, port: ui.Id, id: ui.Id, end: ui.
         }
         return false
     }
+    // A target taller than the viewport is already revealed once its top margin sits in view.
+    if beside == 0.0 && (bottom - top) > room.h && top >= room.y - 0.5 && top <= room.y + 24.5 {
+        if w.eph.cancel_wheel_ease(port, w.now_ns) {
+            w.scroll_moved = true
+            w.invalidate()
+        }
+        return false
+    }
     let by = if beside == 0.0 { top - room.y - 24.0 } else if above > 0.0 { -above } else { below }
-    scroll_scene(mut w, port, std.num.max(w.eph.scroll_at(port, w.now_ns).x + by, 0.0))
+    let cur = w.eph.scroll_at(port, w.now_ns).x
+    let most: f32 = if content_h(w, port) is .Some(m) { m } else { 0.0 }
+    let target = std.num.clamp(std.num.max(cur + by, 0.0), 0.0, most)
+    if std.f32.abs(target - cur) < 0.5 {
+        if w.eph.cancel_wheel_ease(port, w.now_ns) {
+            w.scroll_moved = true
+            w.invalidate()
+        }
+        return false
+    }
+    scroll_scene(mut w, port, target)
 }
 
 /// Lets the app choose what to load ahead of time from what the window shows.
@@ -938,7 +981,11 @@ pub fn measure(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
         }
         r.restore_slot(ix, move lw)
     }
+    let _ = a.consume_user_scroll()
     a.scrolled = at
+    if a.reveal_pin is .Some(pin) && pin.visit != a.visit {
+        a.reveal_pin = .None
+    }
     let near = std.f32.floor(at / STRIDE) * STRIDE
     let was_measured = a.long_measured
     if measured_now { a.long_measured = true }

@@ -44,9 +44,16 @@ pub fn compose_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: 
     thread_line(mut v, l, "compose-line", 16.0)
     if state != .Open {
         let st = v.style(ui.Style { bg: .Some(l.subtle), border: .Some(l.border), border_w: 1.0, radius: 6.0 })
+        let why_text = if state == .Archived {
+            "This repository has been archived by the owner. It is now read-only."
+        } else {
+            let reason = patch.lock_reason_words(t.lock_reason)
+            if reason.is_empty() { "This conversation has been locked and limited to collaborators." }
+            else { "This conversation has been locked as $reason and limited to collaborators." }
+        }
         v.row("closed", ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.all(16.0), style: st }) { mut v =>
             v.row("sign", ui.Box { w: .Fixed(16.0), h: .Fixed(21.0), align: .Center }) { mut v => icon(mut v, .Lock, 16.0, l.muted) }
-            prose(mut v, "why", if state == .Archived { "This repository is archived and read-only." } else { "This conversation is locked." }, regular(14.0), l.muted)
+            prose(mut v, "why", why_text, regular(14.0), l.muted)
         }
         return
     }
@@ -121,7 +128,7 @@ priv fn reason_menu(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targe
         let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
         for x in [
             (patch.CloseReason.Completed, "completed", Icon.IssueClosed, "Close as completed", "Done, closed, fixed, resolved"),
-            (patch.CloseReason.NotPlanned, "not-planned", Icon.Skip, "Close as not planned", "Won't fix, can't repro, duplicate, stale"),
+            (patch.CloseReason.NotPlanned, "not-planned", Icon.Skip, "Close as not planned", "Won't fix, can't repro, stale"),
         ] {
             let on = a.compose.reason == x.0
             v.row(x.1, ui.Box { h: .Fixed(52.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: item }) { mut v =>
@@ -139,28 +146,14 @@ priv fn reason_menu(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targe
     }
 }
 
-/// GitHub permalink for a thread opening post, issue comment, review, or review comment; empty when unavailable.
-pub fn comment_url(a: App, c: patch.Comment, target: patch.CommentTarget) -> str {
-    let .Thread { repo, number, .. } = a.page else { return "" }
-    if number == 0 || repo.owner.is_empty() || repo.name.is_empty() { return "" }
-    let is_pull = target is .Pull | .Review | .ReviewComment
-        || (a.store.thread(repo, number) is .Some(t) && t.pull is .Some(_))
-    let kind = if is_pull { "pull" } else { "issues" }
-    let base = "https://github.com/${repo.slug()}/$kind/$number"
-    match target {
-        .Issue | .Pull => base
-        .IssueComment => if c.database_id > 0 { "$base#issuecomment-${c.database_id}" } else { "" }
-        .Review => if c.database_id > 0 { "$base#pullrequestreview-${c.database_id}" } else { "" }
-        .ReviewComment => if c.database_id > 0 { "$base#discussion_r${c.database_id}" } else { "" }
-    }
-}
-
-/// The dots in a comment's head, and the menu under them. A comment with nothing in its menu has none.
-pub fn comment_menu(a: App, l: Look, key: str, c: patch.Comment, target: patch.CommentTarget, quotes: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    let (quote, edit, delete) = comment_actions(c, target, quotes)
-    let url = comment_url(a, c, target)
-    let has_link = !url.is_empty()
-    if !has_link && !quote && !edit && !delete { return }
+/// The dots in a comment's head, and the menu under them. Always offers Copy link / Copy Markdown
+/// when available, including on locked, read-only, collapsed/minimized, and Files Changed comments.
+pub fn comment_menu(a: App, l: Look, key: str, c: patch.Comment, target: patch.CommentTarget, quotes: bool, mut v: ui.View<Do>, tucked: bool = false) needs { Pictures, Targets } {
+    let permalink = a.comment_permalink(target, c.database_id)
+    let has_link = !permalink.is_empty()
+    let has_md = !c.raw.is_empty()
+    let (quote, edit, delete) = if tucked { (false, false, false) } else { comment_actions(c, target, quotes) }
+    if !has_link && !has_md && !quote && !edit && !delete { return }
     if a.deleting.contains(c.id) { say(mut v, "Deleting…", regular(12.0), l.muted); return }
     let mark = mark_of(c, key)
     // A size of its own, so that the menu hangs from its right edge and moves nothing.
@@ -172,8 +165,15 @@ pub fn comment_menu(a: App, l: Look, key: str, c: patch.Comment, target: patch.C
         if a.menu != .Comment || a.menu_on != mark { return }
         v.col("menu", ui.Box { w: .Fixed(180.0), pad: ui.Insets.all(8.0), style: menu_style(mut v, l) }) { mut v =>
             if has_link {
-                menu_item(mut v, l, "copy-link", "Copy link", l.fg)
-                on_act(mut v, .Copy { text: url.clone() })
+                menu_item(mut v, l, "copy_link", "Copy link", l.fg)
+                on_act(mut v, .Copy { text: permalink.clone() })
+            }
+            if has_md {
+                menu_item(mut v, l, "copy_md", "Copy Markdown", l.fg)
+                on_act(mut v, .Copy { text: c.raw.clone() })
+            }
+            if (has_link || has_md) && (quote || edit) {
+                v.col("gap_copy", ui.Box { pad: ui.Insets.xy(0.0, 4.0) }) { mut v => rule(mut v, "r", l.soft) }
             }
             if quote {
                 // The comment that is being sent stays as it is.
@@ -187,7 +187,7 @@ pub fn comment_menu(a: App, l: Look, key: str, c: patch.Comment, target: patch.C
                 if on { on_act(mut v, .EditComment { target, id: c.id.clone(), raw: c.raw.clone() }) }
             }
             if !delete { return }
-            if has_link || quote || edit { v.col("gap", ui.Box { pad: ui.Insets.xy(0.0, 4.0) }) { mut v => rule(mut v, "r", l.soft) } }
+            if has_link || has_md || quote || edit { v.col("gap", ui.Box { pad: ui.Insets.xy(0.0, 4.0) }) { mut v => rule(mut v, "r", l.soft) } }
             if !a.confirm {
                 let on = !a.is_changing(c.id)
                 menu_item(mut v, l, "delete", "Delete", if on { l.danger } else { l.muted })
