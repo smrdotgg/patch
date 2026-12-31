@@ -11,7 +11,7 @@ These are in the app, all under the MIT License below:
 | [wgpu-native](https://github.com/gfx-rs/wgpu-native) | the Linux desktop app | Copyright (c) 2021 The gfx-rs developers |
 
 Blood's own packages build on other people's work, which
-[its notices](https://github.com/anomalyco/blood/blob/v0.0.26/THIRD-PARTY-NOTICES.md) list.
+[its notices](https://github.com/anomalyco/blood/blob/v0.0.28/THIRD-PARTY-NOTICES.md) list.
 
 ## MIT License
 

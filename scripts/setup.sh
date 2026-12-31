@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Gets what the app is built with: Blood 0.0.26, and on Linux what its `ui` package links with.
+# Gets what the app is built with: Blood 0.0.28, and on Linux what its `ui` package links with.
 #
 #   scripts/setup.sh [folder]    # ~/.local/blood when no folder is given
 #
@@ -7,7 +7,7 @@
 # A Mac needs Xcode's command line tools as well.
 set -euo pipefail
 
-version=0.0.26
+version=0.0.28
 wgpu=v29.0.1.1
 to="${1:-$HOME/.local/blood}"
 work="$(mktemp -d)"
@@ -22,23 +22,30 @@ use_path() { if [ -n "${GITHUB_PATH:-}" ]; then echo "$1" >> "$GITHUB_PATH"; els
 use_env() { if [ -n "${GITHUB_ENV:-}" ]; then echo "$1=$2" >> "$GITHUB_ENV"; else echo "Set: $1=$2"; fi; }
 
 case "$(uname -s)/$(uname -m)" in
-  Darwin/arm64) file="blood-$version-macos-arm64.tar.gz" sum=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 ;;
-  Linux/x86_64) file="blood-$version-linux-x86_64.tar.gz" sum=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
-  Linux/aarch64) file="blood-$version-linux-arm64.tar.gz" sum=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;;
-  MINGW*/x86_64 | MSYS*/x86_64) file="blood-$version-windows-x86_64.zip" sum=99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb ;;
+  Darwin/arm64) file="blood-$version-macos-arm64.tar.gz" sum=67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 ;;
+  Linux/x86_64) file="blood-$version-linux-x86_64.tar.gz" sum=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;;
+  Linux/aarch64) file="blood-$version-linux-arm64.tar.gz" sum=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;;
+  MINGW*/x86_64 | MSYS*/x86_64) file="blood-$version-windows-x86_64.zip" sum=096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b ;;
   *) echo "setup.sh: $(uname -s) on $(uname -m) isn't supported" >&2; exit 2 ;;
 esac
 
-if [ -e "$to/blood" ] || [ -e "$to/bin/blood.exe" ]; then
-  echo "Blood is already in $to"
-else
-  get "https://github.com/anomalyco/blood/releases/download/v$version/$file" "$work/$file" "$sum"
-  mkdir -p "$to"
-  case "$file" in
-    *.zip) /c/Windows/System32/tar.exe -xf "$(cygpath -w "$work/$file")" -C "$(cygpath -w "$to")" ;; # Git Bash has no unzip
-    *) tar -xzf "$work/$file" -C "$to" ;;
-  esac
+existing=""
+if [ -e "$to/blood" ]; then existing="$to/blood"
+elif [ -e "$to/bin/blood.exe" ]; then existing="$to/bin/blood.exe"
 fi
+installed=""
+if [ -n "$existing" ]; then installed="$("$existing" --version 2>/dev/null || true)"; fi
+case "$installed" in
+  "blood $version"|"blood $version "*) echo "Blood $version is already in $to" ;;
+  *)
+    get "https://github.com/anomalyco/blood/releases/download/v$version/$file" "$work/$file" "$sum"
+    mkdir -p "$to"
+    case "$file" in
+      *.zip) /c/Windows/System32/tar.exe -xf "$(cygpath -w "$work/$file")" -C "$(cygpath -w "$to")" ;; # Git Bash has no unzip
+      *) tar -xzf "$work/$file" -C "$to" ;;
+    esac
+    ;;
+esac
 
 case "$(uname -s)" in
   Darwin) use_path "$to" ;;

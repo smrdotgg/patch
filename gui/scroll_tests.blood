@@ -1,0 +1,357 @@
+/// Smooth notched mouse-wheel easing, programmatic scroll cancellation, and viewport measurement
+/// under Blood 0.0.28's discrete wheel-ease model.
+namespace patch_gui.scroll_tests
+
+const NOW: i64 = 1_800_000_000
+const FRAME_NS: u64 = 16_666_667
+
+layer NoPictures: patch_gui.Pictures {
+    fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+    fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
+}
+
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
+fn step(mut a: patch_gui.App, move act: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.step(move act, mut c); c }
+
+fn many_repos(n: u64) -> Vec<patch.RepoCard> {
+    let out: Vec<patch.RepoCard> = []
+    for i in 0..n {
+        out.push(patch.RepoCard {
+            id: patch.RepoId { owner: "o", name: "repo$i" }
+            about: "Repository number $i"
+            language: "Blood"
+            language_color: 0
+            stars: i
+            forks: 0
+            is_private: false
+            is_fork: false
+            is_archived: false
+            pushed: NOW - i.to_i64() * 60
+        })
+    }
+    out
+}
+
+fn home_app(n: u64, h: f32 = 600.0) -> patch_gui.App {
+    let a = patch_gui.App.new(.Home { search: "" }, true, NOW)
+    a.w = 1280.0
+    a.h = h
+    let _ = a.store.take_jobs()
+    a.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: patch.Actor { login: "mona", avatar: "" } }), gen: a.store.account_gen })
+    a.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Ok(.Repos { repos: many_repos(n) }), gen: a.store.account_gen })
+    a.focus = .None
+    a
+}
+
+struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell }
+
+fn open_home(n: u64, h: f32 = 600.0) -> Desk {
+    let a = home_app(n, h)
+    let w = ui.Scene.open<patch_gui.Do>(8192, 1280.0, h)
+    w.prefer(.Full)
+    let sh = ui.FakeShell {}
+    let d = Desk { a, w, sh }
+    d.show()
+    d.put(.Move { x: 400.0, y: 300.0 })
+    d.show()
+    d
+}
+
+fn Desk.pane(d: Desk) -> ui.Id { patch_gui.pane(d.a.visit) }
+
+fn Desk.show(mut d: Desk) {
+    d.w.invalidate()
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
+}
+
+fn Desk.put(mut d: Desk, ev: ui.Input, time_ns: u64 = 0) {
+    let t = if time_ns > 0 { time_ns } else { d.w.now_ns }
+    let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut d.w, ev, 0, ui.engine.InputMeta { button: .Left, time_ns: t })
+    let pump = first
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { draw(d.a, mut d.w.draft); pump = drv.after_draw(mut d.w) }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut d.w)
+                ui.dispatch_enqueue(mut d.w, step(mut d.a, move msg, move sink))
+                pump = drv.after_on(mut d.w)
+            }
+        }
+    }
+}
+
+fn Desk.tick(mut d: Desk, now_ns: u64) {
+    d.put(.Tick { now_ns }, now_ns)
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
+}
+
+fn Desk.displayed(d: Desk) -> f32 { d.w.eph.scroll_at(d.pane(), d.w.now_ns).x }
+
+test "notched mouse wheel eases smoothly over advancing timestamps and reaches destination cleanly" {
+    let d = open_home(80)
+    let id = d.pane()
+
+    d.put(.Wheel { x: 400.0, y: 300.0, dx: 0.0, dy: 240.0, notch: true })
+    assert d.w.scroll_of(id) == 240.0
+    assert d.w.eph.scroll_busy(d.w.now_ns)
+    assert d.displayed() == 0.0
+
+    // Anchor frame keeps scroll at 0.
+    let t: u64 = FRAME_NS
+    d.tick(t)
+    assert d.displayed() == 0.0
+    assert d.w.eph.scroll_busy(d.w.now_ns)
+
+    let prev: f32 = 0.0
+    let saw_mid = false
+    for _ in 0..30 {
+        t += FRAME_NS
+        d.tick(t)
+        let cur = d.displayed()
+        assert cur >= prev && cur <= 240.0
+        if cur > 0.0 && cur < 240.0 { saw_mid = true }
+        prev = cur
+    }
+    assert saw_mid
+    assert d.displayed() == 240.0
+    assert d.w.scroll_of(id) == 240.0
+    assert !d.w.eph.scroll_busy(d.w.now_ns)
+}
+
+test "programmatic scroll_page, reveal_page, and reveal_page_span cancel active wheel easing and land accurately" {
+    let d = open_home(80)
+    let id = d.pane()
+
+    // 1. scroll_page mid-ease lands at exact target even when target < ease destination.
+    d.put(.Wheel { x: 400.0, y: 300.0, dx: 0.0, dy: 600.0, notch: true })
+    let t: u64 = FRAME_NS
+    d.tick(t)
+    t += FRAME_NS * 3
+    d.tick(t)
+    let mid = d.displayed()
+    assert mid > 0.0 && mid < 600.0 && d.w.scroll_of(id) == 600.0 && d.w.eph.scroll_busy(d.w.now_ns)
+
+    assert patch_gui.scroll_page(mut d.w, d.a.visit, 200.0)
+    assert !d.w.eph.scroll_busy(d.w.now_ns)
+    assert std.f32.abs(d.displayed() - 200.0) < 0.01
+    assert std.f32.abs(d.w.scroll_of(id) - 200.0) < 0.01
+    d.show()
+
+    // 2. scroll_page back to current displayed offset at frame 0 of an ease cancels the ease.
+    t += 600_000_000
+    d.tick(t)
+    d.put(.Wheel { x: 400.0, y: 300.0, dx: 0.0, dy: 500.0, notch: true })
+    assert d.w.eph.scroll_busy(d.w.now_ns) && d.w.scroll_of(id) == 700.0 && d.displayed() == 200.0
+    let _ = patch_gui.scroll_page(mut d.w, d.a.visit, 200.0)
+    assert !d.w.eph.scroll_busy(d.w.now_ns)
+    assert std.f32.abs(d.displayed() - 200.0) < 0.01
+    assert std.f32.abs(d.w.scroll_of(id) - 200.0) < 0.01
+
+    // 3. reveal_page mid-ease computes delta from displayed scroll_at and cancels easing.
+    let _ = patch_gui.scroll_page(mut d.w, d.a.visit, 0.0)
+    d.show()
+    t += 600_000_000
+    d.tick(t)
+    d.put(.Wheel { x: 400.0, y: 300.0, dx: 0.0, dy: 900.0, notch: true })
+    t += FRAME_NS
+    d.tick(t)
+    t += FRAME_NS * 2
+    d.tick(t)
+    let mid2 = d.displayed()
+    assert mid2 > 0.0 && mid2 < 900.0 && d.w.eph.scroll_busy(d.w.now_ns)
+
+    let target_row = d.a.repo_row_id(25)
+    let .Some(room) = d.w.rect_of(id) else { assert false; return }
+    let .Some(row_box) = d.w.rect_of(target_row) else { assert false; return }
+    let expected_reveal = std.num.max(mid2 + (row_box.y - room.y - 24.0), 0.0)
+    assert patch_gui.reveal_page(mut d.w, d.a.visit, target_row)
+    assert !d.w.eph.scroll_busy(d.w.now_ns)
+    assert std.f32.abs(d.displayed() - expected_reveal) < 0.5
+    assert std.f32.abs(d.w.scroll_of(id) - expected_reveal) < 0.5
+    d.show()
+
+    // 4. reveal_page_span mid-ease computes delta from displayed scroll_at and cancels easing.
+    let _ = patch_gui.scroll_page(mut d.w, d.a.visit, 0.0)
+    d.show()
+    t += 600_000_000
+    d.tick(t)
+    d.put(.Wheel { x: 400.0, y: 300.0, dx: 0.0, dy: 900.0, notch: true })
+    t += FRAME_NS
+    d.tick(t)
+    t += FRAME_NS * 2
+    d.tick(t)
+    let mid3 = d.displayed()
+    assert mid3 > 0.0 && mid3 < 900.0 && d.w.eph.scroll_busy(d.w.now_ns)
+
+    let span_a = d.a.repo_row_id(30)
+    let span_b = d.a.repo_row_id(32)
+    let .Some(room3) = d.w.rect_of(id) else { assert false; return }
+    let .Some(box_a) = d.w.rect_of(span_a) else { assert false; return }
+    let .Some(box_b) = d.w.rect_of(span_b) else { assert false; return }
+    let span_top = std.num.min(box_a.y, box_b.y)
+    let expected_span = std.num.max(mid3 + (span_top - room3.y - 24.0), 0.0)
+    assert patch_gui.reveal_page_span(mut d.w, d.a.visit, span_a, span_b)
+    assert !d.w.eph.scroll_busy(d.w.now_ns)
+    assert std.f32.abs(d.displayed() - expected_span) < 0.5
+    assert std.f32.abs(d.w.scroll_of(id) - expected_span) < 0.5
+
+    // 5. reveal_page on an already-visible row mid-ease cancels the active ease instead of drifting away.
+    d.show()
+    t += 600_000_000
+    d.tick(t)
+    let settled = d.displayed()
+    d.put(.Wheel { x: 400.0, y: 300.0, dx: 0.0, dy: 500.0, notch: true })
+    assert d.w.eph.scroll_busy(d.w.now_ns)
+    assert !patch_gui.reveal_page(mut d.w, d.a.visit, span_a)
+    assert !d.w.eph.scroll_busy(d.w.now_ns)
+    assert std.f32.abs(d.displayed() - settled) < 0.5
+}
+
+test "show_mention_row cancels active wheel easing on the mention list and lands on the chosen row" {
+    let repo = patch.RepoId { owner: "a", name: "b" }
+    let people: Vec<patch.Actor> = []
+    for i in 0..15u64 { people.push(patch.Actor { login: "user$i", avatar: "" }) }
+    let a = patch_gui.App.new(.NewIssue { repo: repo.clone() }, true, NOW)
+    a.w = 400.0
+    a.h = 260.0
+    let _ = a.store.take_jobs()
+    a.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: patch.Actor { login: "mona", avatar: "" } }), gen: a.store.account_gen })
+    a.land(patch.Landed { key: patch.Query.Repo { repo: repo.clone() }.key(), result: .Ok(.Repo { info: patch.RepoInfo { id: repo.clone(), ..patch_gui.press_tests.about() } }), gen: a.store.account_gen })
+    a.land(patch.Landed { key: patch.Query.IssueMeta { repo: repo.clone() }.key(), result: .Ok(.IssueMeta { meta: patch.IssueMeta { has_issues: true, can_triage: true, labels: [], assignees: people } }), gen: a.store.account_gen })
+    a.focus = .None
+
+    let w = ui.Scene.open<patch_gui.Do>(8192, 400.0, 260.0)
+    w.prefer(.Full)
+    let d = Desk { a, w, sh: ui.FakeShell {} }
+    d.show()
+
+    // Focus the NewIssue pad and trigger `@` mention list.
+    let port = d.w.rect_of(d.pane()) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let pad = d.w.rect_of(d.a.pad_id(.NewIssue)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    if pad.y + pad.h > port.y + port.h {
+        let _ = patch_gui.scroll_page(mut d.w, d.a.visit, pad.y - port.y - 10.0)
+        d.show()
+        pad = d.w.rect_of(d.a.pad_id(.NewIssue)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    let px = pad.x + pad.w - 4.0
+    let py = std.num.min(pad.y + pad.h, port.y + port.h) - 4.0
+    d.put(.Move { x: px, y: py }, 1_000_000)
+    d.put(.Down { x: px, y: py }, 2_000_000)
+    d.put(.Up { x: px, y: py }, 3_000_000)
+    d.show()
+    assert d.a.focused_pad() == .Some(.NewIssue)
+
+    d.put(.Commit { text: "@" }, 4_000_000)
+    d.show()
+    for _ in 0..4 { if d.a.see_pad(mut d.w) { d.show() } }
+
+    let rows_id = d.a.mention_list_id(.NewIssue).child("rows")
+    let .Some(list_rect) = d.w.rect_of(rows_id) else { assert false; return }
+
+    // Start a notched wheel ease down the mention list, then advance a few frames mid-flight.
+    let t: u64 = 1_000_000_000
+    d.tick(t)
+    d.put(.Move { x: list_rect.x + 20.0, y: list_rect.y + list_rect.h / 2.0 }, t)
+    d.put(.Wheel { x: list_rect.x + 20.0, y: list_rect.y + list_rect.h / 2.0, dx: 0.0, dy: 240.0, notch: true }, t)
+    t += FRAME_NS
+    d.tick(t)
+    t += FRAME_NS * 2
+    d.tick(t)
+    let mid = d.w.eph.scroll_at(rows_id, d.w.now_ns).x
+    let target = d.w.eph.scroll_of(rows_id)
+    assert mid > 0.0 && mid < target && d.w.eph.scroll_busy(d.w.now_ns)
+
+    // Move selection to a row whose exact reveal offset is strictly between 0 and `target`.
+    // Under the old `scroll_of` bug, `to - target < 0` would be applied to `mid` and underflow toward 0.
+    let chosen: u64 = 4
+    d.a.mention.selected = chosen
+    d.a.mention.login = ""
+    d.a.mention.reveal = true
+    let expected_top = chosen.to_f32() * patch_gui.MENTION_ROW
+    let expected_to = std.num.max(std.num.min(mid, expected_top), expected_top + patch_gui.MENTION_ROW - list_rect.h)
+    assert expected_to > 0.0 && expected_to < target
+    assert d.a.see_pad(mut d.w)
+    assert !d.w.eph.scroll_busy(d.w.now_ns)
+    assert std.f32.abs(d.w.eph.scroll_at(rows_id, d.w.now_ns).x - expected_to) < 0.5
+    assert std.f32.abs(d.w.eph.scroll_of(rows_id) - expected_to) < 0.5
+
+    // Also verify revealing row 0 mid-ease cancels easing and returns cleanly to 0.0.
+    t += 600_000_000
+    d.tick(t)
+    d.put(.Wheel { x: list_rect.x + 20.0, y: list_rect.y + list_rect.h / 2.0, dx: 0.0, dy: 160.0, notch: true }, t)
+    t += FRAME_NS
+    d.tick(t)
+    t += FRAME_NS * 2
+    d.tick(t)
+    assert d.w.eph.scroll_busy(d.w.now_ns)
+    d.a.mention.selected = 0
+    d.a.mention.login = "user0"
+    d.a.mention.reveal = true
+    assert d.a.see_pad(mut d.w)
+    assert !d.w.eph.scroll_busy(d.w.now_ns)
+    assert std.f32.abs(d.w.eph.scroll_at(rows_id, d.w.now_ns).x - 0.0) < 0.01
+    assert std.f32.abs(d.w.eph.scroll_of(rows_id) - 0.0) < 0.01
+}
+
+test "measure tracks displayed scroll_at during active wheel easing and updates across stride crossings" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let a = home_app(120, 600.0)
+        let _ = r.next(mut a,
+            { s, mut sh => sh.window_with(ui.app.MAIN, "Patch", patch_gui.window_spec(false, s.w, s.h, s.dark, patch_gui.Scale.default())) },
+            { _, s, mut v => draw(s, mut v) },
+            { mut s, move act, mut c => s.step(move act, mut c) })
+        if !r.is_open(ui.app.MAIN) { return }
+        // Draw initial scene and enable full motion for smooth wheel easing.
+        r.invalidate(ui.app.MAIN)
+        let _ = r.next(mut a,
+            { s, mut sh => sh.window_with(ui.app.MAIN, "Patch", patch_gui.window_spec(false, s.w, s.h, s.dark, patch_gui.Scale.default())) },
+            { _, s, mut v => draw(s, mut v) },
+            { mut s, move act, mut c => s.step(move act, mut c) })
+
+        let id = patch_gui.pane(a.visit)
+        let t: u64 = 1_000_000_000
+        if r.find_slot(ui.app.MAIN) is .Some(ix) && move (r.take_slot(ix)) is .Some(lw) {
+            lw.session.scene.prefer(.Full)
+            lw.session.scene.now_ns = t
+            let _ = lw.session.scene.eph.scroll_wheel_notch(id, 1400.0, 4000.0, t)
+            lw.session.scene.scroll_moved = true
+            r.restore_slot(ix, move lw)
+        }
+
+        // Immediately after starting a 1400 pt wheel ease, displayed scroll is still 0 (NOT 1400!).
+        let _ = patch_gui.measure(mut r, mut a)
+        assert a.scrolled == 0.0
+        assert a.scroll == 0.0
+        assert patch_gui.scroll_busy(mut r)
+
+        // Advance wheel ease frame-by-frame and verify measure() tracks scroll_at monotonically.
+        let saw_mid = false
+        let saw_stride_crossing = false
+        let prev: f32 = 0.0
+        for _ in 0..40 {
+            t += FRAME_NS
+            let expected: f32 = 0.0
+            if r.find_slot(ui.app.MAIN) is .Some(ix) && move (r.take_slot(ix)) is .Some(lw) {
+                lw.session.scene.now_ns = t
+                let _ = lw.session.scene.eph.advance_wheel_eases(t, false)
+                expected = lw.session.scene.eph.scroll_at(id, t).x
+                r.restore_slot(ix, move lw)
+            }
+            let moved = patch_gui.measure(mut r, mut a)
+            assert std.f32.abs(a.scrolled - expected) < 0.001
+            assert a.scrolled >= prev && a.scrolled <= 1400.0
+            if a.scrolled > 0.0 && a.scrolled < 1400.0 { saw_mid = true }
+            if moved && a.scroll >= patch_gui.STRIDE { saw_stride_crossing = true }
+            prev = a.scrolled
+        }
+        assert saw_mid
+        assert saw_stride_crossing
+        assert a.scrolled == 1400.0
+        assert a.scroll == 1200.0
+        assert !patch_gui.scroll_busy(mut r)
+    }
+}

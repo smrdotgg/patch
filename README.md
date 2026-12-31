@@ -29,7 +29,7 @@ one more layer for its `GitHub` service.
 ## Building
 
 ```sh
-scripts/setup.sh                                   # Blood 0.0.26, and on Linux what its ui package links with
+scripts/setup.sh                                   # Blood 0.0.28, and on Linux what its ui package links with
 blood test
 (cd gui && blood build --dev -o /tmp/patch-gui) && /tmp/patch-gui cli/cli
 scripts/build.sh 0.1.0 out                         # release builds, packed for the installers
