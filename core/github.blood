@@ -397,10 +397,74 @@ pub fn find_gh() -> str needs { std.sys.Env, std.sys.Fs } {
 
 /// Opens an address in the person's browser. Only web addresses: a document can hold anything.
 pub fn browse(url: str) needs { std.sys.Process } {
-    if !url.starts_with("https://") && !url.starts_with("http://") && !url.starts_with("mailto:") { return }
-    let cmd = if std.os.macos() { std.sys.command("open") } else if std.os.windows() { std.sys.command("rundll32") } else { std.sys.command("xdg-open") }
-    if std.os.windows() { std.sys.arg(mut cmd, "url.dll,FileProtocolHandler") }
-    std.sys.arg(mut cmd, url)
+    let words = browse_words(std.os.target(), url)
+    if words.len() > 0 { let _ = hand_off(words) }
+}
+
+/// Validates a web or mailto URL, normalizes its scheme to lowercase, rejects control characters
+/// and empty hosts, and percent-encodes raw spaces or quotes before handing off to the OS launcher.
+priv fn clean_browse_url(url: str) -> Option<str> {
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b < 0x20 || b == 0x7f { return .None }
+    }
+    let low = std.text.ascii_lower_str(url)
+    let (scheme, rest): (str, str) = if low.starts_with("https://") { ("https://", url[8..url.len()].clone()) }
+        else if low.starts_with("http://") { ("http://", url[7..url.len()].clone()) }
+        else if low.starts_with("mailto:") { ("mailto:", url[7..url.len()].clone()) }
+        else { return .None }
+    if rest.is_empty() { return .None }
+    if scheme != "mailto:" {
+        let b0 = rest.byte(0)
+        if b0 == '/' || b0 == '?' || b0 == '#' || b0 == ' ' { return .None }
+    }
+    let out = scheme
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == ' ' { out.push("%20") }
+        else if b == '"' { out.push("%22") }
+        else { out.push_byte(b) }
+    }
+    .Some(out)
+}
+
+/// The program that opens an address in the browser, and its arguments. Nothing for what isn't a web address.
+pub fn browse_words(os: std.os.Os, url: str) -> Vec<str> {
+    let .Some(clean) = clean_browse_url(url) else { return [] }
+    match os {
+        .MacOs => ["open", clean]
+        .Windows => ["rundll32", "url.dll,FileProtocolHandler", clean]
+        _ => ["xdg-open", clean]
+    }
+}
+
+/// Starts a program that opens something for the person, and lets go of it. False when that surely failed.
+///
+/// What it starts in turn is often the browser itself, and that has to outlive it. A command with a time
+/// limit doesn't allow that: Windows ends whatever `rundll32` started as soon as `rundll32` is done, and
+/// elsewhere a browser that wasn't running yet is waited for, and ended when the time is up.
+pub fn hand_off(words: Vec<str>) -> bool needs { std.sys.Process } {
+    if std.os.windows() { return start_apart(words) }
+    // A shell leaves it to the system, so that nothing here has to wait for it to end.
+    let cmd = std.sys.command("/bin/sh")
+    for x in ["-c", "\"$@\" </dev/null >/dev/null 2>&1 &", "sh"] { std.sys.arg(mut cmd, x) }
+    for x in words { std.sys.arg(mut cmd, x) }
     cmd.timeout_ns = 5_000_000_000
-    let _ = try std.sys.run_bytes(cmd, 0)
+    (try std.sys.run_bytes(cmd, 0)) is .Ok(out) && out.status is .Code(0)
+}
+
+/// Starts a program of its own, which goes on when this one ends. False when it didn't start.
+pub fn start_apart(words: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) }
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, how) catch { _ => return false }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => true
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            std.sys.IoChild.abort(move child)
+            false
+        }
+    }
 }
