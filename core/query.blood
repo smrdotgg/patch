@@ -159,6 +159,7 @@ pub fn Query.prefetch_cost(q: Query) -> u64 {
         .PullCommits { .. } => 3
         .ReviewThreads { .. } => 3
         .Contributors { .. } => 2
+        .Blob { .. } => 2
         _ => 1
     }
 }
@@ -193,6 +194,14 @@ priv fn at_ref(rev: str) -> str {
 }
 
 priv fn head_or(rev: str) -> str { if rev.is_empty() { "HEAD" } else { rev.clone() } }
+
+priv fn trim_slashes(path: str) -> str {
+    let lo: u64 = 0
+    let hi = path.len()
+    while lo < hi && path.byte(lo) == '/' { lo += 1 }
+    while hi > lo && path.byte(hi - 1) == '/' { hi -= 1 }
+    path[lo..hi].clone()
+}
 
 priv fn ask(r: Request) -> std.json.Value needs { GitHub } fails { ApiError } {
     let body = GitHub.send(r)?
@@ -371,8 +380,48 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
         }
         .Page { repo, rev, path } => .Page { doc: ask_page(html_of(contents(repo, rev, path)), repo, rev, dir_name(path))? }
         .Blob { repo, rev, path } => {
-            let body = GitHub.send(.Rest { path: contents(repo, rev, path), accept: RAW, head: false })?
-            .Blob { blob: read_blob(body, path) }
+            let clean = trim_slashes(path)
+            if clean.is_empty() { fail .NotFound }
+            let r: Request = .Graph {
+                query: BLOB,
+                vars: [
+                    ("o", repo.owner.clone()),
+                    ("n", repo.name.clone()),
+                    ("e", "${head_or(rev)}:$clean"),
+                    ("p", "${head_or(rev)}:${dir_name(clean)}"),
+                ],
+            }
+            let v = ask(r)?
+            let .Some(b) = at(v, "data.repository.blob") else { fail .NotFound }
+            if text(b, "__typename") != "Blob" { fail .NotFound }
+            let .Some(is_symlink) = tree_entry_is_symlink(v, base_name(clean)) else {
+                fail .Temporary { why: "GitHub returned incomplete file metadata." }
+            }
+            let reported_size: Option<u64> = if has(b, "byteSize") { .Some(count(b, "byteSize")) } else { .None }
+            let oid = text(b, "oid")
+            if is_symlink {
+                if !flag(b, "isTruncated") && at(b, "text") is .Some(t) && t.as_str() is .Some(src) {
+                    return .Blob { blob: read_symlink_blob(std.bytes.of_str(src), reported_size) }
+                }
+                if !oid.is_empty() && is_hex_sha(oid) {
+                    let body = GitHub.send(.Rest { path: "repos/${repo.slug()}/git/blobs/$oid", accept: RAW, head: false })?
+                    return .Blob { blob: read_symlink_blob(body, .None) }
+                }
+                fail .Refused { why: "GitHub's answer couldn't be read." }
+            }
+            if flag(b, "isBinary") {
+                return .Blob { blob: Blob { size: count(b, "byteSize"), lines: [], is_binary: true } }
+            }
+            if !flag(b, "isTruncated") && at(b, "text") is .Some(t) && t.as_str() is .Some(src) {
+                return .Blob { blob: read_blob_with_size(std.bytes.of_str(src), clean, reported_size) }
+            }
+            let raw_path = if !oid.is_empty() && is_hex_sha(oid) {
+                "repos/${repo.slug()}/git/blobs/$oid"
+            } else {
+                contents(repo, rev, clean)
+            }
+            let body = GitHub.send(.Rest { path: raw_path, accept: RAW, head: false })?
+            .Blob { blob: read_blob(body, clean) }
         }
         .Commits { repo, rev, path, page } => {
             let where_ = ""
@@ -610,6 +659,7 @@ priv const FIND_REPOS: str = "query($$q:String!){search(query:$$q,type:REPOSITOR
 priv const REPO: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){name owner{login avatarUrl(size:80)} description homepageUrl isPrivate isArchived isFork isTemplate stargazerCount forkCount parent{nameWithOwner} watchers{totalCount} issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount} licenseInfo{name spdxId} defaultBranchRef{name} repositoryTopics(first:20){nodes{topic{name}}} languages(first:20,orderBy:{field:SIZE,direction:DESC}){totalSize edges{size node{name color}}} releases{totalCount} latestRelease{name tagName publishedAt} branches:refs(refPrefix:\"refs/heads/\"){totalCount} tags:refs(refPrefix:\"refs/tags/\"){totalCount} packages{totalCount} deployments{totalCount} codeOfConduct{name} securityPolicyUrl contributingGuidelines{url} viewerHasStarred viewerSubscription}}"
 priv const ISSUE_META: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){hasIssuesEnabled viewerPermission labels(first:100,orderBy:{field:NAME,direction:ASC}){nodes{name color description}} assignableUsers(first:100){nodes{login avatarUrl(size:80)}}}}"
 priv const REFS: str = "query($$o:String!,$$n:String!,$$q:String!){repository(owner:$$o,name:$$n){branches:refs(refPrefix:\"refs/heads/\",query:$$q,first:100,orderBy:{field:ALPHABETICAL,direction:ASC}){nodes{name}} tags:refs(refPrefix:\"refs/tags/\",query:$$q,first:100,orderBy:{field:TAG_COMMIT_DATE,direction:DESC}){nodes{name}}}}"
+priv const BLOB: str = "query($$o:String!,$$n:String!,$$e:String!,$$p:String!){repository(owner:$$o,name:$$n){blob:object(expression:$$e){__typename ...on Blob{byteSize isBinary isTruncated text oid}} tree:object(expression:$$p){...on Tree{entries{name mode}}}}}"
 
 priv fn tickets_query(page: u64) -> str {
     "query($$q:String!,$$a:String!,$$b:String!){found:search(query:$$q,type:ISSUE,first:$TICKETS_PER_PAGE${page_cursor(page)}){issueCount nodes{__typename ...on Issue{number title state stateReason author{...A} createdAt closedAt labels(first:12){nodes{name color}} assignees(first:4){nodes{login avatarUrl(size:80)}} comments{totalCount} milestone{title} closedByPullRequestsReferences(first:1){totalCount}} ...on PullRequest{number title state isDraft author{...A} createdAt closedAt mergedAt reviewDecision labels(first:12){nodes{name color}} assignees(first:4){nodes{login avatarUrl(size:80)}} comments{totalCount} milestone{title} closingIssuesReferences(first:1){totalCount} commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}} open:search(query:$$a,type:ISSUE,first:0){issueCount} closed:search(query:$$b,type:ISSUE,first:0){issueCount}} $ACTOR"

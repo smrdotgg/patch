@@ -25,7 +25,11 @@ fn query() -> patch.Query { .Blob { repo: repo(), rev: "", path: "logo.svg" } }
 
 /// `logo.svg` arrives from GitHub with this in it.
 fn land(mut a: patch_gui.App, bytes: Vec<u8>) {
-    provide { Hub(bytes.clone()) } {
+    let is_bin = false
+    for b in bytes { if b == 0 { is_bin = true; break } }
+    let text_json = if is_bin { "null" } else { patch.quoted(std.text.from_utf8_lossy(bytes)) }
+    let reply = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":${bytes.len()},\"isBinary\":$is_bin,\"isTruncated\":false,\"text\":$text_json,\"oid\":\"0123456789abcdef0123456789abcdef01234567\"},\"tree\":{\"entries\":[{\"name\":\"logo.svg\",\"mode\":33188}]}}}}"
+    provide { Hub(std.bytes.of_str(reply)) } {
         let result: Result<patch.Answer, patch.ApiError> = try query().run()
         a.land(patch.Landed { key: query().key(), result })
     }
@@ -270,6 +274,116 @@ test "a binary file's link opens it on GitHub at the revision that is shown" {
             d.a.chores.clear()
             d.click(LINK)
             assert d.a.chores.len() == 1 && d.a.chores[0] is .Browse { url: to } && to == url
+        }
+    }
+}
+
+const HEAD: str = "page/beside/main/file/head"
+const TALLY: str = "Symbolic link · 1 line · 8 Bytes"
+
+fn symlink() -> patch.Blob {
+    patch.Blob { size: 8, lines: [patch.CodeLine { text: "greet.py", tones: [] }], is_binary: false, hash: "ab", is_symlink: true, target: "greet.py" }
+}
+
+fn at_root(path: str) -> patch.Page { .File { repo: patch_gui.menu_tests.repo(), rev: "", path: path.clone() } }
+
+fn blob_at(path: str) -> patch.Query { .Blob { repo: patch_gui.menu_tests.repo(), rev: "", path: path.clone() } }
+
+/// The page of a file in a window `w` wide, as it is once `blob` has come and its lines are measured.
+fn landed(path: str, move blob: patch.Blob, w: f32, dark: bool = true) -> patch_gui.menu_tests.Desk {
+    let d = patch_gui.menu_tests.open_at(at_root(path), w, 900.0)
+    d.a.dark = dark
+    let tops: Vec<u32> = [i.to_u32() for i in 0..=blob.lines.len()]
+    d.a.land(patch.Landed { key: blob_at(path).key(), result: .Ok(.Blob { blob }) })
+    d.a.rows.insert("blob", patch_gui.Rows { cols: 80, tops })
+    d.w.invalidate()
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText { advance: MEASURED }, patch_gui.menu_tests.draw)
+    d
+}
+
+/// Whether some text on the page is exactly this.
+fn says(d: patch_gui.menu_tests.Desk, words: str) -> bool {
+    let t = d.w.slab.v.decl
+    for i in 0..t.len() {
+        let at = t.text_at[i].to_u64()
+        if std.text.from_utf8_lossy(t.bytes.slice(at, at + t.text_len[i].to_u64())) == words { return true }
+    }
+    false
+}
+
+/// What is painted rather than laid out: the numbers and the lines of a file.
+fn paints(d: patch_gui.menu_tests.Desk) -> Vec<str> {
+    let t = d.w.slab.v.decl
+    [std.text.from_utf8_lossy(t.bytes.slice(p.byte_off.to_u64(), (p.byte_off + p.byte_len).to_u64())) for p in t.paint_texts]
+}
+
+/// What the button that copies the file copies.
+fn copies(mut d: patch_gui.menu_tests.Desk) -> str needs { std.r#test.Asserts } {
+    d.a.chores.clear()
+    d.click("$HEAD/Copy file")
+    assert d.a.chores.len() == 1
+    if d.a.chores[0] is .Copy { text } { text.clone() } else { "" }
+}
+
+test "a symbolic link says that it is one, and shows and copies the path it goes to" {
+    let d = landed("greeting-link", symlink(), 1280.0)
+    assert says(d, TALLY)
+    assert paints(d) == ["1", "greet.py"]
+    assert copies(mut d) == "greet.py"
+    // Without a path to go by it is the text that shows.
+    let bare = landed("greeting-link", patch.Blob { target: "", ..symlink() }, 1280.0)
+    assert copies(mut bare) == "greet.py\n"
+    // Any other file is as it was.
+    let plain = landed("greet.py", patch.Blob { is_symlink: false, target: "", ..symlink() }, 1280.0)
+    assert says(plain, "1 line · 8 Bytes") && !says(plain, TALLY) && copies(mut plain) == "greet.py\n"
+}
+
+test "a symbolic link is no document or drawing, whatever it is called" {
+    for path in ["docs.md", "README.md", "icon.svg", "LOGO.SVG"] {
+        for raw in [false, true] {
+            let d = landed(path, symlink(), 1280.0)
+            if raw { d.a.act(.Raw { on: true }); d.show() }
+            assert says(d, TALLY) && d.find("$HEAD/as") is .None
+            assert d.find("page/beside/main/file/long") is .Some(_) && paints(d) == ["1", "greet.py"]
+            assert d.find("page/beside/main/file/doc") is .None && d.find("page/beside/main/file/picture") is .None
+            assert d.a.order(patch_gui.drawing_key(patch_gui.menu_tests.repo(), "", path, symlink())) is .None
+        }
+        // A file of that name still has both.
+        let file = landed(path, patch.Blob { is_symlink: false, target: "", ..symlink() }, 1280.0)
+        assert file.find("$HEAD/as") is .Some(_) && file.find("page/beside/main/file/long") is .None
+    }
+}
+
+test "GitHub's page of the file that a symbolic link goes to is never laid out" {
+    provide { ui.WindowHost } {
+        patch_gui.select_tests.on(at_root("docs.md"), patch_gui.select_tests.Hub {}, 1280.0) { mut d, win =>
+            let page = patch.Query.Page { repo: patch_gui.menu_tests.repo(), rev: "", path: "docs.md" }
+            d.a.land(patch.Landed { key: page.key(), result: .Ok(.Page { doc: patch.Doc.from_html("<p>Of the target</p>") }) })
+            d.show(win)
+            assert d.a.laid.contains("page")
+            d.a.land(patch.Landed { key: blob_at("docs.md").key(), result: .Ok(.Blob { blob: symlink() }) })
+            d.show(win)
+            assert !d.a.laid.contains("page")
+            // The path is text like any other code.
+            let box = d.box("beside/main/file/long")
+            d.click(win, (box.x + patch_gui.CODE_GUTTER + 1.0, patch_gui.select_tests.row_y(box, 0)))
+            d.all(win)
+            assert d.copied(win) == "greet.py"
+        }
+    }
+}
+
+test "the bar above a symbolic link fits every window, in both themes" {
+    for dark in [true, false] {
+        for i in 0..89 {
+            let w = 400.0 + i.to_f32() * 10.0
+            let d = landed("greeting-link", symlink(), w, dark)
+            let (head, tally, copy, raw) = (d.box(HEAD), d.box("$HEAD/link"), d.box("$HEAD/Copy file"), d.box("$HEAD/Raw"))
+            assert head.x + head.w <= w && tally.x >= head.x + 12.0
+            assert tally.x + tally.w <= copy.x && copy.x + copy.w <= raw.x && raw.x + raw.w <= head.x + head.w - 11.95
+            // One line, that says at least what it is, and all of it where there is room.
+            assert tally.h == patch_gui.line_box(patch_gui.mono(12.0)) && tally.w >= "Symbolic link".len().to_f32() * MEASURED
+            if w >= 520.0 { assert tally.w >= patch.cells(TALLY).to_f32() * MEASURED }
         }
     }
 }

@@ -1,0 +1,291 @@
+/// Symbolic link detection and blob loading via GraphQL (with raw git-blob fallback).
+namespace patch.blob_tests
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "smrdotgg", name: "github-client-fixtures-public" } }
+
+/// Scripted GitHub layer that records every request descriptor and replays scripted replies.
+layer ScriptedHub(
+    seen: std.sync.Channel<str>,
+    replies: std.sync.Channel<patch.RecordedReply>,
+): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let desc = match r {
+            .Graph { query, vars } => {
+                let s = "GRAPH $query"
+                for v in vars { s.push(" | ${v.0}=${v.1}") }
+                s
+            }
+            .Rest { path, accept, .. } => "REST $path | accept=$accept"
+            .Post { path, .. } => "POST $path"
+            .Patch { path, .. } => "PATCH $path"
+            .Put { path, .. } => "PUT $path"
+            .Delete { path, .. } => "DELETE $path"
+        }
+        let _ = seen.try_send(desc)
+        match replies.try_recv() {
+            .Ok(.Ok { bytes }) => bytes
+            .Ok(.Err { err }) => fail err
+            .Err(_) => fail .Refused { why: "unexpected extra request" }
+        }
+    }
+}
+
+fn run_blob(q: patch.Query, replies: Vec<patch.RecordedReply>) -> (Result<patch.Answer, patch.ApiError>, Vec<str>) {
+    let seen = std.sync.Channel.new<str>(8)
+    let ch = std.sync.Channel.new<patch.RecordedReply>(8)
+    for r in replies { let _ = ch.try_send(r.clone()) }
+    let res: Result<patch.Answer, patch.ApiError> = provide { ScriptedHub(seen, ch) } { try q.run() }
+    std.sync.Channel.release(move ch)
+    let reqs = std.sync.Channel.into_vec(move seen)
+    (res, reqs)
+}
+
+fn ok_str(s: str) -> patch.RecordedReply { .Ok { bytes: std.bytes.of_str(s) } }
+
+test "symlink blob returns target path, byte size, single plain line, deterministic hash, and is_symlink" {
+    let payload = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":8,\"isBinary\":false,\"isTruncated\":false,\"text\":\"greet.py\",\"oid\":\"02c18b66e4b22d90bfd51bf1e9f39a3333c5847c\"},\"tree\":{\"entries\":[{\"name\":\"greet.py\",\"mode\":33188},{\"name\":\"greeting-link\",\"mode\":40960}]}}}}"
+    let q = patch.Query.Blob { repo: repo(), rev: "sample/diff", path: "greeting-link" }
+    let (res, reqs) = run_blob(q, [ok_str(payload)])
+
+    assert reqs.len() == 1
+    assert reqs[0].contains("o=smrdotgg") && reqs[0].contains("n=github-client-fixtures-public")
+    assert reqs[0].contains("e=sample/diff:greeting-link") && reqs[0].contains("p=sample/diff:")
+
+    let .Ok(.Blob { blob }) = res else { assert false; return }
+    assert blob.is_symlink
+    assert !blob.is_binary
+    assert !blob.is_cut
+    assert blob.size == 8
+    assert blob.target == "greet.py"
+    assert blob.lines.len() == 1
+    assert blob.lines[0].text == "greet.py"
+    assert blob.lines[0].tones.len() == 0
+    assert blob.hash == std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("greet.py")))
+}
+
+test "broken symlink and extension-bearing symlinks stay plain-text symlinks without dereferencing" {
+    // Broken symlink whose target does not exist anywhere in the repo.
+    let broken_payload = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":18,\"isBinary\":false,\"isTruncated\":false,\"text\":\"does/not/exist.txt\",\"oid\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"tree\":{\"entries\":[{\"name\":\"broken-link\",\"mode\":40960}]}}}}"
+    let (res_broken, reqs_broken) = run_blob(
+        patch.Query.Blob { repo: repo(), rev: "main", path: "broken-link" },
+        [ok_str(broken_payload)],
+    )
+    assert reqs_broken.len() == 1
+    let .Ok(.Blob { blob: broken }) = res_broken else { assert false; return }
+    assert broken.is_symlink && !broken.is_binary && broken.size == 18 && broken.target == "does/not/exist.txt"
+    assert broken.lines.len() == 1 && broken.lines[0].text == "does/not/exist.txt" && broken.lines[0].tones.len() == 0
+    assert broken.hash == std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("does/not/exist.txt")))
+
+    // Nested symlink named `docs/alias.py` pointing to a keyword-looking target must NOT be syntax-highlighted as Python.
+    let py_link_payload = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":11,\"isBinary\":false,\"isTruncated\":false,\"text\":\"def/foo.py\",\"oid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"tree\":{\"entries\":[{\"name\":\"alias.py\",\"mode\":40960}]}}}}"
+    let (res_py, reqs_py) = run_blob(
+        patch.Query.Blob { repo: repo(), rev: "", path: "docs/alias.py" },
+        [ok_str(py_link_payload)],
+    )
+    assert reqs_py.len() == 1 && reqs_py[0].contains("e=HEAD:docs/alias.py") && reqs_py[0].contains("p=HEAD:docs")
+    let .Ok(.Blob { blob: py_link }) = res_py else { assert false; return }
+    assert py_link.is_symlink && !py_link.is_binary && py_link.target == "def/foo.py" && py_link.size == 11
+    assert py_link.lines.len() == 1 && py_link.lines[0].text == "def/foo.py" && py_link.lines[0].tones.len() == 0
+}
+
+test "symlink with null text falls back to raw git blob by oid without dereferencing" {
+    let oid = "02c18b66e4b22d90bfd51bf1e9f39a3333c5847c"
+    let payload = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":8,\"isBinary\":true,\"isTruncated\":false,\"text\":null,\"oid\":\"$oid\"},\"tree\":{\"entries\":[{\"name\":\"raw-link\",\"mode\":40960}]}}}}"
+    let (res, reqs) = run_blob(
+        patch.Query.Blob { repo: repo(), rev: "sample/diff", path: "raw-link" },
+        [ok_str(payload), ok_str("greet.py")],
+    )
+    assert reqs.len() == 2
+    assert reqs[1] == "REST repos/smrdotgg/github-client-fixtures-public/git/blobs/$oid | accept=application/vnd.github.raw"
+    let .Ok(.Blob { blob }) = res else { assert false; return }
+    assert blob.is_symlink && !blob.is_binary && blob.size == 8 && blob.target == "greet.py"
+    assert blob.lines.len() == 1 && blob.lines[0].text == "greet.py"
+    assert blob.hash == std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("greet.py")))
+}
+
+test "normal text, empty, binary, unicode path, and large truncated files load accurately" {
+    // Normal Python file: highlighted, not a symlink.
+    let py_src = "def greet(name):\n    return f\"Hello, {name}!\"\n"
+    let py_payload = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":${py_src.len()},\"isBinary\":false,\"isTruncated\":false,\"text\":${patch.quoted(py_src)},\"oid\":\"9877eafd1a04fc85b325206d3ac6a96ad3d5a202\"},\"tree\":{\"entries\":[{\"name\":\"greet.py\",\"mode\":33188},{\"name\":\"greeting-link\",\"mode\":40960}]}}}}"
+    let (res_py, reqs_py) = run_blob(
+        patch.Query.Blob { repo: repo(), rev: "sample/diff", path: "greet.py" },
+        [ok_str(py_payload)],
+    )
+    assert reqs_py.len() == 1
+    let .Ok(.Blob { blob: py }) = res_py else { assert false; return }
+    assert !py.is_symlink && !py.is_binary && !py.is_cut && py.target == ""
+    assert py.size == py_src.len() && py.lines.len() == 2 && py.lines[0].tones.len() > 0
+    assert py.hash == std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(py_src)))
+
+    // Empty file: 0 bytes, 0 lines, not binary, not symlink.
+    let empty_payload = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":0,\"isBinary\":false,\"isTruncated\":false,\"text\":\"\",\"oid\":\"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\"},\"tree\":{\"entries\":[{\"name\":\"empty.txt\",\"mode\":33188}]}}}}"
+    let (res_empty, reqs_empty) = run_blob(
+        patch.Query.Blob { repo: repo(), rev: "sample/diff", path: "empty.txt" },
+        [ok_str(empty_payload)],
+    )
+    assert reqs_empty.len() == 1
+    let .Ok(.Blob { blob: empty }) = res_empty else { assert false; return }
+    assert !empty.is_symlink && !empty.is_binary && empty.size == 0 && empty.lines.len() == 0 && empty.target == ""
+    assert empty.hash == std.enc.hex_32(std.crypto.sha256([]))
+
+    // Binary file: detected in 1 GraphQL request without downloading payload.
+    let bin_payload = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":68,\"isBinary\":true,\"isTruncated\":false,\"text\":null,\"oid\":\"26a8c68efad2a094e8fe6d850426b651d353c568\"},\"tree\":{\"entries\":[{\"name\":\"pixel.png\",\"mode\":33188}]}}}}"
+    let (res_bin, reqs_bin) = run_blob(
+        patch.Query.Blob { repo: repo(), rev: "sample/diff", path: "pixel.png" },
+        [ok_str(bin_payload)],
+    )
+    assert reqs_bin.len() == 1
+    let .Ok(.Blob { blob: bin }) = res_bin else { assert false; return }
+    assert bin.is_binary && !bin.is_symlink && bin.size == 68 && bin.lines.len() == 0 && bin.target == ""
+
+    // Path with spaces and emoji on branch with slash.
+    let uni_payload = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":16,\"isBinary\":false,\"isTruncated\":false,\"text\":\"An old filename\\n\",\"oid\":\"6307ce8c85875708f9f37d27b947858f755c6acc\"},\"tree\":{\"entries\":[{\"name\":\"new name 🌍.txt\",\"mode\":33188}]}}}}"
+    let (res_uni, reqs_uni) = run_blob(
+        patch.Query.Blob { repo: repo(), rev: "sample/diff", path: "new name 🌍.txt" },
+        [ok_str(uni_payload)],
+    )
+    assert reqs_uni.len() == 1 && reqs_uni[0].contains("e=sample/diff:new name 🌍.txt")
+    let .Ok(.Blob { blob: uni }) = res_uni else { assert false; return }
+    assert !uni.is_symlink && !uni.is_binary && uni.size == 16 && uni.lines.len() == 1 && uni.lines[0].text == "An old filename"
+
+    // Large file (isTruncated: true): falls back to raw git blob by oid.
+    let big_oid = "b79e9c28c183f646cd22ac925a78307d61238f0f"
+    let big_meta = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":1200000,\"isBinary\":false,\"isTruncated\":true,\"text\":\"partial\",\"oid\":\"$big_oid\"},\"tree\":{\"entries\":[{\"name\":\"big.rs\",\"mode\":33188}]}}}}"
+    let full_body = "fn big() -> u64 { 42 }\n// second line\n"
+    let (res_big, reqs_big) = run_blob(
+        patch.Query.Blob { repo: repo(), rev: "main", path: "src/big.rs" },
+        [ok_str(big_meta), ok_str(full_body)],
+    )
+    assert reqs_big.len() == 2
+    assert reqs_big[1] == "REST repos/smrdotgg/github-client-fixtures-public/git/blobs/$big_oid | accept=application/vnd.github.raw"
+    let .Ok(.Blob { blob: big }) = res_big else { assert false; return }
+    assert !big.is_symlink && !big.is_binary && big.size == full_body.len() && big.lines.len() == 2 && big.lines[0].tones.len() > 0
+    assert big.hash == std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(full_body)))
+}
+
+test "missing path, directory object, and empty path fail with NotFound" {
+    let missing_payload = "{\"data\":{\"repository\":{\"blob\":null,\"tree\":{\"entries\":[]}}}}"
+    let (res_missing, _) = run_blob(patch.Query.Blob { repo: repo(), rev: "main", path: "nope.txt" }, [ok_str(missing_payload)])
+    assert res_missing is .Err(.NotFound)
+
+    let dir_payload = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Tree\"},\"tree\":{\"entries\":[{\"name\":\"src\",\"mode\":16384}]}}}}"
+    let (res_dir, _) = run_blob(patch.Query.Blob { repo: repo(), rev: "main", path: "src" }, [ok_str(dir_payload)])
+    assert res_dir is .Err(.NotFound)
+
+    let (res_empty_path, reqs_empty_path) = run_blob(patch.Query.Blob { repo: repo(), rev: "main", path: "/" }, [])
+    assert res_empty_path is .Err(.NotFound) && reqs_empty_path.len() == 0
+
+    // Missing parent tree or missing matching entry must fail cleanly rather than misclassifying a symlink.
+    let no_tree = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":8,\"isBinary\":false,\"isTruncated\":false,\"text\":\"greet.py\",\"oid\":\"02c18b66e4b22d90bfd51bf1e9f39a3333c5847c\"},\"tree\":null}}}"
+    let (res_no_tree, _) = run_blob(patch.Query.Blob { repo: repo(), rev: "main", path: "greeting-link" }, [ok_str(no_tree)])
+    assert res_no_tree is .Err(.Temporary { .. })
+
+    let missing_entry = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":8,\"isBinary\":false,\"isTruncated\":false,\"text\":\"greet.py\",\"oid\":\"02c18b66e4b22d90bfd51bf1e9f39a3333c5847c\"},\"tree\":{\"entries\":[{\"name\":\"other.py\",\"mode\":33188}]}}}}"
+    let (res_missing_entry, _) = run_blob(patch.Query.Blob { repo: repo(), rev: "main", path: "greeting-link" }, [ok_str(missing_entry)])
+    assert res_missing_entry is .Err(.Temporary { .. })
+}
+
+test "Page.wants skips Query.Page for known markdown symlinks while keeping it for regular markdown files" {
+    let r = repo()
+    let s = patch.Store.new()
+    let p_link = patch.Page.File { repo: r.clone(), rev: "main", path: "link.md" }
+    let p_real = patch.Page.File { repo: r.clone(), rev: "main", path: "README.md" }
+    let q_page_link = patch.Query.Page { repo: r.clone(), rev: "main", path: "link.md" }
+    let q_page_real = patch.Query.Page { repo: r.clone(), rev: "main", path: "README.md" }
+
+    // Cold store: both ask for Page optimistically.
+    assert [q.key() for q in p_link.wants(s)].contains(q_page_link.key())
+    assert [q.key() for q in p_real.wants(s)].contains(q_page_real.key())
+
+    // Once parent Dir knows `link.md` is EntryKind.Link and `README.md` is EntryKind.File:
+    let q_dir = patch.Query.Dir { repo: r.clone(), rev: "main", path: "" }
+    s.sync([q_dir.clone()], 1, 100)
+    let _ = s.take_jobs()
+    s.land(patch.Landed {
+        key: q_dir.key(),
+        result: .Ok(.Dir {
+            entries: [
+                patch.TreeEntry { name: "README.md", path: "README.md", kind: .File, size: 100 },
+                patch.TreeEntry { name: "link.md", path: "link.md", kind: .Link, size: 9 },
+            ],
+            newest: .None,
+            all: 1,
+        }),
+    }, 110)
+    assert ![q.key() for q in p_link.wants(s)].contains(q_page_link.key())
+    assert [q.key() for q in p_real.wants(s)].contains(q_page_real.key())
+
+    // Also skipped when Blob itself landed with is_symlink == true (even without Dir in store).
+    let s2 = patch.Store.new()
+    let q_blob_link = patch.Query.Blob { repo: r, rev: "main", path: "link.md" }
+    s2.sync([q_blob_link.clone()], 1, 100)
+    let _ = s2.take_jobs()
+    s2.land(patch.Landed {
+        key: q_blob_link.key(),
+        result: .Ok(.Blob { blob: patch.Blob { size: 9, lines: [], is_binary: false, is_symlink: true, target: "README.md" } }),
+    }, 110)
+    assert ![q.key() for q in p_link.wants(s2)].contains(q_page_link.key())
+}
+
+test "DiskCache round-trips symlink blobs, normal blobs, and truncated two-reply blobs" {
+    provide { std.sys.MemFs() } {
+        let dir = "/cache/blob-symlinks"
+        let wall_t0: u64 = 1_700_000_000_000
+        let r = repo()
+
+        let q_link = patch.Query.Blob { repo: r.clone(), rev: "sample/diff", path: "greeting-link" }
+        let link_json = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":8,\"isBinary\":false,\"isTruncated\":false,\"text\":\"greet.py\",\"oid\":\"02c18b66e4b22d90bfd51bf1e9f39a3333c5847c\"},\"tree\":{\"entries\":[{\"name\":\"greeting-link\",\"mode\":40960}]}}}}"
+
+        let q_norm = patch.Query.Blob { repo: r.clone(), rev: "sample/diff", path: "greet.py" }
+        let norm_json = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":14,\"isBinary\":false,\"isTruncated\":false,\"text\":\"print('hi')\\n\\n\",\"oid\":\"9877eafd1a04fc85b325206d3ac6a96ad3d5a202\"},\"tree\":{\"entries\":[{\"name\":\"greet.py\",\"mode\":33188}]}}}}"
+
+        let q_big = patch.Query.Blob { repo: r, rev: "main", path: "big.txt" }
+        let big_oid = "cccccccccccccccccccccccccccccccccccccccc"
+        let big_meta = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":10,\"isBinary\":false,\"isTruncated\":true,\"text\":null,\"oid\":\"$big_oid\"},\"tree\":{\"entries\":[{\"name\":\"big.txt\",\"mode\":33188}]}}}}"
+
+        // Record each via record_run.
+        let seen1 = std.sync.Channel.new<str>(4)
+        let ch1 = std.sync.Channel.new<patch.RecordedReply>(4)
+        let _ = ch1.try_send(ok_str(link_json))
+        let .Ok((_, rec_link)) = provide { ScriptedHub(seen1, ch1) } { patch.record_run(q_link.clone()) } else { assert false; return }
+        std.sync.Channel.release(move ch1)
+        std.sync.Channel.release(move seen1)
+
+        let seen2 = std.sync.Channel.new<str>(4)
+        let ch2 = std.sync.Channel.new<patch.RecordedReply>(4)
+        let _ = ch2.try_send(ok_str(norm_json))
+        let .Ok((_, rec_norm)) = provide { ScriptedHub(seen2, ch2) } { patch.record_run(q_norm.clone()) } else { assert false; return }
+        std.sync.Channel.release(move ch2)
+        std.sync.Channel.release(move seen2)
+
+        let seen3 = std.sync.Channel.new<str>(4)
+        let ch3 = std.sync.Channel.new<patch.RecordedReply>(4)
+        let _ = ch3.try_send(ok_str(big_meta))
+        let _ = ch3.try_send(ok_str("0123456789"))
+        let .Ok((_, rec_big)) = provide { ScriptedHub(seen3, ch3) } { patch.record_run(q_big.clone()) } else { assert false; return }
+        std.sync.Channel.release(move ch3)
+        std.sync.Channel.release(move seen3)
+        assert rec_big.len() == 2
+
+        // Persist to DiskCache and reopen.
+        let disk = patch.DiskCache.open(dir.clone(), wall_t0)
+        let .Some(s_link) = patch.write_cache_entry(dir.clone(), q_link.key(), wall_t0, rec_link) else { assert false; return }
+        let .Some(s_norm) = patch.write_cache_entry(dir.clone(), q_norm.key(), wall_t0, rec_norm) else { assert false; return }
+        let .Some(s_big) = patch.write_cache_entry(dir.clone(), q_big.key(), wall_t0, rec_big) else { assert false; return }
+        let _ = disk.commit(q_link.key(), s_link)
+        let _ = disk.commit(q_norm.key(), s_norm)
+        let _ = disk.commit(q_big.key(), s_big)
+        disk.flush()
+
+        let disk2 = patch.DiskCache.open(dir, wall_t0 + 1_000)
+        let .Some(.Blob { blob: b_link }) = disk2.read_and_replay(q_link, wall_t0 + 1_000) else { assert false; return }
+        assert b_link.is_symlink && !b_link.is_binary && b_link.size == 8 && b_link.target == "greet.py"
+        assert b_link.lines.len() == 1 && b_link.lines[0].text == "greet.py" && b_link.lines[0].tones.len() == 0
+
+        let .Some(.Blob { blob: b_norm }) = disk2.read_and_replay(q_norm, wall_t0 + 1_000) else { assert false; return }
+        assert !b_norm.is_symlink && !b_norm.is_binary && b_norm.size == 14 && b_norm.target == ""
+
+        let .Some(.Blob { blob: b_big }) = disk2.read_and_replay(q_big, wall_t0 + 1_000) else { assert false; return }
+        assert !b_big.is_symlink && !b_big.is_binary && b_big.size == 10 && b_big.lines.len() == 1 && b_big.lines[0].text == "0123456789"
+    }
+}
