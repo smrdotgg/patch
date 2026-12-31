@@ -40,7 +40,7 @@ pub enum Page {
     Tickets { repo: RepoId, pulls: bool, search: str, page: u64 }
     /// Writing an issue.
     NewIssue { repo: RepoId }
-    Thread { repo: RepoId, number: u64, tab: ThreadTab }
+    Thread { repo: RepoId, number: u64, tab: ThreadTab, target: NotificationTarget = .None }
     Actions { repo: RepoId, workflow: u64, page: u64 }
     /// A run; `job` 0 is its summary.
     Run { repo: RepoId, id: u64, job: u64 }
@@ -125,14 +125,21 @@ pub fn Page.url(p: Page) -> str {
             "$site/${repo.slug()}/${if pulls { "pulls" } else { "issues" }}?q=$q&page=$page"
         }
         .NewIssue { repo } => "$site/${repo.slug()}/issues/new"
-        .Thread { repo, number, tab } => {
+        .Thread { repo, number, tab, target } => {
+            let anchor = match target {
+                .IssueComment { id } => "#issuecomment-$id"
+                .PullReview { id } => "#pullrequestreview-$id"
+                .PullReviewComment { id } => "#discussion_r$id"
+                .CommitComment { id } => "#commitcomment-$id"
+                .None => ""
+            }
             let sub = match tab {
-                .Talk => return "$site/${repo.slug()}/issues/$number"
+                .Talk => return "$site/${repo.slug()}/issues/$number$anchor"
                 .Commits => "commits"
                 .Checks => "checks"
                 .Files => "files"
             }
-            "$site/${repo.slug()}/pull/$number/$sub"
+            "$site/${repo.slug()}/pull/$number/$sub$anchor"
         }
         .Actions { repo, .. } => "$site/${repo.slug()}/actions"
         .Run { repo, id, job } => if job == 0 { "$site/${repo.slug()}/actions/runs/$id" } else { "$site/${repo.slug()}/actions/runs/$id/job/$job" }
@@ -244,6 +251,13 @@ pub fn Page.profile_url(p: Page, is_org: bool) -> str {
 /// are neither, so ask `is_section` first.
 pub fn Page.follow(from: Page, href: str) -> Option<Page> {
     if href.starts_with("#") {
+        if from is .Thread { repo, number, tab, .. } {
+            let target = parse_thread_anchor(href)
+            if target != .None {
+                let next_tab: ThreadTab = if target is .PullReviewComment { .. } && tab == .Files { .Files } else { .Talk }
+                return .Some(.Thread { repo: repo.clone(), number, tab: next_tab, target })
+            }
+        }
         let .Some(repo) = from.repo() else { return .None }
         return .Some(.Thread { repo, number: std.num.parse_u64(href[1..href.len()].clone()) catch { _ => return .None }, tab: .Talk })
     }
@@ -293,7 +307,7 @@ pub fn Page.resolve_url(from: Page, href: str) -> str {
         while at < href.len() && href.byte(at) != '?' && href.byte(at) != '#' { at += 1 }
         if at == 0 { return page.url() }
         let tail = href[at..href.len()].clone()
-        return if tail.starts_with("?") { "${bare_address(page)}$tail" } else { "${page.url()}$tail" }
+        return if tail.starts_with("?") { "${bare_address(page)}$tail" } else { "${without_fragment(page.url())}$tail" }
     }
     ""
 }
@@ -475,6 +489,45 @@ priv fn query_of(s: str) -> str {
     rest[0..hash].clone()
 }
 
+priv fn fragment_of(s: str) -> str {
+    let hash = s.find("#") catch { _ => return "" }
+    s[(hash + 1)..s.len()].clone()
+}
+
+/// Parses a GitHub thread fragment (`#issuecomment-123`, `#pullrequestreview-45`, `#discussion_r67`,
+/// `#commitcomment-89`, with or without the leading `#`) into a `NotificationTarget`.
+pub fn parse_thread_anchor(fragment: str) -> NotificationTarget {
+    let raw = fragment.trim()
+    let f = if raw.starts_with("#") { raw[1..raw.len()].clone() } else { raw }
+    if f.starts_with("issuecomment-") {
+        let id = std.num.parse_u64(f[13..f.len()].clone()) ?? 0
+        if id > 0 { return .IssueComment { id } }
+    } else if f.starts_with("pullrequestreview-") {
+        let id = std.num.parse_u64(f[18..f.len()].clone()) ?? 0
+        if id > 0 { return .PullReview { id } }
+    } else if f.starts_with("discussion_r") {
+        let id = std.num.parse_u64(f[12..f.len()].clone()) ?? 0
+        if id > 0 { return .PullReviewComment { id } }
+    } else if f.starts_with("commitcomment-") {
+        let id = std.num.parse_u64(f[14..f.len()].clone()) ?? 0
+        if id > 0 { return .CommitComment { id } }
+    }
+    .None
+}
+
+/// Canonical github.com permalink for an issue/PR opening body, comment, review, or inline review comment.
+/// Returns `""` when a reply lacks a numeric `database_id`.
+pub fn comment_permalink(repo: RepoId, number: u64, is_pull: bool, target: CommentTarget, database_id: u64) -> str {
+    let kind = if is_pull { "pull" } else { "issues" }
+    let base = "https://github.com/${repo.slug()}/$kind/$number"
+    match target {
+        .Issue | .Pull => base
+        .IssueComment => if database_id > 0 { "$base#issuecomment-$database_id" } else { "" }
+        .Review => if database_id > 0 { "$base#pullrequestreview-$database_id" } else { "" }
+        .ReviewComment => if database_id > 0 { "$base#discussion_r$database_id" } else { "" }
+    }
+}
+
 priv fn read_notifications_address(p: Vec<str>, query: str) -> Option<Page> {
     let folder: NotificationFolder = .Inbox
     let read: NotificationReadFilter = .All
@@ -634,6 +687,7 @@ priv fn read_address(tail: str) -> Option<Page> {
     let rev = if p.len() > 3 { if p[3] == "HEAD" { "" } else { p[3].clone() } } else { "" }
     let path = if p.len() > 4 { std.text.join(p.slice(4, p.len()), "/") } else { "" }
     let number = if p.len() > 3 { std.num.parse_u64(p[3]) ?? 0 } else { 0 }
+    let target = parse_thread_anchor(fragment_of(tail))
     match p[2] {
         "tree" => .Some(.Code { repo, rev, path })
         "blob" => if path.is_empty() { .None } else { Option.Some(Page.File { repo, rev, path }) }
@@ -644,7 +698,7 @@ priv fn read_address(tail: str) -> Option<Page> {
             if p.len() == 3 { return .Some(.Tickets { repo, pulls: false, search: OPEN, page: 1 }) }
             // GitHub asks for a template at `new/choose`; Patch has one form for both.
             if p[3] == "new" && (p.len() == 4 || p.len() == 5 && p[4] == "choose") { return .Some(.NewIssue { repo }) }
-            if p.len() == 4 && number > 0 { Option.Some(Page.Thread { repo, number, tab: .Talk }) } else { .None }
+            if p.len() == 4 && number > 0 { Option.Some(Page.Thread { repo, number, tab: .Talk, target }) } else { .None }
         }
         "pulls" => if p.len() == 3 { Option.Some(Page.Tickets { repo, pulls: true, search: OPEN, page: 1 }) } else { .None }
         "pull" => {
@@ -663,7 +717,7 @@ priv fn read_address(tail: str) -> Option<Page> {
                     _ => return .None
                 }
             } else { return .None }
-            .Some(.Thread { repo, number, tab })
+            .Some(.Thread { repo, number, tab, target })
         }
         "actions" => {
             if p.len() == 3 { return .Some(.Actions { repo, workflow: 0, page: 1 }) }
@@ -773,7 +827,7 @@ priv fn push_wave1_wants(p: Page, s: Store, mut out: Vec<Query>) {
         .Releases { repo, page } => out.push(.Releases { repo: repo.clone(), page })
         .Tickets { repo, pulls, search, page } => out.push(.Tickets { repo: repo.clone(), pulls, search: search.clone(), page })
         .NewIssue { repo } => out.push(.IssueMeta { repo: repo.clone() })
-        .Thread { repo, number, tab } => {
+        .Thread { repo, number, tab, .. } => {
             out.push(.Thread { repo: repo.clone(), number })
             match tab {
                 .Talk => {
@@ -850,7 +904,7 @@ pub fn Page.wants(p: Page, s: Store) -> Vec<Query> {
                 for part in 0..latest_parts(entries.len()) { out.push(latest_query(repo, rev, path, entries, part)) }
             }
         }
-        .Thread { repo, number, tab } => {
+        .Thread { repo, number, tab, .. } => {
             let .Some(t) = s.thread(repo, number) else { return out }
             let after = t.more.clone()
             let seen: Set<str> = Set.new()

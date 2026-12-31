@@ -195,6 +195,8 @@ pub enum Do {
     DragRoll
     /// End it by a press on something else, which isn't to act on that. `down` is false when it isn't a press yet.
     SpendPress { down: bool }
+    /// Explicit user scroll interaction releases an active deep-link reveal pin.
+    UnpinReveal
 }
 
 @derive(Copy, Eq)
@@ -221,6 +223,15 @@ pub fn Rows.at(r: Rows, y: u64) -> u64 {
         if r.tops[mid].to_u64() <= y { lo = mid } else { hi = mid }
     }
     lo
+}
+
+/// Keeps a deep-linked comment, review, or release revealed across late layout and image loading
+/// until the user manually scrolls away or navigates.
+@derive(Copy, Eq)
+pub struct RevealPin {
+    pub visit: u64
+    pub id: ui.Id
+    pub end: ui.Id = ui.Id.none()
 }
 
 pub struct App {
@@ -369,10 +380,15 @@ pub struct App {
     pub from_notification_page: Option<patch.Page>
     /// Saved inbox scroll offset when opening a notification.
     pub from_notification_scroll: f32
-    /// Pending comment/review scroll target parsed from `Notification.latest_comment_url`.
+    /// Pending comment/review scroll target parsed from `Notification.latest_comment_url` or URL fragment.
     pub pending_target: patch.NotificationTarget
     /// Numeric `database_id` of the comment/review highlighted after deep-linking, or 0.
     pub highlighted_comment_id: u64
+    /// Active reveal pin holding a deep-linked target in view across late image/event layout.
+    pub reveal_pin: Option<RevealPin>
+    /// Whether the user explicitly scrolled on the page (wheel/pan/middle-click) since last checked.
+    /// Noted while drawing so layout reflows or scroll clamping never clear `reveal_pin`.
+    pub user_scrolled: std.cell.Cell<bool>
     /// Pending release tag name to scroll to on `Page.Releases`.
     pub pending_release_tag: str
     /// Release tag name highlighted after deep-linking on `Page.Releases`.
@@ -405,6 +421,10 @@ pub fn App.new_at(page: patch.Page, system_dark: bool, now: i64, now_ms: u64) ->
 
 /// The app at a page, seeded with unexpired persistent disk cache entries before the initial `ask`.
 pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: u64, disk_entries: Vec<(str, u64)>, wall_now_ms: u64) -> App {
+    let initial_target: patch.NotificationTarget = match page {
+        .Thread { target, .. } => target
+        _ => .None
+    }
     let a = App {
         store: patch.Store.new(), page: page.clone(), back: [], forward: [], back_scroll: [], forward_scroll: [], swipe: Swipe {}, crossed: std.cell.Cell.new(false), theme_mode: .Auto, system_dark, dark: system_dark,
         scale: Scale.default(), prefetch_mode: .Viewport, prefetcher: Prefetcher.new(),
@@ -414,7 +434,7 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: .None,
         compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, inbox: Inbox.new(), pad_seq: 0, mention: MentionState {}, pad_room: .None, selection: Selection {}, let_go_of: .None, bar: Bar {}, bar_drawn: std.cell.Cell.new(0.0), roll: Roll {}, follows: [], follow_trouble: FollowTrouble {},
         repos: [], repos_found: 0, repo_at: .None, repo_held: false, pressed_search: std.cell.Cell.new(false), keymap: Keymap.default(), recording: .None, record_error: .None, pad_behind: .None,
-        focused_field: .None, from_notification: .None, from_notification_page: .None, from_notification_scroll: 0.0, pending_target: .None, highlighted_comment_id: 0, pending_release_tag: "", highlighted_release_tag: "", pending_file_jump: "", pending_talk_ix: .None,
+        focused_field: .None, from_notification: .None, from_notification_page: .None, from_notification_scroll: 0.0, pending_target: initial_target, highlighted_comment_id: 0, reveal_pin: .None, user_scrolled: std.cell.Cell.new(false), pending_release_tag: "", highlighted_release_tag: "", pending_file_jump: "", pending_talk_ix: .None,
     }
     if disk_entries.len() > 0 { a.store.seed_disk(disk_entries, now_ms, wall_now_ms) }
     a.start_draft()
@@ -422,6 +442,7 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
     // Whoever opens Patch without saying where to can type at once.
     if a.is_home() { a.focus = .HomeSearch }
     a.ask()
+    a.try_reveal_target()
     a
 }
 
@@ -449,6 +470,8 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.from_notification_scroll = 0.0
     a.pending_target = .None
     a.highlighted_comment_id = 0
+    a.reveal_pin = .None
+    a.user_scrolled.set(false)
     a.pending_release_tag = ""
     a.highlighted_release_tag = ""
     a.pending_file_jump = ""
@@ -617,20 +640,70 @@ pub fn App.go(mut a: App, move page: patch.Page) {
         a.set_menu(.None)
         a.bar.grab = .None
         a.stop_roll()
+        a.user_scrolled.set(false)
         if a.page is .Notifications { search, .. } && a.search_words != search {
             a.search_words = search.clone()
             a.ask()
         }
+        if a.page is .Thread { target, .. } && target != .None {
+            a.pending_target = target
+            a.clear_reveal_pin()
+            a.try_reveal_target()
+            return
+        }
+        a.clear_reveal_pin()
+        a.pending_target = .None
+        a.highlighted_comment_id = 0
         a.chores.push(.Top { offset: 0.0 })
         return
     }
+    let same_tab_unanchored = a.page is .Thread { repo: ra, number: na, tab: ta, .. }
+        && page is .Thread { repo: rb, number: nb, tab: tb, target: .None }
+        && ra == rb && na == nb && ta == tb
     let keep_notif = is_same_notif_destination(a.page, page)
     let saved_scroll = a.scrolled
     a.back.push(std.mem.replace(mut a.page, move page))
     a.back_scroll.push(saved_scroll)
     a.forward.clear()
     a.forward_scroll.clear()
-    a.arrive(keep_notif)
+    a.arrive(keep_notif, same_tab_unanchored)
+}
+
+/// Releases any active reveal pin and strips queued pin reveal chores so manual scrolling is never overridden.
+pub fn App.clear_reveal_pin(mut a: App) {
+    let .Some(pin) = std.mem.replace(mut a.reveal_pin, .None) else { return }
+    a.chores.retain { c =>
+        match c {
+            .Reveal { id } => !(pin.end.is_none() && id == pin.id)
+            .RevealSpan { id, end } => !(id == pin.id && end == pin.end)
+            _ => true
+        }
+    }
+}
+
+/// Consumes an explicit user scroll interaction noted during input routing and releases any reveal pin.
+pub fn App.consume_user_scroll(mut a: App) -> bool {
+    if !a.user_scrolled.get() { return false }
+    a.user_scrolled.set(false)
+    a.clear_reveal_pin()
+    true
+}
+
+/// Re-queues a reveal chore when late layout, images, or paginated events settle while a
+/// deep-link target pin is still held on the current visit.
+pub fn App.repin_reveal(mut a: App) {
+    if a.consume_user_scroll() { return }
+    let .Some(pin) = a.reveal_pin else { return }
+    if pin.visit != a.visit { a.reveal_pin = .None; return }
+    for c in a.chores {
+        if c is .Reveal { id } && id == pin.id && pin.end.is_none() { return }
+        if c is .RevealSpan { id, end } && id == pin.id && end == pin.end { return }
+    }
+    if pin.end.is_none() {
+        a.chores.push(.Reveal { id: pin.id })
+    } else {
+        a.chores.push(.RevealSpan { id: pin.id, end: pin.end })
+    }
 }
 
 /// Opens a menu, or none. The account's menu has shown why a switch failed once it closes.
@@ -643,7 +716,7 @@ pub fn App.set_menu(mut a: App, menu: Menu) {
 }
 
 /// Between the tabs of one pull request, the views of one file: nothing else changes.
-pub fn App.arrive(mut a: App, keep_notif: bool = false) {
+pub fn App.arrive(mut a: App, keep_notif: bool = false, clear_target: bool = false) {
     a.set_menu(.None)
     a.unselect()
     a.mention = MentionState {}
@@ -665,6 +738,8 @@ pub fn App.arrive(mut a: App, keep_notif: bool = false) {
     a.search_words = words_of(a.page)
     a.pending_file_jump = ""
     a.pending_talk_ix = .None
+    a.user_scrolled.set(false)
+    a.reveal_pin = .None
     if !keep_notif {
         a.from_notification = .None
         a.from_notification_page = .None
@@ -673,6 +748,13 @@ pub fn App.arrive(mut a: App, keep_notif: bool = false) {
         a.highlighted_comment_id = 0
         a.pending_release_tag = ""
         a.highlighted_release_tag = ""
+    } else if clear_target {
+        a.pending_target = .None
+        a.highlighted_comment_id = 0
+    }
+    if a.page is .Thread { target, .. } && target != .None {
+        a.pending_target = target
+        a.highlighted_comment_id = 0
     }
     if a.page is .Notifications { group, sort, .. } {
         a.inbox.preferred_group = group
@@ -769,6 +851,9 @@ pub fn App.act(mut a: App, move act: Do) {
         }
         .Swipe { dx, at } => a.swipe_by(dx, at)
         .Follow { href } => {
+            if a.page is .Thread { .. } && href.starts_with("#") && patch.parse_thread_anchor(href) != .None {
+                if a.doc_page().follow(href) is .Some(page) { a.go(page); return }
+            }
             if patch.is_section(href) {
                 if a.section(href) is .Some(y) { a.chores.push(.Top { offset: y }) }
                 return
@@ -915,7 +1000,15 @@ pub fn App.act(mut a: App, move act: Do) {
             }
             a.act(.Refresh)
         }
-        .Sized { w, h } => { if w != a.w || h != a.h { a.w = w; a.h = h; a.mark_layout_dirty(); a.settle_pads() } }
+        .Sized { w, h } => {
+            if w != a.w || h != a.h {
+                a.w = w
+                a.h = h
+                a.mark_layout_dirty()
+                a.settle_pads()
+                a.repin_reveal()
+            }
+        }
         .Window { w, h, focused } => a.window_changed(w, h, focused)
         .Tick => {}
         .Poll => { for q in move a.page.live() { a.store.poll(move q, a.now_ms) } }
@@ -1035,6 +1128,7 @@ pub fn App.act(mut a: App, move act: Do) {
         .StopRoll => a.stop_roll()
         .DragRoll => a.roll.dragged = true
         .SpendPress { down } => a.spend_press(down)
+        .UnpinReveal => a.clear_reveal_pin()
     }
 }
 
@@ -1140,6 +1234,7 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
         a.bar.grab = .None
         a.mark_layout_dirty()
         a.settle_pads()
+        a.repin_reveal()
     }
     let was = a.window_focused
     a.window_focused = focused
@@ -1181,11 +1276,14 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
         a.laid.clear()
         a.rows.clear()
     }
+    let was_ok = l.result is .Ok(_)
+    let was_pinned = a.reveal_pin is .Some(_)
     a.restock(move l)
     if was_ok { a.mark_layout_dirty() }
     a.drop_hidden_focus()
     a.ask()
     a.try_reveal_target()
+    if was_ok && was_pinned { a.repin_reveal() }
 }
 
 /// Takes what the worker that looks for updates says.
@@ -1200,7 +1298,10 @@ pub fn App.is_live(a: App) -> bool { a.store.is_live(a.page) }
 /// Lays out again whatever shows pictures, as their sizes are known now.
 pub fn App.show(mut a: App, url: str, move p: Picture) {
     a.pictures.insert(url.clone(), move p)
-    if !url.starts_with(EMOJI) { a.laid.retain { _, laid => !laid.has_images } }
+    if !url.starts_with(EMOJI) {
+        a.laid.retain { _, laid => !laid.has_images }
+        a.repin_reveal()
+    }
 }
 
 /// The width of a page's content: GitHub's, which stops growing at 1280.

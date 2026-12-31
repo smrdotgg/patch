@@ -180,7 +180,7 @@ priv fn read_repo(v: std.json.Value, extra_drafts: u64 = 0) -> RepoInfo {
     RepoInfo {
         id: RepoId { owner: text(v, "owner.login"), name: text(v, "name") },
         owner_avatar: text(v, "owner.avatarUrl"), about: text(v, "description"), homepage: text(v, "homepageUrl"),
-        is_private: flag(v, "isPrivate"), is_archived: flag(v, "isArchived"), is_fork: flag(v, "isFork"), is_template: flag(v, "isTemplate"),
+        is_private: flag(v, "isPrivate"), is_archived: flag(v, "isArchived"), has_issues: !has(v, "hasIssuesEnabled") || flag(v, "hasIssuesEnabled"), is_fork: flag(v, "isFork"), is_template: flag(v, "isTemplate"),
         parent: text(v, "parent.nameWithOwner"), stars: count(v, "stargazerCount"), forks: count(v, "forkCount"),
         watchers: count(v, "watchers.totalCount"), issues: count(v, "issues.totalCount"), pulls: count(v, "pullRequests.totalCount"),
         license, branch: text(v, "defaultBranchRef.name"),
@@ -530,7 +530,11 @@ priv fn try_read_ticket_state(v: std.json.Value) -> Option<TicketState> {
     let state = either(either(text(v, "issueState"), text(v, "prState")), text(v, "state"))
     match state {
         "MERGED" => .Some(.Merged)
-        "CLOSED" => .Some(if text(v, "stateReason") == "NOT_PLANNED" || text(v, "stateReason") == "DUPLICATE" { .NotPlanned } else { .Closed })
+        "CLOSED" => .Some(match text(v, "stateReason") {
+            "NOT_PLANNED" => .NotPlanned
+            "DUPLICATE" => .Duplicate
+            _ => .Closed
+        })
         "OPEN" => .Some(if flag(v, "isDraft") { .Draft } else { .Open })
         _ => .None
     }
@@ -672,6 +676,7 @@ priv fn read_comment(v: std.json.Value) -> Comment {
         is_minimized,
         minimized_reason: if is_minimized { text(v, "minimizedReason") } else { "" },
         edited_at: epoch(text(v, "lastEditedAt")),
+        editor: if has(v, "editor.login") { .Some(read_actor(v, "editor")) } else { .None },
     }
 }
 
@@ -685,22 +690,52 @@ priv fn read_review_state(s: str) -> ReviewState {
     }
 }
 
+priv fn read_linked_issue(v: std.json.Value, is_pull: bool) -> Option<Linked> {
+    let n = count(v, "number")
+    if n == 0 { return .None }
+    .Some(Linked { number: n, title: text(v, "title"), state: read_ticket_state(v), is_pull, repo: text(v, "repository.nameWithOwner") })
+}
+
+priv fn read_linked_list(v: std.json.Value, path: str, is_pull: bool) -> Vec<Linked> {
+    let out: Vec<Linked> = []
+    for item in move each(v, path, { x => read_linked_issue(x, is_pull) }) {
+        if move item is .Some(l) { out.push(move l) }
+    }
+    out
+}
+
 priv fn read_thread(v: std.json.Value, repo: RepoId) -> Thread {
     let is_pull = text(v, "__typename") == "PullRequest"
+    let number = count(v, "number")
     let comments = if is_pull && has(v, "totalCommentsCount") { count(v, "totalCommentsCount") } else { count(v, "comments.totalCount") }
+    let sub_issues = if is_pull { [] } else { read_linked_list(v, "subIssues.nodes", false) }
+    let sub_total = if is_pull { 0u64 } else { count(v, "subIssuesSummary.total") }
+    let sub_completed = if is_pull { 0u64 } else { count(v, "subIssuesSummary.completed") }
     Thread {
-        number: count(v, "number"), title: text(v, "title"), state: read_ticket_state(v), opening: read_comment(v),
+        number, title: text(v, "title"), state: read_ticket_state(v), opening: read_comment(v),
         labels: each(v, "labels.nodes") { l => read_label(l) }, assignees: each(v, "assignees.nodes") { a => read_actor(a, "") },
         milestone: text(v, "milestone.title"), milestone_done: whole(v, "milestone.progressPercentage"),
         participants: each(v, "participants.nodes") { a => read_actor(a, "") }, participant_count: count(v, "participants.totalCount"),
         comments,
         linked: each(v, "linked.nodes") { l => Linked { number: count(l, "number"), title: text(l, "title"), state: read_ticket_state(l), is_pull: !is_pull, repo: text(l, "repository.nameWithOwner") } },
         pull: if is_pull { Option.Some(read_pull(v)) } else { .None },
-        events: read_events(v, repo, is_pull), more: next_events(v),
+        events: read_events(v, repo, number, is_pull), more: next_events(v),
         id: text(v, "id"),
         locked: flag(v, "locked"),
+        lock_reason: text(v, "activeLockReason"),
         can_close: flag(v, "viewerCanClose"),
         can_reopen: flag(v, "viewerCanReopen"),
+        issue_type: if is_pull { "" } else { text(v, "issueType.name") },
+        issue_type_color: if is_pull { "" } else { text(v, "issueType.color") },
+        duplicate_of: if !is_pull && at(v, "duplicateOf") is .Some(d) { read_linked_issue(d, false) } else { .None },
+        milestone_due: epoch(text(v, "milestone.dueOn")),
+        milestone_closed: text(v, "milestone.state") == "CLOSED",
+        parent: if !is_pull && at(v, "parent") is .Some(p) { read_linked_issue(p, false) } else { .None },
+        sub_issues_total: if sub_total > 0 { sub_total } else { sub_issues.len() },
+        sub_issues_completed: sub_completed,
+        sub_issues,
+        blocked_by: if is_pull { [] } else { read_linked_list(v, "blockedBy.nodes", false) },
+        blocking: if is_pull { [] } else { read_linked_list(v, "blocking.nodes", false) },
     }
 }
 
@@ -858,10 +893,10 @@ priv fn is_anon_team_review_request(e: Event) -> bool {
     e is .Note { sign: .Eye, text, .. } && plain(text) == "requested review from a team"
 }
 
-priv fn read_events(v: std.json.Value, repo: RepoId, is_pull: bool) -> Vec<Event> {
+priv fn read_events(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull: bool) -> Vec<Event> {
     let out: Vec<Event> = []
     let saw_merged = false
-    for e in move each(v, "events.nodes", { e => read_event(e, repo, is_pull) }) {
+    for e in move each(v, "events.nodes", { e => read_event(e, repo, thread_number, is_pull) }) {
         if move e is .Some(x) {
             if is_pull && x is .Note { sign: .Merged, .. } { saw_merged = true }
             if is_pull && saw_merged && x is .Note { sign: .Closed | .PullClosed, .. } { continue }
@@ -888,12 +923,47 @@ priv fn Say.bold(mut s: Say, t: str) { s.text.push(.Text { text: t.clone(), mark
 priv fn Say.link(mut s: Say, t: str, to: str) { s.text.push(.Text { text: t.clone(), marks: BOLD, link: to.clone() }) }
 priv fn Say.code(mut s: Say, t: str) { s.text.push(.Text { text: t.clone(), marks: CODE, link: "" }) }
 priv fn Say.code_link(mut s: Say, t: str, to: str) { s.text.push(.Text { text: t.clone(), marks: CODE, link: to.clone() }) }
+priv fn Say.actor_link(mut s: Say, a: Actor) {
+    let link = if a.login == "ghost" { "" } else { a.url() }
+    s.text.push(.Text { text: a.login.clone(), marks: BOLD, link })
+}
 
 priv fn commit_link_url(repo: RepoId, oid: str) -> str {
     if oid.is_empty() || repo.owner.is_empty() || repo.name.is_empty() { "" } else { "https://github.com/${repo.slug()}/commit/$oid" }
 }
 
-priv fn read_event(v: std.json.Value, repo: RepoId, is_pull: bool) -> Option<Event> {
+priv fn same_repo_slug(a: str, b: str) -> bool {
+    a.is_empty() || b.is_empty() || std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+}
+
+priv fn Say.issue_ref(mut s: Say, v: std.json.Value, cur_slug: str, is_pull_default: bool = false, show_title: bool = true) -> bool {
+    let n = count(v, "number")
+    if n == 0 { return false }
+    let kind_name = text(v, "__typename")
+    let is_pull = if kind_name.is_empty() { is_pull_default } else { kind_name == "PullRequest" }
+    let slug = either(text(v, "repository.nameWithOwner"), cur_slug)
+    let title = text(v, "title")
+    let url = if !slug.is_empty() { "https://github.com/$slug/${if is_pull { "pull" } else { "issues" }}/$n" } else { "#$n" }
+    if has(v, "state") {
+        s.text.push(.State { state: read_ticket_state(v), is_pull })
+    }
+    let ref_label = if same_repo_slug(slug, cur_slug) { "#$n" } else { "$slug#$n" }
+    if show_title && !title.is_empty() {
+        s.link("$title $ref_label", url)
+    } else {
+        s.link(ref_label, url)
+    }
+    true
+}
+
+priv fn read_named_actor(v: std.json.Value, field: str) -> Actor {
+    let login = text(v, "$field.login")
+    let kind: ActorKind = if text(v, "$field.__typename") == "Bot" || login.ends_with("[bot]") { .Bot } else { .Account }
+    Actor { login, avatar: "", kind }
+}
+
+priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull: bool) -> Option<Event> {
+    let cur_slug = repo.slug()
     let s = Say {}
     let sign: Sign = .Dot
     match text(v, "__typename") {
@@ -907,19 +977,62 @@ priv fn read_event(v: std.json.Value, repo: RepoId, is_pull: bool) -> Option<Eve
                 sign = .PullClosed
                 s.plain("closed this")
             } else {
-                sign = if text(v, "stateReason") == "NOT_PLANNED" { .NotPlanned } else { .Closed }
+                let reason = text(v, "stateReason")
+                sign = if reason == "NOT_PLANNED" || reason == "DUPLICATE" { .NotPlanned } else { .Closed }
                 s.plain("closed this")
-                match text(v, "stateReason") {
+                match reason {
                     "NOT_PLANNED" => s.plain(" as not planned")
-                    "DUPLICATE" => s.plain(" as a duplicate")
-                    "COMPLETED" => { if !has(v, "closer.__typename") { s.plain(" as completed") } }
+                    "DUPLICATE" => {
+                        if at(v, "duplicateOf") is .Some(dup) && count(dup, "number") > 0 {
+                            s.plain(" as a duplicate of ")
+                            let _ = s.issue_ref(dup, cur_slug)
+                        } else {
+                            s.plain(" as a duplicate")
+                        }
+                    }
+                    "COMPLETED" => s.plain(" as completed")
                     _ => {}
                 }
-                if text(v, "closer.__typename") == "PullRequest" { s.plain(" in "); s.link("#${count(v, "closer.number")}", "#${count(v, "closer.number")}") }
-                if text(v, "closer.__typename") == "Commit" {
+                if text(v, "closer.__typename") == "PullRequest" {
                     s.plain(" in ")
-                    s.code_link(text(v, "closer.abbreviatedOid"), commit_link_url(repo, text(v, "closer.oid")))
+                    if at(v, "closer") is .Some(cl) { let _ = s.issue_ref(cl, cur_slug, true, false) }
                 }
+                if text(v, "closer.__typename") == "Commit" {
+                    let oid = text(v, "closer.oid")
+                    let abbr = either(text(v, "closer.abbreviatedOid"), short_sha(oid))
+                    let cslug = either(text(v, "closer.repository.nameWithOwner"), cur_slug)
+                    let url = if !cslug.is_empty() && !oid.is_empty() { "https://github.com/$cslug/commit/$oid" } else { "" }
+                    s.plain(" in ")
+                    if url.is_empty() { s.code(abbr) } else { s.code_link(abbr, url) }
+                }
+            }
+        }
+        "MarkedAsDuplicateEvent" => {
+            sign = .Link
+            let is_this_canonical = at(v, "canonical") is .Some(can) && count(can, "number") == thread_number && same_repo_slug(text(can, "repository.nameWithOwner"), cur_slug)
+            if is_this_canonical && at(v, "duplicate") is .Some(dup) && count(dup, "number") > 0 {
+                s.plain("marked ")
+                let _ = s.issue_ref(dup, cur_slug)
+                s.plain(" as a duplicate of this issue")
+            } else if at(v, "canonical") is .Some(can) && count(can, "number") > 0 {
+                s.plain("marked this as a duplicate of ")
+                let _ = s.issue_ref(can, cur_slug)
+            } else {
+                return .None
+            }
+        }
+        "UnmarkedAsDuplicateEvent" => {
+            sign = .Link
+            let is_this_canonical = at(v, "canonical") is .Some(can) && count(can, "number") == thread_number && same_repo_slug(text(can, "repository.nameWithOwner"), cur_slug)
+            if is_this_canonical && at(v, "duplicate") is .Some(dup) && count(dup, "number") > 0 {
+                s.plain("unmarked ")
+                let _ = s.issue_ref(dup, cur_slug)
+                s.plain(" as a duplicate of this issue")
+            } else if at(v, "canonical") is .Some(can) && count(can, "number") > 0 {
+                s.plain("unmarked this as a duplicate of ")
+                let _ = s.issue_ref(can, cur_slug)
+            } else {
+                return .None
             }
         }
         "ReopenedEvent" => { sign = .Reopened; s.plain("reopened this") }
@@ -937,35 +1050,32 @@ priv fn read_event(v: std.json.Value, repo: RepoId, is_pull: bool) -> Option<Eve
         }
         "AssignedEvent" => {
             sign = .Person
-            if text(v, "assignee.login") == text(v, "actor.login") { s.plain("self-assigned this") }
-            else { s.plain("assigned "); s.bold(text(v, "assignee.login")) }
+            let who = read_named_actor(v, "assignee")
+            if who.login == text(v, "actor.login") { s.plain("self-assigned this") }
+            else { s.plain("assigned "); s.actor_link(who) }
         }
         "UnassignedEvent" => {
             sign = .Person
-            if text(v, "assignee.login") == text(v, "actor.login") { s.plain("removed their assignment") }
-            else { s.plain("unassigned "); s.bold(text(v, "assignee.login")) }
+            let who = read_named_actor(v, "assignee")
+            if who.login == text(v, "actor.login") { s.plain("removed their assignment") }
+            else { s.plain("unassigned "); s.actor_link(who) }
         }
         "CrossReferencedEvent" => {
             sign = .Link
-            let slug = text(v, "source.repository.nameWithOwner")
-            let n = count(v, "source.number")
-            // Private repositories the account can't see come back empty.
-            if n == 0 { return .None }
-            let is_src_pull = text(v, "source.__typename") == "PullRequest"
-            s.plain(if is_src_pull { "mentioned this in pull request " } else { "mentioned this in issue " })
-            if at(v, "source") is .Some(src) && has(src, "state") {
-                s.text.push(.State { state: read_ticket_state(src), is_pull: is_src_pull })
-                s.plain(" ")
-            }
-            let kind_seg = if is_src_pull { "pull" } else { "issues" }
-            s.link(text(v, "source.title"), "https://github.com/$slug/$kind_seg/$n")
-            s.plain(" $slug#$n")
+            let .Some(src) = at(v, "source") else { return .None }
+            if count(src, "number") == 0 { return .None }
+            s.plain(if text(src, "__typename") == "PullRequest" { "mentioned this in pull request " } else { "mentioned this in issue " })
+            let _ = s.issue_ref(src, cur_slug)
         }
         "ReferencedEvent" => {
             sign = .Link
             if !has(v, "commit.oid") { return .None }
+            let oid = text(v, "commit.oid")
+            let abbr = either(text(v, "commit.abbreviatedOid"), short_sha(oid))
+            let url = "https://github.com/${text(v, "commitRepository.nameWithOwner")}/commit/$oid"
             s.plain("added a commit that references this: ")
-            s.link(text(v, "commit.messageHeadline"), "https://github.com/${text(v, "commitRepository.nameWithOwner")}/commit/${text(v, "commit.oid")}")
+            s.link(text(v, "commit.messageHeadline"), url)
+            if !abbr.is_empty() { s.plain(" "); s.code_link(abbr, url) }
         }
         "RenamedTitleEvent" => {
             sign = .Pencil
@@ -976,13 +1086,96 @@ priv fn read_event(v: std.json.Value, repo: RepoId, is_pull: bool) -> Option<Eve
         }
         "MilestonedEvent" => { sign = .Milestone; s.plain("added this to the "); s.bold(text(v, "milestoneTitle")); s.plain(" milestone") }
         "DemilestonedEvent" => { sign = .Milestone; s.plain("removed this from the "); s.bold(text(v, "milestoneTitle")); s.plain(" milestone") }
-        "LockedEvent" => { sign = .Lock; s.plain("locked the conversation") }
+        "LockedEvent" => {
+            sign = .Lock
+            let why = lock_reason_words(text(v, "lockReason"))
+            if why.is_empty() { s.plain("locked and limited conversation to collaborators") }
+            else { s.plain("locked as $why and limited conversation to collaborators") }
+        }
+        "UnlockedEvent" => { sign = .Unlock; s.plain("unlocked this conversation") }
         "PinnedEvent" => { sign = .Pin; s.plain("pinned this issue") }
+        "UnpinnedEvent" => { sign = .Pin; s.plain("unpinned this issue") }
         "ConnectedEvent" => {
             sign = .Link
-            if count(v, "subject.number") == 0 { return .None }
-            s.plain("linked ")
-            s.link(text(v, "subject.title"), "#${count(v, "subject.number")}")
+            let .Some(subj) = at(v, "subject") else { return .None }
+            if count(subj, "number") == 0 { return .None }
+            if text(subj, "__typename") == "PullRequest" { s.plain("linked a pull request that will close this issue: ") }
+            else { s.plain("linked an issue that may be closed by this pull request: ") }
+            let _ = s.issue_ref(subj, cur_slug)
+        }
+        "DisconnectedEvent" => {
+            sign = .Link
+            let .Some(subj) = at(v, "subject") else { return .None }
+            if count(subj, "number") == 0 { return .None }
+            if text(subj, "__typename") == "PullRequest" { s.plain("unlinked a pull request: ") }
+            else { s.plain("unlinked an issue: ") }
+            let _ = s.issue_ref(subj, cur_slug)
+        }
+        "TransferredEvent" => {
+            sign = .Transfer
+            let from_repo = text(v, "fromRepository.nameWithOwner")
+            if from_repo.is_empty() { s.plain("transferred this issue") }
+            else { s.plain("transferred this issue from "); s.link(from_repo, "https://github.com/$from_repo") }
+        }
+        "SubIssueAddedEvent" => {
+            sign = .Link
+            let .Some(sub) = at(v, "subIssue") else { return .None }
+            if count(sub, "number") == 0 { return .None }
+            s.plain("added ")
+            let _ = s.issue_ref(sub, cur_slug)
+            s.plain(" as a sub-issue")
+        }
+        "SubIssueRemovedEvent" => {
+            sign = .Link
+            let .Some(sub) = at(v, "subIssue") else { return .None }
+            if count(sub, "number") == 0 { return .None }
+            s.plain("removed sub-issue ")
+            let _ = s.issue_ref(sub, cur_slug)
+        }
+        "ParentIssueAddedEvent" => {
+            sign = .Link
+            let .Some(par) = at(v, "parent") else { return .None }
+            if count(par, "number") == 0 { return .None }
+            s.plain("added ")
+            let _ = s.issue_ref(par, cur_slug)
+            s.plain(" as a parent issue")
+        }
+        "ParentIssueRemovedEvent" => {
+            sign = .Link
+            let .Some(par) = at(v, "parent") else { return .None }
+            if count(par, "number") == 0 { return .None }
+            s.plain("removed parent issue ")
+            let _ = s.issue_ref(par, cur_slug)
+        }
+        "BlockedByAddedEvent" => {
+            sign = .Link
+            let .Some(blk) = at(v, "blockingIssue") else { return .None }
+            if count(blk, "number") == 0 { return .None }
+            s.plain("marked this issue as blocked by ")
+            let _ = s.issue_ref(blk, cur_slug)
+        }
+        "BlockedByRemovedEvent" => {
+            sign = .Link
+            let .Some(blk) = at(v, "blockingIssue") else { return .None }
+            if count(blk, "number") == 0 { return .None }
+            s.plain("removed ")
+            let _ = s.issue_ref(blk, cur_slug)
+            s.plain(" as blocking this issue")
+        }
+        "BlockingAddedEvent" => {
+            sign = .Link
+            let .Some(blk) = at(v, "blockedIssue") else { return .None }
+            if count(blk, "number") == 0 { return .None }
+            s.plain("marked this issue as blocking ")
+            let _ = s.issue_ref(blk, cur_slug)
+        }
+        "BlockingRemovedEvent" => {
+            sign = .Link
+            let .Some(blk) = at(v, "blockedIssue") else { return .None }
+            if count(blk, "number") == 0 { return .None }
+            s.plain("removed ")
+            let _ = s.issue_ref(blk, cur_slug)
+            s.plain(" as blocked by this issue")
         }
         "MergedEvent" => {
             sign = .Merged
@@ -1009,10 +1202,14 @@ priv fn read_event(v: std.json.Value, repo: RepoId, is_pull: bool) -> Option<Eve
         }
         "ReviewRequestedEvent" => {
             sign = .Eye
-            let who = either(text(v, "requestedReviewer.login"), text(v, "requestedReviewer.name"))
+            let login = text(v, "requestedReviewer.login")
+            let who = either(login, text(v, "requestedReviewer.name"))
             if who.is_empty() { s.plain("requested review from a team") }
             else if who == text(v, "actor.login") { s.plain("self-requested a review") }
-            else { s.plain("requested a review from "); s.bold(who) }
+            else if !login.is_empty() {
+                s.plain("requested a review from ")
+                s.actor_link(read_named_actor(v, "requestedReviewer"))
+            } else { s.plain("requested a review from "); s.bold(who) }
         }
         "ReviewDismissedEvent" => {
             sign = .Eye

@@ -1,0 +1,279 @@
+/// Regression tests for Issue Page Parity Round 1 fixes (H1-H3, M1-M8, L1-L2, L5).
+namespace patch.issue_parity_tests
+
+fn repo(owner: str = "smrdotgg", name: str = "github-client-fixtures-public") -> patch.RepoId {
+    patch.RepoId { owner: owner.clone(), name: name.clone() }
+}
+
+layer Scripted(sent: std.sync.Channel<str>, move body: str): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let s = match r {
+            .Graph { query, .. } => query.clone()
+            .Rest { path, .. } => "GET $path"
+            .Post { path, body: b, .. } => "POST $path $b"
+            .Patch { path, .. } => "PATCH $path"
+            .Put { path, .. } => "PUT $path"
+            .Delete { path, .. } => "DELETE $path"
+            .Upload { url, .. } => "UPLOAD $url"
+        }
+        let _ = sent.try_send(s)
+        std.bytes.of_str(body)
+    }
+}
+
+fn run_thread(r: patch.RepoId, number: u64, json: str) -> (str, patch.Thread) needs { std.r#test.Asserts } {
+    let ch = std.sync.Channel.new<str>(4)
+    let res = provide { Scripted(ch, json.clone()) } {
+        try patch.Query.Thread { repo: r.clone(), number }.run()
+    }
+    let qs = std.sync.Channel.into_vec(move ch)
+    assert qs.len() == 1
+    let .Ok(.Thread { thread }) = res else { assert false; return ("", empty_thread()) }
+    (qs[0].clone(), move thread)
+}
+
+fn empty_thread() -> patch.Thread {
+    patch.Thread {
+        number: 0, title: "", state: .Open,
+        opening: patch.Comment { by: patch.Actor.nobody(), role: "", at: 0, body: patch.Doc.empty(), reactions: [] },
+        labels: [], assignees: [], milestone: "", milestone_done: 0,
+        participants: [], participant_count: 0, comments: 0,
+        linked: [], pull: .None, events: [], more: "",
+    }
+}
+
+fn has_link(inlines: Vec<patch.Inline>, url: str) -> bool {
+    for x in inlines {
+        if x is .Text { link, .. } && link == url { return true }
+    }
+    false
+}
+
+fn has_linked_text(inlines: Vec<patch.Inline>, needle: str, url: str) -> bool {
+    for x in inlines {
+        if x is .Text { text, link, .. } && link == url && text.contains(needle) { return true }
+    }
+    false
+}
+
+fn has_code_link(inlines: Vec<patch.Inline>, text: str, url: str) -> bool {
+    for x in inlines {
+        if x is .Text { text: t, marks, link } && t == text && (marks & patch.CODE) != 0 && link == url { return true }
+    }
+    false
+}
+
+fn has_status(inlines: Vec<patch.Inline>, state: patch.TicketState, is_pull: bool) -> bool {
+    for x in inlines {
+        if x is .State { state: s, is_pull: p } && s == state && p == is_pull { return true }
+    }
+    false
+}
+
+test "H1: comment, review, and review-comment URL fragments parse, round-trip, and follow within same thread" {
+    let cli = repo("cli", "cli")
+    let p1 = patch.Page.parse("https://github.com/cli/cli/issues/326#issuecomment-7707447515")
+    assert p1 == .Some(.Thread { repo: cli.clone(), number: 326, tab: .Talk, target: .IssueComment { id: 7707447515 } })
+    assert p1 is .Some(pg) && pg.url() == "https://github.com/cli/cli/issues/326#issuecomment-7707447515"
+
+    let fix = repo()
+    let p2 = patch.Page.typed("https://github.com/smrdotgg/github-client-fixtures-public/issues/2#issuecomment-8242786599")
+    assert p2 == .Some(.Thread { repo: fix.clone(), number: 2, tab: .Talk, target: .IssueComment { id: 8242786599 } })
+
+    let p3 = patch.Page.typed("cli/cli/pull/15#pullrequestreview-9001")
+    assert p3 == .Some(.Thread { repo: cli.clone(), number: 15, tab: .Talk, target: .PullReview { id: 9001 } })
+    assert p3 is .Some(pg3) && pg3.url() == "https://github.com/cli/cli/issues/15#pullrequestreview-9001"
+
+    let p4 = patch.Page.parse("https://github.com/cli/cli/pull/15/files#discussion_r4455")
+    assert p4 == .Some(.Thread { repo: cli.clone(), number: 15, tab: .Files, target: .PullReviewComment { id: 4455 } })
+    assert p4 is .Some(pg4) && pg4.url() == "https://github.com/cli/cli/pull/15/files#discussion_r4455"
+
+    // Same-thread relative anchors preserve repo & number and switch target.
+    let on_issue = patch.Page.Thread { repo: fix.clone(), number: 2, tab: .Talk }
+    assert on_issue.follow("#issuecomment-8242786599") == .Some(.Thread { repo: fix.clone(), number: 2, tab: .Talk, target: .IssueComment { id: 8242786599 } })
+    assert on_issue.follow("#discussion_r123") == .Some(.Thread { repo: fix.clone(), number: 2, tab: .Talk, target: .PullReviewComment { id: 123 } })
+    assert on_issue.follow("#pullrequestreview-77") == .Some(.Thread { repo: fix.clone(), number: 2, tab: .Talk, target: .PullReview { id: 77 } })
+    assert on_issue.follow("#9") == .Some(.Thread { repo: fix.clone(), number: 9, tab: .Talk, target: .None })
+
+    // resolve_url does not double fragments when Page.url already includes one.
+    let home = patch.Page.Home { search: "" }
+    assert home.resolve_url("/cli/cli/issues/326#issuecomment-7707447515") == "https://github.com/cli/cli/issues/326#issuecomment-7707447515"
+    assert on_issue.resolve_url("/cli/cli/issues/326#issuecomment-7707447515") == "https://github.com/cli/cli/issues/326#issuecomment-7707447515"
+    assert on_issue.resolve_url("#issuecomment-8242786599") == "https://github.com/smrdotgg/github-client-fixtures-public/issues/2#issuecomment-8242786599"
+
+    // Invalid or zero anchors become .None.
+    assert patch.parse_thread_anchor("#issuecomment-0") == .None
+    assert patch.parse_thread_anchor("#issuecomment-abc") == .None
+    assert patch.parse_thread_anchor("#heading-slug") == .None
+
+    // Canonical comment permalinks round-trip through Page.parse.
+    let url_open = patch.comment_permalink(cli.clone(), 326, false, .Issue, 0)
+    assert url_open == "https://github.com/cli/cli/issues/326"
+    let url_ic = patch.comment_permalink(cli.clone(), 326, false, .IssueComment, 7707447515)
+    assert url_ic == "https://github.com/cli/cli/issues/326#issuecomment-7707447515"
+    assert patch.Page.parse(url_ic) == .Some(.Thread { repo: cli.clone(), number: 326, tab: .Talk, target: .IssueComment { id: 7707447515 } })
+    assert patch.comment_permalink(cli.clone(), 326, false, .IssueComment, 0) == ""
+    assert patch.comment_permalink(cli.clone(), 15, true, .Review, 99) == "https://github.com/cli/cli/pull/15#pullrequestreview-99"
+    assert patch.comment_permalink(cli.clone(), 15, true, .ReviewComment, 88) == "https://github.com/cli/cli/pull/15#discussion_r88"
+}
+
+test "H2 & M5: Duplicate and NotPlanned states, canonical duplicateOf, gray skip icon, and reverse Marked/Unmarked duplicate events" {
+    assert patch.TicketState.NotPlanned.word() == "Not planned"
+    assert patch.TicketState.Duplicate.word() == "Duplicate"
+    assert patch.TicketState.Closed.word() == "Closed"
+
+    // Fixture #8 shape: closed not planned -> reopened -> closed as duplicate of #2.
+    let dup_json = "{\"data\":{\"repository\":{\"issueOrPullRequest\":{\"__typename\":\"Issue\",\"id\":\"I_8\",\"number\":8,\"title\":\"Another copy\",\"state\":\"CLOSED\",\"stateReason\":\"DUPLICATE\",\"locked\":false,\"activeLockReason\":null,\"viewerCanClose\":false,\"viewerCanReopen\":true,\"viewerCanUpdate\":true,\"viewerCanReact\":true,\"viewerDidAuthor\":true,\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"authorAssociation\":\"OWNER\",\"createdAt\":\"2026-12-31T03:00:00Z\",\"lastEditedAt\":null,\"editor\":null,\"body\":\"body\",\"bodyHTML\":\"<p>body</p>\",\"reactionGroups\":[],\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"milestone\":null,\"issueType\":{\"name\":\"Bug\",\"color\":\"RED\"},\"duplicateOf\":{\"number\":2,\"title\":\"Display checklist\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"smrdotgg/github-client-fixtures-public\"}},\"parent\":null,\"subIssuesSummary\":{\"total\":0,\"completed\":0,\"percentCompleted\":0},\"subIssues\":{\"nodes\":[]},\"blockedBy\":{\"nodes\":[]},\"blocking\":{\"nodes\":[]},\"participants\":{\"totalCount\":1,\"nodes\":[]},\"comments\":{\"totalCount\":0},\"linked\":{\"nodes\":[]},\"events\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"__typename\":\"ClosedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T03:14:55Z\",\"stateReason\":\"NOT_PLANNED\",\"duplicateOf\":null,\"closer\":null},{\"__typename\":\"ReopenedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T03:15:00Z\"},{\"__typename\":\"ClosedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T03:17:01Z\",\"stateReason\":\"DUPLICATE\",\"duplicateOf\":{\"__typename\":\"Issue\",\"number\":2,\"title\":\"Display checklist\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"smrdotgg/github-client-fixtures-public\"}},\"closer\":null}]}}}}}"
+    let (q, t8) = run_thread(repo(), 8, dup_json)
+    assert q.contains("duplicateOf") && q.contains("MARKED_AS_DUPLICATE_EVENT") && q.contains("UNMARKED_AS_DUPLICATE_EVENT") && q.contains("issueType{name color}")
+    assert t8.state == .Duplicate
+    assert t8.issue_type == "Bug" && t8.issue_type_color == "RED"
+    assert t8.duplicate_of is .Some(d) && d.number == 2 && d.title == "Display checklist" && d.state == .Open
+    assert t8.events.len() == 3
+    assert t8.events[0] is .Note { sign: .NotPlanned, text: txt0, .. } && patch.plain(txt0) == "closed this as not planned"
+    assert t8.events[1] is .Note { sign: .Reopened, .. }
+    assert t8.events[2] is .Note { sign: .NotPlanned, text: txt2, .. }
+        && patch.plain(txt2).contains("closed this as a duplicate of Display checklist #2")
+        && has_linked_text(txt2, "#2", "https://github.com/smrdotgg/github-client-fixtures-public/issues/2")
+        && has_status(txt2, .Open, false)
+
+    // Canonical side (#2): MarkedAsDuplicateEvent and UnmarkedAsDuplicateEvent.
+    let can_json = "{\"data\":{\"repository\":{\"issueOrPullRequest\":{\"__typename\":\"Issue\",\"id\":\"I_2\",\"number\":2,\"title\":\"Display checklist\",\"state\":\"OPEN\",\"stateReason\":null,\"locked\":false,\"activeLockReason\":null,\"viewerCanClose\":true,\"viewerCanReopen\":false,\"viewerCanUpdate\":true,\"viewerCanReact\":true,\"viewerDidAuthor\":true,\"author\":{\"__typename\":\"User\",\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"\"},\"authorAssociation\":\"COLLABORATOR\",\"createdAt\":\"2026-12-31T03:00:00Z\",\"lastEditedAt\":null,\"editor\":null,\"body\":\"\",\"bodyHTML\":\"\",\"reactionGroups\":[],\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"milestone\":null,\"issueType\":null,\"duplicateOf\":null,\"parent\":null,\"subIssuesSummary\":{\"total\":0,\"completed\":0,\"percentCompleted\":0},\"subIssues\":{\"nodes\":[]},\"blockedBy\":{\"nodes\":[]},\"blocking\":{\"nodes\":[]},\"participants\":{\"totalCount\":1,\"nodes\":[]},\"comments\":{\"totalCount\":0},\"linked\":{\"nodes\":[]},\"events\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"__typename\":\"MarkedAsDuplicateEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T03:17:01Z\",\"canonical\":{\"__typename\":\"Issue\",\"number\":2,\"title\":\"Display checklist\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"smrdotgg/github-client-fixtures-public\"}},\"duplicate\":{\"__typename\":\"Issue\",\"number\":8,\"title\":\"Another copy\",\"state\":\"CLOSED\",\"stateReason\":\"DUPLICATE\",\"repository\":{\"nameWithOwner\":\"smrdotgg/github-client-fixtures-public\"}}},{\"__typename\":\"UnmarkedAsDuplicateEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T03:18:00Z\",\"canonical\":{\"__typename\":\"Issue\",\"number\":2,\"title\":\"Display checklist\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"smrdotgg/github-client-fixtures-public\"}},\"duplicate\":{\"__typename\":\"Issue\",\"number\":8,\"title\":\"Another copy\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"other/repo\"}}}]}}}}}"
+    let (_, t2) = run_thread(repo(), 2, can_json)
+    assert t2.events.len() == 2
+    assert t2.events[0] is .Note { text: mtxt, .. }
+        && patch.plain(mtxt) == "marked Another copy #8 as a duplicate of this issue"
+        && has_linked_text(mtxt, "#8", "https://github.com/smrdotgg/github-client-fixtures-public/issues/8")
+        && has_status(mtxt, .Duplicate, false)
+    assert t2.events[1] is .Note { text: utxt, .. }
+        && patch.plain(utxt) == "unmarked Another copy other/repo#8 as a duplicate of this issue"
+        && has_linked_text(utxt, "other/repo#8", "https://github.com/other/repo/issues/8")
+}
+
+test "H3, M1, M4, M6, M7, L1: lock/unlock/pin/unpin/disconnect, relationships, edits, closers, cross-refs, transfer, and milestone" {
+    let nodes: Vec<str> = [
+        "{\"__typename\":\"LockedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"mod\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:00:00Z\",\"lockReason\":\"RESOLVED\"}",
+        "{\"__typename\":\"LockedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"mod\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:00:05Z\",\"lockReason\":null}",
+        "{\"__typename\":\"UnlockedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"mod\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:01:00Z\"}",
+        "{\"__typename\":\"PinnedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"mod\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:02:00Z\"}",
+        "{\"__typename\":\"UnpinnedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"mod\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:03:00Z\"}",
+        "{\"__typename\":\"ConnectedEvent\",\"actor\":{\"__typename\":\"Bot\",\"login\":\"copilot-swe-agent\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:04:00Z\",\"subject\":{\"__typename\":\"PullRequest\",\"number\":317469,\"title\":\"Fix escape\",\"state\":\"CLOSED\",\"isDraft\":false,\"repository\":{\"nameWithOwner\":\"microsoft/vscode\"}}}",
+        "{\"__typename\":\"DisconnectedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"mod\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:05:00Z\",\"subject\":{\"__typename\":\"PullRequest\",\"number\":317469,\"title\":\"Fix escape\",\"state\":\"CLOSED\",\"isDraft\":false,\"repository\":{\"nameWithOwner\":\"microsoft/vscode\"}}}",
+        "{\"__typename\":\"TransferredEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"ehuss\",\"avatarUrl\":\"\"},\"createdAt\":\"2023-09-16T14:07:32Z\",\"fromRepository\":{\"nameWithOwner\":\"rust-lang/cargo\"}}",
+        "{\"__typename\":\"ClosedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"rust-bors\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-04-01T02:37:44Z\",\"stateReason\":\"COMPLETED\",\"duplicateOf\":null,\"closer\":{\"__typename\":\"Commit\",\"oid\":\"807b9aec356c5d77d3b3b2b5c85203c30d4ec6fd\",\"abbreviatedOid\":\"807b9ae\",\"repository\":{\"nameWithOwner\":\"rust-lang/rust\"}}}",
+        "{\"__typename\":\"CrossReferencedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"alice\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-25T06:20:01Z\",\"source\":{\"__typename\":\"PullRequest\",\"number\":596,\"title\":\"feat: show reactors\",\"state\":\"MERGED\",\"isDraft\":false,\"repository\":{\"nameWithOwner\":\"xdustinface/pullman\"}}}",
+        "{\"__typename\":\"AssignedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"mjbvz\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:06:00Z\",\"assignee\":{\"__typename\":\"Bot\",\"login\":\"copilot-swe-agent\"}}",
+        "{\"__typename\":\"UnassignedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"dmitrivMS\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:07:00Z\",\"assignee\":{\"__typename\":\"User\",\"login\":\"mjbvz\"}}",
+        "{\"__typename\":\"SubIssueAddedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:08:00Z\",\"subIssue\":{\"number\":4,\"title\":\"Finish parser\",\"state\":\"CLOSED\",\"stateReason\":\"COMPLETED\",\"repository\":{\"nameWithOwner\":\"microsoft/vscode\"}}}",
+        "{\"__typename\":\"SubIssueRemovedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:08:05Z\",\"subIssue\":{\"number\":4,\"title\":\"Finish parser\",\"state\":\"CLOSED\",\"stateReason\":\"COMPLETED\",\"repository\":{\"nameWithOwner\":\"microsoft/vscode\"}}}",
+        "{\"__typename\":\"ParentIssueAddedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:09:00Z\",\"parent\":{\"number\":3,\"title\":\"Track rollout\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"microsoft/vscode\"}}}",
+        "{\"__typename\":\"ParentIssueRemovedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:09:05Z\",\"parent\":{\"number\":3,\"title\":\"Track rollout\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"microsoft/vscode\"}}}",
+        "{\"__typename\":\"BlockedByAddedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:10:00Z\",\"blockingIssue\":{\"number\":6,\"title\":\"Choose format\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"microsoft/vscode\"}}}",
+        "{\"__typename\":\"BlockedByRemovedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:10:05Z\",\"blockingIssue\":{\"number\":6,\"title\":\"Choose format\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"microsoft/vscode\"}}}",
+        "{\"__typename\":\"BlockingAddedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:11:00Z\",\"blockedIssue\":{\"number\":9,\"title\":\"Ship it\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"microsoft/vscode\"}}}",
+        "{\"__typename\":\"BlockingRemovedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:11:05Z\",\"blockedIssue\":{\"number\":9,\"title\":\"Ship it\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"microsoft/vscode\"}}}",
+        "{\"__typename\":\"ReferencedEvent\",\"actor\":{\"__typename\":\"User\",\"login\":\"rust-bors\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:12:00Z\",\"commitRepository\":{\"nameWithOwner\":\"rust-lang/rust\"},\"commit\":{\"oid\":\"6026a83111111111111111111111111111111111\",\"abbreviatedOid\":\"6026a83\",\"messageHeadline\":\"Auto merge\"}}",
+    ]
+    let full_json = "{\"data\":{\"repository\":{\"issueOrPullRequest\":{\"__typename\":\"Issue\",\"id\":\"I_5\",\"number\":5,\"title\":\"Render preview\",\"state\":\"OPEN\",\"stateReason\":null,\"locked\":true,\"activeLockReason\":\"SPAM\",\"viewerCanClose\":true,\"viewerCanReopen\":false,\"viewerCanUpdate\":true,\"viewerCanReact\":true,\"viewerDidAuthor\":false,\"author\":{\"__typename\":\"User\",\"login\":\"andyfeller\",\"avatarUrl\":\"\"},\"authorAssociation\":\"MEMBER\",\"createdAt\":\"2026-09-01T00:00:00Z\",\"lastEditedAt\":\"2026-09-03T20:43:42Z\",\"editor\":{\"__typename\":\"User\",\"login\":\"babakks\",\"avatarUrl\":\"\"},\"body\":\"Body\",\"bodyHTML\":\"<p>Body</p>\",\"reactionGroups\":[],\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"milestone\":{\"title\":\"Overdue sample\",\"progressPercentage\":33.3,\"dueOn\":\"2025-01-01T00:00:00Z\",\"state\":\"OPEN\"},\"issueType\":{\"name\":\"Bug\",\"color\":\"RED\"},\"duplicateOf\":null,\"parent\":{\"number\":3,\"title\":\"Track rollout\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"microsoft/vscode\"}},\"subIssuesSummary\":{\"total\":2,\"completed\":1,\"percentCompleted\":50},\"subIssues\":{\"nodes\":[{\"number\":4,\"title\":\"Finish parser\",\"state\":\"CLOSED\",\"stateReason\":\"COMPLETED\",\"repository\":{\"nameWithOwner\":\"microsoft/vscode\"}},{\"number\":5,\"title\":\"Render preview\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"microsoft/vscode\"}}]},\"blockedBy\":{\"nodes\":[{\"number\":6,\"title\":\"Choose format\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"microsoft/vscode\"}}]},\"blocking\":{\"nodes\":[{\"number\":9,\"title\":\"Ship it\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"microsoft/vscode\"}}]},\"participants\":{\"totalCount\":78,\"nodes\":[]},\"comments\":{\"totalCount\":0},\"linked\":{\"nodes\":[]},\"events\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[${std.text.join(nodes, ",")}]}}}}}"
+    let (_, t) = run_thread(repo("microsoft", "vscode"), 5, full_json)
+
+    assert t.locked && t.lock_reason == "SPAM"
+    assert t.opening.edited_at == patch.epoch("2026-09-03T20:43:42Z")
+    assert t.opening.editor is .Some(ed) && ed.login == "babakks"
+    assert t.milestone == "Overdue sample" && t.milestone_done == 33 && !t.milestone_closed && t.milestone_due == patch.epoch("2025-01-01T00:00:00Z")
+    assert t.parent is .Some(p) && p.number == 3
+    assert t.sub_issues_total == 2 && t.sub_issues_completed == 1 && t.sub_issues.len() == 2
+    assert t.sub_issues[0].state == .Closed && t.sub_issues[1].state == .Open
+    assert t.blocked_by.len() == 1 && t.blocked_by[0].number == 6
+    assert t.blocking.len() == 1 && t.blocking[0].number == 9
+    assert t.events.len() == 21
+
+    assert t.events[0] is .Note { sign: .Lock, text: e0, .. } && patch.plain(e0) == "locked as resolved and limited conversation to collaborators"
+    assert t.events[1] is .Note { sign: .Lock, text: e1, .. } && patch.plain(e1) == "locked and limited conversation to collaborators"
+    assert t.events[2] is .Note { sign: .Unlock, text: e2, .. } && patch.plain(e2) == "unlocked this conversation"
+    assert t.events[3] is .Note { sign: .Pin, text: e3, .. } && patch.plain(e3) == "pinned this issue"
+    assert t.events[4] is .Note { sign: .Pin, text: e4, .. } && patch.plain(e4) == "unpinned this issue"
+    assert t.events[5] is .Note { sign: .Link, text: e5, .. } && patch.plain(e5) == "linked a pull request that will close this issue: Fix escape #317469" && has_status(e5, .Closed, true) && has_linked_text(e5, "#317469", "https://github.com/microsoft/vscode/pull/317469")
+    assert t.events[6] is .Note { sign: .Link, text: e6, .. } && patch.plain(e6) == "unlinked a pull request: Fix escape #317469" && has_status(e6, .Closed, true) && has_linked_text(e6, "#317469", "https://github.com/microsoft/vscode/pull/317469")
+    assert t.events[7] is .Note { sign: .Transfer, text: e7, .. } && patch.plain(e7) == "transferred this issue from rust-lang/cargo" && has_link(e7, "https://github.com/rust-lang/cargo")
+    assert t.events[8] is .Note { sign: .Closed, text: e8, .. } && patch.plain(e8) == "closed this as completed in 807b9ae" && has_code_link(e8, "807b9ae", "https://github.com/rust-lang/rust/commit/807b9aec356c5d77d3b3b2b5c85203c30d4ec6fd")
+    assert t.events[9] is .Note { sign: .Link, text: e9, .. } && patch.plain(e9) == "mentioned this in pull request feat: show reactors xdustinface/pullman#596" && has_status(e9, .Merged, true) && has_linked_text(e9, "xdustinface/pullman#596", "https://github.com/xdustinface/pullman/pull/596")
+    assert t.events[10] is .Note { sign: .Person, text: e10, .. } && patch.plain(e10) == "assigned copilot-swe-agent" && has_link(e10, "https://github.com/apps/copilot-swe-agent")
+    assert t.events[11] is .Note { sign: .Person, text: e11, .. } && patch.plain(e11) == "unassigned mjbvz" && has_link(e11, "https://github.com/mjbvz")
+    assert t.events[12] is .Note { text: e12, .. } && patch.plain(e12) == "added Finish parser #4 as a sub-issue" && has_status(e12, .Closed, false) && has_linked_text(e12, "#4", "https://github.com/microsoft/vscode/issues/4")
+    assert t.events[13] is .Note { text: e13, .. } && patch.plain(e13) == "removed sub-issue Finish parser #4"
+    assert t.events[14] is .Note { text: e14, .. } && patch.plain(e14) == "added Track rollout #3 as a parent issue"
+    assert t.events[15] is .Note { text: e15, .. } && patch.plain(e15) == "removed parent issue Track rollout #3"
+    assert t.events[16] is .Note { text: e16, .. } && patch.plain(e16) == "marked this issue as blocked by Choose format #6"
+    assert t.events[17] is .Note { text: e17, .. } && patch.plain(e17) == "removed Choose format #6 as blocking this issue"
+    assert t.events[18] is .Note { text: e18, .. } && patch.plain(e18) == "marked this issue as blocking Ship it #9"
+    assert t.events[19] is .Note { text: e19, .. } && patch.plain(e19) == "removed Ship it #9 as blocked by this issue"
+    assert t.events[20] is .Note { text: e20, .. } && patch.plain(e20) == "added a commit that references this: Auto merge 6026a83" && has_code_link(e20, "6026a83", "https://github.com/rust-lang/rust/commit/6026a83111111111111111111111111111111111")
+}
+
+test "L1 & M8: milestone summary formatting and RepoInfo.has_issues parsing" {
+    let now = patch.epoch("2027-01-10T00:00:00Z")
+    let overdue_due = patch.epoch("2025-01-01T00:00:00Z")
+    let (s1, o1) = patch.milestone_summary(0, overdue_due, false, now)
+    assert o1 && s1.starts_with("Past due by 2y ") && s1.ends_with(" · 0% complete")
+
+    let future_due = patch.epoch("2030-01-01T00:00:00Z")
+    let (s2, o2) = patch.milestone_summary(33, future_due, false, now)
+    assert !o2 && s2 == "Due by Jan 1, 2030 · 33% complete"
+
+    let (s3, o3) = patch.milestone_summary(100, overdue_due, true, now)
+    assert !o3 && s3 == "Closed · 100% complete"
+
+    let (s4, o4) = patch.milestone_summary(50, 0, false, now)
+    assert !o4 && s4 == "50% complete"
+
+    assert patch.lock_reason_words("RESOLVED") == "resolved"
+    assert patch.lock_reason_words("SPAM") == "spam"
+    assert patch.lock_reason_words("OFF_TOPIC") == "off-topic"
+    assert patch.lock_reason_words("TOO_HEATED") == "too heated"
+    assert patch.lock_reason_words("") == ""
+
+    // Repo query includes hasIssuesEnabled and maps false accurately.
+    let ch = std.sync.Channel.new<str>(4)
+    let repo_json = "{\"data\":{\"repository\":{\"name\":\"b\",\"owner\":{\"login\":\"a\",\"avatarUrl\":\"\"},\"description\":\"\",\"homepageUrl\":\"\",\"isPrivate\":false,\"isArchived\":false,\"hasIssuesEnabled\":false,\"isFork\":false,\"isTemplate\":false,\"stargazerCount\":0,\"forkCount\":0,\"parent\":null,\"watchers\":{\"totalCount\":0},\"issues\":{\"totalCount\":0},\"pullRequests\":{\"totalCount\":0},\"licenseInfo\":null,\"defaultBranchRef\":{\"name\":\"main\"},\"repositoryTopics\":{\"nodes\":[]},\"languages\":{\"totalSize\":0,\"edges\":[]},\"releases\":{\"totalCount\":0,\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[]},\"latestRelease\":null,\"branches\":{\"totalCount\":1},\"tags\":{\"totalCount\":0},\"packages\":{\"totalCount\":0},\"deployments\":{\"totalCount\":0},\"codeOfConduct\":null,\"securityPolicyUrl\":\"\",\"contributingGuidelines\":null,\"viewerHasStarred\":false,\"viewerSubscription\":\"UNSUBSCRIBED\"}}}"
+    let res = provide { Scripted(ch, repo_json) } {
+        try patch.Query.Repo { repo: repo("a", "b") }.run()
+    }
+    let qs = std.sync.Channel.into_vec(move ch)
+    assert qs[0].contains("hasIssuesEnabled")
+    assert res is .Ok(.Repo { info }) && !info.has_issues
+}
+
+test "CACHE_VERSION 10 replays new Thread fields and Store handles Duplicate and edit metadata" {
+    assert patch.CACHE_VERSION == 10
+    let r = repo()
+    let q = patch.Query.Thread { repo: r.clone(), number: 8 }
+    let json = "{\"data\":{\"repository\":{\"issueOrPullRequest\":{\"__typename\":\"Issue\",\"id\":\"I_8\",\"number\":8,\"title\":\"Dup\",\"state\":\"CLOSED\",\"stateReason\":\"DUPLICATE\",\"locked\":true,\"activeLockReason\":\"OFF_TOPIC\",\"viewerCanClose\":false,\"viewerCanReopen\":true,\"viewerCanUpdate\":true,\"viewerCanReact\":false,\"viewerDidAuthor\":true,\"author\":{\"__typename\":\"User\",\"login\":\"alice\",\"avatarUrl\":\"\"},\"authorAssociation\":\"OWNER\",\"createdAt\":\"2026-12-31T01:00:00Z\",\"lastEditedAt\":\"2026-12-31T02:00:00Z\",\"editor\":{\"__typename\":\"User\",\"login\":\"bob\",\"avatarUrl\":\"\"},\"body\":\"b\",\"bodyHTML\":\"<p>b</p>\",\"reactionGroups\":[],\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"milestone\":{\"title\":\"M1\",\"progressPercentage\":75.0,\"dueOn\":\"2027-06-01T00:00:00Z\",\"state\":\"CLOSED\"},\"issueType\":{\"name\":\"Bug\",\"color\":\"RED\"},\"duplicateOf\":{\"number\":2,\"title\":\"Canon\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"smrdotgg/github-client-fixtures-public\"}},\"parent\":{\"number\":3,\"title\":\"Par\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"smrdotgg/github-client-fixtures-public\"}},\"subIssuesSummary\":{\"total\":2,\"completed\":1,\"percentCompleted\":50},\"subIssues\":{\"nodes\":[{\"number\":4,\"title\":\"Sub\",\"state\":\"CLOSED\",\"stateReason\":\"COMPLETED\",\"repository\":{\"nameWithOwner\":\"smrdotgg/github-client-fixtures-public\"}}]},\"blockedBy\":{\"nodes\":[{\"number\":6,\"title\":\"Blk\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"smrdotgg/github-client-fixtures-public\"}}]},\"blocking\":{\"nodes\":[]},\"participants\":{\"totalCount\":1,\"nodes\":[]},\"comments\":{\"totalCount\":0},\"linked\":{\"nodes\":[]},\"events\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[]}}}}}"
+    let ch = std.sync.Channel.new<str>(4)
+    let rec_res = provide { Scripted(ch, json) } { patch.record_run(q.clone()) }
+    std.sync.Channel.release(move ch)
+    let .Ok((_, replies)) = move rec_res else { assert false; return }
+    let .Some(bytes) = patch.encode_entry(q.key(), 1_700_000_000_000, replies) else { assert false; return }
+    let .Some(decoded) = patch.decode_entry(bytes, q.key()) else { assert false; return }
+    let .Some(.Thread { thread: replayed }) = patch.replay_query(q.clone(), decoded.replies) else { assert false; return }
+    assert replayed.state == .Duplicate && replayed.lock_reason == "OFF_TOPIC"
+    assert replayed.issue_type == "Bug" && replayed.issue_type_color == "RED"
+    assert replayed.opening.edited_at == patch.epoch("2026-12-31T02:00:00Z")
+    assert replayed.opening.editor is .Some(ed) && ed.login == "bob"
+    assert replayed.milestone_closed && replayed.milestone_due == patch.epoch("2027-06-01T00:00:00Z")
+    assert replayed.duplicate_of is .Some(d) && d.number == 2
+    assert replayed.parent is .Some(p) && p.number == 3
+    assert replayed.sub_issues_total == 2 && replayed.sub_issues_completed == 1 && replayed.blocked_by.len() == 1
+
+    // Store.apply_comment_edit updates edited_at & editor, and apply_thread_state handles Duplicate.
+    let s = patch.Store.new()
+    s.sync([q.clone()], 1, 0)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q.key(), result: .Ok(.Thread { thread: replayed }) }, 10)
+    assert s.apply_comment_edit(r.clone(), 8, "I_8", "updated", patch.Doc.from_html("<p>updated</p>"), 1_800_000_500, .Some(patch.Actor { login: "carol", avatar: "" }))
+    assert s.thread(r.clone(), 8) is .Some(t1) && t1.opening.raw == "updated" && t1.opening.edited_at == 1_800_000_500 && t1.opening.editor is .Some(ed2) && ed2.login == "carol"
+    assert s.apply_thread_state(r.clone(), 8, .Open)
+    assert s.thread(r.clone(), 8) is .Some(t2) && t2.state == .Open && t2.can_close && !t2.can_reopen
+    assert s.apply_thread_state(r.clone(), 8, .Duplicate)
+    assert s.thread(r, 8) is .Some(t3) && t3.state == .Duplicate && !t3.can_close && t3.can_reopen
+}
