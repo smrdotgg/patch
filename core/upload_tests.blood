@@ -1,0 +1,581 @@
+/// Unit tests for image sniffing, Markdown formatting, clipboard MIME selection,
+/// binary upload via `GitHub.Cli` / `GitHub.CliWithOverride`, and `upload_image`.
+namespace patch.upload_tests
+
+fn repo(owner: str = "smrdotgg", name: str = "patch") -> patch.RepoId {
+    patch.RepoId { owner: owner.clone(), name: name.clone() }
+}
+
+fn push_u16_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+fn push_u16_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+}
+
+fn push_u24_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+}
+
+fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+fn make_png(w: u32, h: u32) -> Vec<u8> {
+    let b: Vec<u8> = [0x89u8, 'P', 'N', 'G', 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    push_u32_be(mut b, 13u32)
+    b.push('I'); b.push('H'); b.push('D'); b.push('R')
+    push_u32_be(mut b, w)
+    push_u32_be(mut b, h)
+    // Remaining 5 IHDR bytes (bit depth, color type, compression, filter, interlace) + 4-byte CRC.
+    for _ in 0..9 { b.push(0u8) }
+    b
+}
+
+fn make_gif(ver: u8, w: u32, h: u32) -> Vec<u8> {
+    let b: Vec<u8> = ['G', 'I', 'F', '8', ver, 'a']
+    push_u16_le(mut b, w)
+    push_u16_le(mut b, h)
+    b.push(0u8); b.push(0u8); b.push(0u8)
+    b
+}
+
+fn make_jpeg(sof_marker: u8, w: u32, h: u32, with_app0: bool) -> Vec<u8> {
+    let b: Vec<u8> = [0xFFu8, 0xD8u8]
+    if with_app0 {
+        // APP0 segment with extra 0xFF fill bytes before marker.
+        b.push(0xFFu8); b.push(0xFFu8); b.push(0xE0u8)
+        push_u16_be(mut b, 6u32) // length includes 2 length bytes + 4 payload bytes
+        b.push('J'); b.push('F'); b.push('I'); b.push('F')
+    }
+    b.push(0xFFu8); b.push(sof_marker)
+    push_u16_be(mut b, 11u32) // 2 len + 1 precision + 2 h + 2 w + 1 comps + 3 comp info
+    b.push(8u8)
+    push_u16_be(mut b, h)
+    push_u16_be(mut b, w)
+    b.push(1u8); b.push(1u8); b.push(0x11u8); b.push(0u8)
+    b.push(0xFFu8); b.push(0xD9u8)
+    b
+}
+
+fn make_webp_vp8(w: u32, h: u32) -> Vec<u8> {
+    let b: Vec<u8> = ['R', 'I', 'F', 'F']
+    push_u32_le(mut b, 22u32)
+    b.push('W'); b.push('E'); b.push('B'); b.push('P')
+    b.push('V'); b.push('P'); b.push('8'); b.push(' ')
+    push_u32_le(mut b, 10u32)
+    // 3-byte frame tag (bit 0 = 0 => keyframe), then start code 9D 01 2A.
+    b.push(0x10u8); b.push(0x00u8); b.push(0x00u8)
+    b.push(0x9Du8); b.push(0x01u8); b.push(0x2Au8)
+    // Include scale bits in top 2 bits to verify 0x3FFF masking.
+    push_u16_le(mut b, (w & 0x3FFFu32) | 0xC000u32)
+    push_u16_le(mut b, (h & 0x3FFFu32) | 0x8000u32)
+    b
+}
+
+fn make_webp_vp8l(w: u32, h: u32) -> Vec<u8> {
+    let b: Vec<u8> = ['R', 'I', 'F', 'F']
+    push_u32_le(mut b, 17u32)
+    b.push('W'); b.push('E'); b.push('B'); b.push('P')
+    b.push('V'); b.push('P'); b.push('8'); b.push('L')
+    push_u32_le(mut b, 5u32)
+    b.push(0x2Fu8)
+    let bits = ((w - 1u32) & 0x3FFFu32) | (((h - 1u32) & 0x3FFFu32) << 14)
+    push_u32_le(mut b, bits)
+    b
+}
+
+fn make_webp_vp8x(w: u32, h: u32) -> Vec<u8> {
+    let b: Vec<u8> = ['R', 'I', 'F', 'F']
+    push_u32_le(mut b, 22u32)
+    b.push('W'); b.push('E'); b.push('B'); b.push('P')
+    b.push('V'); b.push('P'); b.push('8'); b.push('X')
+    push_u32_le(mut b, 10u32)
+    // 4-byte flags
+    b.push(0x10u8); b.push(0u8); b.push(0u8); b.push(0u8)
+    push_u24_le(mut b, w - 1u32)
+    push_u24_le(mut b, h - 1u32)
+    b
+}
+
+test "sniff_image parses valid PNG, GIF, JPEG, and WebP headers with dimensions" {
+    assert patch.sniff_image(make_png(1280, 720)) == .Some(patch.ImageInfo { mime: "image/png", ext: "png", width: 1280, height: 720 })
+    assert patch.sniff_image(make_gif('7', 320, 240)) == .Some(patch.ImageInfo { mime: "image/gif", ext: "gif", width: 320, height: 240 })
+    assert patch.sniff_image(make_gif('9', 64, 48)) == .Some(patch.ImageInfo { mime: "image/gif", ext: "gif", width: 64, height: 48 })
+    assert patch.sniff_image(make_jpeg(0xC0u8, 800, 600, true)) == .Some(patch.ImageInfo { mime: "image/jpeg", ext: "jpg", width: 800, height: 600 })
+    assert patch.sniff_image(make_jpeg(0xC1u8, 640, 480, false)) == .Some(patch.ImageInfo { mime: "image/jpeg", ext: "jpg", width: 640, height: 480 })
+    assert patch.sniff_image(make_jpeg(0xC2u8, 1920, 1080, true)) == .Some(patch.ImageInfo { mime: "image/jpeg", ext: "jpg", width: 1920, height: 1080 })
+    assert patch.sniff_image(make_webp_vp8(512, 384)) == .Some(patch.ImageInfo { mime: "image/webp", ext: "webp", width: 512, height: 384 })
+    assert patch.sniff_image(make_webp_vp8l(1024, 768)) == .Some(patch.ImageInfo { mime: "image/webp", ext: "webp", width: 1024, height: 768 })
+    assert patch.sniff_image(make_webp_vp8x(4096, 2160)) == .Some(patch.ImageInfo { mime: "image/webp", ext: "webp", width: 4096, height: 2160 })
+}
+
+test "sniff_image safely rejects truncated, corrupt, zero-dimension, and non-image bytes" {
+    assert patch.sniff_image([]) is .None
+    assert patch.sniff_image(std.bytes.of_str("hello world, not an image")) is .None
+    assert patch.sniff_image(std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")) is .None
+
+    // Truncated prefixes of every valid format must never panic and must return None.
+    let samples = [
+        make_png(100, 200),
+        make_gif('9', 100, 200),
+        make_jpeg(0xC0u8, 100, 200, true),
+        make_webp_vp8(100, 200),
+        make_webp_vp8l(100, 200),
+        make_webp_vp8x(100, 200),
+    ]
+    for s in samples {
+        for cut in 0..8 {
+            if cut < s.len() {
+                assert patch.sniff_image(s.slice(0, cut)) is .None
+            }
+        }
+    }
+    // Truncated PNG right before height finishes.
+    let p = make_png(100, 200)
+    assert patch.sniff_image(p.slice(0, 23)) is .None
+    // Zero-dimension PNG / GIF / JPEG.
+    assert patch.sniff_image(make_png(0, 100)) is .None
+    assert patch.sniff_image(make_gif('9', 10, 0)) is .None
+    assert patch.sniff_image(make_jpeg(0xC0u8, 0, 10, false)) is .None
+
+    // Malformed JPEG: segment length < 2 (would infinite-loop without guard), length past EOF, SOS before SOF, all-FF tail,
+    // SOF segment length < 7 / < 8, and SOF length inconsistent with component count.
+    let bad_len: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8, 0x01u8, 0xFFu8, 0xC0u8]
+    assert patch.sniff_image(bad_len) is .None
+    let zero_len: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8, 0x00u8]
+    assert patch.sniff_image(zero_len) is .None
+    let past_eof: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0xFFu8, 0xFFu8, 0x00u8]
+    assert patch.sniff_image(past_eof) is .None
+    let sos_only: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xDAu8, 0x00u8, 0x02u8]
+    assert patch.sniff_image(sos_only) is .None
+    let ff_tail: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xFFu8, 0xFFu8]
+    assert patch.sniff_image(ff_tail) is .None
+    let short_sof5: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xC0u8, 0x00u8, 0x05u8, 0x08u8, 0x00u8, 0x10u8]
+    assert patch.sniff_image(short_sof5) is .None
+    let short_sof6: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xC0u8, 0x00u8, 0x06u8, 0x08u8, 0x00u8, 0x10u8, 0x00u8]
+    assert patch.sniff_image(short_sof6) is .None
+    let bad_sof_comps: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xC0u8, 0x00u8, 0x09u8, 0x08u8, 0x00u8, 0x10u8, 0x00u8, 0x10u8, 0x01u8, 0x00u8]
+    assert patch.sniff_image(bad_sof_comps) is .None
+
+    // Corrupt WebP: wrong chunk tag, bad VP8 start code, bad VP8L signature, zero dimensions,
+    // inconsistent RIFF / chunk sizes, and malformed VP8X chunk size.
+    let bad_vp8 = make_webp_vp8(100, 100)
+    bad_vp8[23] = 0x00u8
+    assert patch.sniff_image(bad_vp8) is .None
+    assert patch.sniff_image(make_webp_vp8(0, 100)) is .None
+    assert patch.sniff_image(make_webp_vp8(100, 0)) is .None
+    let bad_riff_large = make_webp_vp8(100, 100)
+    bad_riff_large[4] = 0xFFu8
+    assert patch.sniff_image(bad_riff_large) is .None
+    let bad_riff_small = make_webp_vp8(100, 100)
+    bad_riff_small[4] = 8u8
+    assert patch.sniff_image(bad_riff_small) is .None
+    let bad_chunk_over = make_webp_vp8(100, 100)
+    bad_chunk_over[16] = 20u8
+    assert patch.sniff_image(bad_chunk_over) is .None
+    let bad_vp8l = make_webp_vp8l(100, 100)
+    bad_vp8l[20] = 0x00u8
+    assert patch.sniff_image(bad_vp8l) is .None
+    let bad_vp8x = make_webp_vp8x(100, 100)
+    bad_vp8x[4] = 24u8
+    bad_vp8x[16] = 12u8
+    bad_vp8x.push(0u8); bad_vp8x.push(0u8)
+    assert patch.sniff_image(bad_vp8x) is .None
+    let bad_chunk: Vec<u8> = ['R', 'I', 'F', 'F', 12u8, 0u8, 0u8, 0u8, 'W', 'E', 'B', 'P', 'A', 'N', 'I', 'M', 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert patch.sniff_image(bad_chunk) is .None
+}
+
+test "image_markdown formats dimensions, zero-dimension fallback, blank alt default, and HTML escaping" {
+    let url = "https://github.com/user-attachments/assets/abc-123"
+    assert patch.image_markdown(url, "Screenshot", 1280, 720) == "<img width=\"1280\" height=\"720\" alt=\"Screenshot\" src=\"https://github.com/user-attachments/assets/abc-123\" />"
+    assert patch.image_markdown(url, "", 800, 600) == "<img width=\"800\" height=\"600\" alt=\"Image\" src=\"https://github.com/user-attachments/assets/abc-123\" />"
+    assert patch.image_markdown(url, "   \t\n ", 0, 600) == "<img alt=\"Image\" src=\"https://github.com/user-attachments/assets/abc-123\" />"
+    assert patch.image_markdown(url, "Zero height", 800, 0) == "<img alt=\"Zero height\" src=\"https://github.com/user-attachments/assets/abc-123\" />"
+    assert patch.image_markdown(url, "a & \"b\" <c> > d", 10, 20) == "<img width=\"10\" height=\"20\" alt=\"a &amp; &quot;b&quot; &lt;c&gt; &gt; d\" src=\"https://github.com/user-attachments/assets/abc-123\" />"
+}
+
+test "pick_image_mime selects highest-priority supported image MIME type" {
+    assert patch.pick_image_mime("text/plain\nUTF8_STRING\ntext/html\n") is .None
+    assert patch.pick_image_mime("") is .None
+    assert patch.pick_image_mime("text/html\nimage/gif\nimage/webp\nimage/jpeg\nimage/png\n") == .Some("image/png")
+    assert patch.pick_image_mime("text/plain\nimage/gif\nimage/webp\nimage/jpeg\n") == .Some("image/jpeg")
+    assert patch.pick_image_mime("image/gif\n  IMAGE/WEBP \r\n") == .Some("image/webp")
+    assert patch.pick_image_mime("TARGETS\nimage/gif\n") == .Some("image/gif")
+    assert patch.pick_image_mime("image/bmp\nimage/tiff\nimage/svg+xml\n") is .None
+}
+
+/// Scripted GitHub mock that records requests (including upload content type and byte count)
+/// and pops replies in FIFO order.
+layer ScriptedUploadHub(
+    seen: std.sync.Channel<str>,
+    replies: std.sync.Channel<patch.RecordedReply>,
+): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let desc = match r {
+            .Graph { query, .. } => "GRAPH $query"
+            .Rest { path, .. } => "GET $path"
+            .Post { path, .. } => "POST $path"
+            .Patch { path, .. } => "PATCH $path"
+            .Put { path, .. } => "PUT $path"
+            .Delete { path, .. } => "DELETE $path"
+            .Upload { url, content_type, bytes } => "UPLOAD $content_type len=${bytes.len()} $url"
+        }
+        let _ = seen.try_send(desc)
+        match replies.try_recv() {
+            .Ok(.Ok { bytes }) => bytes
+            .Ok(.Err { err }) => fail err
+            .Err(_) => fail .Refused { why: "unexpected extra request" }
+        }
+    }
+}
+
+fn run_upload(
+    r: patch.RepoId,
+    name: str,
+    bytes: Vec<u8>,
+    replies: Vec<patch.RecordedReply>,
+) -> (Vec<str>, Result<(str, patch.ImageInfo), patch.ApiError>) {
+    let seen = std.sync.Channel.new<str>(8)
+    let ch = std.sync.Channel.new<patch.RecordedReply>(8)
+    for rep in replies { let _ = ch.try_send(rep.clone()) }
+    let got: Result<(str, patch.ImageInfo), patch.ApiError> = provide { ScriptedUploadHub(seen, ch) } {
+        try patch.upload_image(r, name, bytes)
+    }
+    let reqs = std.sync.Channel.into_vec(move seen)
+    let _ = std.sync.Channel.into_vec(move ch)
+    (move reqs, move got)
+}
+
+test "upload_image resolves repo ID, uploads with query params, and returns asset URL + dimensions" {
+    let png = make_png(640, 480)
+    let (reqs, got) = run_upload(
+        repo("smrdotgg", "patch"),
+        "my shot.png",
+        png.clone(),
+        [
+            .Ok { bytes: std.bytes.of_str("{\"id\":987654321,\"full_name\":\"smrdotgg/patch\"}") },
+            .Ok { bytes: std.bytes.of_str("{\"url\":\"https://github.com/user-attachments/assets/11112222-3333-4444-5555-666677778888\"}") },
+        ],
+    )
+    assert reqs.len() == 2
+    assert reqs[0] == "GET repos/smrdotgg/patch"
+    assert reqs[1] == "UPLOAD image/png len=${png.len()} https://uploads.github.com/user-attachments/assets?name=my%20shot.png&content_type=image%2Fpng&repository_id=987654321"
+    assert got == .Ok(("https://github.com/user-attachments/assets/11112222-3333-4444-5555-666677778888", patch.ImageInfo { mime: "image/png", ext: "png", width: 640, height: 480 }))
+
+    // Empty name defaults to "image.<ext>".
+    let jpg = make_jpeg(0xC0u8, 300, 200, false)
+    let (reqs2, got2) = run_upload(
+        repo("a", "b"),
+        "   ",
+        jpg.clone(),
+        [
+            .Ok { bytes: std.bytes.of_str("{\"id\":42}") },
+            .Ok { bytes: std.bytes.of_str("{\"url\":\"https://github.com/user-attachments/assets/uuid-jpg\"}") },
+        ],
+    )
+    assert reqs2.len() == 2
+    assert reqs2[1] == "UPLOAD image/jpeg len=${jpg.len()} https://uploads.github.com/user-attachments/assets?name=image.jpg&content_type=image%2Fjpeg&repository_id=42"
+    assert got2 == .Ok(("https://github.com/user-attachments/assets/uuid-jpg", patch.ImageInfo { mime: "image/jpeg", ext: "jpg", width: 300, height: 200 }))
+}
+
+test "upload_image rejects empty, oversized (>10 MiB), and non-image payloads before network calls" {
+    let (reqs_empty, got_empty) = run_upload(repo(), "a.png", [], [])
+    assert reqs_empty.len() == 0
+    assert got_empty is .Err(.Refused { why }) && why == "Images up to 10 MB can be attached."
+
+    let (reqs_txt, got_txt) = run_upload(repo(), "note.txt", std.bytes.of_str("plain text"), [])
+    assert reqs_txt.len() == 0
+    assert got_txt is .Err(.Refused { why }) && why == "Only PNG, JPEG, GIF, and WebP images can be attached."
+
+    let big = make_png(10, 10)
+    while big.len() <= patch.MAX_UPLOAD_IMAGE_BYTES { big.push(0u8) }
+    let (reqs_big, got_big) = run_upload(repo(), "huge.png", big, [])
+    assert reqs_big.len() == 0
+    assert got_big is .Err(.Refused { why }) && why == "Images up to 10 MB can be attached."
+}
+
+test "upload_image handles 403, 404, missing repo id, malformed JSON, and unsafe URLs cleanly" {
+    let png = make_png(16, 16)
+
+    // 404 on repo lookup
+    let (r404, g404) = run_upload(repo(), "a.png", png.clone(), [.Err { err: .NotFound }])
+    assert r404.len() == 1 && g404 is .Err(.NotFound)
+
+    // Missing repo id in JSON
+    let (_, g_noid) = run_upload(repo(), "a.png", png.clone(), [.Ok { bytes: std.bytes.of_str("{}") }])
+    assert g_noid is .Err(.NotFound)
+
+    // Malformed repo JSON
+    let (_, g_badrepo) = run_upload(repo(), "a.png", png.clone(), [.Ok { bytes: std.bytes.of_str("<html>") }])
+    assert g_badrepo is .Err(.Refused { .. })
+
+    // 403 on upload endpoint
+    let (_, g403) = run_upload(
+        repo(),
+        "a.png",
+        png.clone(),
+        [
+            .Ok { bytes: std.bytes.of_str("{\"id\":7}") },
+            .Err { err: .Refused { why: "Forbidden (HTTP 403)" } },
+        ],
+    )
+    assert g403 == .Err(.Refused { why: "Forbidden (HTTP 403)" })
+
+    // Malformed JSON from upload endpoint
+    let (_, g_badup) = run_upload(
+        repo(),
+        "a.png",
+        png.clone(),
+        [
+            .Ok { bytes: std.bytes.of_str("{\"id\":7}") },
+            .Ok { bytes: std.bytes.of_str("not json") },
+        ],
+    )
+    assert g_badup is .Err(.Refused { .. })
+
+    // Valid *.githubusercontent.com URLs are accepted alongside github.com.
+    for good in [
+        "https://github.com/user-attachments/assets/abc-123",
+        "https://private-user-images.githubusercontent.com/12345/shot.png?jwt=tok",
+        "https://objects.githubusercontent.com/u/1",
+    ] {
+        let (_, g_ok) = run_upload(
+            repo(),
+            "a.png",
+            png.clone(),
+            [
+                .Ok { bytes: std.bytes.of_str("{\"id\":7}") },
+                .Ok { bytes: std.bytes.of_str("{\"url\":\"$good\"}") },
+            ],
+        )
+        assert g_ok is .Ok((u, _)) && u == good
+    }
+
+    // Non-https, empty, malformed authority, or non-GitHub host URLs in upload response are rejected.
+    for bad in [
+        "{\"url\":\"\"}",
+        "{\"url\":\"javascript:alert(1)\"}",
+        "{\"url\":\"http://github.com/user-attachments/assets/x\"}",
+        "{\"url\":\"https://github.com/a\\\"b\"}",
+        "{\"url\":\"https://@\"}",
+        "{\"url\":\"https://github.com@evil.com/user-attachments/assets/x\"}",
+        "{\"url\":\"https://user@github.com/user-attachments/assets/x\"}",
+        "{\"url\":\"https://evil.com/user-attachments/assets/x\"}",
+        "{\"url\":\"https://notgithub.com/user-attachments/assets/x\"}",
+        "{\"url\":\"https://githubusercontent.com/x\"}",
+        "{\"url\":\"https://.githubusercontent.com/x\"}",
+        "{\"url\":\"https://a..b.githubusercontent.com/x\"}",
+        "{\"url\":\"https://-a.githubusercontent.com/x\"}",
+        "{\"url\":\"https://github.com:443/user-attachments/assets/x\"}",
+        "{\"url\":\"https://github.com\"}",
+        "{\"url\":\"https://github.com/\"}",
+        "{\"url\":\"https://github.com\\\\evil.com/x\"}",
+        "{\"url\":\"https://github.com/a b\"}",
+    ] {
+        let (_, g_badurl) = run_upload(
+            repo(),
+            "a.png",
+            png.clone(),
+            [
+                .Ok { bytes: std.bytes.of_str("{\"id\":7}") },
+                .Ok { bytes: std.bytes.of_str(bad.clone()) },
+            ],
+        )
+        assert g_badurl is .Err(.Refused { .. })
+    }
+}
+
+fn stand_in_gh(script: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "d=$$(mktemp -d) && printf '#!/bin/sh\\n%s\\n' \"$$1\" > $$d/gh && chmod +x $$d/gh && printf %s $$d/gh", "sh", script.clone()] { std.sys.arg(mut cmd, a) }
+    let out = std.sys.run_bytes(cmd, 0) catch { _ => return "" }
+    std.text.from_utf8_lossy(out.stdout)
+}
+
+fn remove_stand_in(program: str) needs { std.sys.Process } {
+    if !program.ends_with("/gh") { return }
+    let cmd = std.sys.command("/bin/rm")
+    for a in ["-r", patch.dir_name(program)] { std.sys.arg(mut cmd, a) }
+    let _ = try std.sys.run_bytes(cmd, 0)
+}
+
+test "GitHub.Cli uploads via temp file --input, cleans up temp file on success and error, and preserves auth override" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let png = make_png(32, 24)
+        // Fake gh verifies --input receives a real readable file with exact binary bytes, and echoes the temp path.
+        let script = "prev=''; inp=''; for a in \"$$@\"; do if [ \"$$prev\" = '--input' ]; then inp=\"$$a\"; fi; prev=\"$$a\"; done; if [ ! -f \"$$inp\" ]; then echo 'missing input file' >&2; exit 1; fi; sz=$$(wc -c < \"$$inp\" | tr -d ' '); printf '%s|%s|%s' \"$$inp\" \"$$sz\" \"$$GH_TOKEN\""
+        let gh = stand_in_gh(script)
+        assert !gh.is_empty()
+        defer remove_stand_in(gh)
+
+        let url = "https://uploads.github.com/user-attachments/assets?name=image.png&content_type=image%2Fpng&repository_id=99"
+        let got = provide { patch.GitHub.Cli(gh.clone()) } {
+            try patch.GitHub.send(.Upload { url: url.clone(), content_type: "image/png", bytes: png.clone() })
+        }
+        assert got is .Ok(_)
+        if got is .Ok(raw) {
+            let parts = std.text.from_utf8_lossy(raw).split("|")
+            assert parts.len() == 3
+            let tmp_path = parts[0].clone()
+            assert !tmp_path.is_empty() && tmp_path != "-"
+            assert tmp_path.contains("/patch-uploads/patch-upload-")
+            assert parts[1] == "${png.len()}"
+            // Temp file must have been deleted by defer cleanup, and private dir must be 0o700.
+            let exists = (try std.sys.Fs.exists(tmp_path)).ok() ?? true
+            assert !exists
+            let st_dir = try std.sys.Fs.stat(patch.dir_name(tmp_path))
+            assert st_dir is .Ok(sd) && (sd.mode & 0o777) == 0o700
+        }
+
+        // On error, temp file is still cleaned up and auth token is injected + redacted from stderr.
+        let err_script = "prev=''; inp=''; for a in \"$$@\"; do if [ \"$$prev\" = '--input' ]; then inp=\"$$a\"; fi; prev=\"$$a\"; done; printf '%s' \"$$inp\" > \"$$(dirname \"$$0\")/last_tmp\"; printf 'gh: Forbidden with %s (HTTP 403)\\n' \"$$GH_TOKEN\" >&2; exit 1"
+        let err_gh = stand_in_gh(err_script)
+        assert !err_gh.is_empty()
+        defer remove_stand_in(err_gh)
+
+        let auth = patch.AuthOverride.new()
+        defer patch.AuthOverride.release(move auth)
+        let synth = "gho_upload_secret_token_999"
+        auth.set(.Some(synth.clone()))
+        let base: Vec<(str, str)> = [("PATH", "/usr/bin:/bin")]
+        let err_res = provide { patch.GitHub.CliWithOverride(err_gh.clone(), auth, move base) } {
+            try patch.GitHub.send(.Upload { url: url.clone(), content_type: "image/png", bytes: png.clone() })
+        }
+        assert err_res is .Err(.Refused { why }) && why.contains("[redacted]") && !why.contains(synth)
+        let recorded_tmp = (try std.sys.Fs.read_text(std.path.join(patch.dir_name(err_gh), "last_tmp"))).ok() ?? ""
+        assert !recorded_tmp.is_empty()
+        let still_there = (try std.sys.Fs.exists(recorded_tmp)).ok() ?? true
+        assert !still_there
+    }
+}
+
+test "upload_gh_args and gh_args format binary upload flags cleanly" {
+    let url = "https://uploads.github.com/user-attachments/assets?name=image.png&content_type=image%2Fpng&repository_id=7"
+    assert patch.upload_gh_args(url, "image/png", "/tmp/up.bin") == [
+        "api", "--method", "POST",
+        "-H", "Content-Type: image/png",
+        "-H", "Accept: application/json",
+        "--input", "/tmp/up.bin",
+        url.clone(),
+    ]
+    assert patch.gh_args(.Upload { url: url.clone(), content_type: "image/webp", bytes: [] }) == [
+        "api", "--method", "POST",
+        "-H", "Content-Type: image/webp",
+        "-H", "Accept: application/json",
+        url.clone(),
+    ]
+}
+
+test "sweep_upload_temps_in cleans abandoned upload temps while leaving other files untouched" {
+    provide { std.sys.MemFs() } {
+        let dir = "/tmp/patch-uploads"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let _ = try std.sys.Fs.write(std.path.join(dir, "patch-upload-123-1-1-99.tmp"), [1u8, 2u8])
+        let _ = try std.sys.Fs.write(std.path.join(dir, "patch-upload-456-2-2-88.tmp"), [3u8])
+        let _ = try std.sys.Fs.write(std.path.join(dir, "keep.txt"), [4u8])
+        let _ = try std.sys.Fs.write(std.path.join(dir, "other.tmp"), [5u8])
+        let _ = try std.sys.Fs.make_dir_all(std.path.join(dir, "patch-upload-dir.tmp"))
+
+        patch.sweep_upload_temps_in(dir)
+
+        assert (try std.sys.Fs.exists(std.path.join(dir, "patch-upload-123-1-1-99.tmp"))).ok() == .Some(false)
+        assert (try std.sys.Fs.exists(std.path.join(dir, "patch-upload-456-2-2-88.tmp"))).ok() == .Some(false)
+        assert (try std.sys.Fs.exists(std.path.join(dir, "keep.txt"))).ok() == .Some(true)
+        assert (try std.sys.Fs.exists(std.path.join(dir, "other.tmp"))).ok() == .Some(true)
+        assert (try std.sys.Fs.exists(std.path.join(dir, "patch-upload-dir.tmp"))).ok() == .Some(true)
+
+        // Missing directory is ignored cleanly.
+        patch.sweep_upload_temps_in("/tmp/does-not-exist-patch-uploads")
+    }
+}
+
+test "GitHub.CliWithOverride redacts inherited GH_TOKEN and GITHUB_TOKEN in error messages" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let gh_tok = "gho_inherited_secret_token_111"
+        let legacy_tok = "ghp_inherited_legacy_token_222"
+        let err_gh = stand_in_gh("printf 'gh: Forbidden with $gh_tok and $legacy_tok (HTTP 403)\\n' >&2; exit 1")
+        assert !err_gh.is_empty()
+        defer remove_stand_in(err_gh)
+
+        let auth = patch.AuthOverride.new()
+        defer patch.AuthOverride.release(move auth)
+        assert auth.get() is .None
+
+        let base: Vec<(str, str)> = [
+            ("PATH", "/usr/bin:/bin"),
+            ("GH_TOKEN", gh_tok.clone()),
+            ("GITHUB_TOKEN", legacy_tok.clone()),
+        ]
+        let png = make_png(16, 16)
+        let url = "https://uploads.github.com/user-attachments/assets?name=image.png&content_type=image%2Fpng&repository_id=9"
+        provide { patch.GitHub.CliWithOverride(err_gh.clone(), auth, move base) } {
+            let r_rest = try patch.GitHub.send(.Rest { path: "repos/a/b", accept: "", head: false })
+            assert r_rest is .Err(.Refused { why }) && why.contains("[redacted]") && !why.contains(gh_tok) && !why.contains(legacy_tok)
+
+            let r_post = try patch.GitHub.send(.Post { path: "repos/a/b/issues", body: "{}", accept: "" })
+            assert r_post is .Err(.Refused { why }) && why.contains("[redacted]") && !why.contains(gh_tok) && !why.contains(legacy_tok)
+
+            let r_up = try patch.GitHub.send(.Upload { url, content_type: "image/png", bytes: png })
+            assert r_up is .Err(.Refused { why }) && why.contains("[redacted]") && !why.contains(gh_tok) && !why.contains(legacy_tok)
+        }
+    }
+}
+
+test "read_clipboard_image_with_env returns Empty when unset, Image for valid PNG, and TooLarge for oversized clipboard image" {
+    if std.os.linux() {
+        provide { std.sys.Host } {
+            assert patch.read_clipboard_image_with_env([]) == .Empty
+
+            // 1. Valid PNG from simulated wl-paste.
+            let .Ok(ok_dir) = try std.r#test.TempDir.with_prefix("patch-wl-ok-") else { assert false; return }
+            defer ok_dir.close_quiet()
+            let png = make_png(64, 48)
+            let png_file = std.path.join(ok_dir.path(), "sample.png")
+            let _ = try std.sys.Fs.write(png_file.clone(), png.clone())
+            let wl_ok = std.path.join(ok_dir.path(), "wl-paste")
+            let ok_script = "#!/bin/sh\nif [ \"$$1\" = '--list-types' ]; then printf 'text/plain\\nimage/png\\n'; else cat '$png_file'; fi\n"
+            let _ = try std.sys.Fs.write(wl_ok.clone(), std.bytes.of_str(ok_script))
+            let chmod_ok = std.sys.command("/bin/chmod")
+            for a in ["+x", wl_ok] { std.sys.arg(mut chmod_ok, a) }
+            let _ = try std.sys.run_bytes(chmod_ok, 0)
+
+            let ok_env: Vec<(str, str)> = [("WAYLAND_DISPLAY", "wayland-0"), ("PATH", "${ok_dir.path()}:/usr/bin:/bin")]
+            let got_ok = patch.read_clipboard_image_with_env(ok_env)
+            assert got_ok is .Image { image } && image.name == "image.png" && image.info.width == 64 && image.info.height == 48 && image.bytes == png
+
+            // 2. Oversized (> 10 MiB) PNG from simulated wl-paste returns .TooLarge without hanging or unbounded RAM.
+            let .Ok(big_dir) = try std.r#test.TempDir.with_prefix("patch-wl-big-") else { assert false; return }
+            defer big_dir.close_quiet()
+            let hdr_file = std.path.join(big_dir.path(), "hdr.png")
+            let _ = try std.sys.Fs.write(hdr_file.clone(), png)
+            let wl_big = std.path.join(big_dir.path(), "wl-paste")
+            let big_script = "#!/bin/sh\nif [ \"$$1\" = '--list-types' ]; then printf 'image/png\\n'; else cat '$hdr_file'; head -c 10485761 /dev/zero; fi\n"
+            let _ = try std.sys.Fs.write(wl_big.clone(), std.bytes.of_str(big_script))
+            let chmod_big = std.sys.command("/bin/chmod")
+            for a in ["+x", wl_big] { std.sys.arg(mut chmod_big, a) }
+            let _ = try std.sys.run_bytes(chmod_big, 0)
+
+            let big_env: Vec<(str, str)> = [("WAYLAND_DISPLAY", "wayland-0"), ("PATH", "${big_dir.path()}:/usr/bin:/bin")]
+            let got_big = patch.read_clipboard_image_with_env(big_env)
+            assert got_big is .TooLarge { name, size } && name == "image.png" && size > patch.MAX_UPLOAD_IMAGE_BYTES
+        }
+    }
+}

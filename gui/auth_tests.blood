@@ -303,6 +303,8 @@ fn works() -> Vec<patch_gui.Work> {
         .MarkNotificationDone { id: "2" },
         .UnsubscribeNotification { id: "3" },
         .MarkAllNotificationsRead { last_read_at: "" },
+        .ReadClipboardImage { target: .Reply, seq: 1 },
+        .UploadImage { target: .Reply, seq: 1, repo: patch_gui.menu_tests.repo(), name: "image.png", bytes: patch_gui.upload_tests.png(2, 1) },
     ]
 }
 
@@ -327,17 +329,17 @@ test "a worker never sends an errand of an account that is gone" {
         auth.set_for(.Some("tok-hubot"), a.store.account_gen)
         let _ = a.run(.Draw { target: .Reply, repo: patch_gui.menu_tests.repo(), text: "mine" })
         for e in move a.take_errands() { let _ = errands.try_send(move e) }
-        assert late == 11 && a.running == 12
+        assert late == 13 && a.running == 14
         errands.close()
         patch_gui.run_errands(gh, [("PATH", "/usr/bin:/bin")], auth, errands, reports)
         assert log_of(gh) == "tok-hubot\n"
         // Each is still reported, or the window would wait for it forever, and says nothing.
-        for i in 0..12 {
+        for i in 0..14 {
             let .Ok(r) = reports.try_recv() else { assert false; return }
-            assert (r.gen == a.store.account_gen) == (i == 11)
-            if i == 11 { assert r.outcome is .Drawn { result: .Ok(_), .. } }
+            assert (r.gen == a.store.account_gen) == (i == 13)
+            if i == 13 { assert r.outcome is .Drawn { result: .Ok(_), .. } }
             a.report(move r)
-            assert a.running == 11 - i && !a.store.is_prefetch_paused(a.now_ms) && a.trouble.id == ""
+            assert a.running == 13 - i && !a.store.is_prefetch_paused(a.now_ms) && a.trouble.id == ""
         }
     }
 }
@@ -368,6 +370,47 @@ test "an errand that has begun ends with the account it began with" {
         }
         assert log_of(gh) == "tok-mona\ntok-mona\n"
         assert reports.try_recv() is .Ok(r) && r.gen == 0 && r.outcome is .Turned { result: .Ok(_), .. }
+    }
+}
+
+test "upload in default CLI mode stays pinned to account A even if gh switches mid-operation" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        // Simulates `gh` whose active CLI account starts as tok-alice, then switches externally
+        // to tok-bob right after the `GET repos/...` lookup completes.
+        let script = "d=$$(dirname \"$$0\"); cur=$$(cat \"$$d/active\"); tok=\"$$GH_TOKEN\"; if [ -z \"$$tok\" ]; then tok=\"$$cur\"; fi; if [ \"$$1\" = 'auth' ] && [ \"$$2\" = 'token' ]; then printf '%s\\n' \"$$cur\"; exit 0; fi; case \"$$*\" in *repos/a/b*) printf 'REPO:%s\\n' \"$$tok\" >> \"$$d/log\"; printf 'tok-bob' > \"$$d/active\"; printf '{\"id\":42}';; *user-attachments/assets*) printf 'UPLOAD:%s\\n' \"$$tok\" >> \"$$d/log\"; printf '{\"url\":\"https://github.com/user-attachments/assets/pinned-1\"}';; *) echo 'unexpected gh args' >&2; exit 1;; esac"
+        let gh = stand_in(script)
+        assert !gh.is_empty()
+        defer tidy(gh)
+        let _ = try std.sys.write_text(std.path.join(patch.dir_name(gh), "active"), "tok-alice")
+
+        // Default CLI mode: auth.get() is .None!
+        let auth = patch.AuthOverride.new()
+        defer patch.AuthOverride.release(move auth)
+        auth.set_for(.None, 0)
+        assert auth.get() is .None
+
+        let errands = std.sync.Channel.new<patch_gui.Errand>(0)
+        defer std.sync.Channel.release(move errands)
+        let reports = std.sync.Channel.new<patch_gui.Report>(0)
+        defer std.sync.Channel.release(move reports)
+        let _ = errands.try_send(patch_gui.Errand {
+            id: 1,
+            gen: 0,
+            work: .UploadImage {
+                target: .Reply,
+                seq: 1,
+                repo: patch.RepoId { owner: "a", name: "b" },
+                name: "shot.png",
+                bytes: patch_gui.upload_tests.png(2, 1),
+            },
+        })
+        errands.close()
+        patch_gui.run_errands(gh, [("PATH", "/usr/bin:/bin")], auth, errands, reports)
+
+        // Both repo lookup and upload must have used tok-alice, despite `active` switching to tok-bob mid-upload.
+        assert log_of(gh) == "REPO:tok-alice\nUPLOAD:tok-alice\n"
+        assert reports.try_recv() is .Ok(r) && r.gen == 0 && r.outcome is .ImageUploaded { result: .Ok(("https://github.com/user-attachments/assets/pinned-1", _)), .. }
     }
 }
 

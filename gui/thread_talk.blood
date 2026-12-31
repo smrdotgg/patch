@@ -38,6 +38,8 @@ pub struct Edit {
     pub text: Writing = Writing {}
     pub sending: bool = false
     pub error: str = ""
+    /// Whether that is about a picture, and not about saving it.
+    pub is_upload_error: bool = false
     pub send_id: u64 = 0
 }
 
@@ -168,10 +170,18 @@ pub fn App.new_writing(mut a: App, move body: Pad = Pad {}) -> Writing {
 }
 
 /// Puts what was on the clipboard in the pad that asked for it, unless another one took its place in
-/// the meantime. True when it did.
+/// the meantime. Without text, a worker looks for a picture there. True when either happened. It goes where the
+/// first `.Paste` stroke was made that has no answer yet, or else to the selection.
 pub fn App.paste(mut a: App, target: PadTarget, seq: u64, move text: str) -> bool {
-    if text.is_empty() || seq == 0 || a.writing(target).seq != seq { return false }
-    a.write(target, .Insert { text })
+    if seq == 0 || a.writing(target).seq != seq { return false }
+    if a.is_locked(target) { a.drop_slot(target, 0); return false }
+    if !a.writing(target).body.has_slot(0) {
+        let w = a.swap_writing(target, Writing {})
+        w.body.hold()
+        let _ = a.swap_writing(target, move w)
+    }
+    if text.is_empty() { return a.look_for_image(target, seq) }
+    a.write(target, .Fill { key: 0, text })
     // The text may have been turned over since.
     if a.writing(target).preview { a.preview(target, true) }
     true
@@ -187,7 +197,11 @@ pub fn App.write(mut a: App, target: PadTarget, move stroke: Stroke) {
     let locked = a.is_locked(target)
     let was = mention_at(a.writing(target).body, locked)
     let asked = a.mention_query() is .Some(_)
-    let typed = stroke is .Insert { text } && text.ends_with("@")
+    let typed = stroke is .Insert { text } | .Fill { text, .. } && text.ends_with("@")
+    // A closed list of people stays closed when its `@` moves.
+    if stroke is .Fill { key, text } && a.mention.dismissed_at is .Some(x) && x.0 == target {
+        a.mention.dismissed_at = .Some((target, a.writing(target).body.moved_by_fill(key, pad_clean(text), x.1)))
+    }
     let changed = stroke.changes()
     let turned = stroke is .Focus { on } && on != a.writing(target).body.focused
     // Where the pad is isn't known until the window has shown it with the keyboard.
@@ -209,7 +223,7 @@ pub fn App.write(mut a: App, target: PadTarget, move stroke: Stroke) {
 }
 
 /// Puts another text in a pad's place, and gives back the one that was there.
-priv fn App.swap_writing(mut a: App, target: PadTarget, move w: Writing) -> Writing {
+pub fn App.swap_writing(mut a: App, target: PadTarget, move w: Writing) -> Writing {
     match target {
         .NewIssue => std.mem.replace(mut a.draft.text, move w)
         .Reply => std.mem.replace(mut a.compose.text, move w)
@@ -222,7 +236,7 @@ priv fn App.swap_writing(mut a: App, target: PadTarget, move w: Writing) -> Writ
 pub fn App.preview(mut a: App, target: PadTarget, on: bool) {
     if target == .Edit && a.edit.id.is_empty() { return }
     if on { a.let_go(target) }
-    let repo = if target == .NewIssue { a.draft.repo.clone() } else { a.compose.repo.clone() }
+    let repo = a.writing_repo(target)
     let w = a.swap_writing(target, Writing {})
     w.preview = on
     if !on {
@@ -420,10 +434,10 @@ pub fn App.thread_menu_visible(a: App) -> bool {
 }
 
 /// Whether what is written can be sent.
-pub fn Composer.is_ready(c: Composer) -> bool { c.sending == .None && !c.text.body.text.trim().is_empty() }
+pub fn Composer.is_ready(c: Composer) -> bool { c.sending == .None && !c.text.is_waiting() && !c.text.body.text.trim().is_empty() }
 
 /// A comment on an issue or a pull request can't be empty, and what they start with can.
-pub fn Edit.is_ready(e: Edit) -> bool { !e.sending && !e.id.is_empty() && (e.target is .Issue | .Pull || !e.text.body.text.trim().is_empty()) }
+pub fn Edit.is_ready(e: Edit) -> bool { !e.sending && !e.text.is_waiting() && !e.id.is_empty() && (e.target is .Issue | .Pull || !e.text.body.text.trim().is_empty()) }
 
 /// The thread's own id, when something can be sent to it.
 priv fn App.subject(a: App, at: Place) -> str {
@@ -444,7 +458,8 @@ pub fn App.turn_thread(mut a: App) {
     let .Some(at) = a.here() else { return }
     let subject = a.subject(at)
     let turn: Turn = if a.store.thread(at.repo, at.number) is .Some(t) { turn_of(t) } else { .None }
-    if subject.is_empty() || turn == .None || a.turning(at.repo, at.number) != .None { return }
+    // Without its picture the comment isn't ready, and the thread would close without it.
+    if subject.is_empty() || a.compose.text.is_waiting() || turn == .None || a.turning(at.repo, at.number) != .None { return }
     let body = if a.compose.is_ready() { a.compose.text.body.text.clone() } else { "" }
     a.start_sending(.Turn)
     let id = a.run(.Turn { at: Place { repo: at.repo.clone(), number: at.number }, subject, turn, reason: a.compose.reason, body })
@@ -520,6 +535,7 @@ pub fn App.save_edit(mut a: App) {
     if a.edit.text.body.text == a.edit.was { a.edit = Edit {}; a.ask(); return }
     a.edit.sending = true
     a.edit.error = ""
+    a.edit.is_upload_error = false
     let id = a.run(.Edit { at, target: a.edit.target, id: a.edit.id.clone(), body: a.edit.text.body.text.clone() })
     a.edit.send_id = id
     a.edits.push(Editing { errand: id, id: a.edit.id.clone() })
@@ -713,6 +729,6 @@ pub fn App.report_thread(mut a: App, id: u64, move outcome: Outcome) {
                 }
             }
         }
-        .Created { .. } | .Drawn { .. } | .NotificationRead { .. } | .NotificationDone { .. } | .AllNotificationsRead { .. } | .NotificationUnsubscribed { .. } => {}
+        .Created { .. } | .Drawn { .. } | .NotificationRead { .. } | .NotificationDone { .. } | .AllNotificationsRead { .. } | .NotificationUnsubscribed { .. } | .ClipboardImage { .. } | .ImageUploaded { .. } => {}
     }
 }

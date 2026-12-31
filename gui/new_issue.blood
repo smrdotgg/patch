@@ -13,6 +13,8 @@ pub struct Draft {
     pub sending: bool = false
     /// Why it wasn't created the last time.
     pub error: str = ""
+    /// Whether that is about a picture instead.
+    pub is_upload_error: bool = false
     /// The errand whose answer it waits for. Others are late, and for an older draft.
     pub create_id: u64 = 0
 }
@@ -30,6 +32,10 @@ pub struct Writing {
     pub drawn_refined: bool = false
     /// The errand that has GitHub draw `drawn_of`. 0 when none is on its way.
     pub draw_id: u64 = 0
+    /// The pictures in it that GitHub doesn't have yet.
+    pub uploads: Vec<Upload> = []
+    /// Who still looks for one on the clipboard, in the order that they were asked.
+    pub readings: Vec<Reading> = []
 }
 
 /// Something written, as it will look.
@@ -53,6 +59,9 @@ pub enum Work {
     /// Those that GitHub updated after `last_read_at` stay unread. Empty means all there are.
     MarkAllNotificationsRead { last_read_at: str }
     UnsubscribeNotification { id: str }
+    /// Looks for a picture on the clipboard, for the pad that `seq` says. It asks GitHub nothing.
+    ReadClipboardImage { target: PadTarget, seq: u64 }
+    UploadImage { target: PadTarget, seq: u64, repo: patch.RepoId, name: str, bytes: Vec<u8> }
 }
 
 /// What came of an errand, for the account that asked for it.
@@ -72,6 +81,9 @@ pub enum Outcome {
     AllNotificationsRead { result: Result<(), patch.ApiError> }
     /// `is_ignored` is whether GitHub took the unsubscribing. Where it did, only clearing it from the inbox failed.
     NotificationUnsubscribed { id: str, is_ignored: bool, result: Result<(), patch.ApiError> }
+    ClipboardImage { target: PadTarget, seq: u64, image: patch.ClipboardRead }
+    /// The picture's address, and how large it is.
+    ImageUploaded { target: PadTarget, seq: u64, result: Result<(str, patch.ImageInfo), patch.ApiError> }
 }
 
 /// Why it failed, if it did.
@@ -79,29 +91,45 @@ pub fn Outcome.error(o: Outcome) -> Option<patch.ApiError> {
     match o {
         .Created { result: .Err(e), .. } | .Drawn { result: .Err(e), .. } | .Commented { result: .Err(e), .. } | .Turned { result: .Err(e), .. }
             | .Edited { result: .Err(e), .. } | .Deleted { result: .Err(e), .. } | .Reacted { result: .Err(e), .. }
-            | .NotificationRead { result: .Err(e), .. } | .NotificationDone { result: .Err(e), .. } | .AllNotificationsRead { result: .Err(e) } | .NotificationUnsubscribed { result: .Err(e), .. } => .Some(e.clone())
+            | .NotificationRead { result: .Err(e), .. } | .NotificationDone { result: .Err(e), .. } | .AllNotificationsRead { result: .Err(e) } | .NotificationUnsubscribed { result: .Err(e), .. } | .ImageUploaded { result: .Err(e), .. } => .Some(e.clone())
         _ => .None
     }
 }
 
+priv fn Work.uses_github(w: Work) -> bool {
+    !(w is .ReadClipboardImage { .. })
+}
+
 /// One worker: runs errands with `gh` until `errands` closes. An errand of an account that is gone is never
 /// sent. One that has begun keeps its account to the end, as it can take more than one request.
-pub fn run_errands(gh: str, env: Vec<(str, str)>, auth: patch.AuthOverride, errands: std.sync.Channel<Errand>, out: std.sync.Channel<Report>) needs { std.sys.Process } {
+pub fn run_errands(gh: str, env: Vec<(str, str)>, auth: patch.AuthOverride, errands: std.sync.Channel<Errand>, out: std.sync.Channel<Report>) needs { std.sys.Process, std.sys.Fs } {
     while (try errands.recv()).ok() is .Some(e) {
         // Read before the check, so that it is this account's when the check passes.
         let token = auth.get()
         if !auth.is_current(e.gen) { let _ = out.send(e.too_late()); continue }
+        // In default CLI mode, snapshot the active CLI token once so multi-step errands
+        // (such as image upload repo lookup + binary upload) stay pinned to the originating
+        // account even if `gh auth switch` runs externally mid-operation.
+        if token is .None && e.work.uses_github() {
+            if (try patch.resolve_default_token_with_env(gh, env)) is .Ok(tok) {
+                token = .Some(tok)
+            }
+            if !auth.is_current(e.gen) { let _ = out.send(e.too_late()); continue }
+        }
         let own = patch.AuthOverride.new()
         own.set_for(token, e.gen)
-        provide { patch.GitHub.CliWithOverride(gh.clone(), own, env.clone()) } { let _ = out.send(e.run()) }
+        provide { patch.GitHub.CliWithOverride(gh.clone(), own, env.clone()), Clipboard.Tools(env.clone()) } { let _ = out.send(e.run()) }
         patch.AuthOverride.release(move own)
     }
 }
 
 /// The report of an errand that nobody did. Only that it is over counts, as its account is gone.
-priv fn Errand.too_late(e: Errand) -> Report { Report { id: e.id, gen: e.gen, outcome: .Drawn { target: .NewIssue, result: .Err(.SignedOut) } } }
+priv fn Errand.too_late(e: Errand) -> Report {
+    let outcome: Outcome = if e.work is .ReadClipboardImage { target, seq } { .ClipboardImage { target, seq, image: .Empty } } else { .Drawn { target: .NewIssue, result: .Err(.SignedOut) } }
+    Report { id: e.id, gen: e.gen, outcome }
+}
 
-pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub } {
+pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub, Clipboard } {
     let outcome: Outcome = match e.work {
         .Create { issue } => .Created { repo: issue.repo.clone(), result: try patch.create_issue(issue) }
         .Draw { target, repo, text } => .Drawn { target, result: try patch.render_markdown(repo, text) }
@@ -114,12 +142,14 @@ pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub } {
         .MarkNotificationDone { id } => .NotificationDone { id: id.clone(), result: try patch.mark_notification_done(id) }
         .MarkAllNotificationsRead { last_read_at } => .AllNotificationsRead { result: try patch.mark_all_notifications_read(last_read_at) }
         .UnsubscribeNotification { id } => run_unsubscribe(id)
+        .ReadClipboardImage { target, seq } => .ClipboardImage { target, seq, image: Clipboard.image() }
+        .UploadImage { target, seq, repo, name, bytes } => .ImageUploaded { target, seq, result: try patch.upload_image(repo, name, bytes) }
     }
     Report { id: e.id, gen: e.gen, outcome }
 }
 
-/// Whether there is enough to create it, and nobody is doing that already.
-pub fn Draft.is_ready(d: Draft) -> bool { !d.sending && !d.title.trim().is_empty() }
+/// Whether there is enough to create it, all of it is there, and nobody is doing that already.
+pub fn Draft.is_ready(d: Draft) -> bool { !d.sending && !d.text.is_waiting() && !d.title.trim().is_empty() }
 
 pub fn toggle(mut list: Vec<str>, move x: str) {
     let n = list.len()
@@ -179,6 +209,7 @@ pub fn App.create(mut a: App) {
     }
     a.draft.sending = true
     a.draft.error = ""
+    a.draft.is_upload_error = false
     a.set_menu(.None)
     let id = a.run(.Create { issue })
     a.draft.create_id = id
@@ -216,6 +247,8 @@ pub fn App.report(mut a: App, move r: Report) {
         .NotificationDone { id: item, result } => a.report_notification(.Done, item, move result)
         .NotificationUnsubscribed { id: item, is_ignored, result } => a.report_notification(.Unsubscribe, item, move result, is_ignored)
         .AllNotificationsRead { result } => a.report_all_read(move result)
+        .ClipboardImage { target, seq, image } => a.take_image(target, seq, id, move image)
+        .ImageUploaded { target, seq, result } => a.end_upload(target, seq, id, move result)
         other => a.report_thread(id, move other)
     }
 }
@@ -333,8 +366,9 @@ priv fn App.discard_target(a: App, repo: patch.RepoId) -> patch.Page {
 /// What went wrong the last time, and the buttons.
 priv fn ending(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let d = a.draft
-    if !d.error.is_empty() { banner(mut v, l, "Couldn't create the issue", d.error) }
-    v.row("end", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+    if !d.error.is_empty() { banner(mut v, l, if d.is_upload_error { UPLOAD_FAILED } else { "Couldn't create the issue" }, d.error) }
+    v.row("end", ui.Box { gap: 8.0, justify: .End, align: .Center, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        if d.text.is_uploading() { line(mut v, "uploads", d.text.upload_note(), regular(12.0), l.muted, .Hug) }
         if d.sending { button_face(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, false) } else { button(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, .Plain { act: .Discard, prefetch: .Page { page: a.discard_target(repo) } }) }
         let name = if d.sending { "Creating…" } else { "Create" }
         let ready = d.is_ready() && a.form_state(repo) == .Open
