@@ -1,0 +1,189 @@
+/// The page's scrollbar: a slim thumb over the right edge of the page, which takes no room from it.
+///
+/// The toolkit moves an eased scroll after it has asked for the drawing and before it shows that, so a
+/// thumb drawn from where the page was last seen would trail behind it. `Bar` keeps the page's scroll as
+/// the toolkit has it, and works out where the toolkit is about to put it with the toolkit's own sums.
+namespace patch_gui
+
+/// How wide the part is that listens for the pointer.
+pub const BAR_W: f32 = 14.0
+/// How wide the thumb is, also while the pointer is on the bar.
+pub const THUMB_W: f32 = 6.0
+pub const THUMB_WIDE: f32 = 8.0
+/// The least a thumb is tall, on pages of any length.
+pub const THUMB_MIN: f32 = 32.0
+/// What stays free above and below the thumb at either end, and right of it.
+pub const BAR_EDGE: f32 = 2.0
+
+/// What the last frame says about the page's scrolling.
+pub struct Bar {
+    /// The page this is about. Another one has no bar until it was drawn.
+    pub visit: Option<u64> = .None
+    /// Where the page's part of the window starts, how tall that is, and how tall everything in it is.
+    pub top: f32 = 0.0
+    pub h: f32 = 0.0
+    pub tall: f32 = 0.0
+    /// How far the page is scrolled on the screen.
+    pub x: f32 = 0.0
+    /// The scroll itself while it is still on its way somewhere.
+    priv going: Option<ui.engine.ScrollAt> = .None
+    priv pixels: f32 = 1.0
+    /// Whether an eased scroll goes to its end at once, for people who want less motion.
+    priv lands: bool = false
+    /// Whether the pointer is on the bar.
+    pub hot: bool = false
+    /// While the thumb is held: how far down the thumb the pointer has it, and where on the bar the pointer is.
+    pub grab: Option<(f32, f32)> = .None
+    /// The field that had the keyboard, which a press on the bar takes away and gives back.
+    priv keys: ui.Id = ui.Id.none()
+    priv pad: Option<PadTarget> = .None
+}
+
+/// Where a thumb is on its track, and how far the page can scroll.
+@derive(Copy)
+pub struct Thumb { pub y: f32, pub h: f32, pub track: f32, pub most: f32 }
+
+/// The thumb for a page `tall` in a window part `view` tall that is scrolled down by `x`. None when all of it shows.
+pub fn Thumb.of(view: f32, tall: f32, x: f32) -> Option<Thumb> {
+    let most = tall - view
+    let track = view - BAR_EDGE * 2.0
+    // Less than half a point is rounding, and nothing to scroll.
+    if most < 0.5 || track <= 0.0 { return .None }
+    let h = std.num.min(std.num.max(track * view / tall, THUMB_MIN), track)
+    .Some(Thumb { y: (track - h) * std.num.clamp(x / most, 0.0, 1.0), h, track, most })
+}
+
+/// How far the page is scrolled when the thumb's top is at `y` on its track.
+pub fn Thumb.scroll(t: Thumb, y: f32) -> f32 {
+    let room = t.track - t.h
+    if room <= 0.0 { return 0.0 }
+    std.num.clamp(y / room, 0.0, 1.0) * t.most
+}
+
+/// Where the page is scrolled to in a frame for `now_ns`.
+pub fn Bar.at(b: Bar, now_ns: u64) -> f32 {
+    let .Some(s) = b.going else { return b.x }
+    let e = ui.engine.Ephemera.with_capacity(1)
+    e.pixel_scale = b.pixels
+    e.scroll.push(s)
+    let _ = e.advance_wheel_eases(now_ns, b.lands)
+    if e.scroll.len() == 0 { return 0.0 }
+    e.scroll_at(s.id, now_ns).x
+}
+
+/// How far the page can scroll. Not at all with something in front of it.
+pub fn App.most(a: App) -> f32 {
+    if a.bar.visit != Option.Some(a.visit) || a.is_floating() { return 0.0 }
+    match Thumb.of(a.bar.h, a.bar.tall, 0.0) { .Some(t) => t.most, .None => 0.0 }
+}
+
+pub fn track_id() -> ui.Id { ui.key("root").child("bar").child("at").child("track") }
+pub fn thumb_id() -> ui.Id { track_id().child("thumb") }
+
+/// Learns how the page is scrolled. True when the bar has to be drawn again for that.
+pub fn App.see_bar(mut a: App, w: ui.Scene<Do>) -> bool {
+    let id = pane(a.visit)
+    let was = std.mem.replace(mut a.bar, Bar {})
+    let (port, inner) = (w.slab.v.decl.find(id), w.slab.v.decl.find(id.child("in")))
+    if port is .Some(p) && inner is .Some(all) {
+        let room = w.slab.laid.target[p.to_u64()]
+        let going: Option<ui.engine.ScrollAt> = .None
+        for s in w.eph.scroll { if s.id == id && s.wheel is .Some(_) { going = .Some(s) } }
+        a.bar = Bar {
+            visit: .Some(a.visit), top: room.y, h: room.h, tall: w.slab.laid.target[all.to_u64()].h, x: w.eph.scroll_at(id, w.now_ns).x,
+            going, pixels: w.eph.pixel_scale, lands: !(w.motion.pref is .Full), hot: w.hovered() == track_id(),
+            keys: if w.eph.caret is .Some(_) { w.focused() } else { ui.Id.none() }, pad: a.focused_pad(),
+        }
+    }
+    let b = a.bar
+    // The window takes a press back without a word when what was pressed is gone.
+    // On another track the pointer has another place on the thumb.
+    if a.most() > 0.0 && w.eph.input_grip is .Some(_) && was.h == a.bar.h && was.pixels == a.bar.pixels { a.bar.grab = was.grab }
+    // All of the page shows by now.
+    if a.roll.is_on() && a.most() <= 0.0 { a.stop_roll(); return true }
+    if a.most() == 0.0 && Thumb.of(was.h, was.tall, 0.0) is .None { return false }
+    // The next frame of a scroll that is under way is never like this one.
+    a.bar.going is .Some(_) || was.going is .Some(_) || was.visit != a.bar.visit || was.x != a.bar.x || was.top != a.bar.top || was.h != a.bar.h || was.tall != a.bar.tall
+        || was.hot != a.bar.hot || was.grab != a.bar.grab
+}
+
+priv fn App.thumb(a: App) -> Option<Thumb> {
+    if a.most() <= 0.0 { return .None }
+    Thumb.of(a.bar.h, a.bar.tall, a.bar.x)
+}
+
+/// Takes hold of the thumb at `y` of the bar, where the window shows it: an eased scroll would be further by
+/// the time of the press. Beside the thumb, its middle goes there first.
+pub fn App.grab_bar(mut a: App, y: f32) {
+    a.bar.x = a.bar_drawn.get()
+    let .Some(t) = a.thumb() else { return }
+    let on = y - BAR_EDGE - t.y
+    let is_on = on >= 0.0 && on < t.h
+    a.bar.grab = .Some((if is_on { on } else { t.h / 2.0 }, y))
+    // On the thumb this only stops a scroll that is under way, where it is.
+    if is_on { a.chores.push(.Top { offset: a.bar.x }) } else { a.drag_bar(y) }
+    // A scrollbar isn't something to type in.
+    a.give_keys_back()
+}
+
+/// Gives the keyboard back to the field that had it.
+pub fn App.give_keys_back(mut a: App) {
+    if a.bar.pad is .Some(target) { a.focus = .Pad { target } } else if !a.bar.keys.is_none() { a.focus = .At { id: a.bar.keys } }
+}
+
+/// Moves the thumb that is held to where the pointer has it.
+pub fn App.drag_bar(mut a: App, y: f32) {
+    let .Some((on, _)) = a.bar.grab else { return }
+    let .Some(t) = a.thumb() else { return }
+    a.bar.grab = .Some((on, y))
+    a.chores.push(.Top { offset: t.scroll(y - BAR_EDGE - on) })
+}
+
+/// Lets go of the thumb. Where that was, `y`, may be further than the last move said.
+pub fn App.drop_bar(mut a: App, y: Option<f32>) {
+    if y is .Some(to) && a.bar.grab is .Some((_, last)) && to != last { a.drag_bar(to) }
+    a.bar.grab = .None
+}
+
+/// What the bar listens for. Moves only while it is held, as each has the window draw again. The last one
+/// only tells it apart from text, which has another pointer.
+priv fn bar_mask(held: bool) -> ui.InputMask {
+    let m = ui.InputMask.of(.Down).with(.Up).with(.Cancel).with(.Blur).with(.Mods)
+    if held { m.with(.Move) } else { m }
+}
+
+/// Draws the bar over the page. Like `backdrop` it comes before the page, so that menus are in front of it.
+pub fn scrollbar(a: App, l: Look, mut v: ui.View<Do>) {
+    if a.most() <= 0.0 { return }
+    // As tall as the window is by now, which may have been resized since.
+    let (w, view) = (v.width(), v.height() - a.bar.top)
+    let x = a.bar.at(v.now_ns)
+    let .Some(t) = Thumb.of(view, a.bar.tall, x) else { return }
+    // The draws that find what a press does come later than what it was aimed at.
+    if !v.is_probe { a.bar_drawn.set(x) }
+    let held = a.bar.grab is .Some(_)
+    let wide = if held || a.bar.hot { THUMB_WIDE } else { THUMB_W }
+    let ink = l.muted.with_alpha(if held { 0.9 } else if a.bar.hot { 0.75 } else { 0.5 })
+    v.col("bar", ui.Box { w: .Fill, h: .Fixed(0.0) }) { mut v =>
+        let pad = ui.Insets { left: w - BAR_W, top: a.bar.top, right: 0.0, bottom: 0.0, specified: true }
+        v.col("at", ui.Box { w: .Fixed(w), h: .Fixed(a.bar.top + view), pad, style: raised(mut v, true) }) { mut v =>
+            let inside = ui.Insets { left: BAR_W - BAR_EDGE - wide, top: BAR_EDGE + t.y, right: 0.0, bottom: 0.0, specified: true }
+            v.col("track", ui.Box { w: .Fixed(BAR_W), h: .Fixed(view), pad: inside }) { mut v =>
+                v.rect("thumb", ui.Box { w: .Fixed(wide), h: .Fixed(t.h), style: v.style(ui.Style { bg: .Some(ink), radius: wide / 2.0 }) })
+            }
+            let selecting = a.selection.is_on()
+            v.on_input_masked(bar_mask(held)) { move e =>
+                match e.kind {
+                    .Down { button: .Left, .. } => .Send(.GrabBar { y: e.y })
+                    .Move => if held { .Send(.DragBar { y: e.y }) } else { .Pass }
+                    .Up { button: .Left } => if held { .Send(.DropBar { y: .Some(e.y) }) } else { .Take }
+                    .Cancel => if held { .Send(.DropBar { y: .None }) } else { .Take }
+                    // It took the keyboard from what is selected, so it tells when to let go of that.
+                    .Blur => if selecting { .Send(.Select { pick: .Clear }) } else { .Pass }
+                    _ => .Pass
+                }
+            }
+            v.decorative()
+        }
+    }
+}

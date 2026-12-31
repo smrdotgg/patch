@@ -1,0 +1,201 @@
+/// Scrolling by itself with the middle button, as in a browser: a click starts it until the next click,
+/// and a press that is dragged goes on until it is let go. The further the pointer is from where it was
+/// pressed, the faster the page goes.
+namespace patch_gui
+
+/// A press that goes further than this is a drag, which ends when it is let go.
+pub const ROLL_SLACK: f32 = 6.0
+/// This near to where it was pressed, up or down, the page stands still.
+pub const ROLL_REST: f32 = 15.0
+/// The most points a second.
+pub const ROLL_MOST: f32 = 2400.0
+/// How wide the sign is that shows where it was pressed.
+pub const ROLL_SIGN: f32 = 30.0
+/// The page never goes further in a step than in this time, however long the window was busy.
+pub const ROLL_LAG_NS: u64 = 50_000_000
+
+pub struct Roll {
+    /// Where the middle button was pressed. None while nothing scrolls by itself.
+    pub from: Option<(f32, f32)> = .None
+    /// Whether that press isn't over, and whether it went far enough to be a drag.
+    pub held: bool = false
+    pub dragged: bool = false
+    /// Whether it has yet to stop a scroll that is under way.
+    priv is_new: bool = false
+    /// How far down the window the pointer is.
+    priv y: f32 = 0.0
+    /// How far the page is scrolled. The screen has that in whole pixels.
+    priv x: f32 = 0.0
+    /// When it last moved, or stood still.
+    priv at_ns: u64 = 0
+    /// Whether the page moves, and the window has to wake up for that.
+    pub moves: bool = false
+    /// Whether it just ended by a press that isn't over, which is to do nothing else.
+    pub spent: bool = false
+}
+
+pub fn Roll.is_on(r: Roll) -> bool { r.from is .Some(_) }
+
+/// How fast the page goes with the pointer `dy` below where it was pressed, in points a second.
+pub fn roll_speed(dy: f32) -> f32 {
+    let far = std.f32.abs(dy) - ROLL_REST
+    if !(far > 0.0) { return 0.0 }
+    let v = std.num.min(far * 4.0 + far * far * 0.05, ROLL_MOST)
+    if dy < 0.0 { -v } else { v }
+}
+
+priv fn is_drag(from: (f32, f32), x: f32, y: f32) -> bool {
+    let (dx, dy) = (x - from.0, y - from.1)
+    dx * dx + dy * dy > ROLL_SLACK * ROLL_SLACK
+}
+
+pub fn roll_glass_id() -> ui.Id { ui.key("root").child("roll").child("all").child("glass") }
+
+/// Whether the middle button can start it: nothing is in front of a page that is longer than its window.
+pub fn App.can_roll(a: App) -> bool { !a.roll.is_on() && a.most() > 0.0 && !a.is_floating() }
+
+/// Whether a press there is on the page, and not on the bars above it.
+pub fn App.can_roll_at(a: App, y: f32) -> bool { y >= a.bar.top && a.can_roll() }
+
+pub fn App.start_roll(mut a: App, x: f32, y: f32) {
+    if !a.can_roll_at(y) { return }
+    a.bar.grab = .None
+    a.selection.pressed = false
+    a.roll = Roll { from: .Some((x, y)), held: true, is_new: true, y }
+}
+
+pub fn App.stop_roll(mut a: App) { a.roll = Roll {} }
+
+/// Ends it, by a press on what isn't to notice that. The press gave that the keyboard, so it goes back.
+pub fn App.spend_press(mut a: App, down: bool) {
+    a.roll = Roll { spent: true }
+    if down { a.focus = .Nothing; a.give_keys_back() }
+}
+
+/// What the pointer does while the page scrolls by itself, whatever it is on. The window sends a press to what
+/// it last showed, which is the page itself until `roll_sign` was drawn, and it asks for the answer with
+/// a draw. So this answers in place of all that would be drawn.
+pub fn roll_first(a: App, mut v: ui.View<Do>) {
+    if !v.is_probe || !a.roll.is_on() && !a.roll.spent { return }
+    let act: Option<Do> = .None
+    if v.input_request is .Some(r) && r.key != roll_glass_id().bits {
+        act = match r.event.kind {
+            .Down { .. } => .Some(.SpendPress { down: true })
+            // Another button is pressed while this one is down, or the window goes to the back.
+            .Cancel => if a.roll.held || a.roll.spent { .Some(.SpendPress { down: false }) } else { .None }
+            .Up { .. } => if a.roll.spent { .Some(.StopRoll) } else { .None }
+            // All of a drag may come between two frames, back to where it started.
+            .Move => if a.roll.from is .Some(from) && a.roll.held && !a.roll.dragged && is_drag(from, r.event.rect.x + r.event.x, r.event.rect.y + r.event.y) { .Some(.DragRoll) } else { .None }
+            _ => .None
+        }
+    }
+    if act is .Some(to) {
+        v.input_request = .None
+        v.request_consumed = true
+        v.probe_target_seen = true
+        ui.engine.record_input_reply(mut v, .Send(to))
+    }
+}
+
+/// What took the press that started it also listens for moves until that is over, to tell a click from a drag.
+pub fn roll_mask(base: ui.InputMask, held: bool) -> ui.InputMask { if held { base.with(.Move) } else { base } }
+
+/// The middle button was let go. It goes on after a click.
+pub fn App.release_roll(mut a: App, x: f32, y: f32) {
+    let .Some(from) = a.roll.from else { return }
+    if !a.roll.held { return }
+    if a.roll.dragged || is_drag(from, x, y) { a.stop_roll() } else { a.roll.held = false }
+}
+
+/// Moves the page on to where it is by now. True when the window has to be drawn again.
+pub fn App.roll_on(mut a: App, mut w: ui.Scene<Do>) -> bool {
+    let .Some(from) = a.roll.from else { return false }
+    let id = pane(a.visit)
+    let most = a.most()
+    if most <= 0.0 || a.is_floating() || w.scroll_range_of(id) is .None { a.stop_roll(); return true }
+    let (px, py) = (w.eph.pointer_x, w.eph.pointer_y)
+    if a.roll.held {
+        if is_drag(from, px, py) { a.roll.dragged = true }
+        if !hold_with_root(mut w) { a.release_roll(px, py); if !a.roll.is_on() { return true } }
+    }
+    // Outside the window the pointer has no place, and it goes on as it did.
+    if a.roll.held || px >= 0.0 && py >= 0.0 { a.roll.y = py }
+    let v = roll_speed(a.roll.y - from.1)
+    let shown = w.eph.scroll_at(id, w.now_ns).x
+    if a.roll.is_new { a.roll.is_new = false; a.roll.x = shown; let _ = scroll_page(mut w, a.visit, shown) }
+    // Something else may have scrolled the page.
+    if std.f32.abs(shown - a.roll.x) > 1.0 { a.roll.x = shown }
+    let passed = if a.roll.moves { std.num.min(std.u64.saturating_sub(w.now_ns, a.roll.at_ns), ROLL_LAG_NS) } else { 0 }
+    a.roll.at_ns = w.now_ns
+    a.roll.x = std.num.clamp(a.roll.x + v * passed.to_f32() / 1_000_000_000.0, 0.0, most)
+    a.roll.moves = v < 0.0 && a.roll.x > 0.0 || v > 0.0 && a.roll.x < most
+    let k = if w.eph.pixel_scale > 0.0 { w.eph.pixel_scale } else { 1.0 }
+    let to = std.num.min(std.f32.round(a.roll.x * k) / k, most)
+    if to == shown { return false }
+    scroll_page(mut w, a.visit, to)
+}
+
+/// Gives the press to the window's root, as the text that was pressed may scroll away and take it along.
+/// False when the button isn't down any more.
+priv fn hold_with_root(mut w: ui.Scene<Do>) -> bool {
+    let .Some(g) = w.eph.input_grip else { return false }
+    if !(g.button is .Middle) { return false }
+    if w.control(ui.key("root")) is .Some(p) {
+        w.eph.input_grip = .Some(ui.engine.InputGrip { owner: p.target.owner, window: p.target.window, epoch: p.target.epoch, ..g })
+    }
+    true
+}
+
+/// Draws the sign where it was pressed, over a pane that takes the click which ends it.
+pub fn roll_sign(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let .Some(from) = a.roll.from else { return }
+    v.col("roll", ui.Box { w: .Fill, h: .Fixed(0.0) }) { mut v =>
+        let whole = ui.Box { w: .Fixed(v.width()), h: .Fixed(v.height()) }
+        v.stack("all", ui.Box { style: raised(mut v, true), ..whole }) { mut v =>
+            let r = ROLL_SIGN / 2.0
+            // All of it stays in the window.
+            let left = std.num.max(std.num.min(from.0 - r, v.width() - ROLL_SIGN), 0.0)
+            let top = std.num.max(std.num.min(from.1 - r, v.height() - ROLL_SIGN), 0.0)
+            place(mut v, 0, left, top) { mut v =>
+                let round = v.style(ui.Style {
+                    bg: .Some(if l.dark { l.subtle } else { l.canvas }), border: .Some(l.border), border_w: 1.0, radius: r,
+                    shadow_blur: 12.0, shadow_dy: 2.0, shadow_alpha: if l.dark { 0.6 } else { 0.2 },
+                })
+                v.stack("sign", ui.Box { w: .Fixed(ROLL_SIGN), h: .Fixed(ROLL_SIGN), style: round }) { mut v =>
+                    let size: f32 = 12.0
+                    for x in [(Icon.ChevronUp, r - 8.0), (.ChevronDown, r + 8.0)] {
+                        let _ = v.paint_text(x.0.text(), ui.PaintText { at: ui.Rect { x: r - size / 2.0, y: x.1 - size / 2.0, w: size, h: size }, color: l.fg, font: ui.Font.sized(size, ICONS) })
+                    }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: r - 2.0, y: r - 2.0, w: 4.0, h: 4.0 }, fill: l.fg, radius: 2.0 })
+                }
+            }
+            v.rect("glass", whole)
+            v.on_input_masked(ui.InputMask.of(.Down).with(.Wheel).with(.Mods)) { move e =>
+                match e.kind {
+                    .Down { .. } => .Send(.StopRoll)
+                    // The wheel is the button that was just pressed, and turns a little with that.
+                    .Wheel { .. } => .Take
+                    _ => .Pass
+                }
+            }
+            v.decorative()
+        }
+    }
+}
+
+/// Makes the last thing drawn, which is the whole window, listen for what nothing in it does: a sideways
+/// swipe, and the middle button on the page. Whatever listens for a press itself keeps its middle button.
+pub fn on_window(a: App, mut v: ui.View<Do>) {
+    v.on_input_masked(roll_mask(ui.InputMask.of(.Wheel).with(.Down).with(.Up).with(.Cancel).with(.Blur), a.roll.held)) { move e =>
+        match e.kind {
+            .Wheel { dx, dy, precise } => swipe_reply(a, dx, dy, precise, e.time_ns)
+            .Down { button: .Middle, .. } => if a.can_roll_at(e.rect.y + e.y) { .Send(.StartRoll { x: e.rect.x + e.x, y: e.rect.y + e.y }) } else { .Pass }
+            .Down { button: .Left, .. } => if a.selection.is_on() { .Send(.Select { pick: .Clear }) } else { .Pass }
+            .Up { button: .Middle } => if a.roll.held { .Send(.EndRoll { x: e.rect.x + e.x, y: e.rect.y + e.y }) } else { .Take }
+            .Cancel => if a.roll.held { .Send(.StopRoll) } else { .Pass }
+            // A press that started a scroll took the keyboard from what is selected.
+            .Blur => if a.selection.is_on() { .Send(.Select { pick: .Clear }) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
