@@ -458,7 +458,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
             }
             if a.prepare(mut ruler, w) { changed = true }
         }
-        for c in move a.take_chores(changed) {
+        for c in move page_chores(mut r, mut a, mut changed) {
             match move c {
                 .Copy { text } => { let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.clipboard_write(text) } }
                 .Paste { target, seq } => {
@@ -483,8 +483,8 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                     if patch.relaunch(a.page.url()) { going = false } else { a.restart_failed = true; changed = true }
                 }
                 .AskAgain { url } => { let _ = asked.remove(url); changed = true }
-                .Top { offset } => { scroll_to(mut r, pane(a.visit), offset); changed = true }
-                .Reveal { id } => { if a.menu == .Shortcuts { reveal(mut r, shortcuts_pane(), id, ROW_BESIDE) } else { reveal(mut r, pane(a.visit), id) }; changed = true }
+                // Done already.
+                .Top { .. } | .Reveal { .. } | .Hold { .. } => {}
                 .RefreshAuth => {
                     let was = a.auth.clone()
                     let switching = a.auth_switching.clone()
@@ -607,35 +607,75 @@ priv fn pane(visit: u64) -> ui.Id { ui.key("root").child("page$visit") }
 priv fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Do>, id: ui.Id, y: f32) {
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
     if move (r.take_slot(ix)) is .Some(lw) {
-        scroll_scene(mut lw.session.scene, id, y)
+        let _ = scroll_scene(mut lw.session.scene, id, y)
         r.restore_slot(ix, move lw)
     }
 }
 
-priv fn scroll_scene(mut w: ui.Scene<Do>, id: ui.Id, y: f32) {
+/// Scrolls the page to where it is to be, and gives the keyboard to what is to have it there. Returns the
+/// chores that are about something else. `changed` is whether the window has to be drawn again.
+pub fn page_chores(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut changed: bool) -> Vec<Chore> needs { ui.WindowHost } {
+    if a.heed_press() { changed = true }
+    let rest: Vec<Chore> = []
+    for c in move a.take_chores(changed) {
+        match move c {
+            .Top { offset } => { scroll_to(mut r, pane(a.visit), offset); changed = true }
+            .Reveal { id } => { if a.menu == .Shortcuts { let _ = reveal(mut r, shortcuts_pane(), id, ROW_BESIDE) } else { let _ = reveal(mut r, pane(a.visit), id) }; changed = true }
+            // After a scroll the window has to be drawn again before anything there can get the keyboard.
+            .Hold { id } => if changed { a.chores.push(.Hold { id }) } else if a.keys_at() == Option.Some(id) {
+                if reveal(mut r, pane(a.visit), id) { a.chores.push(.Hold { id }) } else { tell(mut r, mut a, .HoldKeys) }
+                changed = true
+            }
+            other => rest.push(move other)
+        }
+    }
+    // An answer took the repository away that had the keyboard. The next key may be there already.
+    if a.focus == .HomeSearch { tell(mut r, mut a, .Tick); changed = true }
+    // What waits for the window to be drawn does so for no longer than that.
+    if a.chores.len() > 0 { r.wake_now() }
+    rest
+}
+
+priv fn tell(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, move act: Do) needs { ui.WindowHost } {
+    let _ = r.send(mut a, ui.app.MAIN, move act) { mut s, move act, mut c => s.step(move act, mut c) }
+}
+
+priv fn scroll_scene(mut w: ui.Scene<Do>, id: ui.Id, y: f32) -> bool {
     let now_ns = w.now_ns
     let most: f32 = if content_h(w, id) is .Some(m) { m } else { 0.0 }
     let by = std.num.min(y, most) - w.eph.scroll_of(id)
-    if w.eph.scroll_by(id, by, most, now_ns) { w.scroll_moved = true }
+    let moved = w.eph.scroll_by(id, by, most, now_ns)
+    if moved { w.scroll_moved = true }
     w.invalidate()
+    moved
 }
+
+/// Scrolls the page to `y`, or as far as it goes. False when it is there already.
+pub fn scroll_page(mut w: ui.Scene<Do>, visit: u64, y: f32) -> bool { scroll_scene(mut w, pane(visit), y) }
 
 /// Scrolls to something in the part `port` of the window, unless all of it shows already. With `beside`,
-/// as little as shows that much above and below it too.
-pub fn reveal(mut r: ui.app.Runner<ui.app.Main, Do>, port: ui.Id, id: ui.Id, beside: f32 = 0.0) {
-    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+/// as little as shows that much above and below it too. False when nothing moved.
+pub fn reveal(mut r: ui.app.Runner<ui.app.Main, Do>, port: ui.Id, id: ui.Id, beside: f32 = 0.0) -> bool {
+    let moved = false
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
     if move (r.take_slot(ix)) is .Some(lw) {
-        reveal_in(mut lw.session.scene, port, id, beside)
+        moved = reveal_in_box(mut lw.session.scene, port, id, beside)
         r.restore_slot(ix, move lw)
     }
+    moved
 }
 
-pub fn reveal_in(mut w: ui.Scene<Do>, port: ui.Id, id: ui.Id, beside: f32 = 0.0) {
-    let .Some(room) = w.rect_of(port) else { return }
-    let .Some(box) = w.rect_of(id) else { return }
+pub fn reveal_in(mut w: ui.Scene<Do>, port: ui.Id, id: ui.Id, beside: f32 = 0.0) { let _ = reveal_in_box(mut w, port, id, beside) }
+
+/// Scrolls the page to something in it, unless all of that shows. False when nothing moved.
+pub fn reveal_page(mut w: ui.Scene<Do>, visit: u64, id: ui.Id) -> bool { reveal_in_box(mut w, pane(visit), id, 0.0) }
+
+priv fn reveal_in_box(mut w: ui.Scene<Do>, port: ui.Id, id: ui.Id, beside: f32) -> bool {
+    let .Some(room) = w.rect_of(port) else { return false }
+    let .Some(box) = w.rect_of(id) else { return false }
     // How far it is out at the top and at the bottom.
     let (above, below) = (room.y - (box.y - beside), box.y + box.h + beside - room.y - room.h)
-    if above <= 0.0 && below <= 0.0 { return }
+    if above <= 0.0 && below <= 0.0 { return false }
     let by = if beside == 0.0 { box.y - room.y - 24.0 } else if above > 0.0 { -above } else { below }
     scroll_scene(mut w, port, std.num.max(w.eph.scroll_of(port) + by, 0.0))
 }
@@ -696,7 +736,7 @@ priv fn content_h(w: ui.Scene<Do>, id: ui.Id) -> Option<f32> {
 
 /// Learns how far the page is scrolled and where its long text starts. True when it has to be
 /// drawn again for that.
-priv fn measure(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
+pub fn measure(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
     let at = a.scroll
     let top = a.long_top

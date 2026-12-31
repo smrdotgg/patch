@@ -105,8 +105,22 @@ pub enum Do {
     GoHome
     /// Go up or down your repositories on the start page.
     MoveRepo { down: bool }
-    /// Open the one that was gone to, or else search for what is typed.
-    TakeRepo
+    /// The same with Tab and Shift+Tab, which take the keyboard along.
+    TabRepo { down: bool }
+    /// One of your repositories got the keyboard, or lost it.
+    HoldRepo { repo: patch.RepoId }
+    LeaveRepo { repo: patch.RepoId }
+    /// The search field above them got it.
+    FindRepo
+    /// Something was typed while one of them had it: that goes on in the search field.
+    TypeRepo { text: str }
+    /// The same with Backspace.
+    TrimRepo
+    /// Give the keyboard to the repository that is to have it, now that it shows.
+    HoldKeys
+    /// Open the one that was gone to, or else the one that the key was pressed `on`, or else search for
+    /// what is typed.
+    TakeRepo { on: Option<patch.RepoId> }
     /// Open the list of keyboard shortcuts, or close it.
     Shortcuts
     /// Wait for the keys that an action is to have from now on.
@@ -129,7 +143,7 @@ pub enum Menu { None, Refs, Clone, State, App, Theme, Shortcuts, Assignees, Labe
 pub enum Field { GoTo, Ref, File, Search, Title, Pick }
 
 /// Something only the main loop can do.
-pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, Reveal { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, KeepShortcuts { shortcuts: Keymap }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth, AskAgain { url: str } }
+pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, Reveal { id: ui.Id }, Hold { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, KeepShortcuts { shortcuts: Keymap }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth, AskAgain { url: str } }
 
 /// Where each line of a long text starts, in rows, when lines wrap at `cols` columns. One more
 /// entry than there are lines: the last is the total.
@@ -256,8 +270,12 @@ pub struct App {
     pub repos: Vec<patch.RepoCard>
     /// How many match.
     pub repos_found: u64
-    /// Which of them the arrow keys went to.
+    /// Which of them the arrow keys or Tab went to.
     pub repo_at: Option<u64>
+    /// Whether that one has the keyboard, or is about to, and not the search field.
+    pub repo_held: bool
+    /// Whether the search field above them was pressed, which `heed_press` acts on.
+    pub pressed_search: std.cell.Cell<bool>
     pub keymap: Keymap
     /// The action whose next keys are waited for.
     pub recording: Option<ShortcutAction>
@@ -268,7 +286,7 @@ pub struct App {
 }
 
 @derive(Copy, Eq)
-pub enum Focus { None, Title, Pad { target: PadTarget }, HomeSearch, ShortcutKey { action: ShortcutAction }, Nothing }
+pub enum Focus { None, Title, Pad { target: PadTarget }, HomeSearch, ShortcutKey { action: ShortcutAction }, Nothing, Repos }
 
 /// Long texts are drawn this far beyond the window, and again after this much scrolling.
 pub const STRIDE: f32 = 600.0
@@ -294,7 +312,7 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, auth_scope_refused: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: .None,
         compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, inbox: Inbox {}, pad_seq: 0, mention: MentionState {}, pad_room: .None, selection: Selection {},
-        repos: [], repos_found: 0, repo_at: .None, keymap: Keymap.default(), recording: .None, record_error: .None, pad_behind: .None,
+        repos: [], repos_found: 0, repo_at: .None, repo_held: false, pressed_search: std.cell.Cell.new(false), keymap: Keymap.default(), recording: .None, record_error: .None, pad_behind: .None,
     }
     if disk_entries.len() > 0 { a.store.seed_disk(disk_entries, now_ms, wall_now_ms) }
     a.start_draft()
@@ -338,7 +356,7 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.long_top = 0.0
     // What was typed was to find something among the other account's repositories.
     a.search_words = words_of(a.page)
-    a.repo_at = .None
+    a.leave_repos()
     if a.page is .NewIssue { repo } { let repo = repo.clone(); a.new_draft(repo) }
     a.start_thread()
     // The search field on the start page is a new one, too.
@@ -353,7 +371,7 @@ pub fn App.take_chores(mut a: App, stale: bool) -> Vec<Chore> {
     if !stale { return all }
     let out: Vec<Chore> = []
     for c in move all {
-        if c is .Reveal { .. } { a.chores.push(move c); continue }
+        if c is .Reveal { .. } | .Hold { .. } { a.chores.push(move c); continue }
         // This comes after those that wait, so it is the one that counts.
         if c is .Top { .. } { a.chores.clear() }
         out.push(move c)
@@ -459,7 +477,7 @@ pub fn App.set_menu(mut a: App, menu: Menu) {
     if a.menu == .Shortcuts && menu != .Shortcuts { a.stop_recording(); a.pad_behind = .None }
     a.menu = menu
     // A text behind it that is no longer drawn can't let go of the selection itself.
-    if menu != .None { a.unselect() }
+    if menu != .None { a.unselect(); if a.repo_held { a.leave_repos() } }
 }
 
 /// Between the tabs of one pull request, the views of one file: nothing else changes.
@@ -489,6 +507,8 @@ pub fn App.arrive(mut a: App) {
 
 /// Does something, and gives the keyboard to what it asks for.
 pub fn App.step(mut a: App, move act: Do, mut c: ui.Cmds<Do>) {
+    // That came first.
+    let _ = a.heed_press()
     a.act(move act)
     match std.mem.replace(mut a.focus, .None) {
         .None => {}
@@ -499,9 +519,10 @@ pub fn App.step(mut a: App, move act: Do, mut c: ui.Cmds<Do>) {
             c.focus(a.pad_id(target))
         }
         // Not from a menu that is open.
-        .HomeSearch => if a.is_home() && !a.is_signed_out() && !a.menu_visible() { a.unselect(); c.focus(a.home_id().child("find").child("q").child("f")) }
+        .HomeSearch => if a.is_home() && !a.is_signed_out() && !a.menu_visible() { a.unselect(); c.focus(a.search_id()) }
         .ShortcutKey { action } => if a.recording == .Some(action) { c.focus(shortcut_key_id(action)) }
         .Nothing => c.focus(ui.Id.none())
+        .Repos => if a.keys_at() is .Some(id) { c.focus(id) }
     }
     a.drop_hidden_focus()
 }
@@ -548,7 +569,7 @@ pub fn App.act(mut a: App, move act: Do) {
             a.draft.find = ""
             a.ask()
         }
-        .Shut => { if a.recording is .Some(_) { a.stop_recording(); return }; if a.menu == .Shortcuts { a.close_shortcuts(); return }; if a.dismiss_mention() { return }; if a.selection.is_on() && !a.is_floating() { a.unselect(); return }; a.set_menu(.None); a.confirm = false; a.go_words = ""; a.file_words = ""; a.repo_at = .None; a.ask() }
+        .Shut => { if a.recording is .Some(_) { a.stop_recording(); return }; if a.menu == .Shortcuts { a.close_shortcuts(); return }; if a.dismiss_mention() { return }; if a.selection.is_on() && !a.is_floating() { a.unselect(); return }; a.set_menu(.None); a.confirm = false; a.go_words = ""; a.file_words = ""; a.let_go_of_repos(); a.ask() }
         .Dismiss => {
             if a.menu == .Shortcuts { a.close_shortcuts(); return }
             if a.dismiss_mention() { return }
@@ -655,8 +676,21 @@ pub fn App.act(mut a: App, move act: Do) {
         .MarkAllNotificationsRead => a.mark_all_notifications_read()
         .CloseInboxError => a.inbox.forget_error()
         .GoHome => a.go_home()
-        .MoveRepo { down } => a.move_repo(down)
-        .TakeRepo => if a.repo_at is .Some(i) && i < a.repos.len() { a.go(.Code { repo: a.repos[i].id.clone(), rev: "", path: "" }) } else { a.submit(.Search) }
+        .MoveRepo { down } => a.move_repo(down, a.repo_held)
+        .TabRepo { down } => a.move_repo(down, true)
+        .HoldRepo { repo } => a.hold_repo(repo)
+        .LeaveRepo { repo } => if a.repo_held && a.chosen_repo() == Option.Some(repo) { a.leave_repos() }
+        .FindRepo => { a.unselect(); if a.repo_held { a.leave_repos() } }
+        .TypeRepo { text } => a.search_on("${a.search_words}$text")
+        .TrimRepo => {
+            let n = a.search_words.len()
+            if n > 0 { a.search_on(a.search_words[0..ui.prev_utf8_cluster(std.bytes.of_str(a.search_words), 0, n)].clone()) }
+        }
+        .HoldKeys => a.focus = .Repos
+        .TakeRepo { on } => {
+            let to = match a.chosen_repo() { .Some(repo) => Option.Some(repo), .None => on }
+            if to is .Some(repo) { a.go(.Code { repo, rev: "", path: "" }) } else { a.submit(.Search) }
+        }
         .Shortcuts => if a.menu == .Shortcuts { a.close_shortcuts() } else {
             let behind = a.focused_pad()
             a.set_menu(.Shortcuts)
