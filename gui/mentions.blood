@@ -20,8 +20,9 @@ pub struct MentionState {
     pub selected: u64 = 0
     pub login: str = ""
     pub number: u64 = 0
-    /// Whether the list has yet to scroll to that row.
+    /// Whether the list has yet to scroll to that row, and the one that it scrolled to last.
     pub reveal: bool = true
+    pub revealed: u64 = 0
     /// The `@` or `#` whose list was closed. It stays closed until another one is written.
     pub dismissed_at: Option<(PadTarget, u64)> = .None
     /// Whether nobody closed it: that was there before, and anything that is typed opens the list.
@@ -40,7 +41,7 @@ pub struct TicketSearch {
     pub id: u64 = 0
     /// What it found for this `#`, also for less than is typed by now.
     pub found: Vec<patch.TicketRef> = []
-    /// The last words that it had nothing for.
+    /// The last words that it had nothing for, as long as what is typed starts with them.
     pub none_for: str = ""
 }
 
@@ -77,12 +78,19 @@ pub fn complete_in(s: str, caret: u64) -> Option<MentionQuery> {
     if mention_in(s, caret) is .Some(q) { .Some(q) } else { ticket_in(s, caret) }
 }
 
-/// The name that ends at `caret`, unless it is a part of an address, of a word or of code.
+/// The name that ends at `caret`, unless it is a part of an address, of a word or of code. What people call
+/// themselves may have any letters in it.
 pub fn mention_in(s: str, caret: u64) -> Option<MentionQuery> {
     if caret > s.len() { return .None }
     let at = caret
-    while at > 0 && caret - at <= MOST_LOGIN && is_login_byte(s.byte(at - 1)) { at -= 1 }
-    if caret - at > MOST_LOGIN || at == 0 || s.byte(at - 1) != '@' { return .None }
+    let n: u64 = 0
+    while at > 0 && n <= MOST_LOGIN {
+        let from = letter_before(s, at)
+        if !is_login_byte(s.byte(at - 1)) && letter_end(s, from) == from { break }
+        at = from
+        n += 1
+    }
+    if n > MOST_LOGIN || at == 0 || s.byte(at - 1) != '@' { return .None }
     let query = s[at..caret].clone()
     at -= 1
     if at > 0 && !opens_mention(s.byte(at - 1)) || is_in_code(s, at) { return .None }
@@ -90,13 +98,15 @@ pub fn mention_in(s: str, caret: u64) -> Option<MentionQuery> {
 }
 
 /// The number, or the words of a title, between a `#` and `caret`. A `#` with a space or another one
-/// after it is a heading. One in an address or a word is something else, as is one in code.
+/// after it is a heading. One in an address or a word is something else, as is one in code. Code and pictures
+/// are no part of a title either: GitHub isn't asked for them.
 pub fn ticket_in(s: str, caret: u64) -> Option<MentionQuery> {
     if caret > s.len() { return .None }
     let at = caret
     loop {
         if at == 0 || caret - at > MOST_TICKET_WORDS || s.byte(at - 1) == '\n' { return .None }
         at -= 1
+        if s.byte(at) == '`' || s.byte(at) == '[' && at > 0 && s.byte(at - 1) == '!' { return .None }
         if s.byte(at) == '#' && (at == 0 || opens_ticket(s.byte(at - 1))) { break }
     }
     let query = s[at + 1..caret].clone()
@@ -112,13 +122,42 @@ priv fn is_whole_number(query: str) -> bool {
     let n = digits_from(query, 0)
     if n == 0 || n == query.len() { return false }
     let b = query.byte(n)
-    !(is_word_byte(b) || b == '-' || b == '_' || b == '.' && n + 1 < query.len() && is_digit(query.byte(n + 1)))
+    !(letter_end(query, n) > n || b == '-' || b == '_' || b == '.' && n + 1 < query.len() && is_digit(query.byte(n + 1)))
 }
 
 priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
 
-/// Letters and digits, and whatever isn't ASCII.
-priv fn is_word_byte(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b >= 0x80 }
+/// Where the letter or digit at `i` ends, with the marks on it. That is `i` when something else is there, as
+/// the punctuation of any script.
+priv fn letter_end(s: str, i: u64) -> u64 {
+    if i >= s.len() || !std.text.is_alphanumeric(std.text.Char(char_at(s, i).0)) { return i }
+    if s.byte(i) < 0x80 && (i + 1 == s.len() || s.byte(i + 1) < 0x80) { i + 1 } else { ui.next_utf8_cluster(std.bytes.of_str(s), i, s.len()) }
+}
+
+/// Where the character starts that ends at `i`, which isn't 0.
+priv fn letter_before(s: str, i: u64) -> u64 { if s.byte(i - 1) < 0x80 { i - 1 } else { ui.prev_utf8_cluster(std.bytes.of_str(s), 0, i) } }
+
+/// Whether a letter or digit is at `i`, of a script that has spaces between its words. In the others nothing
+/// tells where a word ends.
+priv fn is_spaced_letter(s: str, i: u64) -> bool {
+    letter_end(s, i) > i && !(kind_of(char_at(s, i).0) is .Han | .Kana | .Of { script: .Thai } | .Of { script: .Lao } | .Of { script: .Khmer } | .Of { script: .Myanmar } | .Of { script: .Tibetan })
+}
+
+/// How long what is at `i` is, if it may join two parts of a word: `two-way`, `is_open`, `don't`.
+priv fn joiner_len(s: str, i: u64) -> u64 {
+    if i >= s.len() { return 0 }
+    match s.byte(i) { '-' | '_' | '\'' => 1, 0xE2 => if char_at(s, i).0 == 0x2019 { 3 } else { 0 }, _ => 0 }
+}
+
+/// Where the word ends that has a part at `i`, or before it when it is `begun`.
+priv fn word_end(s: str, i: u64, begun: bool) -> u64 {
+    let hi = i
+    loop {
+        let at = if begun || hi > i { hi + joiner_len(s, hi) } else { hi }
+        if !is_spaced_letter(s, at) { return hi }
+        hi = letter_end(s, at)
+    }
+}
 
 /// Where the digits end that start at `lo`.
 priv fn digits_from(s: str, lo: u64) -> u64 { let i = lo; while i < s.len() && is_digit(s.byte(i)) { i += 1 }; i }
@@ -264,18 +303,27 @@ priv fn Crowd.add(mut c: Crowd, who: patch.Actor, hint: str) {
     if c.at.lookup(key) is .Some(i) {
         if c.people[i].actor.avatar.is_empty() { c.people[i].actor.avatar = who.avatar.clone() }
         if c.people[i].actor.name.is_empty() { c.people[i].actor.name = who.name.clone() }
+        // A commit only has a name, and not everything says that somebody is a bot.
+        if c.people[i].actor.kind == .Name || who.kind == .Bot { c.people[i].actor.kind = who.kind }
         return
     }
     c.at.insert(key, c.people.len())
     c.people.push(MentionPerson { actor: who.clone(), hint: hint.clone() })
 }
 
+/// The issues and pull requests that are known. What GitHub found just now comes first, as the first of a number
+/// counts, and what was there before may have an old title.
+priv fn App.known_tickets(a: App, repo: patch.RepoId) -> Vec<patch.TicketRef> {
+    let all = a.mention.search.found.clone()
+    for x in a.store.known_ticket_refs(repo) { all.push(x.clone()) }
+    all
+}
+
 /// The issues and pull requests that are known and match, those that most likely are meant first: not this
 /// very thread, but what is linked to it.
 priv fn App.mention_tickets(a: App, query: str) -> Vec<patch.TicketRef> {
     let .Some(repo) = a.page.repo() else { return [] }
-    let all = a.store.known_ticket_refs(repo)
-    for x in a.mention.search.found { all.push(x.clone()) }
+    let all = a.known_tickets(repo)
     let current: u64 = 0
     let linked: Vec<u64> = []
     if a.page is .Thread { number, .. } {
@@ -352,29 +400,69 @@ pub fn App.take_mention(mut a: App) {
 
 /// Writes a name in the place of the one that the caret is in, and gives the pad the keyboard, which a press
 /// on the list took.
-pub fn App.pick_mention(mut a: App, target: PadTarget, login: str) { a.complete(target, .Person, "@$login ") }
+pub fn App.pick_mention(mut a: App, target: PadTarget, login: str) {
+    let name = ""
+    for x in a.mention_people() { if is_same_login(x.actor.login, login) { name = x.actor.name.clone() } }
+    a.complete(target, .Person, "@$login ", name)
+}
 
 /// The same with the number of an issue or pull request.
-pub fn App.pick_ticket(mut a: App, target: PadTarget, number: u64) { a.complete(target, .Ticket, "#$number ") }
+pub fn App.pick_ticket(mut a: App, target: PadTarget, number: u64) {
+    let title = ""
+    if a.page.repo() is .Some(repo) { for x in a.known_tickets(repo) { if x.number == number { title = x.title.clone(); break } } }
+    a.complete(target, .Ticket, "#$number ", title)
+}
 
-priv fn App.complete(mut a: App, target: PadTarget, kind: MentionKind, move text: str) {
+/// `title` is what the one that was picked is called.
+priv fn App.complete(mut a: App, target: PadTarget, kind: MentionKind, move text: str, title: str) {
     let body = a.writing(target).body
     if !a.is_pad_drawn(target) || a.is_locked(target) || body.anchor != body.caret { return }
     let .Some(q) = complete_in(body.text, body.caret) else { return }
     if q.kind != kind { return }
-    a.write(target, .Replace { lo: q.at, hi: q.whole_end(body.text), text })
+    a.write(target, .Replace { lo: q.at, hi: q.whole_end(body.text, title), text })
     a.mention = MentionState {}
     a.focus = .Pad { target }
 }
 
-/// Where what the caret is in ends: the rest of the name, of the number, or of the word of a title.
-priv fn MentionQuery.whole_end(q: MentionQuery, s: str) -> u64 {
+/// Where what the caret is in ends: the rest of the name, of the number, or of the word of a title. Further
+/// words, and those of a script without spaces, belong to it only as far as `title` goes on like that. All else
+/// is what the person wrote.
+priv fn MentionQuery.whole_end(q: MentionQuery, s: str, title: str) -> u64 {
     let hi = q.end
-    if q.kind == .Person { while hi < s.len() && is_login_byte(s.byte(hi)) { hi += 1 }; return hi }
-    if digits_from(q.query, 0) == q.query.len() { return digits_from(s, hi) }
-    if is_word_byte(q.query.byte(q.query.len() - 1)) { while hi < s.len() && is_word_byte(s.byte(hi)) { hi += 1 } }
-    hi
+    if q.kind == .Person {
+        while hi < s.len() && (is_login_byte(s.byte(hi)) || is_spaced_letter(s, hi)) { hi = std.num.max(letter_end(s, hi), hi + 1) }
+    } else if q.query.is_empty() {
+        hi = word_end(s, hi, false)
+    } else if digits_from(q.query, 0) == q.query.len() {
+        return digits_from(s, hi)
+    } else if is_spaced_letter(s, letter_before(s, hi)) {
+        hi = word_end(s, hi, true)
+    } else if s.byte(hi - 1) == '-' || s.byte(hi - 1) == '_' {
+        hi = word_end(s, hi, false)
+    }
+    let words = q.at + 1
+    loop {
+        // Right after a bare `#` a space makes a heading.
+        let from = if q.kind == .Ticket && hi > words && hi < s.len() && s.byte(hi) == ' ' { hi + 1 } else { hi }
+        let next = if is_spaced_letter(s, from) { word_end(s, from, false) } else { letter_end(s, from) }
+        if next == from || !has_words(title, s[words..next]) { return hi }
+        hi = next
+    }
 }
+
+/// Whether `words` are in a title just like that, and are whole ones there.
+priv fn has_words(title: str, words: str) -> bool {
+    let t = std.text.lower(title)
+    let w = std.text.lower(words)
+    let from: u64 = 0
+    while (try t.find_from(w, from)).ok() is .Some(i) {
+        if !is_in_word(t, i) && !is_in_word(t, i + w.len()) { return true }
+        from = i + w.len()
+    }
+    false
+}
+
+priv fn is_in_word(s: str, i: u64) -> bool { i > 0 && is_spaced_letter(s, i) && is_spaced_letter(s, letter_before(s, i)) }
 
 /// Closes the list, also one that is still empty and that answers are on their way to. True when it was open.
 pub fn App.dismiss_mention(mut a: App) -> bool {
@@ -428,6 +516,7 @@ priv fn App.follow_search(mut a: App, was: Option<MentionQuery>, now: Option<Men
     if q.kind != .Ticket { return }
     let words = q.query.trim()
     if words == a.mention.search.words { return }
+    if !words.starts_with(a.mention.search.none_for) { a.mention.search.none_for = "" }
     a.mention.search.words = words
     a.mention.search.since_ms = a.now_ms
     a.mention.search.asked = false
@@ -474,6 +563,7 @@ pub fn App.show_found_tickets(mut a: App, id: u64, repo: patch.RepoId, query: st
     if items.len() == 0 { a.mention.search.none_for = query.clone(); return }
     for x in a.mention.search.found { items.push(x.clone()) }
     a.mention.search.found = items
+    a.mention.search.none_for = ""
 }
 
 /// Asks for what else there is, or no longer, when a name or reference came or went since `was`. The page
@@ -500,13 +590,16 @@ priv fn App.show_mention_row(mut a: App, mut w: ui.Scene<Do>) -> bool {
     // A list that comes back starts at its top.
     let .Some(m) = a.mentions() else { a.mention.reveal = true; return false }
     let id = a.mention_list_id(m.target).child("rows")
-    if !a.mention.reveal || w.rect_of(id) is .None { return false }
+    let row = a.mention_row(m)
+    // Others may have come before the chosen one, or gone.
+    if !a.mention.reveal && row == a.mention.revealed || w.rect_of(id) is .None { return false }
     a.mention.reveal = false
+    a.mention.revealed = row
     let (_, h) = m.fit(a)
     let now_ns = w.now_ns
     let cancelled = w.eph.cancel_wheel_ease(id, now_ns)
     let at = w.eph.scroll_at(id, now_ns).x
-    let top = a.mention_row(m).to_f32() * MENTION_ROW
+    let top = row.to_f32() * MENTION_ROW
     let to = std.num.max(std.num.min(at, top), top + MENTION_ROW + MENTION_PAD * 2.0 - h)
     let moved = to != at && w.eph.scroll_by(id, to - at, m.h() - h, now_ns)
     if !moved && !cancelled { return false }
