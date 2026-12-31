@@ -107,22 +107,27 @@ pub enum Do {
     MoveRepo { down: bool }
     /// Open the one that was gone to, or else search for what is typed.
     TakeRepo
-    /// Wait for the keys that are to go home from now on, or stop that.
-    RecordHome { on: bool }
+    /// Open the list of keyboard shortcuts, or close it.
+    Shortcuts
+    /// Wait for the keys that an action is to have from now on.
+    Record { action: ShortcutAction }
+    /// Stop that, unless another action's are waited for by now.
+    StopRecording { action: ShortcutAction }
     /// These were pressed meanwhile.
-    PressHome { key: ui.KeyIn, mods: ui.Mods }
-    /// Choose the keys that go home, and remember them.
-    SetHome { shortcut: Shortcut }
+    PressShortcut { action: ShortcutAction, key: ui.KeyIn, mods: ui.Mods }
+    /// Give an action other keys, or none, and remember it.
+    SetShortcut { action: ShortcutAction, shortcut: Shortcut }
+    ResetShortcuts
 }
 
 @derive(Copy, Eq)
-pub enum Menu { None, Refs, Clone, State, App, Theme, Assignees, Labels, CloseReason, Comment, React }
+pub enum Menu { None, Refs, Clone, State, App, Theme, Shortcuts, Assignees, Labels, CloseReason, Comment, React }
 
 @derive(Copy, Eq)
 pub enum Field { GoTo, Ref, File, Search, Title, Pick }
 
 /// Something only the main loop can do.
-pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, Reveal { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, KeepHome { shortcut: Shortcut }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth, AskAgain { url: str } }
+pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, Reveal { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, KeepShortcuts { shortcuts: Keymap }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth, AskAgain { url: str } }
 
 /// Where each line of a long text starts, in rows, when lines wrap at `cols` columns. One more
 /// entry than there are lines: the last is the total.
@@ -251,14 +256,17 @@ pub struct App {
     pub repos_found: u64
     /// Which of them the arrow keys went to.
     pub repo_at: Option<u64>
-    /// The keys that go home, whether others are waited for, and why the last ones won't do.
-    pub home_keys: Shortcut
-    pub recording: bool
-    pub record_error: str
+    pub keymap: Keymap
+    /// The action whose next keys are waited for.
+    pub recording: Option<ShortcutAction>
+    /// Why an action couldn't get the last keys.
+    pub record_error: Option<(ShortcutAction, str)>
+    /// The pad that had the keyboard when the shortcuts were opened.
+    pub pad_behind: Option<PadTarget>
 }
 
 @derive(Copy, Eq)
-pub enum Focus { None, Title, Pad { target: PadTarget }, HomeSearch, HomeKeys }
+pub enum Focus { None, Title, Pad { target: PadTarget }, HomeSearch, ShortcutKey { action: ShortcutAction }, Nothing }
 
 /// Long texts are drawn this far beyond the window, and again after this much scrolling.
 pub const STRIDE: f32 = 600.0
@@ -284,7 +292,7 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, auth_scope_refused: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: .None,
         compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, inbox: Inbox {}, pad_seq: 0, mention: MentionState {}, pad_room: .None, selection: Selection {},
-        repos: [], repos_found: 0, repo_at: .None, home_keys: Shortcut.default(), recording: false, record_error: "",
+        repos: [], repos_found: 0, repo_at: .None, keymap: Keymap.default(), recording: .None, record_error: .None, pad_behind: .None,
     }
     if disk_entries.len() > 0 { a.store.seed_disk(disk_entries, now_ms, wall_now_ms) }
     a.start_draft()
@@ -315,8 +323,8 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.auth_token_refused = false
     a.auth_scope_refused = false
     a.prefetcher = Prefetcher.new()
-    // These two are about the app.
-    if !(a.menu is .App | .Theme) { a.menu = .None }
+    // These are about the app.
+    if !(a.menu is .App | .Theme | .Shortcuts) { a.menu = .None }
     a.menu_on = ""
     a.confirm = false
     a.laid.clear()
@@ -379,9 +387,9 @@ pub fn App.is_signed_out(a: App) -> bool {
 }
 
 /// Whether the files that match "Go to file" are listed under it. A narrow window only has the field
-/// on a repository's front page.
+/// on a repository's front page. The shortcuts are in front of the page, and nothing floats over those.
 pub fn App.is_finding(a: App) -> bool {
-    if a.is_signed_out() || a.file_words.trim().is_empty() { return false }
+    if a.menu == .Shortcuts || a.is_signed_out() || a.file_words.trim().is_empty() { return false }
     match a.page {
         .Code { repo, path, .. } => if path.is_empty() { a.store.repo(repo) is .Some(_) } else { a.is_wide() }
         .File { .. } => a.is_wide()
@@ -393,7 +401,7 @@ pub fn App.is_finding(a: App) -> bool {
 pub fn App.menu_visible(a: App) -> bool {
     match a.menu {
         .None | .State => false
-        .App | .Theme => true
+        .App | .Theme | .Shortcuts => true
         .Clone => !a.is_signed_out() && a.page is .Code { repo, path: "", .. } && a.store.repo(repo) is .Some(_)
         .Refs => {
             if a.is_signed_out() { return false }
@@ -445,7 +453,8 @@ pub fn App.go(mut a: App, move page: patch.Page) {
 
 /// Opens a menu, or none. The account's menu has shown why a switch failed once it closes.
 pub fn App.set_menu(mut a: App, menu: Menu) {
-    if a.menu == .App && menu != .App { a.auth_error = ""; a.record(false) }
+    if a.menu == .App && menu != .App { a.auth_error = "" }
+    if a.menu == .Shortcuts && menu != .Shortcuts { a.stop_recording(); a.pad_behind = .None }
     a.menu = menu
     // A text behind it that is no longer drawn can't let go of the selection itself.
     if menu != .None { a.unselect() }
@@ -489,7 +498,8 @@ pub fn App.step(mut a: App, move act: Do, mut c: ui.Cmds<Do>) {
         }
         // Not from a menu that is open.
         .HomeSearch => if a.is_home() && !a.is_signed_out() && !a.menu_visible() { a.unselect(); c.focus(a.home_id().child("find").child("q").child("f")) }
-        .HomeKeys => if a.recording { c.focus(home_keys_id()) }
+        .ShortcutKey { action } => if a.recording == .Some(action) { c.focus(shortcut_key_id(action)) }
+        .Nothing => c.focus(ui.Id.none())
     }
     a.drop_hidden_focus()
 }
@@ -536,8 +546,9 @@ pub fn App.act(mut a: App, move act: Do) {
             a.draft.find = ""
             a.ask()
         }
-        .Shut => { if a.dismiss_mention() { return }; if a.selection.is_on() && !a.is_floating() { a.unselect(); return }; a.set_menu(.None); a.confirm = false; a.go_words = ""; a.file_words = ""; a.repo_at = .None; a.ask() }
+        .Shut => { if a.recording is .Some(_) { a.stop_recording(); return }; if a.menu == .Shortcuts { a.close_shortcuts(); return }; if a.dismiss_mention() { return }; if a.selection.is_on() && !a.is_floating() { a.unselect(); return }; a.set_menu(.None); a.confirm = false; a.go_words = ""; a.file_words = ""; a.repo_at = .None; a.ask() }
         .Dismiss => {
+            if a.menu == .Shortcuts { a.close_shortcuts(); return }
             if a.dismiss_mention() { return }
             // What is typed under "Go to file" is all that keeps its results open.
             if !a.menu_visible() { a.file_words = "" }
@@ -644,24 +655,48 @@ pub fn App.act(mut a: App, move act: Do) {
         .GoHome => a.go_home()
         .MoveRepo { down } => a.move_repo(down)
         .TakeRepo => if a.repo_at is .Some(i) && i < a.repos.len() { a.go(.Code { repo: a.repos[i].id.clone(), rev: "", path: "" }) } else { a.submit(.Search) }
-        .RecordHome { on } => a.record(on)
-        .PressHome { key, mods } => if a.recording {
-            let s = Shortcut.of(key, mods)
-            a.record_error = s.problem(std.os.macos())
-            if a.record_error.is_empty() { a.act(.SetHome { shortcut: s }) }
+        .Shortcuts => if a.menu == .Shortcuts { a.close_shortcuts() } else {
+            let behind = a.focused_pad()
+            a.set_menu(.Shortcuts)
+            a.pad_behind = behind
+            a.focus = .Nothing
         }
-        .SetHome { shortcut } => {
-            a.record(false)
-            if shortcut != a.home_keys { a.home_keys = shortcut; a.chores.push(.KeepHome { shortcut }) }
+        .Record { action } => if a.menu == .Shortcuts {
+            let again = a.recording == .Some(action)
+            a.stop_recording()
+            if !again { a.recording = .Some(action); a.focus = .ShortcutKey { action } }
         }
+        .StopRecording { action } => if a.recording == .Some(action) { a.stop_recording() }
+        .PressShortcut { action, key, mods } => if a.recording == .Some(action) { a.set_shortcut(action, Shortcut.of(key, mods)) }
+        .SetShortcut { action, shortcut } => { a.stop_recording(); a.set_shortcut(action, shortcut) }
+        .ResetShortcuts => { a.stop_recording(); a.keep_shortcuts(Keymap.default()) }
     }
 }
 
-/// Starts or stops waiting for the keys that go home.
-priv fn App.record(mut a: App, on: bool) {
-    a.recording = on
-    a.record_error = ""
-    if on { a.focus = .HomeKeys }
+/// Gives an action other keys, or says why it can't have them. Then others are still waited for, and the
+/// list scrolls to where it says so.
+priv fn App.set_shortcut(mut a: App, action: ShortcutAction, s: Shortcut) {
+    let why = a.keymap.problem(action, s, std.os.macos())
+    if !why.is_empty() { a.record_error = .Some((action, why)); a.chores.push(.Reveal { id: shortcut_row_id(action) }); return }
+    a.stop_recording()
+    let m = a.keymap
+    let _ = m.set(action, s)
+    a.keep_shortcuts(m)
+}
+
+priv fn App.keep_shortcuts(mut a: App, m: Keymap) {
+    if m == a.keymap { return }
+    a.keymap = m
+    a.chores.push(.KeepShortcuts { shortcuts: m })
+}
+
+priv fn App.stop_recording(mut a: App) { a.recording = .None; a.record_error = .None }
+
+/// Goes back to what was written in before.
+priv fn App.close_shortcuts(mut a: App) {
+    let behind = a.pad_behind
+    a.set_menu(.None)
+    a.focus = if behind is .Some(target) { .Pad { target } } else { .HomeSearch }
 }
 
 /// The menu stays open, to zoom further. Text is measured again, as it isn't exactly as wide.
@@ -724,7 +759,7 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
     let was = a.window_focused
     a.window_focused = focused
     // Whatever is pressed after coming back isn't meant as a shortcut.
-    if !focused && a.recording { a.record(false) }
+    if !focused && a.recording is .Some(_) { a.stop_recording() }
     if focused {
         if !a.has_focused {
             a.has_focused = true

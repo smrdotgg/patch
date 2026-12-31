@@ -19,7 +19,7 @@ pub fn read_flags(args: Vec<str>, kept: ThemeMode, scale: Scale = Scale.default(
             "--dark" => f.theme = .Dark
             "--zoom" => { f.scale = Scale.parse(next); i += 1 }
             "--split" => f.split = true
-            "--menu" => { f.menu = if next == "clone" { .Clone } else if next == "app" { .App } else if next == "theme" { .Theme } else if next == "labels" { .Labels } else if next == "assignees" { .Assignees } else { .Refs }; i += 1 }
+            "--menu" => { f.menu = if next == "clone" { .Clone } else if next == "app" { .App } else if next == "theme" { .Theme } else if next == "shortcuts" { .Shortcuts } else if next == "labels" { .Labels } else if next == "assignees" { .Assignees } else { .Refs }; i += 1 }
             "--shot" => { f.shot = next; i += 1 }
             "--down" => { f.down = (std.num.parse_u64(next) ?? 0).to_f32(); i += 1 }
             "--flip" => { f.flips.push(next); i += 1 }
@@ -71,13 +71,21 @@ priv fn kept_scale() -> Scale needs { std.sys.Env, std.sys.Fs } {
     Scale.parse(words ?? "")
 }
 
-/// Where the keys that go home are remembered.
-priv fn home_file() -> str needs { std.sys.Env } { std.path.join(std.path.join(std.sys.config_dir() ?? std.sys.temp_dir(), "patch"), "home_shortcut") }
+/// Where the shortcuts are remembered, in Patch's own folder.
+priv fn shortcuts_file(dir: str) -> str { std.path.join(dir, "shortcuts") }
 
-priv fn kept_home() -> Shortcut needs { std.sys.Env, std.sys.Fs } {
-    let words: Option<str> = try std.sys.Fs.read_text(home_file())
-    Shortcut.parse(words ?? "", std.os.macos())
+/// The shortcuts that were chosen. Before there were others, the one that goes home had a file for itself.
+pub fn kept_shortcuts(dir: str, macos: bool) -> Keymap needs { std.sys.Fs } {
+    let words: Option<str> = try std.sys.Fs.read_text(shortcuts_file(dir))
+    if words is .Some(text) { return Keymap.parse(text, macos) }
+    let home: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, "home_shortcut"))
+    Keymap.parse("${ShortcutAction.GoHome.id()}=${(home ?? "").trim()}", macos)
 }
+
+pub fn keep_shortcuts(dir: str, m: Keymap, macos: bool) needs { std.sys.Fs } { keep(shortcuts_file(dir), m.text(macos)) }
+
+/// Patch's folder among the settings of all apps.
+priv fn settings_dir() -> str needs { std.sys.Env } { std.path.join(std.sys.config_dir() ?? std.sys.temp_dir(), "patch") }
 
 /// Where the account that was chosen in Patch is remembered: its name, and nothing to sign in with.
 priv fn account_file() -> str needs { std.sys.Env } { std.path.join(std.path.join(std.sys.config_dir() ?? std.sys.temp_dir(), "patch"), "account") }
@@ -294,7 +302,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     a.wear(flags.theme)
     a.prefetch_mode = prefetch
     a.scale = flags.scale
-    a.home_keys = kept_home()
+    a.keymap = kept_shortcuts(settings_dir(), std.os.macos())
     a.w = flags.w
     a.h = flags.h
     a.split = flags.split
@@ -466,15 +474,15 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 .KeepPrefetch { mode } => keep(prefetch_file(), mode.name())
                 // Not when the window couldn't, or was asked for yet another.
                 .KeepScale { scale } => if scale == a.scale { keep(scale_file(), "${scale.pct}") }
-                .KeepHome { shortcut } => keep(home_file(), shortcut.text(std.os.macos()))
+                .KeepShortcuts { shortcuts } => keep_shortcuts(settings_dir(), shortcuts, std.os.macos())
                 .CheckUpdate => { let _ = ask_update.try_send(()) }
                 // A second click may be waiting too, and one new copy is enough.
                 .Restart => if going {
                     if patch.relaunch(a.page.url()) { going = false } else { a.restart_failed = true; changed = true }
                 }
                 .AskAgain { url } => { let _ = asked.remove(url); changed = true }
-                .Top { offset } => { scroll_to(mut r, a.visit, offset); changed = true }
-                .Reveal { id } => { reveal(mut r, a.visit, id); changed = true }
+                .Top { offset } => { scroll_to(mut r, pane(a.visit), offset); changed = true }
+                .Reveal { id } => { reveal(mut r, if a.menu == .Shortcuts { shortcuts_pane() } else { pane(a.visit) }, id); changed = true }
                 .RefreshAuth => {
                     let was = a.auth.clone()
                     let switching = a.auth_switching.clone()
@@ -510,7 +518,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         for e in move a.take_errands() { let _ = errands.try_send(move e) }
         let gen = a.store.account_gen
         for q in move a.store.take_jobs() { let _ = jobs.try_send((move q, gen)) }
-        if !flags.shot.is_empty() && quiet == 1 && flags.down > 0.0 { scroll_to(mut r, a.visit, flags.down); flags.down = 0.0; changed = true }
+        if !flags.shot.is_empty() && quiet == 1 && flags.down > 0.0 { scroll_to(mut r, if a.menu == .Shortcuts { shortcuts_pane() } else { pane(a.visit) }, flags.down); flags.down = 0.0; changed = true }
         if measure(mut r, mut a) { changed = true }
         // Last, when it is known how far the page is scrolled and what it still waits for.
         if ahead_of_time {
@@ -594,10 +602,9 @@ priv fn drop_queued(mut a: App, jobs: std.sync.Channel<(patch.Query, u64)>, ahea
 /// The scrolling part of the window, on the page that is shown.
 priv fn pane(visit: u64) -> ui.Id { ui.key("root").child("page$visit") }
 
-priv fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64, y: f32) {
+priv fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Do>, id: ui.Id, y: f32) {
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
     if move (r.take_slot(ix)) is .Some(lw) {
-        let id = pane(visit)
         let now_ns = lw.session.scene.now_ns
         let most: f32 = if content_h(lw.session.scene, id) is .Some(m) { m } else { 0.0 }
         let by = std.num.min(y, most) - lw.session.scene.eph.scroll_of(id)
@@ -607,17 +614,17 @@ priv fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64, y: f32) {
     }
 }
 
-/// Scrolls to something on the page, unless all of it shows already.
-priv fn reveal(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64, id: ui.Id) {
+/// Scrolls to something in the part `port` of the window, unless all of it shows already.
+pub fn reveal(mut r: ui.app.Runner<ui.app.Main, Do>, port: ui.Id, id: ui.Id) {
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
     let to: Option<f32> = .None
     if move (r.take_slot(ix)) is .Some(lw) {
-        if lw.session.scene.rect_of(pane(visit)) is .Some(port) && lw.session.scene.rect_of(id) is .Some(box) {
-            if box.y < port.y || box.y + box.h > port.y + port.h { to = .Some(std.num.max(lw.session.scene.eph.scroll_of(pane(visit)) + box.y - port.y - 24.0, 0.0)) }
+        if lw.session.scene.rect_of(port) is .Some(room) && lw.session.scene.rect_of(id) is .Some(box) {
+            if box.y < room.y || box.y + box.h > room.y + room.h { to = .Some(std.num.max(lw.session.scene.eph.scroll_of(port) + box.y - room.y - 24.0, 0.0)) }
         }
         r.restore_slot(ix, move lw)
     }
-    if to is .Some(y) { scroll_to(mut r, visit, y) }
+    if to is .Some(y) { scroll_to(mut r, port, y) }
 }
 
 /// Lets the app choose what to load ahead of time from what the window shows.

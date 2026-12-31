@@ -41,7 +41,8 @@ The desktop app follows the system's theme until another is chosen from the top 
 pick one for a single launch.
 
 Everything in the window can be drawn larger or smaller, from 75% to 160%, while the window keeps its size. The account's
-menu has the buttons under Zoom, Patch remembers the choice, and `--zoom 125` picks one for a single launch. The keys:
+menu has the buttons under Zoom, Patch remembers the choice, and `--zoom 125` picks one for a single launch. The keys,
+unless others are chosen:
 
 | | macOS | Windows and Linux |
 | --- | --- | --- |
@@ -53,9 +54,21 @@ Patch opens ready to type. On the start page every key press filters your reposi
 opens it. With none chosen, `Enter` searches GitHub, or opens what is typed as `owner/name`. The list comes from the disk
 cache at once, and is refreshed in the background.
 
-`⌘ ⇧ H` on macOS, and `Ctrl Shift H` on Windows and Linux, goes back there from any page. The account's menu has the shortcut
-under Go Home: click it and press other keys, or turn it off. Patch remembers it in `patch/home_shortcut` in the config
-folder, as `cmd+shift+h`, `alt+g` or `none`.
+`⌘ /` on macOS, and `Ctrl /` on Windows and Linux, lists the keyboard shortcuts, as does Keyboard shortcuts in the account's
+menu. Click the keys of an action and press others, or turn them off. These are the ones to start with, with Ctrl for ⌘ on
+Windows and Linux:
+
+| | |
+| --- | --- |
+| Go Home | `⌘ ⇧ H` |
+| Back, Forward | `⌘ [` or `⌥ ←`, `⌘ ]` or `⌥ →` |
+| Refresh | `⌘ R` |
+| Zoom in, Zoom out, Reset zoom | as above |
+| Submit issue or comment | `⌘ ↩` |
+| Keyboard shortcuts | `⌘ /` |
+
+Patch remembers them in `patch/shortcuts` in the config folder, a line for each, like `go_home=cmd+shift+h`, `back=alt+left` or
+`refresh=none`. Until that file is there, Go Home has the keys in `patch/home_shortcut`, where older versions kept them.
 
 When the GitHub CLI has more than one account, or `GH_TOKEN` or `GITHUB_TOKEN` is set, the account's menu lists them under
 Account. The choice is Patch's own: it never runs `gh auth switch` or writes to `gh`'s files, so terminals keep the account
