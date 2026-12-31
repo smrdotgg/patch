@@ -332,6 +332,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     let frame = Targets.Frame {}
     let asked: Set<str> = Set.new()
     let anims = Anims.new()
+    let restoring = ScrollRestore {}
     let visit = a.visit
     let named = false
     let painting: u64 = 0
@@ -469,7 +470,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
             }
             if a.prepare(mut ruler, w) { changed = true }
         }
-        for c in move page_chores(mut r, mut a, mut changed) {
+        for c in move page_chores_restoring(mut r, mut a, mut changed, mut restoring) {
             match move c {
                 .Copy { text } => { let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.clipboard_write(text) } }
                 .Paste { target, seq } => {
@@ -527,6 +528,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 }
             }
         }
+        if restoring.step(mut r, a) { changed = true }
         if !account.is_empty() && !notif_dir.is_empty() && a.inbox.ledger.dirty {
             a.inbox.ledger.save(notif_dir, account)
         }
@@ -534,7 +536,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         for e in move a.take_errands() { let _ = errands.try_send(move e) }
         let gen = a.store.account_gen
         for q in move a.store.take_jobs() { let _ = jobs.try_send((move q, gen)) }
-        if !flags.shot.is_empty() && quiet == 1 && flags.down > 0.0 { scroll_to(mut r, if a.menu == .Shortcuts { shortcuts_pane() } else { pane(a.visit) }, flags.down); flags.down = 0.0; changed = true }
+        if !flags.shot.is_empty() && quiet == 1 && flags.down > 0.0 { scroll_to_id(mut r, if a.menu == .Shortcuts { shortcuts_pane() } else { pane(a.visit) }, flags.down); flags.down = 0.0; changed = true }
         if measure(mut r, mut a) { changed = true }
         // Last, when it is known how far the page is scrolled and what it still waits for.
         if ahead_of_time {
@@ -550,7 +552,10 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         }
         // Nothing moves in a window that somebody works beside.
         if anims.play(mut r, now_ms(), a.window_focused, changed) { changed = true }
-        if changed { r.invalidate(ui.app.MAIN) }
+        if changed || restoring.active || a.chores.len() > 0 {
+            r.invalidate(ui.app.MAIN)
+            if restoring.active || a.chores.len() > 0 { r.wake_now() }
+        }
         if !flags.shot.is_empty() {
             quiet = if changed || a.store.flying > 0 || a.store.next_retry_ms() is .Some(_) || a.running > 0 || painting > 0 || !a.auth_switching.is_empty() { 0 } else { quiet + 1 }
             if quiet == 6 {
@@ -625,9 +630,86 @@ priv fn drop_queued(mut a: App, jobs: std.sync.Channel<(patch.Query, u64)>, ahea
 }
 
 /// The scrolling part of the window, on the page that is shown.
-priv fn pane(visit: u64) -> ui.Id { ui.key("root").child("page$visit") }
+pub fn pane(visit: u64) -> ui.Id { ui.key("root").child("page$visit") }
 
-priv fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Do>, id: ui.Id, y: f32) {
+/// Whether `pane(visit)` has been drawn into the scene yet.
+pub fn pane_drawn(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64) -> bool {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let ok = false
+    if move (r.take_slot(ix)) is .Some(lw) {
+        ok = lw.session.scene.slab.v.decl.find(pane(visit)) is .Some(_)
+        r.restore_slot(ix, move lw)
+    }
+    ok
+}
+
+/// Bounded retry controller for restoring saved scroll offsets after a navigated pane finishes laying out.
+pub struct ScrollRestore {
+    pub active: bool = false
+    pub visit: u64 = 0
+    pub offset: f32 = 0.0
+    pub tries: u8 = 0
+}
+
+pub fn ScrollRestore.arm(mut sr: ScrollRestore, visit: u64, offset: f32) {
+    if offset <= 0.0 { sr.cancel(); return }
+    sr.active = true
+    sr.visit = visit
+    sr.offset = offset
+    sr.tries = 8
+}
+
+pub fn ScrollRestore.cancel(mut sr: ScrollRestore) {
+    sr.active = false
+    sr.tries = 0
+}
+
+/// Attempts to apply a pending scroll restoration once the recreated pane has measured scrollable
+/// height, retrying for a bounded number of frames so short/empty lists never spin forever.
+pub fn ScrollRestore.step(mut sr: ScrollRestore, mut r: ui.app.Runner<ui.app.Main, Do>, a: App) -> bool {
+    if !sr.active { return false }
+    if sr.visit != a.visit || sr.offset <= 0.0 {
+        sr.cancel()
+        return false
+    }
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let ready: Option<(f32, f32)> = .None
+    if move (r.take_slot(ix)) is .Some(lw) {
+        let id = pane(sr.visit)
+        if content_h(lw.session.scene, id) is .Some(most) {
+            ready = .Some((most, lw.session.scene.eph.scroll_of(id)))
+        }
+        r.restore_slot(ix, move lw)
+    }
+    let .Some((most, cur)) = ready else {
+        if sr.tries == 0 { sr.cancel(); return false }
+        sr.tries -= 1
+        return true
+    }
+    // If the user already scrolled manually elsewhere, stop restoring.
+    if cur > 0.5 && std.f32.abs(cur - sr.offset) > 1.0 && most >= sr.offset {
+        sr.cancel()
+        return false
+    }
+    if most > 0.0 {
+        scroll_to(mut r, sr.visit, sr.offset)
+        if most + 0.5 >= sr.offset || a.store.flying == 0 || sr.tries == 0 {
+            sr.cancel()
+        } else {
+            sr.tries -= 1
+        }
+        return true
+    }
+    if a.store.flying == 0 && sr.tries > 2 { sr.tries = 2 }
+    if sr.tries == 0 {
+        sr.cancel()
+        return false
+    }
+    sr.tries -= 1
+    true
+}
+
+priv fn scroll_to_id(mut r: ui.app.Runner<ui.app.Main, Do>, id: ui.Id, y: f32) {
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
     if move (r.take_slot(ix)) is .Some(lw) {
         let _ = scroll_scene(mut lw.session.scene, id, y)
@@ -635,18 +717,29 @@ priv fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Do>, id: ui.Id, y: f32) {
     }
 }
 
+pub fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64, y: f32) {
+    scroll_to_id(mut r, pane(visit), y)
+}
+
 /// Scrolls the page to where it is to be, and gives the keyboard to what is to have it there. Returns the
 /// chores that are about something else. `changed` is whether the window has to be drawn again.
 pub fn page_chores(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut changed: bool) -> Vec<Chore> needs { ui.WindowHost } {
+    let ignored = ScrollRestore {}
+    page_chores_restoring(mut r, mut a, mut changed, mut ignored)
+}
+
+/// Like `page_chores`, while also coordinating deferred `RestoreScroll` retries with `restoring`.
+pub fn page_chores_restoring(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut changed: bool, mut restoring: ScrollRestore) -> Vec<Chore> needs { ui.WindowHost } {
     if a.heed_press() { changed = true }
+    let stale = changed || !pane_drawn(mut r, a.visit)
     let rest: Vec<Chore> = []
-    for c in move a.take_chores(changed) {
+    for c in move a.take_chores(stale) {
         match move c {
-            .Top { offset } => { scroll_to(mut r, pane(a.visit), offset); changed = true }
-            .RestoreScroll { offset } => { scroll_to(mut r, pane(a.visit), offset); changed = true }
+            .Top { offset } => { restoring.cancel(); scroll_to_id(mut r, pane(a.visit), offset); changed = true }
+            .RestoreScroll { offset } => { restoring.arm(a.visit, offset) }
             .Reveal { id } => { if a.menu == .Shortcuts { let _ = reveal(mut r, shortcuts_pane(), id, ROW_BESIDE) } else { let _ = reveal(mut r, pane(a.visit), id) }; changed = true }
             // After a scroll the window has to be drawn again before anything there can get the keyboard.
-            .Hold { id } => if changed { a.chores.push(.Hold { id }) } else if a.keys_at() == Option.Some(id) {
+            .Hold { id } => if changed || stale { a.chores.push(.Hold { id }) } else if a.keys_at() == Option.Some(id) {
                 if reveal(mut r, pane(a.visit), id) { a.chores.push(.Hold { id }) } else { tell(mut r, mut a, .HoldKeys) }
                 changed = true
             }

@@ -128,6 +128,8 @@ pub enum Do {
     /// Change grouping or sort order in the notifications inbox.
     NotifSetGroup { group: patch.NotificationGroupBy }
     NotifSetSort { sort: patch.NotificationSort }
+    /// Load additional pages of notifications beyond the default 300-item cap.
+    NotifLoadMore
     /// Triage bar actions when viewing a destination opened from a notification.
     BackToNotifications
     TriageDone
@@ -326,12 +328,18 @@ pub struct App {
     pub focused_field: Option<Field>
     /// Originating notification when the current destination page was opened from the inbox.
     pub from_notification: Option<patch.Notification>
+    /// Exact originating `Page.Notifications` (with filters/search) saved when opening a notification.
+    pub from_notification_page: Option<patch.Page>
+    /// Saved inbox scroll offset when opening a notification.
+    pub from_notification_scroll: f32
     /// Pending comment/review scroll target parsed from `Notification.latest_comment_url`.
     pub pending_target: patch.NotificationTarget
     /// Numeric `database_id` of the comment/review highlighted after deep-linking, or 0.
     pub highlighted_comment_id: u64
     /// Pending release tag name to scroll to on `Page.Releases`.
     pub pending_release_tag: str
+    /// Release tag name highlighted after deep-linking on `Page.Releases`.
+    pub highlighted_release_tag: str
 }
 
 @derive(Copy, Eq)
@@ -362,7 +370,7 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: .None,
         compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, inbox: Inbox.new(), pad_seq: 0, mention: MentionState {}, pad_room: .None, selection: Selection {},
         repos: [], repos_found: 0, repo_at: .None, repo_held: false, pressed_search: std.cell.Cell.new(false), keymap: Keymap.default(), recording: .None, record_error: .None, pad_behind: .None,
-        focused_field: .None, from_notification: .None, pending_target: .None, highlighted_comment_id: 0, pending_release_tag: "",
+        focused_field: .None, from_notification: .None, from_notification_page: .None, from_notification_scroll: 0.0, pending_target: .None, highlighted_comment_id: 0, pending_release_tag: "", highlighted_release_tag: "",
     }
     if disk_entries.len() > 0 { a.store.seed_disk(disk_entries, now_ms, wall_now_ms) }
     a.start_draft()
@@ -391,9 +399,12 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.unselect()
     a.inbox = Inbox.new()
     a.from_notification = .None
+    a.from_notification_page = .None
+    a.from_notification_scroll = 0.0
     a.pending_target = .None
     a.highlighted_comment_id = 0
     a.pending_release_tag = ""
+    a.highlighted_release_tag = ""
     a.focused_field = .None
     a.auth_token_refused = false
     a.auth_scope_refused = false
@@ -450,7 +461,7 @@ pub fn App.page_wants(a: App) -> Vec<patch.Query> {
         qs.push(.Paths { repo: repo.clone(), rev: rev.clone() })
     }
     // The bell on the top bar is on every page.
-    if !a.is_signed_out() { qs.push(patch.unread_notifications_query()) }
+    if !a.is_signed_out() { qs.push(.Notifications { all: false, participating: false, repo: "", pages: a.notif_page_limit() }) }
     // On the Notifications view, also request batched subject enrichment for the visible page
     // and repo-scoped notifications when a repo filter is active under a capped global inbox.
     if !a.is_signed_out() && a.page is .Notifications { .. } {
@@ -525,16 +536,26 @@ priv fn words_of(p: patch.Page) -> str {
     }
 }
 
-priv fn is_same_thread_page(a: patch.Page, b: patch.Page) -> bool {
+priv fn is_same_notif_destination(a: patch.Page, b: patch.Page) -> bool {
     if a is .Thread { repo: ra, number: na, .. } && b is .Thread { repo: rb, number: nb, .. } {
         return ra == rb && na == nb
+    }
+    if a is .Releases { repo: ra, .. } && b is .Releases { repo: rb, .. } {
+        return ra == rb
     }
     false
 }
 
 pub fn App.go(mut a: App, move page: patch.Page) {
-    if page == a.page { a.chores.push(.Top { offset: 0.0 }); return }
-    let keep_notif = is_same_thread_page(a.page, page)
+    if page == a.page {
+        if a.page is .Notifications { search, .. } && a.search_words != search {
+            a.search_words = search.clone()
+            a.ask()
+        }
+        a.chores.push(.Top { offset: 0.0 })
+        return
+    }
+    let keep_notif = is_same_notif_destination(a.page, page)
     let saved_scroll = a.scrolled
     a.back.push(std.mem.replace(mut a.page, move page))
     a.back_scroll.push(saved_scroll)
@@ -571,9 +592,12 @@ pub fn App.arrive(mut a: App, keep_notif: bool = false) {
     a.search_words = words_of(a.page)
     if !keep_notif {
         a.from_notification = .None
+        a.from_notification_page = .None
+        a.from_notification_scroll = 0.0
         a.pending_target = .None
         a.highlighted_comment_id = 0
         a.pending_release_tag = ""
+        a.highlighted_release_tag = ""
     }
     if a.page is .Notifications { group, sort, .. } {
         a.inbox.preferred_group = group
@@ -728,7 +752,10 @@ pub fn App.act(mut a: App, move act: Do) {
             .Search => {
                 a.search_words = text
                 a.typed_repo()
-                if a.page is .Notifications { .. } {
+                if a.page is .Notifications { folder, read, reason, repo, group, sort, .. } {
+                    // Keep `a.page` synchronized in place with live search typing (without pushing history)
+                    // so Open on github.com, Back history, and filter toggles always agree with what is shown.
+                    a.page = .Notifications { folder, read, reason, repo: repo.clone(), search: a.search_words.clone(), group, sort, page: 1 }
                     a.inbox.clear_selection()
                     a.inbox.confirm_mark_all = false
                     a.ask()
@@ -831,6 +858,7 @@ pub fn App.act(mut a: App, move act: Do) {
         .NotifClearSearch => a.clear_notification_search()
         .NotifSetGroup { group } => a.set_notification_group(group)
         .NotifSetSort { sort } => a.set_notification_sort(sort)
+        .NotifLoadMore => a.load_more_notifications()
         .BackToNotifications => a.back_to_notifications()
         .TriageDone => a.triage_current(.Done)
         .TriageUnsubscribe => a.triage_current(.Unsubscribe)

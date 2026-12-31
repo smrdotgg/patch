@@ -9,7 +9,7 @@ pub enum NoticeAct { Read, Done, Unsubscribe, Resubscribe }
 
 /// Something that is on its way to be done with the notification `id`.
 @derive(Eq, Show)
-pub struct NoticeJob { pub id: str, pub act: NoticeAct }
+pub struct NoticeJob { pub id: str, pub act: NoticeAct, pub snap: Option<patch.Notification> = .None }
 
 /// Effective filters for the notifications inbox, combining page state with live typed search tokens.
 pub struct EffectiveNotifView {
@@ -28,16 +28,20 @@ pub struct EffectiveNotifView {
 pub enum ScopedReadMode {
     None
     /// Unfiltered Inbox: requires two-step confirmation before global `PUT /notifications`.
-    GlobalAll { count: u64 }
+    GlobalAll { count: u64, capped: bool = false }
     /// Single repository filter active with no narrower reason/search filter: uses `PUT /repos/{o}/{r}/notifications`.
-    SingleRepo { repo: patch.RepoId, count: u64 }
+    SingleRepo { repo: patch.RepoId, count: u64, capped: bool = false }
     /// Reason filter, search terms, Saved folder, or combined repo+filter: marks ONLY matching unread thread IDs.
-    FilteredMatching { ids: Vec<str> }
+    FilteredMatching { ids: Vec<str>, capped: bool = false }
 }
 
 pub struct Inbox {
     /// What GitHub hasn't answered for yet, at most one for each notification.
     pub busy: Vec<NoticeJob> = []
+    /// Follow-up triage actions (e.g. Done/Unsubscribe requested while auto-Read is still in flight).
+    pub queued: Vec<NoticeJob> = []
+    /// Additional REST pages requested via "Load more" beyond `MAX_NOTIFICATION_PAGES`.
+    pub extra_pages: u64 = 0
     pub marking_all_read: bool = false
     /// Lowercased `owner/name` currently being marked read via `PUT /repos/{owner}/{repo}/notifications`, or empty.
     pub marking_repo_read: str = ""
@@ -94,6 +98,14 @@ pub fn Inbox.shown(b: Inbox, n: patch.Notification) -> Option<patch.Notification
             .Resubscribe => {}
         }
     }
+    for x in b.queued {
+        if x.id != n.id { continue }
+        match x.act {
+            .Read => out.unread = false
+            .Done | .Unsubscribe => return .None
+            .Resubscribe => {}
+        }
+    }
     .Some(out)
 }
 
@@ -105,9 +117,11 @@ pub fn App.notif_effective(a: App) -> EffectiveNotifView {
     }
     let raw_search = if a.page is .Notifications { .. } { a.search_words.clone() } else { page_search }
     let parsed = patch.parse_notification_query(raw_search)
+    let eff_folder = parsed.folder ?? folder
+    let eff_read = if eff_folder == .Done { patch.NotificationReadFilter.All } else { parsed.read ?? read }
     EffectiveNotifView {
-        folder: parsed.folder ?? folder,
-        read: parsed.read ?? read,
+        folder: eff_folder,
+        read: eff_read,
         reason: parsed.reason ?? reason,
         repo: parsed.repo ?? repo,
         terms: parsed.terms,
@@ -117,14 +131,69 @@ pub fn App.notif_effective(a: App) -> EffectiveNotifView {
     }
 }
 
+/// Maximum REST pages currently requested for notifications (6 by default, up to 24 via Load more).
+pub fn App.notif_page_limit(a: App) -> u64 {
+    std.num.min(patch.MAX_NOTIFICATION_PAGES + a.inbox.extra_pages, patch.MAX_NOTIFICATION_PAGES_EXTENDED)
+}
+
+/// Whether the user can request another batch of notification pages beyond what is currently requested.
+pub fn App.can_load_more_notifications(a: App) -> bool {
+    a.notif_page_limit() < patch.MAX_NOTIFICATION_PAGES_EXTENDED
+}
+
+/// Whether a user-requested "Load more" notifications batch is currently in flight.
+pub fn App.is_loading_more_notifications(a: App) -> bool {
+    a.inbox.extra_pages > 0 && a.store.is_loading(a.notif_base_query())
+}
+
+/// Expands the active notifications page limit by one bounded batch and requests the expanded feed.
+pub fn App.load_more_notifications(mut a: App) {
+    let max_extra = patch.MAX_NOTIFICATION_PAGES_EXTENDED - patch.MAX_NOTIFICATION_PAGES
+    if a.inbox.extra_pages >= max_extra { return }
+    a.inbox.extra_pages = std.num.min(a.inbox.extra_pages + patch.MAX_NOTIFICATION_PAGES, max_extra)
+    a.ask()
+}
+
+/// Reads the deepest loaded notification answer up to `a.notif_page_limit()`, falling back to
+/// previously loaded page limits while a "Load more" batch is still in flight.
+priv fn App.store_notifs(a: App, all: bool, repo: str) -> Option<(Vec<patch.Notification>, bool, u64)> {
+    let lim = a.notif_page_limit()
+    let p = lim
+    loop {
+        if a.store.notifications(all, false, repo, p) is .Some(xs) {
+            let has_more = a.store.notifications_has_more(all, false, repo, p)
+            return .Some(([n.clone() for n in xs], has_more, p * patch.NOTIFICATIONS_PER_PAGE))
+        }
+        if p <= patch.MAX_NOTIFICATION_PAGES { break }
+        p = if p > patch.MAX_NOTIFICATION_PAGES * 2 { p - patch.MAX_NOTIFICATION_PAGES } else { patch.MAX_NOTIFICATION_PAGES }
+    }
+    .None
+}
+
 /// The base `Query.Notifications` needed for the effective notifications view.
 pub fn App.notif_base_query(a: App) -> patch.Query {
     let eff = a.notif_effective()
     let want_all = eff.folder != .Inbox || eff.read != .Unread
-    if !eff.repo.is_empty() && patch.RepoId.parse(eff.repo) is .Some(r) && a.store.notifications_has_more(want_all, false, "") {
-        return .Notifications { all: want_all, participating: false, repo: r.slug() }
+    let pages = a.notif_page_limit()
+    let global_capped = if a.store_notifs(want_all, "") is .Some((_, hm, _)) { hm } else { false }
+    if !eff.repo.is_empty() && patch.RepoId.parse(eff.repo) is .Some(r) && global_capped {
+        return .Notifications { all: want_all, participating: false, repo: r.slug(), pages }
     }
-    if want_all { patch.all_notifications_query() } else { patch.unread_notifications_query() }
+    .Notifications { all: want_all, participating: false, repo: "", pages }
+}
+
+/// Whether the active notifications view is truncated by the API page cap (more matching items may exist on GitHub).
+pub fn App.notif_is_capped(a: App) -> bool {
+    let eff = a.notif_effective()
+    if eff.folder == .Saved || eff.folder == .Done { return false }
+    let want_all = eff.read != .Unread
+    if !eff.repo.is_empty() && patch.RepoId.parse(eff.repo) is .Some(r) {
+        let slug = r.slug()
+        if a.store_notifs(want_all, slug) is .Some((_, hm, _)) { return hm }
+        if !want_all && a.store_notifs(true, slug) is .Some((_, hm, _)) { return hm }
+    }
+    if a.store_notifs(want_all, "") is .Some((_, hm, _)) { return hm }
+    false
 }
 
 /// Merges `primary` and `extra` notifications by ID (preserving `primary` order and preferring `primary` entries).
@@ -143,12 +212,12 @@ priv fn merge_notifications(primary: Vec<patch.Notification>, extra: Vec<patch.N
 /// Loaded live notifications for the current view (applying optimistic in-flight state), or `.None` while loading.
 priv fn App.live_notifications(a: App, want_all: bool, repo_scope: str) -> Option<Vec<patch.Notification>> {
     let repo_items: Option<Vec<patch.Notification>> = if !repo_scope.is_empty() {
-        if a.store.notifications(want_all, false, repo_scope) is .Some(xs) { .Some([n.clone() for n in xs]) }
-        else if !want_all && a.store.notifications(true, false, repo_scope) is .Some(xs) { .Some([n.clone() for n in xs]) }
+        if a.store_notifs(want_all, repo_scope) is .Some((xs, _, _)) { .Some(xs) }
+        else if !want_all && a.store_notifs(true, repo_scope) is .Some((xs, _, _)) { .Some(xs) }
         else { .None }
     } else { .None }
-    let global_all: Option<Vec<patch.Notification>> = if a.store.notifications(true, false, "") is .Some(xs) { .Some([n.clone() for n in xs]) } else { .None }
-    let global_unread: Option<Vec<patch.Notification>> = if a.store.notifications(false, false, "") is .Some(xs) { .Some([n.clone() for n in xs]) } else { .None }
+    let global_all: Option<Vec<patch.Notification>> = if a.store_notifs(true, "") is .Some((xs, _, _)) { .Some(xs) } else { .None }
+    let global_unread: Option<Vec<patch.Notification>> = if a.store_notifs(false, "") is .Some((xs, _, _)) { .Some(xs) } else { .None }
     let raw: Option<Vec<patch.Notification>> = match (repo_items, want_all, global_all, global_unread) {
         (.Some(rp), _, .Some(ga), _) => .Some(merge_notifications(rp, ga))
         (.Some(rp), _, .None, .Some(gu)) => .Some(merge_notifications(rp, gu))
@@ -204,14 +273,45 @@ pub fn App.unread_notifications(a: App) -> u64 {
     items.len()
 }
 
-/// Unread count for a person to read: exact total (e.g. `160`), or `300+` only when capped at `MAX_NOTIFICATION_PAGES`
-/// (avoiding `49+` / `299+` flicker during a pending single-item mutation).
+/// Whether the unread inbox is capped and the cap floor (e.g. `300`, or `600` after Load more).
+priv fn App.unread_cap_info(a: App) -> (bool, u64) {
+    if a.store_notifs(false, "") is .Some((_, hm, cap)) { return (hm, cap) }
+    (false, patch.MAX_NOTIFICATIONS)
+}
+
+/// Unread count for a person to read: exact total (e.g. `160`), or `300+` when capped
+/// (tracking `has_more` independently of raw item count so neither in-flight nor acknowledged
+/// single-item read/done mutations flicker to `299+`).
 pub fn App.unread_words(a: App) -> str {
     let n = a.unread_notifications()
-    let capped = a.store.has_more_unread_notifications()
-    if !capped { return "$n" }
-    let raw_unread = a.store.unread_notification_count()
-    if raw_unread >= patch.MAX_NOTIFICATIONS { "${patch.MAX_NOTIFICATIONS}+" } else { "$n+" }
+    let (capped, cap) = a.unread_cap_info()
+    if !capped || n == 0 { return "${patch.commas(n)}" }
+    "${patch.commas(std.num.max(n, cap))}+"
+}
+
+/// Repositories shown in the sidebar/dropdown for the current view alongside each repository's
+/// **unread** count (matching GitHub's unread badges regardless of `All` or search text).
+pub fn App.repo_unread_counts(a: App, before_repo: Vec<patch.Notification>) -> Vec<(patch.RepoId, u64)> {
+    let eff = a.notif_effective()
+    let unread_source: Vec<patch.Notification> = match eff.folder {
+        .Inbox => {
+            let base_unread = a.inbox_unread_items() ?? []
+            if !eff.repo.is_empty() && a.live_notifications(false, eff.repo) is .Some(repo_live) {
+                let repo_unread: Vec<patch.Notification> = [n.clone() for n in a.inbox.ledger.inbox_items(repo_live) if n.unread]
+                merge_notifications(repo_unread, base_unread)
+            } else {
+                base_unread
+            }
+        }
+        .Saved => [n.clone() for n in (a.folder_notifications(.Saved, true, eff.repo) ?? []) if n.unread]
+        .Done => []
+    }
+    let repos_source = if eff.folder == .Inbox && eff.reason == .All && eff.terms.len() == 0 {
+        merge_notifications(before_repo, unread_source)
+    } else {
+        before_repo
+    }
+    patch.notification_repo_unread_counts(repos_source, unread_source)
 }
 
 /// Unread count in Inbox matching `reason` (for sidebar reason filter badges across all loaded pages).
@@ -278,13 +378,23 @@ pub fn App.notification_details_query(a: App) -> Option<patch.Query> {
     .Some(.NotificationDetails { items: refs })
 }
 
-/// Adds Wave-2 notifications queries (batched GraphQL enrichment + repo-scoped fallback when global inbox is capped).
+/// Adds Wave-2 notifications queries (batched GraphQL enrichment, expanded Load-more batches,
+/// and repo-scoped fallback when the global inbox is capped).
 pub fn App.push_notification_wants(a: App, mut qs: Vec<patch.Query>) {
     let eff = a.notif_effective()
     let want_all = eff.folder != .Inbox || eff.read != .Unread
-    if want_all { qs.push(patch.all_notifications_query()) }
-    if !eff.repo.is_empty() && patch.RepoId.parse(eff.repo) is .Some(r) && a.store.notifications_has_more(want_all, false, "") {
-        qs.push(.Notifications { all: want_all, participating: false, repo: r.slug() })
+    let pages = a.notif_page_limit()
+    if pages > patch.MAX_NOTIFICATION_PAGES {
+        // Replace default-page global queries with the expanded-page query so we don't double-fetch.
+        qs.retain { q => !(q is .Notifications { repo: "", .. }) }
+        qs.push(.Notifications { all: false, participating: false, repo: "", pages })
+        if want_all { qs.push(.Notifications { all: true, participating: false, repo: "", pages }) }
+    } else if want_all {
+        qs.push(patch.all_notifications_query())
+    }
+    let global_capped = if a.store_notifs(want_all, "") is .Some((_, hm, _)) { hm } else { false }
+    if !eff.repo.is_empty() && patch.RepoId.parse(eff.repo) is .Some(r) && global_capped {
+        qs.push(.Notifications { all: want_all, participating: false, repo: r.slug(), pages })
     }
     if a.notification_details_query() is .Some(dq) {
         qs.push(dq)
@@ -302,13 +412,13 @@ pub fn App.find_notification(a: App, id: str) -> Option<patch.Notification> {
     let eff = a.notif_effective()
     if !eff.repo.is_empty() {
         for all in [true, false] {
-            if a.store.notifications(all, false, eff.repo) is .Some(xs) {
+            if a.store_notifs(all, eff.repo) is .Some((xs, _, _)) {
                 for n in xs { if n.id == id { return .Some(n.clone()) } }
             }
         }
     }
     for all in [true, false] {
-        if a.store.notifications(all, false, "") is .Some(xs) {
+        if a.store_notifs(all, "") is .Some((xs, _, _)) {
             for n in xs { if n.id == id { return .Some(n.clone()) } }
         }
     }
@@ -323,24 +433,26 @@ pub fn App.scoped_read_mode(a: App) -> ScopedReadMode {
     let eff = a.notif_effective()
     if eff.folder == .Done { return .None }
     let .Some((_, matching)) = a.filtered_notifications() else { return .None }
+    let capped = a.notif_is_capped()
     let unread_ids: Vec<str> = [n.id.clone() for n in matching if n.unread]
     let has_narrow = eff.folder == .Saved || eff.reason != .All || eff.terms.len() > 0 || eff.read == .Read
     if !eff.repo.is_empty() {
         if has_narrow {
             if unread_ids.len() == 0 { return .None }
-            return .FilteredMatching { ids: unread_ids }
+            return .FilteredMatching { ids: unread_ids, capped }
         }
         let .Some(repo_id) = patch.RepoId.parse(eff.repo) else { return .None }
         if unread_ids.len() == 0 { return .None }
-        return .SingleRepo { repo: repo_id, count: unread_ids.len() }
+        return .SingleRepo { repo: repo_id, count: unread_ids.len(), capped }
     }
     if has_narrow {
         if unread_ids.len() == 0 { return .None }
-        return .FilteredMatching { ids: unread_ids }
+        return .FilteredMatching { ids: unread_ids, capped }
     }
     let total_unread = std.num.max(a.unread_notifications(), unread_ids.len())
     if total_unread == 0 { return .None }
-    .GlobalAll { count: total_unread }
+    let global_capped = capped || a.unread_cap_info().0
+    .GlobalAll { count: total_unread, capped: global_capped }
 }
 
 /// Whether anything known of is unread (used for global mark-all guard).
@@ -355,14 +467,14 @@ priv fn App.newest_notification(a: App, repo_slug: str = "") -> i64 {
     let want = std.text.ascii_lower_str(repo_slug.trim())
     let newest: i64 = 0
     for all in [false, true] {
-        if a.store.notifications(all, false, "") is .Some(items) {
+        if a.store_notifs(all, "") is .Some((items, _, _)) {
             for n in items {
                 if want.is_empty() || std.text.ascii_lower_str(n.repo.slug()) == want {
                     newest = std.num.max(newest, n.updated_at)
                 }
             }
         }
-        if !want.is_empty() && a.store.notifications(all, false, repo_slug) is .Some(items) {
+        if !want.is_empty() && a.store_notifs(all, repo_slug) is .Some((items, _, _)) {
             for n in items {
                 if std.text.ascii_lower_str(n.repo.slug()) == want {
                     newest = std.num.max(newest, n.updated_at)
@@ -373,20 +485,54 @@ priv fn App.newest_notification(a: App, repo_slug: str = "") -> i64 {
     newest
 }
 
-/// Opens what a notification is about: marks it read, preserves originating context for the
-/// destination triage bar, and sets deep-link comment or release reveal targets.
+/// Opens what a notification is about: marks it read, preserves originating inbox page & scroll
+/// offset for the destination triage bar, and sets deep-link comment or release reveal targets.
 pub fn App.open_notification(mut a: App, n: patch.Notification) {
     if n.unread { a.act_on_notification(.Read, n.id) }
     let release_tag = if n.subject_kind == .Release && a.notification_detail(n.id) is .Some(d) { d.release_tag.clone() } else { "" }
+    let origin_page: Option<patch.Page> = if a.page is .Notifications { .. } { .Some(a.page.clone()) } else { .None }
+    let origin_scroll = a.scrolled
     if n.target_page() is .Some(page) {
         a.go(page)
         a.from_notification = .Some(patch.Notification { unread: false, ..n.clone() })
+        a.from_notification_page = origin_page
+        a.from_notification_scroll = origin_scroll
         a.pending_target = n.trigger_target()
         a.pending_release_tag = release_tag
+        a.highlighted_release_tag = ""
         a.try_reveal_target()
     } else {
         a.chores.push(.Browse { url: n.web_url_with_tag(release_tag) })
     }
+}
+
+/// Resolves the target release tag or title for the active notification when viewing `Page.Releases`.
+priv fn App.release_target_info(a: App, repo: patch.RepoId) -> Option<(str, str, patch.Notification)> {
+    let .Some(n) = a.from_notification else { return .None }
+    if n.subject_kind != .Release || n.repo != repo { return .None }
+    let tag = if !a.pending_release_tag.is_empty() {
+        a.pending_release_tag.clone()
+    } else if !a.highlighted_release_tag.is_empty() {
+        a.highlighted_release_tag.clone()
+    } else if a.notification_detail(n.id) is .Some(d) && !d.release_tag.is_empty() {
+        d.release_tag.clone()
+    } else {
+        ""
+    }
+    let label = if !tag.is_empty() { tag.clone() } else { n.title.clone() }
+    if label.is_empty() { return .None }
+    .Some((tag, label, n.clone()))
+}
+
+/// When viewing `Page.Releases` opened from a release notification, returns `(label, web_url)` if
+/// the target release isn't present on the loaded page so the user isn't stranded on page 1.
+pub fn App.missing_release_target(a: App, repo: patch.RepoId, releases: Vec<patch.Release>) -> Option<(str, str)> {
+    let .Some((tag, label, n)) = a.release_target_info(repo) else { return .None }
+    for r in releases {
+        if !tag.is_empty() && r.tag == tag { return .None }
+        if tag.is_empty() && (r.tag == n.title || r.name == n.title) { return .None }
+    }
+    .Some((label, n.web_url_with_tag(tag)))
 }
 
 /// Scrolls to and highlights the triggering comment, review comment, or release once loaded.
@@ -428,26 +574,49 @@ pub fn App.try_reveal_target(mut a: App) {
             }
         }
     }
-    if !a.pending_release_tag.is_empty() && a.page is .Releases { repo, page } {
-        if a.store.look(.Releases { repo: repo.clone(), page }) is .Some(.Releases { releases, .. }) {
-            for i in 0..releases.len() {
-                if releases[i].tag == a.pending_release_tag {
-                    a.pending_release_tag = ""
-                    let target_id = ui.key("root").child("page${a.visit}").child("in").child("releases").index(i)
-                    a.chores.push(.Reveal { id: target_id })
-                    return
+    if a.page is .Releases { repo, page } && a.highlighted_release_tag.is_empty() {
+        if a.release_target_info(repo) is .Some((tag, _, n)) {
+            if a.store.look(.Releases { repo: repo.clone(), page }) is .Some(.Releases { releases, .. }) {
+                for i in 0..releases.len() {
+                    let matched = if !tag.is_empty() { releases[i].tag == tag } else { releases[i].tag == n.title || releases[i].name == n.title }
+                    if matched {
+                        a.highlighted_release_tag = releases[i].tag.clone()
+                        a.pending_release_tag = ""
+                        let target_id = ui.key("root").child("page${a.visit}").child("in").child("releases").index(i)
+                        a.chores.push(.Reveal { id: target_id })
+                        return
+                    }
                 }
             }
         }
     }
 }
 
-/// Does something with one notification, unless something is already being done with it.
+/// Does something with one notification. If an earlier action (such as auto-Read on open) is still
+/// in flight for `id`, queues follow-up triage (`Done`/`Unsubscribe`/`Resubscribe`) to run
+/// automatically as soon as the in-flight request completes rather than dropping it.
 pub fn App.act_on_notification(mut a: App, act: NoticeAct, id: str) {
-    if id.is_empty() || a.inbox.is_busy(id) { return }
+    if id.is_empty() { return }
+    let snap: Option<patch.Notification> = match a.find_notification(id) {
+        .Some(n) => .Some(n)
+        .None => if a.from_notification is .Some(n) && n.id == id { .Some(n.clone()) } else { .None }
+    }
+    if a.inbox.is_busy(id) {
+        let same_in_flight = a.inbox.busy.any { x => x.id == id && x.act == act }
+        if same_in_flight || act == .Read { return }
+        a.inbox.forget_error()
+        a.inbox.confirm_mark_all = false
+        a.inbox.queued.retain { x => x.id != id }
+        a.inbox.queued.push(NoticeJob { id: id.clone(), act, snap })
+        return
+    }
+    a.dispatch_notification(act, id, move snap)
+}
+
+priv fn App.dispatch_notification(mut a: App, act: NoticeAct, id: str, move snap: Option<patch.Notification>) {
     a.inbox.forget_error()
     a.inbox.confirm_mark_all = false
-    a.inbox.busy.push(NoticeJob { id: id.clone(), act })
+    a.inbox.busy.push(NoticeJob { id: id.clone(), act, snap })
     match act {
         .Read => { let _ = a.run(.MarkNotificationRead { id: id.clone() }) }
         .Done => { let _ = a.run(.MarkNotificationDone { id: id.clone() }) }
@@ -676,7 +845,7 @@ pub fn App.submit_notification_search(mut a: App) {
     let .Notifications { folder, read, reason, repo, group, sort, .. } = a.page else { return }
     let parsed = patch.parse_notification_query(a.search_words)
     let next_folder = parsed.folder ?? folder
-    let next_read = parsed.read ?? read
+    let next_read = if next_folder == .Done { patch.NotificationReadFilter.All } else { parsed.read ?? read }
     let next_reason = parsed.reason ?? reason
     let next_repo = parsed.repo ?? repo.clone()
     let next_search = std.text.join(parsed.terms, " ")
@@ -715,14 +884,49 @@ pub fn App.set_notification_sort(mut a: App, sort: patch.NotificationSort) {
     }
 }
 
-/// Returns to the notifications inbox (popping history to restore scroll offset when it came from there).
+/// Returns to the exact originating notifications inbox (unwinding PR tabs or release pages in
+/// history when present and restoring the saved scroll position).
 pub fn App.back_to_notifications(mut a: App) {
+    let origin = a.from_notification_page.clone()
+    let origin_scroll = a.from_notification_scroll
+    let found_ix: Option<u64> = .None
     let n = a.back.len()
-    if n > 0 && a.back[n - 1] is .Notifications { .. } {
-        a.act(.Back)
-    } else {
-        a.go(.Notifications { group: a.inbox.preferred_group, sort: a.inbox.preferred_sort })
+    let i = n
+    while i > 0 {
+        i -= 1
+        if origin is .Some(want) {
+            if a.back[i] == want { found_ix = .Some(i); break }
+        } else if a.back[i] is .Notifications { .. } {
+            found_ix = .Some(i)
+            break
+        }
     }
+    if found_ix is .Some(idx) {
+        let target = a.back[idx].clone()
+        let saved_scroll: f32 = if idx < a.back_scroll.len() { a.back_scroll[idx] } else { origin_scroll }
+        let cur_scroll = a.scrolled
+        a.forward.push(std.mem.replace(mut a.page, move target))
+        a.forward_scroll.push(cur_scroll)
+        a.back.truncate(idx)
+        if a.back_scroll.len() > idx { a.back_scroll.truncate(idx) }
+        a.arrive()
+        if saved_scroll > 0.0 {
+            a.scroll = std.f32.floor(saved_scroll / STRIDE) * STRIDE
+            a.scrolled = saved_scroll
+            a.chores.push(.RestoreScroll { offset: saved_scroll })
+        }
+        return
+    }
+    if origin is .Some(target) {
+        a.go(target)
+        if origin_scroll > 0.0 {
+            a.scroll = std.f32.floor(origin_scroll / STRIDE) * STRIDE
+            a.scrolled = origin_scroll
+            a.chores.push(.RestoreScroll { offset: origin_scroll })
+        }
+        return
+    }
+    a.go(.Notifications { group: a.inbox.preferred_group, sort: a.inbox.preferred_sort })
 }
 
 /// Executes Done or Unsubscribe from the destination page's triage bar and returns to Notifications.
@@ -751,8 +955,20 @@ pub fn run_unsubscribe(id: str) -> Outcome needs { patch.GitHub } {
 
 /// Takes what came of `act` on one notification. `is_ignored` is as in `Outcome.NotificationUnsubscribed`.
 pub fn App.report_notification(mut a: App, act: NoticeAct, id: str, move result: Result<(), patch.ApiError>, is_ignored: bool = false) {
-    let snap = a.find_notification(id)
+    let job_snap: Option<patch.Notification> = .None
+    for x in a.inbox.busy {
+        if x.id == id && x.snap is .Some(n) { job_snap = .Some(n.clone()) }
+    }
+    let snap: Option<patch.Notification> = match a.find_notification(id) {
+        .Some(n) => .Some(n)
+        .None => job_snap
+    }
     a.inbox.busy.retain { x => x.id != id }
+    let next_queued: Option<NoticeJob> = .None
+    for x in a.inbox.queued {
+        if x.id == id { next_queued = .Some(x.clone()) }
+    }
+    if next_queued is .Some(_) { a.inbox.queued.retain { x => x.id != id } }
     match move result {
         .Ok(_) => {
             a.clear_scope()
@@ -771,12 +987,25 @@ pub fn App.report_notification(mut a: App, act: NoticeAct, id: str, move result:
                 }
             }
         }
-        .Err(e) => a.fail_inbox(match act {
-            .Read => "Couldn't mark the notification as read"
-            .Done => "Couldn't mark the notification as done"
-            .Unsubscribe => if is_ignored { "Unsubscribed, but the notification couldn't be marked as done" } else { "Couldn't unsubscribe" }
-            .Resubscribe => "Couldn't subscribe to the notification"
-        }, e)
+        .Err(e) => {
+            // If a follow-up triage action (Done/Unsubscribe) was queued behind auto-Read, let the
+            // follow-up run immediately instead of surfacing a stale Read error.
+            if !(act == .Read && next_queued is .Some(_)) {
+                a.fail_inbox(match act {
+                    .Read => "Couldn't mark the notification as read"
+                    .Done => "Couldn't mark the notification as done"
+                    .Unsubscribe => if is_ignored { "Unsubscribed, but the notification couldn't be marked as done" } else { "Couldn't unsubscribe" }
+                    .Resubscribe => "Couldn't subscribe to the notification"
+                }, e)
+            }
+        }
+    }
+    if next_queued is .Some(q) {
+        let q_snap: Option<patch.Notification> = match q.snap {
+            .Some(n) => .Some(n.clone())
+            .None => snap.clone()
+        }
+        a.dispatch_notification(q.act, q.id, move q_snap)
     }
     a.renew_inbox()
 }
@@ -813,4 +1042,4 @@ priv fn App.fail_inbox(mut a: App, error: str, e: patch.ApiError) {
 }
 
 /// Asks for the inbox again once nothing is on its way, so that a row of clicks asks only once.
-priv fn App.renew_inbox(mut a: App) { if a.inbox.busy.is_empty() && !a.inbox.is_marking_read() { a.ask() } }
+priv fn App.renew_inbox(mut a: App) { if a.inbox.busy.is_empty() && a.inbox.queued.is_empty() && !a.inbox.is_marking_read() { a.ask() } }

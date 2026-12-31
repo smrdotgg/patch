@@ -80,11 +80,15 @@ pub fn unsubscribe_notification(id: str) needs { GitHub } fails { ApiError } {
     let _ = GitHub.send(.Put { path: "notifications/threads/$id/subscription", body: "{\"ignored\":true}", accept: "" }) catch { e => fail format_notifications_error(e) }
 }
 
-/// Removes an ignore/subscription override on a thread (`DELETE /notifications/threads/{thread_id}/subscription`)
-/// so future activity notifies the user again.
+/// Restores subscription on a thread (`PUT /notifications/threads/{thread_id}/subscription`)
+/// and verifies GitHub reports `subscribed == true` and `ignored == false`.
 pub fn resubscribe_notification(id: str) needs { GitHub } fails { ApiError } {
     if !is_valid_notification_id(id) { fail .Refused { why: "Invalid notification ID." } }
-    let _ = GitHub.send(.Delete { path: "notifications/threads/$id/subscription", accept: "" }) catch { e => fail format_notifications_error(e) }
+    let raw = GitHub.send(.Put { path: "notifications/threads/$id/subscription", body: "{\"subscribed\":true,\"ignored\":false}", accept: "" }) catch { e => fail format_notifications_error(e) }
+    let v = std.json.Value.parse_bytes(raw) catch { _ => fail .Refused { why: "GitHub's subscription response couldn't be read." } }
+    if !flag(v, "subscribed") || flag(v, "ignored") {
+        fail .Refused { why: "GitHub kept this thread muted." }
+    }
 }
 
 // --- Batched GraphQL enrichment ---
@@ -355,10 +359,11 @@ pub fn paginate_notifications(items: Vec<Notification>, page: u64, per_page: u64
     }
 }
 
-/// Human-readable pager range label, matching GitHub.com (`1–25 of 38`, `26–38 of 38`).
-pub fn NotificationPageSlice.range_label(s: NotificationPageSlice) -> str {
+/// Human-readable pager range label, matching GitHub.com (`1–25 of 38`, `26–38 of 38`, or `1–25 of 300+` when capped).
+pub fn NotificationPageSlice.range_label(s: NotificationPageSlice, capped: bool = false) -> str {
     if s.total == 0 { return "" }
-    "${commas(s.start)}–${commas(s.end)} of ${commas(s.total)}"
+    let plus = if capped { "+" } else { "" }
+    "${commas(s.start)}–${commas(s.end)} of ${commas(s.total)}$plus"
 }
 
 /// Counts notifications per repository, ordered by count descending then repository slug ascending.
@@ -375,6 +380,35 @@ pub fn notification_repo_counts(items: Vec<Notification>) -> Vec<(RepoId, u64)> 
     let out: Vec<(RepoId, u64)> = []
     counts.for_each { key, count =>
         if repos.lookup(key) is .Some(r) { out.push((r.clone(), count)) }
+    }
+    out.sort_by { a, b =>
+        if a.1 != b.1 { b.1.cmp(a.1) }
+        else { std.text.ascii_lower_str(a.0.slug()).cmp(std.text.ascii_lower_str(b.0.slug())) }
+    }
+    out
+}
+
+/// Lists repositories present in `repos_from` alongside each repository's **unread** count from
+/// `unread_from` (matching GitHub's sidebar badges, independent of read rows or search terms).
+/// Ordered by unread count descending, then repository slug ascending.
+pub fn notification_repo_unread_counts(repos_from: Vec<Notification>, unread_from: Vec<Notification>) -> Vec<(RepoId, u64)> {
+    let repos: Map<str, RepoId> = Map.new()
+    let unread_counts: Map<str, u64> = Map.new()
+    for n in repos_from {
+        if n.repo.owner.is_empty() || n.repo.name.is_empty() { continue }
+        let key = std.text.ascii_lower_str(n.repo.slug())
+        if !repos.contains(key) { repos.insert(key, n.repo.clone()) }
+    }
+    for n in unread_from {
+        if !n.unread || n.repo.owner.is_empty() || n.repo.name.is_empty() { continue }
+        let key = std.text.ascii_lower_str(n.repo.slug())
+        let prev = unread_counts.lookup(key) ?? 0
+        unread_counts.insert(key, prev + 1)
+    }
+    let out: Vec<(RepoId, u64)> = []
+    repos.for_each { key, r =>
+        let cnt = unread_counts.lookup(key) ?? 0
+        out.push((r.clone(), cnt))
     }
     out.sort_by { a, b =>
         if a.1 != b.1 { b.1.cmp(a.1) }

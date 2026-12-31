@@ -15,7 +15,7 @@ layer NoPictures: patch_gui.Pictures {
 }
 
 /// Mock GitHub layer that records every mutation request and refuses any matching `not`.
-layer Hub(sent: std.sync.Channel<str>, not: str, why: patch.ApiError): patch.GitHub {
+layer Hub(sent: std.sync.Channel<str>, not: str, why: patch.ApiError, sub_reply: str): patch.GitHub {
     fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
         let said = match r {
             .Patch { path, body, .. } => "PATCH $path $body"
@@ -25,6 +25,7 @@ layer Hub(sent: std.sync.Channel<str>, not: str, why: patch.ApiError): patch.Git
         }
         let _ = sent.try_send(said.clone())
         if !not.is_empty() && said.contains(not) { fail why.clone() }
+        if r is .Put { path, .. } && path.ends_with("/subscription") { return std.bytes.of_str(sub_reply) }
         []
     }
 }
@@ -95,11 +96,50 @@ struct Desk {
 fn sample_thread(number: u64) -> patch.Thread {
     let base = patch_gui.thread_actions_tests.issue()
     let c1 = patch.Comment { id: "IC_1", database_id: 8801, raw: "Triggering comment", ..base.opening.clone() }
+    let rev = patch.Comment { id: "PRR_9", database_id: 7701, raw: "", body: patch.Doc { blocks: [] }, ..base.opening.clone() }
+    let is_pr = number == 9
+    let pull: Option<patch.Pull> = if is_pr {
+        .Some(patch.Pull { head: "feat", head_owner: "smrdotgg", base: "main", additions: 1, deletions: 0, files: 1, commits: 1, merged_at: 0, merged_by: "", check: .None, decision: "", mergeable: "MERGEABLE", reviewers: [], required_checks: [] })
+    } else { .None }
+    let evs: Vec<patch.Event> = if is_pr {
+        [.Comment { comment: c1 }, .Review { id: 7701, state: .Commented, comment: rev }]
+    } else {
+        [.Comment { comment: c1 }]
+    }
     patch.Thread {
         number,
-        events: [.Comment { comment: c1 }],
+        pull,
+        events: evs,
         ..base
     }
+}
+
+fn sample_review_threads() -> Vec<patch.ReviewThread> {
+    let base = patch_gui.thread_actions_tests.issue().opening
+    let rc1 = patch.Comment { id: "PRRC_1", database_id: 9901, raw: "Target inline review comment", ..base.clone() }
+    let rc2 = patch.Comment { id: "PRRC_2", database_id: 9902, raw: "Follow-up reply", ..base }
+    [patch.ReviewThread {
+        path: "src/inbox.blood",
+        line: 2,
+        is_old: false,
+        is_resolved: false,
+        is_outdated: false,
+        review: 7701,
+        hunk: patch.read_patch("@@ -1,2 +1,3 @@\n line1\n+added\n line2", "src/inbox.blood"),
+        comments: [rc1, rc2],
+    }]
+}
+
+fn sample_pull_files() -> Vec<patch.FileDiff> {
+    [patch.FileDiff {
+        path: "src/inbox.blood",
+        old_path: "",
+        status: .Modified,
+        additions: 1,
+        deletions: 0,
+        rows: patch.read_patch("@@ -1,2 +1,3 @@\n line1\n+added\n line2", "src/inbox.blood"),
+        note: "",
+    }]
 }
 
 fn Desk.answer(mut d: Desk, q: patch.Query) -> Option<Result<patch.Answer, patch.ApiError>> {
@@ -108,24 +148,41 @@ fn Desk.answer(mut d: Desk, q: patch.Query) -> Option<Result<patch.Answer, patch
         .Me => .Me { me: patch.Actor { login: "mona", avatar: "" } }
         .Repo { .. } => .Repo { info }
         .Thread { number, .. } => .Thread { thread: sample_thread(number) }
+        .ReviewThreads { .. } => .ReviewThreads { threads: sample_review_threads() }
+        .PullFiles { .. } => .Files { files: sample_pull_files() }
         .Commit { sha, .. } => .Commit {
             commit: patch.Commit { sha: sha.clone(), title: "Guard unset HOME", body: "", author: patch.Actor { login: "mona", avatar: "" }, at: NOW - 90_000, check: .None, parents: [] },
             files: [],
             additions: 0,
             deletions: 0,
         }
-        .Releases { .. } => .Releases {
-            releases: [
-                patch.Release { name: "Release 0.0.27", tag: "v0.0.27-tag", at: NOW - 7200, author: patch.Actor { login: "mona", avatar: "" }, body: patch.Doc { blocks: [] }, assets: [], is_pre: false, is_draft: false },
-            ],
-            more: false,
+        .Releases { page, .. } => {
+            if page == 1 {
+                .Releases {
+                    releases: [
+                        patch.Release { name: "Release 0.0.27", tag: "v0.0.27-tag", at: NOW - 7200, author: patch.Actor { login: "mona", avatar: "" }, body: patch.Doc { blocks: [] }, assets: [], is_pre: false, is_draft: false },
+                    ],
+                    more: true,
+                }
+            } else {
+                .Releases {
+                    releases: [
+                        patch.Release { name: "Older Release 0.0.10", tag: "v0.0.10-old", at: NOW - 90_000, author: patch.Actor { login: "mona", avatar: "" }, body: patch.Doc { blocks: [] }, assets: [], is_pre: false, is_draft: false },
+                    ],
+                    more: false,
+                }
+            }
         }
-        .Notifications { all, participating, repo } => {
+        .Notifications { all, participating, repo, pages } => {
             d.asked += 1
             if d.fault is .Some(e) { return .Some(.Err(e.clone())) }
             let want_repo = std.text.ascii_lower_str(repo.trim())
-            let items = [n.clone() for n in d.has if (all || n.unread) && (!participating || patch.NotificationReasonFilter.Participating.matches(n.reason)) && (want_repo.is_empty() || std.text.ascii_lower_str(n.repo.slug()) == want_repo)]
-            .Notifications { items, has_more: d.more }
+            let matched = [n.clone() for n in d.has if (all || n.unread) && (!participating || patch.NotificationReasonFilter.Participating.matches(n.reason)) && (want_repo.is_empty() || std.text.ascii_lower_str(n.repo.slug()) == want_repo)]
+            let lim = (if pages == 0 { patch.MAX_NOTIFICATION_PAGES } else { pages }) * patch.NOTIFICATIONS_PER_PAGE
+            let truncated = matched.len() > lim
+            let items: Vec<patch.Notification> = []
+            for i in 0..std.num.min(matched.len(), lim) { items.push(matched[i].clone()) }
+            .Notifications { items, has_more: truncated || (d.more && pages <= patch.MAX_NOTIFICATION_PAGES) }
         }
         .NotificationDetails { .. } => .NotificationDetails { details: d.details.clone() }
         _ => return .None
@@ -250,13 +307,29 @@ fn Desk.click_label(d: Desk, id: ui.Id) -> str {
     ""
 }
 
-fn Desk.serve(mut d: Desk, not: str = "", why: patch.ApiError = .Refused { why: "Not today." }) -> Vec<str> {
+fn Desk.serve(mut d: Desk, not: str = "", why: patch.ApiError = .Refused { why: "Not today." }, sub_reply: str = "{\"subscribed\":true,\"ignored\":false}") -> Vec<str> {
     let sent = std.sync.Channel.new<str>(64)
     let done: Vec<patch_gui.Report> = []
-    for e in d.a.take_errands() { provide { Hub(sent, not, why), patch_gui.upload_tests.Holding(.Empty) } { done.push(e.run()) } }
+    for e in d.a.take_errands() { provide { Hub(sent, not, why, sub_reply), patch_gui.upload_tests.Holding(.Empty) } { done.push(e.run()) } }
     for r in move done { d.a.report(move r) }
     d.load()
     std.sync.Channel.into_vec(move sent)
+}
+
+fn Desk.node_text(d: Desk, id: ui.Id) -> str {
+    let t = d.w.slab.v.decl
+    let .Some(node) = t.find(id) else { return "" }
+    let i = node.to_u64()
+    if t.text_len[i] == 0 { return "" }
+    let at = t.text_at[i].to_u64()
+    std.text.from_utf8_lossy(t.bytes.slice(at, at + t.text_len[i].to_u64()))
+}
+
+fn Desk.style_of(d: Desk, id: ui.Id) -> Option<ui.Style> {
+    let t = d.w.slab.v.decl
+    let node = t.find(id)?
+    let st_id = t.style[node.to_u64()].to_u64()
+    if st_id < t.styles.len() { .Some(t.styles[st_id].clone()) } else { .None }
 }
 
 fn Desk.reads(mut d: Desk, id: str) { for i in 0..d.has.len() { if d.has[i].id == id { d.has[i].unread = false } } }
@@ -455,9 +528,9 @@ test "Done & Unsubscribe persist across All refreshes, resurface on newer update
     assert d.has_row("11") && d.has_row("21")
     assert d.has_id(row_id(d, "21", "acts/Subscribe")) && !d.has_id(row_id(d, "11", "acts/Subscribe"))
 
-    // Clicking Subscribe on 21 sends DELETE /notifications/threads/21/subscription
+    // Clicking Subscribe on 21 sends PUT /notifications/threads/21/subscription with ignored=false (H1)
     d.click(row_id(d, "21", "acts/Subscribe"))
-    assert d.serve() == ["DELETE notifications/threads/21/subscription "]
+    assert d.serve() == ["PUT notifications/threads/21/subscription {\"subscribed\":true,\"ignored\":false}"]
     assert !d.a.inbox.ledger.is_unsubscribed("21")
 
     // Clicking Move to inbox on 11 returns it to Inbox
@@ -718,7 +791,7 @@ test "nothing of an account that is gone reaches the next one (including ledger 
     let gen = d.a.store.account_gen
     let sent = std.sync.Channel.new<str>(4)
     let late: Vec<patch_gui.Report> = []
-    for e in d.a.take_errands() { assert e.gen == gen; provide { Hub(sent, "", .Refused { why: "Not today." }), patch_gui.upload_tests.Holding(.Empty) } { late.push(e.run()) } }
+    for e in d.a.take_errands() { assert e.gen == gen; provide { Hub(sent, "", .Refused { why: "Not today." }, "{\"subscribed\":true,\"ignored\":false}"), patch_gui.upload_tests.Holding(.Empty) } { late.push(e.run()) } }
     std.sync.Channel.release(move sent)
     d.a.reset_for_account_switch(.None)
     assert d.a.store.account_gen != gen && !d.a.inbox.ledger.is_saved("11") && d.a.inbox.busy.is_empty()
@@ -739,4 +812,358 @@ test "the top bar with its bell fits at every width" {
             assert last.x + last.w <= w - 16.0
         }
     }
+}
+
+test "H1: Subscribe verifies returned GitHub state and keeps muted flag when GitHub leaves ignored=true" {
+    let d = open(everything(), mixed())
+    d.click(row_id(d, "21", "acts/Unsubscribe"))
+    let _ = d.serve()
+    d.click(d.id("side/Done"))
+    assert d.a.inbox.ledger.is_unsubscribed("21")
+    // GitHub refuses to unmute (returns ignored=true) -> ledger must NOT clear muted flag!
+    d.click(row_id(d, "21", "acts/Subscribe"))
+    let sent = d.serve("", .Refused { why: "" }, "{\"subscribed\":false,\"ignored\":true}")
+    assert sent == ["PUT notifications/threads/21/subscription {\"subscribed\":true,\"ignored\":false}"]
+    assert d.a.inbox.ledger.is_unsubscribed("21") && d.says("Couldn't subscribe to the notification")
+}
+
+test "H2: Immediate destination Done and Unsubscribe while auto-Read is still in flight are queued and dispatched" {
+    // 1. Immediate Done while auto-Read is in flight
+    let d = open(everything(), mixed())
+    d.click_row("11")
+    assert d.a.page == thread(blood(), 7)
+    assert d.a.inbox.is_busy("11") && d.a.errands.len() == 1
+    // Click Done in destination triage bar BEFORE auto-Read finishes!
+    let triage = ui.key("root").child("page${d.a.visit}").child("in").child("triage_wrap").child("triage")
+    d.click(triage.child("triage_done"))
+    // Immediately returns to inbox and optimistically hides row 11
+    assert d.a.page == everything() && !d.has_row("11")
+    assert d.a.inbox.queued.len() == 1 && d.a.inbox.queued[0].act == .Done
+    // First serve completes auto-Read -> immediately dispatches queued Done!
+    let sent1 = d.serve()
+    assert sent1 == ["PATCH notifications/threads/11 "]
+    assert d.a.errands.len() == 1 && d.a.inbox.queued.is_empty() && d.a.inbox.is_busy("11")
+    // Second serve completes Done -> commits to Done ledger and removes from Inbox!
+    let sent2 = d.serve()
+    assert sent2 == ["DELETE notifications/threads/11 "]
+    assert !d.has_row("11") && d.a.inbox.ledger.is_dismissed(mixed()[0].clone())
+
+    // 2. Immediate Unsubscribe while auto-Read is in flight
+    let u = open(everything(), mixed())
+    u.click_row("21")
+    assert u.a.inbox.is_busy("21")
+    let triage_u = ui.key("root").child("page${u.a.visit}").child("in").child("triage_wrap").child("triage")
+    u.click(triage_u.child("triage_unsub"))
+    assert u.a.page == everything() && !u.has_row("21")
+    assert u.serve() == ["PATCH notifications/threads/21 "]
+    assert u.serve() == ["PUT notifications/threads/21/subscription {\"ignored\":true}", "DELETE notifications/threads/21 "]
+    assert !u.has_row("21") && u.a.inbox.ledger.is_unsubscribed("21")
+}
+
+test "M1 & M2: Repo badges count only unread rows (unaffected by search) and Participating includes manual" {
+    let read_only_repo = patch.RepoId { owner: "acme", name: "readonly" }
+    let items = mixed()
+    items.push(note("31", read_only_repo.clone(), "Old read item", .Issue, "subscribed", false, 300_000))
+    items.push(note("32", blood(), "Manual thread", .Issue, "manual", true, 50))
+    let d = open(everything(), items)
+
+    // blood() has 3 unread (11, 12, 32) + 1 read (13) -> badge is "3" (NOT "4"!)
+    // own() has 2 unread (21, 23) + 2 read (22, 24) -> badge is "2" (NOT "4"!)
+    // read_only_repo has 0 unread + 1 read -> present in sidebar with NO "0" badge!
+    assert d.words(d.id("side/repos").child(blood().slug()).child("n")) == ["3"]
+    assert d.words(d.id("side/repos").child(own().slug()).child("n")) == ["2"]
+    assert d.has_id(d.id("side/repos").child(read_only_repo.slug()))
+    assert !d.has_id(d.id("side/repos").child(read_only_repo.slug()).child("n"))
+
+    // Live search does NOT alter blood()'s unread badge count!
+    d.a.act(.Type { field: .Search, text: "Manual" })
+    d.load()
+    assert d.has_row("32") && !d.has_row("11")
+    assert d.words(d.id("side/repos").child(blood().slug()).child("n")) == ["3"]
+
+    // Participating includes manual subscription ("32")!
+    d.a.act(.NotifClearSearch)
+    d.load()
+    d.click(d.id("side/reasons/Participating"))
+    assert d.has_row("32") && d.has_row("11") && !d.has_row("13")
+}
+
+fn step_runner(mut r: ui.app.Runner<ui.app.Main, patch_gui.Do>, mut a: patch_gui.App, mut restoring: patch_gui.ScrollRestore) needs { ui.WindowHost } {
+    r.invalidate(ui.app.MAIN)
+    let _ = r.next(mut a,
+        { s, mut sh => sh.window_with(ui.app.MAIN, "Patch", patch_gui.window_spec(false, s.w, s.h, s.dark, patch_gui.Scale.default())) },
+        { _, s, mut v => draw(s, mut v) },
+        { mut s, move act, mut c => s.step(move act, mut c) })
+    let stale = !patch_gui.pane_drawn(mut r, a.visit)
+    for c in move a.take_chores(stale) {
+        match move c {
+            .Top { offset } => { restoring.cancel(); patch_gui.scroll_to(mut r, a.visit, offset) }
+            .RestoreScroll { offset } => restoring.arm(a.visit, offset)
+            _ => {}
+        }
+    }
+    let _ = restoring.step(mut r, a)
+}
+
+test "M3: Back to notifications preserves scoped filter across PR tabs and restores real Runner scroll offset" {
+    // 1. Scoped inbox -> PR #9 (Talk) -> Files changed tab -> Back to notifications restores exact filter & scroll
+    let scoped = patch.Page.Notifications { read: .Unread, reason: .ReviewRequested, repo: own().slug() }
+    let d = open(scoped.clone(), mixed())
+    d.a.scrolled = 380.0
+    d.click_row("21")
+    assert d.a.page == .Thread { repo: own(), number: 9, tab: .Talk }
+    // Switch to Files changed tab inside PR #9 (pushes Talk onto back history)
+    d.a.act(.Go { page: .Thread { repo: own(), number: 9, tab: .Files } })
+    d.load()
+    assert d.a.back.len() == 2 && d.a.back[1] == .Thread { repo: own(), number: 9, tab: .Talk }
+    let triage = ui.key("root").child("page${d.a.visit}").child("in").child("triage_wrap").child("triage")
+    d.a.chores.clear()
+    d.click(triage.child("back_notif"))
+    assert d.a.page == scoped
+    assert d.a.scrolled == 380.0
+    assert d.a.chores.any { c => c is .RestoreScroll { offset } && offset == 380.0 }
+
+    // 2. Real headless ui.app.Runner scroll restoration waits for pane layout and terminates on short lists
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let many: Vec<patch.Notification> = []
+        for i in 1..=25u64 {
+            many.push(patch.Notification { subject_number: i, ..note("$i", blood(), "Issue $i", .Issue, "mention", true, i.to_i64() * 60) })
+        }
+        let a = patch_gui.App.new(everything(), true, NOW)
+        a.w = 1280.0
+        a.h = 600.0
+        let _ = a.store.take_jobs()
+        a.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: patch.Actor { login: "mona", avatar: "" } }), gen: a.store.account_gen })
+        a.land(patch.Landed { key: patch.all_notifications_query().key(), result: .Ok(.Notifications { items: many.clone(), has_more: false }), gen: a.store.account_gen })
+        a.land(patch.Landed { key: patch.unread_notifications_query().key(), result: .Ok(.Notifications { items: many.clone(), has_more: false }), gen: a.store.account_gen })
+        let restoring = patch_gui.ScrollRestore {}
+        step_runner(mut r, mut a, mut restoring)
+        if !r.is_open(ui.app.MAIN) { return }
+        step_runner(mut r, mut a, mut restoring)
+        // Scroll down to 420.0, record a.scrolled, open notification #1, then go Back (Alt+Left -> .Back)
+        patch_gui.scroll_to(mut r, a.visit, 420.0)
+        a.scrolled = 420.0
+        a.act(.OpenNotification { item: many[0].clone() })
+        step_runner(mut r, mut a, mut restoring)
+        // Navigate Back: pane for the new visit is not drawn yet on the immediate post-action check!
+        a.act(.Back)
+        assert !patch_gui.pane_drawn(mut r, a.visit)
+        // Taking chores before draw keeps .RestoreScroll queued (NOT consumed against height 0!)
+        let deferred = a.take_chores(!patch_gui.pane_drawn(mut r, a.visit))
+        assert deferred.len() == 0 && a.chores.any { c => c is .RestoreScroll { offset } && offset == 420.0 }
+        // Next runner turn draws the recreated inbox pane and restores scroll to 420.0!
+        step_runner(mut r, mut a, mut restoring)
+        step_runner(mut r, mut a, mut restoring)
+        let actual: f32 = 0.0
+        if r.find_slot(ui.app.MAIN) is .Some(ix) && move (r.take_slot(ix)) is .Some(lw) {
+            actual = lw.session.scene.eph.scroll_of(patch_gui.pane(a.visit))
+            r.restore_slot(ix, move lw)
+        }
+        assert std.f32.abs(actual - 420.0) < 1.0 && !restoring.active
+
+        // Bounded retry terminates cleanly for a short/empty list (0 scrollable height)
+        a.land(patch.Landed { key: patch.all_notifications_query().key(), result: .Ok(.Notifications { items: [], has_more: false }), gen: a.store.account_gen })
+        a.land(patch.Landed { key: patch.unread_notifications_query().key(), result: .Ok(.Notifications { items: [], has_more: false }), gen: a.store.account_gen })
+        restoring.arm(a.visit, 300.0)
+        for _ in 0..10 { step_runner(mut r, mut a, mut restoring) }
+        assert !restoring.active
+    }
+}
+
+test "M4: Live search syncs export URL, preserves query across Back, and lets All override typed is:unread" {
+    let d = open(everything(), mixed())
+    // 1. Typing live query immediately updates export URL BEFORE Enter
+    d.a.act(.Type { field: .Search, text: "is:unread reason:mention repo:anomalyco/blood" })
+    d.load()
+    assert d.a.page.url() == "https://github.com/notifications?query=is%3Aunread%20reason%3Amention%20repo%3Aanomalyco%2Fblood"
+
+    // 2. Typing live free-text query, opening a row, and returning via Back preserves the live query!
+    d.a.act(.NotifClearSearch)
+    d.load()
+    d.a.act(.Type { field: .Search, text: "Compiler" })
+    d.load()
+    assert d.has_row("11") && !d.has_row("21")
+    d.click_row("11")
+    assert d.a.page == thread(blood(), 7)
+    d.a.act(.Back)
+    d.load()
+    assert d.a.search_words == "Compiler" && d.has_row("11") && !d.has_row("21")
+
+    // 3. Typing is:unread from All then clicking All cleanly switches back to All!
+    let a = open(everything(), mixed())
+    a.a.act(.Type { field: .Search, text: "is:unread" })
+    a.load()
+    assert a.a.notif_effective().read == .Unread && !a.has_row("13")
+    a.click(a.id("main/toolbar/read_toggle/All"))
+    assert a.a.notif_effective().read == .All && a.a.search_words.is_empty() && a.has_row("13")
+}
+
+test "M5: Done folder preserves folder on reason filters and suppresses contradictory read tokens in URL" {
+    let d = open(.Notifications { read: .Unread, repo: blood().slug() }, mixed())
+    d.click(row_id(d, "11", "acts/Done"))
+    let _ = d.serve()
+    // Switching Unread -> Done normalizes read=.All and omits is:unread from URL!
+    d.click(d.id("side/Done"))
+    assert d.a.page == .Notifications { folder: .Done, read: .All, repo: blood().slug() }
+    assert d.a.page.url() == "https://github.com/notifications?query=is%3Adone%20repo%3Aanomalyco%2Fblood"
+    assert d.has_row("11")
+    // Clicking Mentioned while in Done STAYS in Done and never exposes "Mark ... matching as read"!
+    d.click(d.id("side/reasons/Mentioned"))
+    assert d.a.page == .Notifications { folder: .Done, read: .All, reason: .Mentioned, repo: blood().slug() }
+    assert d.a.page.url() == "https://github.com/notifications?query=is%3Adone%20reason%3Amention%20repo%3Aanomalyco%2Fblood"
+    assert d.a.scoped_read_mode() == .None && d.has_row("11")
+
+    // Narrow reason dropdown while in Done also preserves Done folder!
+    let n = open(.Notifications { folder: .Done }, mixed(), 800.0)
+    n.a.inbox.ledger.mark_done(mixed()[0].clone(), false)
+    n.show()
+    n.click(n.id("main/filters/reason_pick/btn"))
+    n.click(n.id("main/filters/reason_pick/reason_menu/Mentioned"))
+    assert n.a.page == .Notifications { folder: .Done, read: .All, reason: .Mentioned }
+}
+
+test "M6: Narrow Repository and Filters dropdown menus stay completely inside 400pt, 640pt, and 800pt viewports" {
+    let long1 = patch.RepoId { owner: "smrdotgg", name: "github-client-fixture-alpha" }
+    let long2 = patch.RepoId { owner: "smrdotgg", name: "github-client-fixture-beta" }
+    let items: Vec<patch.Notification> = [
+        note("1", long1.clone(), "Alpha", .Issue, "assign", true, 60),
+        note("2", long2.clone(), "Beta", .Issue, "assign", true, 120),
+    ]
+    for w in [400.0f32, 640.0, 800.0] {
+        let d = open(.Notifications { reason: .Assigned }, items.clone(), w)
+        let menus_prefix = if w < 568.0 { "main/filters/menus" } else { "main/filters" }
+        // Repository dropdown stays within [0, w] with wrapped repo names and visible unread counts
+        d.click(d.id("$menus_prefix/repo_pick/btn"))
+        let repo_menu = d.box(d.id("$menus_prefix/repo_pick/repo_menu"))
+        assert repo_menu.x >= 0.0 && repo_menu.x + repo_menu.w <= w
+        let r1_cnt = d.box(d.id("$menus_prefix/repo_pick/repo_menu/in").child(long1.slug()).child("c"))
+        assert r1_cnt.x >= repo_menu.x && r1_cnt.x + r1_cnt.w <= repo_menu.x + repo_menu.w && r1_cnt.x + r1_cnt.w <= w
+        let row_n = d.id("$menus_prefix/repo_pick/repo_menu/in").child(long1.slug()).child("n")
+        let r1_name = if d.has_id(row_n.child("l1")) {
+            "${d.node_text(row_n.child("l1"))}${d.node_text(row_n.child("l2"))}"
+        } else {
+            d.node_text(row_n)
+        }
+        assert r1_name == long1.slug()
+        // Close and check Filters dropdown too
+        d.a.act(.Dismiss)
+        d.show()
+        d.click(d.id("$menus_prefix/reason_pick/btn"))
+        let reason_menu = d.box(d.id("$menus_prefix/reason_pick/reason_menu"))
+        assert reason_menu.x >= 0.0 && reason_menu.x + reason_menu.w <= w
+    }
+}
+
+test "M7: Inline PR review comments show accent highlight in Conversation and Files changed tabs" {
+    let d = open(everything(), mixed())
+    d.click_row("21")
+    assert d.a.page == .Thread { repo: own(), number: 9, tab: .Talk }
+    assert d.a.highlighted_comment_id == 9901
+    let l = d.a.look()
+    let main_ = ui.key("root").child("page${d.a.visit}").child("in").child("thread").child("cols").child("main")
+    let open_st = d.style_of(main_.child("t0").child("open"))
+    assert open_st is .Some(st) && st.border == .Some(l.accent) && st.border_w == 1.5
+    let h0_st = d.style_of(main_.child("t0").child("open").child("h0"))
+    let b0_st = d.style_of(main_.child("t0").child("open").child("b0"))
+    let h1_st = d.style_of(main_.child("t0").child("open").child("h1"))
+    assert h0_st is .Some(st) && st.bg == .Some(l.accent_tint)
+    assert b0_st is .Some(st) && st.bg == .Some(l.accent_tint)
+    assert !(h1_st is .Some(st) && st.bg == .Some(l.accent_tint))
+
+    // Switching to Files changed preserves highlight on the inline review thread!
+    d.a.act(.Go { page: .Thread { repo: own(), number: 9, tab: .Files } })
+    d.load()
+    // Seed diff line layout rows after load so diff_file renders the inline review talk box
+    let file_rows = patch.read_patch("@@ -1,2 +1,3 @@\n line1\n+added\n line2", "src/inbox.blood")
+    let tops: Vec<u32> = [0u32]
+    for _ in 0..file_rows.len() { tops.push(tops[tops.len() - 1] + 1) }
+    d.a.rows.insert("d/src/inbox.blood", patch_gui.Rows { cols: 80, tops })
+    d.show()
+    let talk_id = ui.key("root").child("page${d.a.visit}").child("in").child("thread").child("cols").child("diffs").child("long").child("src/inbox.blood").child("talk0").child("w").child("talk")
+    assert d.style_of(talk_id) is .Some(st) && st.border == .Some(l.accent) && st.border_w == 1.5
+    assert d.style_of(talk_id.child("h0")) is .Some(st) && st.bg == .Some(l.accent_tint)
+    assert d.style_of(talk_id.child("b0")) is .Some(st) && st.bg == .Some(l.accent_tint)
+}
+
+test "M8 & L1: Capped (>300) inbox labels scope accurately, avoids 299+ flicker after PATCH, and supports Load more" {
+    let many: Vec<patch.Notification> = []
+    for i in 1..=342u64 {
+        many.push(patch.Notification { subject_number: i, ..note("$i", blood(), "Item $i", .Issue, "mention", true, i.to_i64() * 60) })
+    }
+    let a = patch_gui.App.new(everything(), true, NOW)
+    a.w = 1280.0
+    a.h = 2200.0
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(16384, 1280.0, 2200.0), sh: ui.FakeShell {}, has: many, details: [], more: false, fault: .None, asked: 0, time: 1 }
+    d.w.prefer(.Instant)
+    d.load()
+
+    // Capped at 300: NEVER presents 300 as exhaustive!
+    assert d.a.notif_is_capped()
+    assert d.a.unread_words() == "300+"
+    assert d.says("1–25 of 300+") && !d.says("1–25 of 300")
+    assert d.words(d.id("main/head/all")) == ["Mark all as read"]
+    // Clicking Mark all as read arms confirm and displays global GitHub scope note
+    d.click(d.id("main/head/all"))
+    assert d.a.inbox.confirm_mark_all && d.has_id(d.id("main/confirm_scope"))
+    d.click(d.id("main/head/confirm_all/cancel_all"))
+
+    // Select all clarifies "Select all 300 loaded" instead of "Select all 300 matching"
+    d.click(d.id("main/list/select_bar/all_box"))
+    assert d.words(d.id("main/list/select_bar/select_matching")) == ["Select all 300 loaded"]
+    d.press_key(.Escape)
+
+    // L1: Acknowledged PATCH on item 1 keeps "300+" (NO 299+ flicker!)
+    d.click(row_id(d, "1", "acts/Mark as read"))
+    assert d.a.unread_words() == "300+"
+    d.reads("1")
+    // Serve PATCH without refreshing the feed yet — store.mark_notification_read runs!
+    let sent = std.sync.Channel.new<str>(8)
+    let reps: Vec<patch_gui.Report> = []
+    for e in d.a.take_errands() { provide { Hub(sent, "", .Refused { why: "" }, "{\"subscribed\":true,\"ignored\":false}"), patch_gui.upload_tests.Holding(.Empty) } { reps.push(e.run()) } }
+    let _ = std.sync.Channel.into_vec(move sent)
+    for r in move reps { d.a.report(move r) }
+    assert d.a.unread_words() == "300+"
+
+    // M8: Clicking "Load more" loads all 342 items and removes capped status!
+    assert d.has_id(d.id("main/capped_more/load_more"))
+    d.click(d.id("main/capped_more/load_more"))
+    assert !d.a.notif_is_capped()
+    assert d.says("1–25 of 342") && d.a.unread_words() == "341"
+    assert !d.has_id(d.id("main/capped_more"))
+}
+
+test "L2: Older release notification beyond page 1 shows actionable banner and highlights on page 2" {
+    let old_rel = patch.Notification {
+        subject_url: "https://api.github.com/repos/anomalyco/blood/releases/999",
+        ..note("90", blood(), "v0.0.10-old", .Release, "subscribed", true, 90_000)
+    }
+    let items = mixed()
+    items.push(old_rel)
+    let d = open(everything(), items)
+    d.details.push(patch.NotificationDetail { id: "90", release_tag: "v0.0.10-old", release_name: "Older Release 0.0.10" })
+    d.a.act(.Refresh)
+    d.load()
+
+    d.click_row("90")
+    assert d.a.page == .Releases { repo: blood(), page: 1 }
+    let banner_id = ui.key("root").child("page${d.a.visit}").child("in").child("releases").child("release_missing_banner")
+    assert d.has_id(banner_id)
+    assert d.says("Release v0.0.10-old isn’t on page 1.")
+    assert d.has_id(banner_id.child("open_release")) && d.has_id(banner_id.child("next_page"))
+
+    // Clicking "Check page 2" advances to page 2, preserves triage bar, locates & highlights the release!
+    d.a.chores.clear()
+    d.click(banner_id.child("next_page"))
+    assert d.a.page == .Releases { repo: blood(), page: 2 }
+    assert d.a.highlighted_release_tag == "v0.0.10-old"
+    assert d.a.chores.any { c => c is .Reveal { .. } }
+    assert !d.has_id(ui.key("root").child("page${d.a.visit}").child("in").child("releases").child("release_missing_banner"))
+    // Triage bar Back to notifications still returns cleanly to the originating inbox!
+    let triage = ui.key("root").child("page${d.a.visit}").child("in").child("triage_wrap").child("triage")
+    assert d.has_id(triage.child("back_notif"))
+    d.click(triage.child("back_notif"))
+    assert d.a.page == everything()
 }

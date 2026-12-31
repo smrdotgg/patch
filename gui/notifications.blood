@@ -22,7 +22,7 @@ priv fn notif_page(
 ) -> patch.Page {
     .Notifications {
         folder,
-        read,
+        read: if folder == .Done { .All } else { read },
         reason,
         repo: repo.clone(),
         search: std.text.join(eff.terms, " "),
@@ -35,7 +35,7 @@ priv fn notif_page(
 pub fn notifications(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let eff = a.notif_effective()
     let filtered = a.filtered_notifications()
-    let repo_counts: Vec<(patch.RepoId, u64)> = if filtered is .Some(pair) { patch.notification_repo_counts(pair.0) } else { [] }
+    let repo_counts: Vec<(patch.RepoId, u64)> = if filtered is .Some(pair) { a.repo_unread_counts(pair.0) } else { [] }
     v.col("notifications", ui.Box { w: .Fixed(a.full()), pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
         if !a.has_inbox_side() {
             v.col("main", ui.Box { gap: 12.0 }) { mut v => inbox(a, l, eff, filtered, repo_counts, mut v) }
@@ -91,7 +91,6 @@ priv fn sidebar_reasons(a: App, l: Look, eff: EffectiveNotifView, mut v: ui.View
             let cnt = a.reason_unread_count(item.0)
             let on = eff.reason == item.0
             let next_reason = if on { patch.NotificationReasonFilter.All } else { item.0 }
-            let next_folder = if eff.folder == .Done { patch.NotificationFolder.Inbox } else { eff.folder }
             side_choice(
                 mut v,
                 l,
@@ -101,7 +100,7 @@ priv fn sidebar_reasons(a: App, l: Look, eff: EffectiveNotifView, mut v: ui.View
                 if cnt > 0 { "${patch.commas(cnt)}" } else { "" },
                 on,
                 .Fill,
-                notif_page(eff, next_folder, eff.read, next_reason, eff.repo.clone(), 1),
+                notif_page(eff, eff.folder, eff.read, next_reason, eff.repo.clone(), 1),
             )
         }
     }
@@ -163,10 +162,10 @@ priv fn sidebar_repositories(l: Look, eff: EffectiveNotifView, counts: Vec<(patc
         for c in counts {
             let slug = c.0.slug()
             let on = is_same_repo(slug, eff.repo)
-            let count_str = "${patch.commas(c.1)}"
+            let count_str = if c.1 > 0 { "${patch.commas(c.1)}" } else { "" }
             let font = if on { bold(13.0) } else { regular(13.0) }
-            let count_w = std.num.max(20.0, wide(mut v, count_str, medium(12.0)) + 14.0)
-            let avail_w = INBOX_SIDE - 16.0 - 8.0 - count_w
+            let count_w: f32 = if c.1 > 0 { std.num.max(20.0, wide(mut v, count_str, medium(12.0)) + 14.0) + 8.0 } else { 0.0 }
+            let avail_w = INBOX_SIDE - 16.0 - count_w
             let (l1, l2) = wrap_repo_slug(mut v, c.0, font, avail_w)
             let st = v.style(ui.Style { bg: .Some(if on { l.hover } else { ui.Color.clear() }), hover_bg: .Some(l.hover), radius: 6.0 })
             v.row(slug.clone(), ui.Box { w: .Fill, min_h: 32.0, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 5.0), style: st }) { mut v =>
@@ -178,7 +177,7 @@ priv fn sidebar_repositories(l: Look, eff: EffectiveNotifView, counts: Vec<(patc
                         line(mut v, "l2", l2, font, l.fg, .Fill)
                     }
                 }
-                counter(mut v, l, "n", count_str)
+                if c.1 > 0 { counter(mut v, l, "n", count_str) }
             }
             on_link(mut v, .Page { page: notif_page(eff, eff.folder, eff.read, eff.reason, if on { "" } else { slug }, 1) })
         }
@@ -223,8 +222,16 @@ priv fn inbox(
         }
     }
 
-    // 5. Mutation error banner
+    // 5. Mutation error banner & capped global mark-all scope note
     if !a.inbox.error.is_empty() { banner(mut v, l, a.inbox.error, a.inbox.why, .Some(.CloseInboxError)) }
+    let capped = a.notif_is_capped()
+    if a.inbox.confirm_mark_all && a.scoped_read_mode() is .GlobalAll { capped: true, .. } {
+        let note_st = v.style(ui.Style { bg: .Some(l.accent_tint), border: .Some(l.accent), border_w: 1.0, radius: 6.0 })
+        v.row("confirm_scope", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 8.0), style: note_st }) { mut v =>
+            icon(mut v, .Alert, 16.0, l.accent)
+            prose(mut v, "msg", "Marks all unread notifications on GitHub as read, including older ones beyond those loaded here.", regular(12.0), l.fg, std.num.max(room - 48.0, 120.0))
+        }
+    }
 
     // 6. Loading / error state
     let .Some((_, sorted)) = filtered else {
@@ -240,7 +247,7 @@ priv fn inbox(
     // 7. Paginated filtered slice (25 per page, never landing on an empty Next page!)
     let slice = patch.paginate_notifications(sorted, eff.page, patch.NOTIFICATIONS_PAGE_SIZE)
     if slice.items.len() > 0 {
-        notification_list(a, l, eff, slice, mut v)
+        notification_list(a, l, eff, slice, capped, mut v)
     } else if eff.folder == .Inbox && eff.reason == .All && eff.repo.is_empty() && eff.terms.len() == 0 && eff.read != .Read {
         blank(mut v, l, "none", .Bell, "All caught up!", "You have no notifications in your inbox.")
     } else if eff.folder == .Saved {
@@ -251,8 +258,8 @@ priv fn inbox(
         blank(mut v, l, "none", .Bell, "No notifications", "Nothing matches the current filters.")
     }
 
-    // 8. Filtered pager with `1–25 of 38` range text and properly disabled Next at end
-    filtered_pager(l, eff, slice, mut v)
+    // 8. Filtered pager with `1–25 of 38` / `1–25 of 300+` range text, disabled Next at end, and bounded Load more
+    filtered_pager(a, l, eff, slice, capped, mut v)
 }
 
 /// Safe, strictly-scoped "Mark ... as read" header control.
@@ -266,17 +273,17 @@ priv fn scoped_read_button(a: App, l: Look, room: f32, mut v: ui.View<Do>) needs
                 button_face(mut v, l, "all", .None, if compact { "Mark read" } else { "Mark all as read" }, .None, .Small, false)
             }
         }
-        .SingleRepo { count, .. } => {
-            let label = if compact { "Mark repo read" } else { "Mark repo as read (${patch.commas(count)})" }
+        .SingleRepo { count, capped, .. } => {
+            let label = if compact { "Mark repo read" } else if capped { "Mark repo as read" } else { "Mark repo as read (${patch.commas(count)})" }
             if !busy { button(mut v, l, "all", .None, label, .None, .Small, .Plain { act: .NotifMarkScopedRead }) }
             else { button_face(mut v, l, "all", .None, label, .None, .Small, false) }
         }
-        .FilteredMatching { ids } => {
-            let label = if compact { "Mark ${ids.len()} read" } else { "Mark ${patch.commas(ids.len())} matching as read" }
+        .FilteredMatching { ids, capped } => {
+            let label = if compact { "Mark ${ids.len()} read" } else if capped { "Mark ${patch.commas(ids.len())} loaded as read" } else { "Mark ${patch.commas(ids.len())} matching as read" }
             if !busy { button(mut v, l, "all", .None, label, .None, .Small, .Plain { act: .NotifMarkScopedRead }) }
             else { button_face(mut v, l, "all", .None, label, .None, .Small, false) }
         }
-        .GlobalAll { count } => {
+        .GlobalAll { count, capped } => {
             if a.inbox.confirm_mark_all {
                 v.row("confirm_all", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
                     button(mut v, l, "cancel_all", .None, "Cancel", .None, .SmallGhost, .Plain { act: .NotifCancelMarkAll })
@@ -284,7 +291,7 @@ priv fn scoped_read_button(a: App, l: Look, room: f32, mut v: ui.View<Do>) needs
                     button(mut v, l, "all", .None, lbl, .None, .SmallDanger, .Plain { act: .NotifMarkScopedRead })
                 }
             } else {
-                let label = if compact { "Mark all read" } else { "Mark all ${patch.commas(count)} as read" }
+                let label = if compact { "Mark all read" } else if capped { "Mark all as read" } else { "Mark all ${patch.commas(count)} as read" }
                 if !busy { button(mut v, l, "all", .None, label, .None, .Small, .Plain { act: .NotifMarkScopedRead }) }
                 else { button_face(mut v, l, "all", .None, label, .None, .Small, false) }
             }
@@ -299,8 +306,8 @@ priv fn narrow_controls(a: App, l: Look, eff: EffectiveNotifView, repo_counts: V
         v.row("filters", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             narrow_folder_pills(a, l, eff, mut v)
             v.space()
-            narrow_reason_dropdown(a, l, eff, mut v)
-            narrow_repo_dropdown(a, l, eff, repo_counts, mut v)
+            narrow_reason_dropdown(a, l, eff, room, false, mut v)
+            narrow_repo_dropdown(a, l, eff, repo_counts, room, mut v)
         }
         return
     }
@@ -309,8 +316,9 @@ priv fn narrow_controls(a: App, l: Look, eff: EffectiveNotifView, repo_counts: V
             narrow_folder_pills(a, l, eff, mut v)
         }
         v.row("menus", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            narrow_reason_dropdown(a, l, eff, mut v)
-            narrow_repo_dropdown(a, l, eff, repo_counts, mut v)
+            narrow_reason_dropdown(a, l, eff, room, true, mut v)
+            v.space()
+            narrow_repo_dropdown(a, l, eff, repo_counts, room, mut v)
         }
     }
 }
@@ -329,14 +337,15 @@ priv fn narrow_folder_pills(a: App, l: Look, eff: EffectiveNotifView, mut v: ui.
     }
 }
 
-priv fn narrow_reason_dropdown(a: App, l: Look, eff: EffectiveNotifView, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn narrow_reason_dropdown(a: App, l: Look, eff: EffectiveNotifView, room: f32, left_aligned: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let label = if eff.reason == .All { "Filters" } else { eff.reason.label() }
     let w = std.f32.ceil(button_w(mut v, .None, label, .Some(.TriangleDown), .Small))
-    v.col("reason_pick", ui.Box { w: .Fixed(w), align: .Start, style: raised(mut v, a.menu == .NotifReason) }) { mut v =>
+    let menu_w = std.num.min(220.0, room)
+    v.col("reason_pick", ui.Box { w: .Fixed(w), h: .Fixed(28.0), align: if left_aligned { .Start } else { .End }, style: raised(mut v, a.menu == .NotifReason) }) { mut v =>
         button(mut v, l, "btn", .None, label, .Some(.TriangleDown), .Small, .Plain { act: .Pop { menu: .NotifReason } })
         if a.menu == .NotifReason {
             let st = menu_style(mut v, l)
-            v.col("reason_menu", ui.Box { w: .Fixed(220.0), pad: ui.Insets.all(6.0), style: st }) { mut v =>
+            v.col("reason_menu", ui.Box { w: .Fixed(menu_w), pad: ui.Insets.all(6.0), style: st }) { mut v =>
                 let item_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
                 v.row("All", ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: item_st }) { mut v =>
                     v.col("tick", ui.Box { w: .Fixed(16.0) }) { mut v => if eff.reason == .All { icon(mut v, .Check, 16.0, l.fg) } }
@@ -346,29 +355,29 @@ priv fn narrow_reason_dropdown(a: App, l: Look, eff: EffectiveNotifView, mut v: 
                 for r in reason_entries() {
                     let cnt = a.reason_unread_count(r.0)
                     let on = eff.reason == r.0
-                    let next_folder = if eff.folder == .Done { patch.NotificationFolder.Inbox } else { eff.folder }
                     v.row(r.0.label(), ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: item_st }) { mut v =>
                         v.col("tick", ui.Box { w: .Fixed(16.0) }) { mut v => if on { icon(mut v, .Check, 16.0, l.fg) } }
                         line(mut v, "n", r.0.label(), if on { bold(13.0) } else { regular(13.0) }, l.fg, .Fill)
                         if cnt > 0 { counter(mut v, l, "c", "$cnt") }
                     }
-                    on_link(mut v, .Page { page: notif_page(eff, next_folder, eff.read, if on { .All } else { r.0 }, eff.repo.clone(), 1) })
+                    on_link(mut v, .Page { page: notif_page(eff, eff.folder, eff.read, if on { .All } else { r.0 }, eff.repo.clone(), 1) })
                 }
             }
         }
     }
 }
 
-priv fn narrow_repo_dropdown(a: App, l: Look, eff: EffectiveNotifView, repo_counts: Vec<(patch.RepoId, u64)>, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn narrow_repo_dropdown(a: App, l: Look, eff: EffectiveNotifView, repo_counts: Vec<(patch.RepoId, u64)>, room: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let label = if eff.repo.is_empty() { "Repository" } else {
         if patch.RepoId.parse(eff.repo) is .Some(r) { r.name } else { "Repository" }
     }
     let w = std.num.min(std.f32.ceil(button_w(mut v, .Some(.Repo), label, .Some(.TriangleDown), .Small)), 164.0)
-    v.col("repo_pick", ui.Box { w: .Fixed(w), align: .Start, style: raised(mut v, a.menu == .NotifRepos) }) { mut v =>
+    let menu_w = std.num.min(260.0, room)
+    v.col("repo_pick", ui.Box { w: .Fixed(w), h: .Fixed(28.0), align: .End, style: raised(mut v, a.menu == .NotifRepos) }) { mut v =>
         button(mut v, l, "btn", .Some(.Repo), label, .Some(.TriangleDown), .Small, .Plain { act: .Pop { menu: .NotifRepos } })
         if a.menu == .NotifRepos {
             let st = menu_style(mut v, l)
-            v.col("repo_menu", ui.Box { w: .Fixed(260.0), style: st }) { mut v =>
+            v.col("repo_menu", ui.Box { w: .Fixed(menu_w), style: st }) { mut v =>
                 v.scroll("in", ui.Box { gap: 2.0, pad: ui.Insets.all(6.0), max_h: 280.0 }) { mut v =>
                     let item_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
                     v.row("all_repos", ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: item_st }) { mut v =>
@@ -380,8 +389,10 @@ priv fn narrow_repo_dropdown(a: App, l: Look, eff: EffectiveNotifView, repo_coun
                         let slug = c.0.slug()
                         let on = is_same_repo(slug, eff.repo)
                         let font = if on { bold(12.0) } else { regular(12.0) }
-                        let count_str = "${patch.commas(c.1)}"
-                        let (l1, l2) = wrap_repo_slug(mut v, c.0, font, 168.0)
+                        let count_str = if c.1 > 0 { "${patch.commas(c.1)}" } else { "" }
+                        let count_w: f32 = if c.1 > 0 { std.num.max(20.0, wide(mut v, count_str, medium(12.0)) + 14.0) + 6.0 } else { 0.0 }
+                        let avail_w = std.num.max(menu_w - 52.0 - count_w, 80.0)
+                        let (l1, l2) = wrap_repo_slug(mut v, c.0, font, avail_w)
                         v.row(slug.clone(), ui.Box { w: .Fill, min_h: 30.0, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 4.0), style: item_st }) { mut v =>
                             v.col("tick", ui.Box { w: .Fixed(16.0) }) { mut v => if on { icon(mut v, .Check, 14.0, l.fg) } }
                             if l2.is_empty() {
@@ -392,7 +403,7 @@ priv fn narrow_repo_dropdown(a: App, l: Look, eff: EffectiveNotifView, repo_coun
                                     line(mut v, "l2", l2, font, l.fg, .Fill)
                                 }
                             }
-                            counter(mut v, l, "c", count_str)
+                            if c.1 > 0 { counter(mut v, l, "c", count_str) }
                         }
                         on_link(mut v, .Page { page: notif_page(eff, eff.folder, eff.read, eff.reason, if on { "" } else { slug }, 1) })
                     }
@@ -514,7 +525,7 @@ priv fn checkbox(mut v: ui.View<Do>, l: Look, key: str, state: u8, label: str, m
 }
 
 /// The framed notification list with Select-all / Bulk Action header and Date or Repository grouping.
-priv fn notification_list(a: App, l: Look, eff: EffectiveNotifView, slice: patch.NotificationPageSlice, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn notification_list(a: App, l: Look, eff: EffectiveNotifView, slice: patch.NotificationPageSlice, capped: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let page_selected: u64 = 0
     for n in slice.items { if a.inbox.selected.contains(n.id) { page_selected += 1 } }
     let header_state: u8 = if page_selected == 0 { 0 } else if page_selected == slice.items.len() { 1 } else { 2 }
@@ -530,19 +541,21 @@ priv fn notification_list(a: App, l: Look, eff: EffectiveNotifView, slice: patch
                 checkbox(mut v, l, "all_box", header_state, "Select all", .NotifToggleSelectPage)
                 say(mut v, "Select all", medium(13.0), l.fg)
                 v.space()
-                say(mut v, slice.range_label(), regular(12.0), l.muted)
+                say(mut v, slice.range_label(capped), regular(12.0), l.muted)
             }
         } else {
             let any_unread = picked.any { x => x.unread }
             let all_saved = picked.all { x => a.inbox.ledger.is_saved(x.id) }
             let any_unsub = picked.any { x => a.inbox.ledger.is_unsubscribed(x.id) }
             let can_select_all_matching = page_selected == slice.items.len() && slice.total > slice.items.len() && !a.inbox.select_all_matching
+            let select_all_label = if capped { "Select all ${patch.commas(slice.total)} loaded" } else { "Select all ${patch.commas(slice.total)} matching" }
+            let select_all_compact = if capped { "All ${patch.commas(slice.total)} loaded" } else { "All ${patch.commas(slice.total)}" }
             if !compact_bar {
                 v.row("select_bar", ui.Box { h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: head_bg }) { mut v =>
                     checkbox(mut v, l, "all_box", header_state, "Select all", .NotifToggleSelectPage)
                     say(mut v, "$selected_n selected", bold(13.0), l.fg)
                     if can_select_all_matching {
-                        button(mut v, l, "select_matching", .None, "Select all ${patch.commas(slice.total)} matching", .None, .SmallGhost, .Plain { act: .NotifSelectAllMatching })
+                        button(mut v, l, "select_matching", .None, select_all_label, .None, .SmallGhost, .Plain { act: .NotifSelectAllMatching })
                     }
                     v.space()
                     bulk_buttons(l, eff.folder, any_unread, all_saved, any_unsub, false, mut v)
@@ -553,7 +566,7 @@ priv fn notification_list(a: App, l: Look, eff: EffectiveNotifView, slice: patch
                         checkbox(mut v, l, "all_box", header_state, "Select all", .NotifToggleSelectPage)
                         say(mut v, "$selected_n selected", bold(13.0), l.fg)
                         if can_select_all_matching {
-                            button(mut v, l, "select_matching", .None, "All ${patch.commas(slice.total)}", .None, .SmallGhost, .Plain { act: .NotifSelectAllMatching })
+                            button(mut v, l, "select_matching", .None, select_all_compact, .None, .SmallGhost, .Plain { act: .NotifSelectAllMatching })
                         }
                     }
                     v.row("acts", ui.Box { gap: 6.0, align: .Center }) { mut v =>
@@ -758,20 +771,53 @@ priv fn facts(a: App, l: Look, n: patch.Notification, detail: Option<patch.Notif
     }
 }
 
-/// Filtered pagination bar showing `1–25 of 38`, with Previous / Next disabled cleanly at ends.
-priv fn filtered_pager(l: Look, eff: EffectiveNotifView, slice: patch.NotificationPageSlice, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    if slice.total == 0 || slice.total_pages <= 1 { return }
-    v.row("pager", ui.Box { gap: 12.0, align: .Center, justify: .Center, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
-        if slice.has_prev {
-            button(mut v, l, "back", .Some(.ChevronLeft), "Previous", .None, .Small, .Link { to: .Page { page: notif_page(eff, eff.folder, eff.read, eff.reason, eff.repo.clone(), slice.page - 1) } })
-        } else {
-            button_face(mut v, l, "back", .Some(.ChevronLeft), "Previous", .None, .Small, false)
+/// Filtered pagination bar showing `1–25 of 38` (or `1–25 of 300+` when capped), with Previous / Next
+/// disabled cleanly at ends and a bounded "Load more" action when more notifications exist on GitHub.
+priv fn filtered_pager(a: App, l: Look, eff: EffectiveNotifView, slice: patch.NotificationPageSlice, capped: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    if slice.total > 0 && slice.total_pages > 1 {
+        v.row("pager", ui.Box { gap: 12.0, align: .Center, justify: .Center, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+            if slice.has_prev {
+                button(mut v, l, "back", .Some(.ChevronLeft), "Previous", .None, .Small, .Link { to: .Page { page: notif_page(eff, eff.folder, eff.read, eff.reason, eff.repo.clone(), slice.page - 1) } })
+            } else {
+                button_face(mut v, l, "back", .Some(.ChevronLeft), "Previous", .None, .Small, false)
+            }
+            say(mut v, slice.range_label(capped), regular(13.0), l.muted)
+            if slice.has_next {
+                button(mut v, l, "on", .None, "Next", .Some(.ChevronRight), .Small, .Link { to: .Page { page: notif_page(eff, eff.folder, eff.read, eff.reason, eff.repo.clone(), slice.page + 1) } })
+            } else {
+                button_face(mut v, l, "on", .None, "Next", .Some(.ChevronRight), .Small, false)
+            }
         }
-        say(mut v, slice.range_label(), regular(13.0), l.muted)
-        if slice.has_next {
-            button(mut v, l, "on", .None, "Next", .Some(.ChevronRight), .Small, .Link { to: .Page { page: notif_page(eff, eff.folder, eff.read, eff.reason, eff.repo.clone(), slice.page + 1) } })
+    }
+    if capped {
+        let narrow = a.inbox_w() < 520.0
+        let msg = if a.can_load_more_notifications() {
+            "More notifications exist on GitHub."
         } else {
-            button_face(mut v, l, "on", .None, "Next", .Some(.ChevronRight), .Small, false)
+            "Showing the first ${patch.commas(a.notif_page_limit() * patch.NOTIFICATIONS_PER_PAGE)} loaded. Filter by repository for older items."
+        }
+        if !narrow {
+            v.row("capped_more", ui.Box { gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                say(mut v, msg, regular(12.0), l.muted)
+                if a.can_load_more_notifications() {
+                    if a.is_loading_more_notifications() {
+                        button_face(mut v, l, "load_more", .None, "Loading more…", .None, .Small, false)
+                    } else {
+                        button(mut v, l, "load_more", .None, "Load more", .None, .Small, .Plain { act: .NotifLoadMore })
+                    }
+                }
+            }
+        } else {
+            v.col("capped_more", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                prose(mut v, "msg", msg, regular(12.0), l.muted, std.num.max(a.inbox_w() - 16.0, 120.0))
+                if a.can_load_more_notifications() {
+                    if a.is_loading_more_notifications() {
+                        button_face(mut v, l, "load_more", .None, "Loading more…", .None, .Small, false)
+                    } else {
+                        button(mut v, l, "load_more", .None, "Load more", .None, .Small, .Plain { act: .NotifLoadMore })
+                    }
+                }
+            }
         }
     }
 }

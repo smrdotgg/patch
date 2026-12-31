@@ -206,6 +206,18 @@ test "GitHub-compatible /notifications?query=... URL generation, round-tripping,
     let p2 = patch.Page.Notifications { read: .Unread, repo: "acme/app", page: 2 }
     assert p2.url() == "https://github.com/notifications?query=is%3Aunread%20repo%3Aacme%2Fapp"
 
+    // Live search tokens in Page.Notifications.search export exact GitHub ?query=... without duplicates (M4)
+    let live_q = patch.Page.Notifications { search: "is:unread reason:mention repo:acme/app crash" }
+    assert live_q.url() == "https://github.com/notifications?query=is%3Aunread%20reason%3Amention%20repo%3Aacme%2Fapp%20crash"
+
+    // Done folder suppresses ignored read filters (is:unread / is:read) in exported URLs and parsed pages (M5)
+    let done_unread = patch.Page.Notifications { folder: .Done, read: .Unread, repo: "acme/app" }
+    assert done_unread.url() == "https://github.com/notifications?query=is%3Adone%20repo%3Aacme%2Fapp"
+    let done_live = patch.Page.Notifications { folder: .Done, search: "is:unread reason:mention" }
+    assert done_live.url() == "https://github.com/notifications?query=is%3Adone%20reason%3Amention"
+    assert patch.Page.parse("https://github.com/notifications?query=is%3Adone%20is%3Aunread%20repo%3Aacme%2Fapp")
+        == .Some(.Notifications { folder: .Done, read: .All, repo: "acme/app" })
+
     // GitHub `+`-separated query strings & legacy Patch params parse cleanly
     assert patch.Page.parse("https://github.com/notifications?query=is%3Aunread+reason%3Aparticipating+repo%3Aacme%2Fapp")
         == .Some(.Notifications { read: .Unread, reason: .Participating, repo: "acme/app" })
@@ -263,6 +275,19 @@ test "multi-page Query.Notifications pagination, deduplication, cap, repo endpoi
     let (cap_reqs, cap_res) = run_scripted(.Notifications { all: false, participating: false, repo: "" }, cap_replies)
     assert cap_reqs.len() == patch.MAX_NOTIFICATION_PAGES
     assert cap_res is .Ok(.Notifications { items, has_more: true }) && items.len() == patch.MAX_NOTIFICATION_PAGES
+
+    // Extended pages (Load more) fetches beyond 6 pages cleanly and uses a distinct cache key (M8)
+    let q_ext = patch.Query.Notifications { all: true, participating: false, repo: "", pages: 8 }
+    assert q_ext.key() == "notifications true false p8"
+    let ext_replies: Vec<Result<str, patch.ApiError>> = []
+    for i in 1..=8u64 {
+        let link = if i < 8 { "Link: <https://api.github.com/notifications?page=${i + 1}>; rel=\"next\"\r\n" } else { "" }
+        let body = "HTTP/2.0 200 OK\r\n$link\r\n"
+        body.push("[{\"id\":\"$i\",\"unread\":true,\"reason\":\"mention\",\"updated_at\":\"2026-05-01T00:00:00Z\",\"subject\":{\"title\":\"P$i\",\"url\":\"\",\"type\":\"Issue\"},\"repository\":{\"name\":\"b\",\"owner\":{\"login\":\"a\"}}}]")
+        ext_replies.push(.Ok(body))
+    }
+    let (ext_reqs, ext_res) = run_scripted(q_ext, ext_replies)
+    assert ext_reqs.len() == 8 && ext_res is .Ok(.Notifications { items, has_more: false }) && items.len() == 8
 
     // Repo-scoped query calls GET repos/{owner}/{repo}/notifications
     let (repo_reqs, repo_res) = run_query(.Notifications { all: true, participating: false, repo: "acme/app" }, .Ok("[]"))
@@ -366,9 +391,20 @@ test "notification ID validation and exact REST requests including repo mark-rea
     assert std.sync.Channel.into_vec(move s2) == ["PUT repos/acme/app/notifications {}"]
 
     let s3 = std.sync.Channel.new<str>(4)
-    let r3: Result<(), patch.ApiError> = provide { RecordingGitHub(s3, .Ok("")) } { try patch.resubscribe_notification("987654321") }
+    let r3: Result<(), patch.ApiError> = provide { RecordingGitHub(s3, .Ok("{\"subscribed\":true,\"ignored\":false}")) } { try patch.resubscribe_notification("987654321") }
     assert r3 is .Ok(())
-    assert std.sync.Channel.into_vec(move s3) == ["DELETE notifications/threads/987654321/subscription "]
+    assert std.sync.Channel.into_vec(move s3) == ["PUT notifications/threads/987654321/subscription {\"subscribed\":true,\"ignored\":false}"]
+
+    // H1: If GitHub leaves the thread muted (ignored=true or subscribed=false), resubscribe fails!
+    let s4 = std.sync.Channel.new<str>(4)
+    let r4: Result<(), patch.ApiError> = provide { RecordingGitHub(s4, .Ok("{\"subscribed\":false,\"ignored\":true}")) } { try patch.resubscribe_notification("987654321") }
+    assert std.sync.Channel.into_vec(move s4) == ["PUT notifications/threads/987654321/subscription {\"subscribed\":true,\"ignored\":false}"]
+    assert r4 is .Err(.Refused { .. })
+
+    let s5 = std.sync.Channel.new<str>(4)
+    let r5: Result<(), patch.ApiError> = provide { RecordingGitHub(s5, .Ok("")) } { try patch.resubscribe_notification("987654321") }
+    let _ = std.sync.Channel.into_vec(move s5)
+    assert r5 is .Err(.Refused { .. })
 }
 
 test "query parsing, composable filtering, sorting, and 25-per-page filtered pagination" {
@@ -378,7 +414,7 @@ test "query parsing, composable filtering, sorting, and 25-per-page filtered pag
     assert parsed.repo == .Some("Acme/App")
     assert parsed.terms == ["crash", "#42"]
 
-    // Participating matches both read and unread across all participating reasons
+    // Participating matches both read and unread across all participating reasons, including manual (M2)
     assert patch.NotificationReasonFilter.Participating.matches("author")
     assert patch.NotificationReasonFilter.Participating.matches("comment")
     assert patch.NotificationReasonFilter.Participating.matches("mention")
@@ -386,11 +422,27 @@ test "query parsing, composable filtering, sorting, and 25-per-page filtered pag
     assert patch.NotificationReasonFilter.Participating.matches("assign")
     assert patch.NotificationReasonFilter.Participating.matches("team_mention")
     assert patch.NotificationReasonFilter.Participating.matches("state_change")
+    assert patch.NotificationReasonFilter.Participating.matches("manual")
     assert !patch.NotificationReasonFilter.Participating.matches("subscribed")
     assert !patch.NotificationReasonFilter.Participating.matches("ci_activity")
 
+    // M1: Repository unread counts list repos from view while counting ONLY unread rows
+    let ra = sample_repo("acme", "alpha")
+    let rb = sample_repo("acme", "beta")
+    let rc = sample_repo("acme", "gamma")
+    let all_view: Vec<patch.Notification> = [
+        make_notif("1", ra.clone(), "A1", .Issue, 1, "", "", "mention", true, 100),
+        make_notif("2", ra.clone(), "A2", .Issue, 2, "", "", "mention", false, 99),
+        make_notif("3", rb.clone(), "B1", .Issue, 3, "", "", "mention", true, 98),
+        make_notif("4", rb.clone(), "B2", .Issue, 4, "", "", "mention", true, 97),
+        make_notif("5", rc.clone(), "C1", .Issue, 5, "", "", "mention", false, 96),
+    ]
+    let unread_only = [n.clone() for n in all_view if n.unread]
+    let repo_badges = patch.notification_repo_unread_counts(all_view, unread_only)
+    assert repo_badges == [(rb, 2), (ra, 1), (rc, 0)]
+
     // 38 filtered items -> page 1 is 1–25 of 38 (has_next=true), page 2 is 26–38 of 38 (has_next=false),
-    // and requesting page 5 clamps cleanly to page 2 (never landing on an empty page!)
+    // capped range label appends "+", and requesting page 5 clamps cleanly to page 2!
     let r1 = sample_repo("acme", "app")
     let many: Vec<patch.Notification> = []
     for i in 1..=38u64 {
@@ -402,9 +454,9 @@ test "query parsing, composable filtering, sorting, and 25-per-page filtered pag
     assert oldest[0].id == "1" && oldest[37].id == "38"
 
     let p1 = patch.paginate_notifications(newest.clone(), 1, 25)
-    assert p1.items.len() == 25 && p1.range_label() == "1–25 of 38" && !p1.has_prev && p1.has_next
+    assert p1.items.len() == 25 && p1.range_label() == "1–25 of 38" && p1.range_label(true) == "1–25 of 38+" && !p1.has_prev && p1.has_next
     let p2 = patch.paginate_notifications(newest.clone(), 2, 25)
-    assert p2.items.len() == 13 && p2.range_label() == "26–38 of 38" && p2.has_prev && !p2.has_next
+    assert p2.items.len() == 13 && p2.range_label() == "26–38 of 38" && p2.range_label(true) == "26–38 of 38+" && p2.has_prev && !p2.has_next
     let clamped = patch.paginate_notifications(newest, 99, 25)
     assert clamped.page == 2 && clamped.items.len() == 13 && !clamped.has_next
 }
