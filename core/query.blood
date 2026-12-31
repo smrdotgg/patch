@@ -8,6 +8,15 @@ pub enum Query {
     /// Every repository the signed-in account can access, paginated in the background.
     AllMyRepos
     FindRepos { text: str }
+    Profile { login: str }
+    ProfileRepos {
+        login: str
+        search: str = ""
+        repo_type: RepoTypeFilter = .All
+        language: str = ""
+        sort: RepoSort = .Pushed
+        page: u64 = 1
+    }
     Repo { repo: RepoId }
     Contributors { repo: RepoId }
     /// The first 100 branches and tags whose name holds `find`.
@@ -58,6 +67,8 @@ pub enum Answer {
     Me { me: Actor }
     Repos { repos: Vec<RepoCard> }
     AllRepos { repos: Vec<RepoCard>, is_cut: bool = false }
+    Profile { profile: Profile }
+    ProfileRepos { repos: Vec<RepoCard>, total: u64, more: bool, limit_reached: bool = false, capped_at: u64 = 0 }
     Repo { info: RepoInfo }
     People { people: Vec<Actor>, total: u64 }
     Refs { branches: Vec<str>, tags: Vec<str> }
@@ -96,6 +107,15 @@ pub fn Query.key(q: Query) -> str {
         .MyRepos => "my-repos"
         .AllMyRepos => "all-my-repos"
         .FindRepos { text } => "find-repos $text"
+        .Profile { login } => "profile ${std.text.ascii_lower_str(login)}"
+        .ProfileRepos { login, search, repo_type, language, sort, page } => {
+            let low = std.text.ascii_lower_str(login)
+            if repo_type == .All && language.is_empty() && sort == .Pushed {
+                "profile-repos$page $low $search"
+            } else {
+                "profile-repos$page $low t=${repo_type.param()} l=${std.text.ascii_lower_str(language)} s=${sort.param()} $search"
+            }
+        }
         .Repo { repo } => "repo ${repo.slug()}"
         .Contributors { repo } => "contributors ${repo.slug()}"
         .Refs { repo, find } => "refs ${repo.slug()} $find"
@@ -140,7 +160,7 @@ pub fn Query.key(q: Query) -> str {
     }
 }
 
-/// How long app-wide metadata (`Me`, `Repo`, `Notifications`, and `NotificationDetails`) stays fresh before revisiting or refocusing asks again.
+/// How long app-wide metadata (`Me`, `Repo`, `Notifications`, `NotificationDetails`, and `Profile`) stays fresh before revisiting or refocusing asks again.
 pub const APP_STALE_MS: u64 = 60_000
 
 /// How many notifications each REST page asks GitHub for.
@@ -177,7 +197,7 @@ pub const MAX_ALL_REPOS_PAGES: u64 = 20
 /// How long an answer stays fresh before revisiting or refocusing asks again.
 pub fn Query.stale_time_ms(q: Query) -> u64 {
     match q {
-        .Me | .Repo { .. } | .Notifications { .. } | .NotificationDetails { .. } => APP_STALE_MS
+        .Me | .Repo { .. } | .Notifications { .. } | .NotificationDetails { .. } | .Profile { .. } => APP_STALE_MS
         .AllMyRepos => ALL_REPOS_STALE_MS
         _ => 0
     }
@@ -205,6 +225,27 @@ priv const TICKETS_PER_PAGE: u64 = 25
 priv const COMMITS_PER_PAGE: u64 = 35
 /// Maximum extra release pages scanned for unpublished drafts when a maintainer views a repo with >100 releases.
 priv const MAX_RELEASE_DRAFT_PAGES: u64 = 20
+pub const PROFILE_REPOS_PER_PAGE: u64 = 30
+
+/// Extra 100-repo pages scanned for an organization's top languages & topics (up to 300 repos total).
+priv const MAX_ORG_LANG_SAMPLE_EXTRA_PAGES: u64 = 2
+
+/// GitHub's search API has no results after this many, however many it counts.
+pub const MAX_SEARCH_RESULTS: u64 = 1_000
+
+/// Safe upper page bound for profile repositories (avoids `page * 30` overflow while supporting
+/// large organizations well past Search API's 1,000-result ceiling).
+pub const MAX_PROFILE_REPOS_PAGE: u64 = 10_000
+
+/// Pages 1..=3 of non-search profile listings are fetched in a single GraphQL request.
+priv const MAX_GQL_DIRECT_PAGE: u64 = 3
+
+/// Maximum 100-item cursor skip steps for non-REST-supported filters past page 3.
+priv const MAX_GQL_CURSOR_HOPS: u64 = 20
+
+/// Maximum reachable results via GraphQL cursor-skip pagination (`MAX_GQL_CURSOR_HOPS * 100`).
+pub const MAX_CURSOR_RESULTS: u64 = 2_000
+
 /// How many names one `Latest` asks about.
 pub const LATEST_PART: u64 = 40
 
@@ -358,6 +399,55 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             let v = ask(.Graph { query: "$FIND_REPOS $CARD", vars: [("q", words.clone())] })?
             .Repos { repos: each(v, "data.search.nodes") { r => read_card(r) } }
         }
+        .Profile { login } => {
+            let v = ask(.Graph {
+                query: "$PROFILE $CARD",
+                vars: [
+                    ("login", login.clone()),
+                    ("u", "repo:$login/$login fork:true"),
+                    ("o", "repo:$login/.github fork:true"),
+                ],
+            })?
+            let .Some(profile) = read_profile(v) else { fail .NotFound }
+            if profile.kind == .Organization {
+                if flag(v, "data.repositoryOwner.langSample.pageInfo.hasNextPage") {
+                    let after = text(v, "data.repositoryOwner.langSample.pageInfo.endCursor")
+                    if !after.is_empty() {
+                        let sample = ProfileLangSample {}
+                        if at(v, "data.repositoryOwner.langSample.nodes") is .Some(first_nodes) {
+                            sample.ingest(first_nodes, true, profile.viewer_is_member)
+                        }
+                        let seen_cursors: Set<str> = Set.new()
+                        for _ in 0..MAX_ORG_LANG_SAMPLE_EXTRA_PAGES {
+                            if after.is_empty() || !seen_cursors.insert(after.clone()) { break }
+                            let pv = ask(.Graph {
+                                query: ORG_LANG_SAMPLE_NEXT,
+                                vars: [("login", profile.login.clone()), ("cursor", after.clone())],
+                            }) catch { _ => break }
+                            if at(pv, "data.repositoryOwner.langSample.nodes") is .Some(more_nodes) {
+                                sample.ingest(more_nodes, true, profile.viewer_is_member)
+                            }
+                            if !flag(pv, "data.repositoryOwner.langSample.pageInfo.hasNextPage") { break }
+                            after = text(pv, "data.repositoryOwner.langSample.pageInfo.endCursor")
+                        }
+                        let (langs, topics) = sample.build()
+                        profile.top_languages = langs
+                        profile.top_topics = topics
+                    }
+                }
+                let enc = encoded(profile.login)
+                if (try ask(rest("orgs/$enc"))).ok() is .Some(ov) && has(ov, "followers") {
+                    profile.followers = count(ov, "followers")
+                }
+                if (try ask(rest("users/$enc/social_accounts"))).ok() is .Some(sv) && sv.is_array() {
+                    profile.socials = read_rest_social_accounts(sv)
+                }
+            }
+            .Profile { profile }
+        }
+        .ProfileRepos { login, search, repo_type, language, sort, page } => {
+            run_profile_repos(login, search, repo_type, language, sort, page)?
+        }
         .Repo { repo } => {
             let v = ask(graph(repo, REPO))?
             let .Some(r) = at(v, "data.repository") else { fail .NotFound }
@@ -384,7 +474,7 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             let whole = std.text.from_utf8_lossy(body)
             let (head, rest_of) = split_head(whole)
             let v = std.json.Value.parse(rest_of) catch { _ => return .People { people: [], total: 0 } }
-            let people = each(v, "") { p => Actor { login: text(p, "login"), avatar: text(p, "avatar_url") } }
+            let people = each(v, "") { p => read_actor(p, "") }
             let pages = last_page(head)
             // The header counts pages of 14, so past the first page the total is asked for one at a time.
             let total = if pages <= 1 { people.len() } else { count_contributors(repo) }
@@ -769,21 +859,433 @@ priv fn without_state(search: str) -> str {
 }
 
 /// A search cursor is the base64 of its offset, so any page can be asked for directly.
-priv fn page_cursor(page: u64) -> str {
-    if page <= 1 { return "" }
-    let at = "cursor:${(page - 1) * TICKETS_PER_PAGE}"
-    ",after:\"${std.enc.base64_str(at, .Standard)}\""
+priv fn page_cursor(page: u64) -> str { if page <= 1 { "" } else { search_cursor((page - 1) * TICKETS_PER_PAGE) } }
+
+priv fn search_cursor(offset: u64) -> str {
+    if offset == 0 { return "" }
+    ",after:\"${std.enc.base64_str("cursor:$offset", .Standard)}\""
+}
+
+/// The words of a search. What is between quotes is one word, with whatever is right before it.
+pub fn search_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) <= ' ' { i += 1; continue }
+        let from = i
+        while i < s.len() && s.byte(i) > ' ' {
+            if s.byte(i) == '"' {
+                // A quote that nothing closes is a letter like any other.
+                let end = i + 1
+                while end < s.len() && s.byte(end) != '"' { end += 1 }
+                if end < s.len() { i = end }
+            }
+            i += 1
+        }
+        out.push(s[from..i].clone())
+    }
+    out
+}
+
+/// Whether a word of a search says whose repositories to look in, or not to.
+priv fn is_scope(word: str) -> bool {
+    let low = std.text.ascii_lower_str(word)
+    let at: u64 = 0
+    while at < low.len() && (low.byte(at) == '-' || low.byte(at) == '+' || low.byte(at) == '(') { at += 1 }
+    let bare = low[at..low.len()].clone()
+    for x in ["user:", "org:", "owner:", "repo:"] { if bare.starts_with(x) { return true } }
+    false
+}
+
+/// Removes any `sort:*` search qualifiers from `search`, preserving all other tokens.
+pub fn strip_sort_qualifiers(search: str) -> str {
+    let out: Vec<str> = []
+    for tok in move search_tokens(search) {
+        if std.text.ascii_lower_str(tok).starts_with("sort:") { continue }
+        out.push(tok)
+    }
+    std.text.join(out, " ")
+}
+
+/// Whether `search` contains any `sort:*` qualifier token.
+pub fn has_sort_qualifier(search: str) -> bool {
+    for tok in search_tokens(search) {
+        if std.text.ascii_lower_str(tok).starts_with("sort:") { return true }
+    }
+    false
+}
+
+/// Effective repository sort: honors an explicit non-default structured `sort`, or falls back to
+/// recognized `sort:*` qualifiers in `search` when `sort == .Pushed`.
+pub fn effective_repo_sort(search: str, sort: RepoSort) -> RepoSort {
+    if sort != .Pushed { return sort }
+    let eff = sort
+    for tok in search_tokens(search) {
+        match std.text.ascii_lower_str(tok) {
+            "sort:stars" | "sort:stars-desc" => eff = .Stars
+            "sort:name" | "sort:name-asc" => eff = .Name
+            "sort:updated" | "sort:updated-desc" => eff = .Pushed
+            _ => {}
+        }
+    }
+    eff
+}
+
+priv struct RepoListFilter {
+    use_search: bool
+    privacy: str
+    is_fork: Option<bool>
+    is_archived: Option<bool>
+    sort: RepoSort
+}
+
+/// Inspects `(search, repo_type, language, sort)` to determine whether GitHub's non-search
+/// repository listing can answer the request directly (exact `PUSHED_AT`/`NAME`/`STARGAZERS`
+/// ordering, private/shared repo visibility, and pagination beyond 1,000 results), or whether
+/// Search API is needed (free-text words, language filter, templates, or extra search qualifiers).
+priv fn analyze_repo_filter(search: str, repo_type: RepoTypeFilter, language: str, sort: RepoSort) -> RepoListFilter {
+    let use_search = !language.trim().is_empty() || repo_type == .Templates
+    let privacy = ""
+    let is_fork: Option<bool> = .None
+    let is_archived: Option<bool> = .None
+    let eff_sort = sort
+    match repo_type {
+        .Public => privacy = "PUBLIC"
+        .Private => privacy = "PRIVATE"
+        .Sources => is_fork = .Some(false)
+        .Forks => is_fork = .Some(true)
+        .Archived => is_archived = .Some(true)
+        .All | .Templates => {}
+    }
+    let tokens = search_tokens(search)
+    let i: u64 = 0
+    while i < tokens.len() {
+        let w = tokens[i]
+        if is_scope(w) { i += 1; continue }
+        if w == "NOT" && i + 1 < tokens.len() && is_scope(tokens[i + 1]) { i += 2; continue }
+        let low = std.text.ascii_lower_str(w)
+        if low.starts_with("sort:") {
+            // An explicit structured `sort` takes precedence over any stale `sort:*` qualifier in `search`.
+            if sort == .Pushed {
+                match low {
+                    "sort:stars" | "sort:stars-desc" => eff_sort = .Stars
+                    "sort:name" | "sort:name-asc" => eff_sort = .Name
+                    "sort:updated" | "sort:updated-desc" => eff_sort = .Pushed
+                    _ => use_search = true
+                }
+            }
+            i += 1
+            continue
+        }
+        match low {
+            "fork:true" | "fork:only" | "is:fork" => if is_fork == .Some(false) { use_search = true } else { is_fork = .Some(true) }
+            "fork:false" => if is_fork == .Some(true) { use_search = true } else { is_fork = .Some(false) }
+            "archived:true" | "is:archived" => if is_archived == .Some(false) { use_search = true } else { is_archived = .Some(true) }
+            "archived:false" => if is_archived == .Some(true) { use_search = true } else { is_archived = .Some(false) }
+            "is:public" | "visibility:public" => if privacy == "PRIVATE" { use_search = true } else { privacy = "PUBLIC" }
+            "is:private" | "visibility:private" => if privacy == "PUBLIC" { use_search = true } else { privacy = "PRIVATE" }
+            _ => use_search = true
+        }
+        i += 1
+    }
+    RepoListFilter { use_search, privacy, is_fork, is_archived, sort: eff_sort }
+}
+
+priv fn gql_repo_filter_args(f: RepoListFilter) -> str {
+    let out = ""
+    if !f.privacy.is_empty() { out.push(",privacy:${f.privacy}") }
+    if f.is_fork is .Some(b) { out.push(",isFork:${if b { "true" } else { "false" }}") }
+    if f.is_archived is .Some(b) { out.push(",isArchived:${if b { "true" } else { "false" }}") }
+    out
+}
+
+priv fn gql_repo_order(sort: RepoSort) -> str {
+    match sort {
+        .Pushed => "orderBy:{field:PUSHED_AT,direction:DESC}"
+        .Name => "orderBy:{field:NAME,direction:ASC}"
+        .Stars => "orderBy:{field:STARGAZERS,direction:DESC}"
+    }
+}
+
+priv fn gql_profile_repos_query(take: u64, after: str, f: RepoListFilter, nodes_only_cursor: bool) -> str {
+    let args = gql_repo_filter_args(f)
+    let order = gql_repo_order(f.sort)
+    let cur = if after.is_empty() { "" } else { ",after:${quoted(after)}" }
+    let body = if nodes_only_cursor {
+        "pageInfo{hasNextPage endCursor}"
+    } else {
+        "totalCount pageInfo{hasNextPage endCursor} nodes{...R}"
+    }
+    "query($$login:String!){repositoryOwner(login:$$login){__typename ...on User{repositories(first:$take$cur,ownerAffiliations:OWNER$args,$order){$body}} ...on Organization{repositories(first:$take$cur$args,$order){$body}}}}"
+}
+
+/// Enriches repositories returned by REST list endpoints (`page >= 4`), which omit separate open
+/// issue/PR counts (REST only reports their combined sum) and fork `parent` objects, using one
+/// batched GraphQL alias query covering every row on the page.
+priv fn enrich_rest_cards(mut repos: Vec<RepoCard>) needs { GitHub } {
+    let idxs: Vec<u64> = []
+    for i in 0..repos.len() {
+        if !repos[i].id.owner.is_empty() && !repos[i].id.name.is_empty() {
+            idxs.push(i)
+        }
+    }
+    if idxs.len() == 0 { return }
+    let q = "query{"
+    for k in 0..idxs.len() {
+        let r = repos[idxs[k]]
+        if k > 0 { q.push(" ") }
+        let pf = if r.is_fork && r.parent.is_empty() { "parent{nameWithOwner} " } else { "" }
+        q.push("r$k:repository(owner:${quoted(r.id.owner)},name:${quoted(r.id.name)}){${pf}issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount}}")
+    }
+    q.push("}")
+    if (try ask(.Graph { query: q, vars: [] })).ok() is .Some(ev) {
+        for k in 0..idxs.len() {
+            let idx = idxs[k]
+            if repos[idx].is_fork && repos[idx].parent.is_empty() {
+                let parent = text(ev, "data.r$k.parent.nameWithOwner")
+                if !parent.is_empty() { repos[idx].parent = parent }
+            }
+            if has(ev, "data.r$k.issues.totalCount") { repos[idx].open_issues = count(ev, "data.r$k.issues.totalCount") }
+            if has(ev, "data.r$k.pullRequests.totalCount") { repos[idx].open_pulls = count(ev, "data.r$k.pullRequests.totalCount") }
+        }
+    }
+}
+
+/// Fetches a page of a user or organization's repositories using the best GitHub API for the
+/// requested filters and page number.
+priv fn run_profile_repos(
+    login: str,
+    search: str,
+    repo_type: RepoTypeFilter,
+    language: str,
+    sort: RepoSort,
+    page: u64,
+) -> Answer needs { GitHub } fails { ApiError } {
+    let p = if page == 0 { 1 } else { page }
+    let f = analyze_repo_filter(search, repo_type, language, sort)
+    if f.use_search {
+        if p > MAX_PROFILE_REPOS_PAGE || (p - 1) * PROFILE_REPOS_PER_PAGE >= MAX_SEARCH_RESULTS {
+            return .ProfileRepos { repos: [], total: 0, more: false, limit_reached: true, capped_at: MAX_SEARCH_RESULTS }
+        }
+        let offset = (p - 1) * PROFILE_REPOS_PER_PAGE
+        // GitHub answers with nothing at all when asked for results on both sides of the end.
+        // Every page uses the same Search API ordering (`sort:updated-desc` by default) so page
+        // boundaries (including page 3 -> 4) never duplicate or drop repositories.
+        let take = std.num.min(PROFILE_REPOS_PER_PAGE, MAX_SEARCH_RESULTS - offset)
+        let v = ask(.Graph {
+            query: "${profile_repos_query(offset, take)} $CARD",
+            vars: [("q", profile_repos_search(login, search, repo_type, language, sort))],
+        })?
+        let repos = read_nonempty_cards(v, "data.search.nodes")
+        let total = count(v, "data.search.repositoryCount")
+        let has_next = flag(v, "data.search.pageInfo.hasNextPage")
+        let at_cap = offset + take >= MAX_SEARCH_RESULTS
+        let more = has_next && !at_cap
+        let limit_reached = at_cap && (has_next || total > MAX_SEARCH_RESULTS)
+        return .ProfileRepos {
+            repos,
+            total,
+            more,
+            limit_reached,
+            capped_at: if limit_reached { MAX_SEARCH_RESULTS } else { 0 },
+        }
+    }
+    let rest_sort_ok = f.is_archived is .None && (f.sort == .Pushed || f.sort == .Name)
+    if p > MAX_PROFILE_REPOS_PAGE {
+        let cap = if rest_sort_ok { MAX_PROFILE_REPOS_PAGE * PROFILE_REPOS_PER_PAGE } else { MAX_CURSOR_RESULTS }
+        return .ProfileRepos { repos: [], total: 0, more: false, limit_reached: true, capped_at: cap }
+    }
+    let offset = (p - 1) * PROFILE_REPOS_PER_PAGE
+    // Pages 1..=3: one GraphQL request gives exact PUSHED_AT/NAME/STARGAZERS order, private/shared
+    // visibility, fork parents, licenses, topics, language colors, and exact totalCount.
+    if p <= MAX_GQL_DIRECT_PAGE {
+        let take = p * PROFILE_REPOS_PER_PAGE
+        let v = ask(.Graph {
+            query: "${gql_profile_repos_query(take, "", f, false)} $CARD",
+            vars: [("login", login.clone())],
+        })?
+        let .Some(owner) = at(v, "data.repositoryOwner") else { fail .NotFound }
+        let all = read_nonempty_cards(owner, "repositories.nodes")
+        let total = count(owner, "repositories.totalCount")
+        let repos: Vec<RepoCard> = []
+        let end = std.num.min(all.len(), offset + PROFILE_REPOS_PER_PAGE)
+        if offset < end {
+            for i in offset..end { repos.push(all[i].clone()) }
+        }
+        let has_next = flag(owner, "repositories.pageInfo.hasNextPage")
+        let more = all.len() > offset + PROFILE_REPOS_PER_PAGE || (has_next && offset + PROFILE_REPOS_PER_PAGE < total)
+        return .ProfileRepos { repos, total, more }
+    }
+    // Page > 3: use REST random-access pagination when REST supports the filter & sort (eliminates
+    // Search API's 1,000-result ceiling for large orgs/users like microsoft page 35+ and sindresorhus page 39).
+    if rest_sort_ok {
+        let args = gql_repo_filter_args(f)
+        let org_args = if args.starts_with(",") { "(${args[1..args.len()]})" } else { "" }
+        let meta_q = "query($$login:String!){repositoryOwner(login:$$login){__typename ...on User{isViewer repositories(ownerAffiliations:OWNER$args){totalCount}} ...on Organization{repositories$org_args{totalCount}}}}"
+        let mv = ask(.Graph { query: meta_q, vars: [("login", login.clone())] })?
+        let .Some(owner) = at(mv, "data.repositoryOwner") else { fail .NotFound }
+        let is_org = text(owner, "__typename") == "Organization"
+        let is_viewer = !is_org && flag(owner, "isViewer")
+        let total = count(owner, "repositories.totalCount")
+        let (rest_sort, rest_dir) = if f.sort == .Name { ("full_name", "asc") } else { ("pushed", "desc") }
+        let rest_path: Option<str> = if is_org {
+            let rt: Option<str> = match (f.privacy, f.is_fork) {
+                ("", .None) => .Some("all")
+                ("PUBLIC", .None) => .Some("public")
+                ("PRIVATE", .None) => .Some("private")
+                ("", .Some(false)) => .Some("sources")
+                ("", .Some(true)) => .Some("forks")
+                _ => .None
+            }
+            if rt is .Some(t) { .Some("orgs/${encoded(login)}/repos?per_page=$PROFILE_REPOS_PER_PAGE&page=$p&type=$t&sort=$rest_sort&direction=$rest_dir") } else { .None }
+        } else if is_viewer {
+            if f.is_fork is .None {
+                let vis = if f.privacy == "PUBLIC" { "&visibility=public" } else if f.privacy == "PRIVATE" { "&visibility=private" } else { "" }
+                .Some("user/repos?affiliation=owner$vis&per_page=$PROFILE_REPOS_PER_PAGE&page=$p&sort=$rest_sort&direction=$rest_dir")
+            } else { .None }
+        } else {
+            if f.is_fork is .None && f.privacy != "PRIVATE" {
+                .Some("users/${encoded(login)}/repos?per_page=$PROFILE_REPOS_PER_PAGE&page=$p&type=owner&sort=$rest_sort&direction=$rest_dir")
+            } else { .None }
+        }
+        if rest_path is .Some(path) {
+            let body = GitHub.send(.Rest { path, accept: "", head: true })?
+            let whole = std.text.from_utf8_lossy(body)
+            let (head, rest_of) = if whole.starts_with("HTTP/") { split_head(whole) } else { ("", whole) }
+            let rv = std.json.Value.parse(rest_of) catch { _ => fail .Refused { why: "GitHub's answer couldn't be read." } }
+            if !rv.is_array() { fail .Refused { why: "GitHub's answer couldn't be read." } }
+            let repos = read_rest_cards(rv)
+            enrich_rest_cards(mut repos)
+            let more = has_next_page(head) || (head.is_empty() && repos.len() == PROFILE_REPOS_PER_PAGE && p * PROFILE_REPOS_PER_PAGE < total)
+            return .ProfileRepos { repos, total, more }
+        }
+    }
+    // Non-REST-supported filters past page 3 (e.g. sort=stargazers, archived, user forks/sources):
+    // walk lightweight cursor-only pages in chunks of 100 up to MAX_CURSOR_RESULTS, then fetch the page.
+    if offset >= MAX_CURSOR_RESULTS {
+        return .ProfileRepos { repos: [], total: 0, more: false, limit_reached: true, capped_at: MAX_CURSOR_RESULTS }
+    }
+    let remaining = offset
+    let cursor = ""
+    let hops: u64 = 0
+    while remaining > 0 && hops < MAX_GQL_CURSOR_HOPS {
+        let step = std.num.min(remaining, 100)
+        let sv = ask(.Graph {
+            query: gql_profile_repos_query(step, cursor, f, true),
+            vars: [("login", login.clone())],
+        })?
+        let .Some(owner) = at(sv, "data.repositoryOwner") else { fail .NotFound }
+        if !flag(owner, "repositories.pageInfo.hasNextPage") {
+            return .ProfileRepos { repos: [], total: 0, more: false }
+        }
+        cursor = text(owner, "repositories.pageInfo.endCursor")
+        if cursor.is_empty() { return .ProfileRepos { repos: [], total: 0, more: false } }
+        remaining -= step
+        hops += 1
+    }
+    if remaining > 0 {
+        return .ProfileRepos { repos: [], total: 0, more: false, limit_reached: true, capped_at: MAX_CURSOR_RESULTS }
+    }
+    let take = std.num.min(PROFILE_REPOS_PER_PAGE, MAX_CURSOR_RESULTS - offset)
+    let fv = ask(.Graph {
+        query: "${gql_profile_repos_query(take, cursor, f, false)} $CARD",
+        vars: [("login", login.clone())],
+    })?
+    let .Some(owner) = at(fv, "data.repositoryOwner") else { fail .NotFound }
+    let repos = read_nonempty_cards(owner, "repositories.nodes")
+    let total = count(owner, "repositories.totalCount")
+    let has_next = flag(owner, "repositories.pageInfo.hasNextPage")
+    let at_cap = offset + take >= MAX_CURSOR_RESULTS
+    let more = has_next && !at_cap && (offset + take < total)
+    let limit_reached = at_cap && (has_next || total > MAX_CURSOR_RESULTS)
+    .ProfileRepos {
+        repos,
+        total,
+        more,
+        limit_reached,
+        capped_at: if limit_reached { MAX_CURSOR_RESULTS } else { 0 },
+    }
+}
+
+/// Builds the GitHub repository search query for a user or organization's Repositories tab. What would
+/// look in someone else's repositories is left out, as GitHub adds it to the `user:` that is there.
+/// Translates `fork:true` from GitHub org/user filter URLs to `fork:only` so fork filters return forks only.
+priv fn profile_repos_search(
+    login: str,
+    search: str,
+    repo_type: RepoTypeFilter = .All,
+    language: str = "",
+    sort: RepoSort = .Pushed,
+) -> str {
+    let words: Vec<str> = []
+    let has_fork = false
+    let has_sort = false
+    let has_archived = false
+    let has_template = false
+    let has_visibility = false
+    let has_language = false
+    for w in move search_tokens(search) {
+        if is_scope(w) {
+            // This was about what is gone, and not about what comes next.
+            if words.len() > 0 && words[words.len() - 1] == "NOT" { words.truncate(words.len() - 1) }
+            continue
+        }
+        let low = std.text.ascii_lower_str(w)
+        // On GitHub's org/user repositories page, `q=fork:true` filters to forks only (unlike Search API's `fork:true`).
+        let token = if low == "fork:true" { "fork:only" } else { w }
+        let tlow = std.text.ascii_lower_str(token)
+        if tlow.starts_with("sort:") {
+            if sort != .Pushed { continue }
+            has_sort = true
+        }
+        if tlow.starts_with("fork:") || tlow == "is:fork" { has_fork = true }
+        if tlow.starts_with("archived:") || tlow == "is:archived" { has_archived = true }
+        if tlow.starts_with("template:") || tlow == "is:template" { has_template = true }
+        if tlow == "is:public" || tlow == "is:private" || tlow.starts_with("visibility:") { has_visibility = true }
+        if tlow.starts_with("language:") || tlow.starts_with("lang:") { has_language = true }
+        words.push(token)
+    }
+    let out = "user:$login"
+    match repo_type {
+        .Public => if !has_visibility { out.push(" is:public") }
+        .Private => if !has_visibility { out.push(" is:private") }
+        .Sources => if !has_fork { out.push(" fork:false"); has_fork = true }
+        .Forks => if !has_fork { out.push(" fork:only"); has_fork = true }
+        .Archived => if !has_archived { out.push(" archived:true") }
+        .Templates => if !has_template { out.push(" template:true") }
+        .All => {}
+    }
+    if !has_fork { out.push(" fork:true") }
+    let lang = language.trim()
+    if !lang.is_empty() && !has_language {
+        if lang.contains(" ") { out.push(" language:${quoted(lang)}") } else { out.push(" language:$lang") }
+    }
+    if !has_sort {
+        match sort {
+            .Pushed => out.push(" sort:updated-desc")
+            .Stars => out.push(" sort:stars-desc")
+            .Name => out.push(" sort:name-asc")
+        }
+    }
+    for w in words { out.push(" $w") }
+    out
+}
+
+priv fn profile_repos_query(offset: u64, take: u64) -> str {
+    "query($$q:String!){search(query:$$q,type:REPOSITORY,first:$take${search_cursor(offset)}){repositoryCount pageInfo{hasNextPage} nodes{...R}}}"
 }
 
 // The GraphQL. `A` is an actor, `C` a commit.
 
 priv const ACTOR: str = "fragment A on Actor{__typename login avatarUrl(size:80)}"
 priv const COMMIT: str = "fragment C on Commit{oid messageHeadline messageBody committedDate author{name email avatarUrl(size:80) user{login avatarUrl(size:80)}} authors(first:10){nodes{name email avatarUrl(size:80) user{login avatarUrl(size:80)}}}}"
-priv const CARD: str = "fragment R on Repository{owner{login} name description primaryLanguage{name color} stargazerCount forkCount isPrivate isFork isArchived pushedAt}"
+priv const CARD: str = "fragment R on Repository{owner{login} name description primaryLanguage{name color} stargazerCount forkCount issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount} isPrivate isFork isArchived isTemplate pushedAt parent{nameWithOwner} licenseInfo{spdxId name} repositoryTopics(first:7){nodes{topic{name}}}}"
 priv const MY_REPOS: str = "{viewer{repositories(first:60,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){nodes{...R}}}}"
 priv const ALL_MY_REPOS_FIRST: str = "{viewer{repositories(first:100,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){pageInfo{hasNextPage endCursor} nodes{...R}}}}"
 priv const ALL_MY_REPOS_NEXT: str = "query($$cursor:String!){viewer{repositories(first:100,after:$$cursor,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){pageInfo{hasNextPage endCursor} nodes{...R}}}}"
 priv const FIND_REPOS: str = "query($$q:String!){search(query:$$q,type:REPOSITORY,first:30){nodes{...R}}}"
+priv const PROFILE: str = "query($$login:String!,$$u:String!,$$o:String!){repositoryOwner(login:$$login){__typename login avatarUrl(size:260) ...on User{id name bio pronouns company location email websiteUrl twitterUsername socialAccounts(first:10){nodes{provider url displayName}} status{emoji emojiHTML message} followers{totalCount} following{totalCount} repositories(ownerAffiliations:OWNER){totalCount} publicRepos:repositories(privacy:PUBLIC,ownerAffiliations:OWNER){totalCount} starredRepositories{totalCount} createdAt isViewer viewerCanFollow viewerIsFollowing organizations(first:20){nodes{login avatarUrl(size:80)}} pinnedItems(first:6,types:REPOSITORY){nodes{...R}} popular:repositories(first:6,privacy:PUBLIC,ownerAffiliations:OWNER,orderBy:{field:STARGAZERS,direction:DESC}){nodes{...R}} langSample:repositories(first:100,ownerAffiliations:OWNER,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{isPrivate primaryLanguage{name color}}} contributionsCollection{contributionCalendar{totalContributions weeks{contributionDays{date contributionCount contributionLevel}}}}} ...on Organization{id name description location email websiteUrl twitterUsername membersWithRole(first:12){totalCount nodes{login avatarUrl(size:80)}} repositories{totalCount} publicRepos:repositories(privacy:PUBLIC){totalCount} createdAt isVerified viewerIsAMember viewerIsFollowing pinnedItems(first:6,types:REPOSITORY){nodes{...R}} popular:repositories(first:6,privacy:PUBLIC,orderBy:{field:STARGAZERS,direction:DESC}){nodes{...R}} recent:repositories(first:10,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{...R}} langSample:repositories(first:100,orderBy:{field:PUSHED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{isPrivate primaryLanguage{name color} repositoryTopics(first:20){nodes{topic{name}}}}}}} userReadme:search(query:$$u,type:REPOSITORY,first:1){nodes{...on Repository{owner{login} name isPrivate root:object(expression:\"HEAD:\"){...on Tree{entries{name type}}}}}} orgReadme:search(query:$$o,type:REPOSITORY,first:1){nodes{...on Repository{owner{login} name isPrivate profileDir:object(expression:\"HEAD:profile\"){...on Tree{entries{name type}}}}}}}"
+priv const ORG_LANG_SAMPLE_NEXT: str = "query($$login:String!,$$cursor:String!){repositoryOwner(login:$$login){...on Organization{langSample:repositories(first:100,after:$$cursor,orderBy:{field:PUSHED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{isPrivate primaryLanguage{name color} repositoryTopics(first:20){nodes{topic{name}}}}}}}}"
 priv const REPO: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){name owner{login avatarUrl(size:80)} description homepageUrl isPrivate isArchived isFork isTemplate stargazerCount forkCount parent{nameWithOwner} watchers{totalCount} issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount} licenseInfo{name spdxId} defaultBranchRef{name} repositoryTopics(first:20){nodes{topic{name}}} languages(first:20,orderBy:{field:SIZE,direction:DESC}){totalSize edges{size node{name color}}} releases(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{isDraft}} latestRelease{name tagName publishedAt} branches:refs(refPrefix:\"refs/heads/\"){totalCount} tags:refs(refPrefix:\"refs/tags/\"){totalCount} packages{totalCount} deployments{totalCount} codeOfConduct{name} securityPolicyUrl contributingGuidelines{url} viewerHasStarred viewerSubscription viewerPermission}}"
 priv const REPO_RELEASES_NEXT: str = "query($$o:String!,$$n:String!,$$cursor:String!){repository(owner:$$o,name:$$n){releases(first:100,after:$$cursor){pageInfo{hasNextPage endCursor} nodes{isDraft}}}}"
 priv const ISSUE_META: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){hasIssuesEnabled viewerPermission labels(first:100,orderBy:{field:NAME,direction:ASC}){nodes{name color description}} assignableUsers(first:100){nodes{login avatarUrl(size:80)}}}}"
@@ -807,7 +1309,7 @@ priv fn thread_query(number: u64, after: str) -> str {
     } else { "number" }
     let issue = if after.is_empty() { "stateReason linked:closedByPullRequestsReferences(first:10,includeClosedPrs:true){nodes{number title state isDraft repository{nameWithOwner}}}" } else { "" }
     let pull = if after.is_empty() {
-        "isDraft headRefName baseRefName headRepositoryOwner{login} additions deletions changedFiles commits{totalCount} mergedAt mergedBy{login} reviewDecision mergeable mergeStateStatus baseRef{branchProtectionRule{requiresStatusChecks requiredStatusCheckContexts} refUpdateRule{requiredStatusCheckContexts} rules(first:100){nodes{type repositoryRuleset{enforcement} parameters{...on RequiredStatusChecksParameters{requiredStatusChecks{context}}}}}} linked:closingIssuesReferences(first:10){nodes{number title state stateReason repository{nameWithOwner}}} reviewRequests(first:20){nodes{requestedReviewer{...on User{login avatarUrl(size:80)} ...on Team{name avatarUrl(size:80)}}}} latestReviews(first:20){nodes{author{...A} state}} last:commits(last:1){nodes{commit{statusCheckRollup{state}}}}"
+        "isDraft headRefName baseRefName headRepositoryOwner{login} additions deletions changedFiles commits{totalCount} mergedAt mergedBy{__typename login} reviewDecision mergeable mergeStateStatus baseRef{branchProtectionRule{requiresStatusChecks requiredStatusCheckContexts} refUpdateRule{requiredStatusCheckContexts} rules(first:100){nodes{type repositoryRuleset{enforcement} parameters{...on RequiredStatusChecksParameters{requiredStatusChecks{context}}}}}} linked:closingIssuesReferences(first:10){nodes{number title state stateReason repository{nameWithOwner}}} reviewRequests(first:20){nodes{requestedReviewer{...on User{login avatarUrl(size:80)} ...on Team{name avatarUrl(size:80)}}}} latestReviews(first:20){nodes{author{...A} state}} last:commits(last:1){nodes{commit{statusCheckRollup{state}}}}"
     } else { "" }
     "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){issueOrPullRequest(number:$number){__typename ...on Issue{$shared $issue events:timelineItems(first:100$start,itemTypes:[$EVENT_TYPES]){pageInfo{hasNextPage endCursor} nodes{__typename $EVENT_FIELDS}}} ...on PullRequest{$shared $pull events:timelineItems(first:100$start,itemTypes:[$EVENT_TYPES,$PULL_EVENT_TYPES]){pageInfo{hasNextPage endCursor} nodes{__typename $EVENT_FIELDS$PULL_EVENT_FIELDS}}}}}} $ACTOR $COMMIT"
 }
