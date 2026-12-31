@@ -67,7 +67,7 @@ Windows and Linux:
 | Submit issue or comment | `⌘ ↩` |
 | Keyboard shortcuts | `⌘ /` |
 
-Patch remembers them in `patch/shortcuts` in the config folder, a line for each, like `go_home=cmd+shift+h`, `back=alt+left` or
+Patch remembers them in `patch/shortcuts` in the config folder, a line for each, like `go_home=cmd+shift+h`, `back=alt+b` or
 `refresh=none`. Until that file is there, Go Home has the keys in `patch/home_shortcut`, where older versions kept them.
 
 When the GitHub CLI has more than one account, or `GH_TOKEN` or `GITHUB_TOKEN` is set, the account's menu lists them under

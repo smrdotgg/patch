@@ -154,7 +154,18 @@ fn recording(x: patch_gui.ShortcutAction) -> Desk needs { std.r#test.Asserts } {
 }
 
 /// Whether the last thing that was asked for is to remember these.
-fn Desk.keeps(d: Desk, m: patch_gui.Keymap) -> bool { d.a.chores.len() == 1 && d.a.chores[0] is .KeepShortcuts { shortcuts } && shortcuts == m && d.a.keymap == m }
+fn Desk.keeps(d: Desk, m: patch_gui.Keymap) -> bool {
+    let kept: u64 = 0
+    for c in d.a.chores {
+        match c {
+            .KeepShortcuts { shortcuts } => { if shortcuts != m { return false }; kept += 1 }
+            // The list scrolls to whatever has the keyboard.
+            .Reveal { .. } => {}
+            _ => return false
+        }
+    }
+    kept == 1 && d.a.keymap == m
+}
 
 /// Whether nothing was asked for but to scroll to what is wrong.
 fn Desk.keeps_nothing(d: Desk) -> bool {
@@ -260,7 +271,7 @@ fn Desk.wrote(d: Desk) -> str { d.a.draft.text.body.text.clone() }
 
 test "every action takes the keys that are pressed for it, and lets go of the old ones" {
     let cases: Vec<(patch_gui.ShortcutAction, ui.KeyIn, ui.Mods)> = [
-        (.GoHome, .Char { ch: 'g' }, cmd(true)), (.Back, .Char { ch: 'b' }, cmd()), (.Forward, .Right, opt()), (.Refresh, .F { n: 5 }, cmd()),
+        (.GoHome, .Char { ch: 'g' }, cmd(true)), (.Back, .Char { ch: 'b' }, cmd()), (.Forward, .Char { ch: 'f' }, opt()), (.Refresh, .F { n: 5 }, cmd()),
         (.ZoomIn, .Up, cmd()), (.ZoomOut, .Down, opt()), (.ZoomReset, .Char { ch: '9' }, cmd()), (.Submit, .Enter, opt()), (.Shortcuts, .Char { ch: 'k' }, cmd()),
     ]
     assert cases.len() == patch_gui.ACTIONS.len()
@@ -302,7 +313,7 @@ test "keys that are for something else say so, and others are still waited for" 
     let d = recording(.Refresh)
     let bad: Vec<(ui.KeyIn, ui.Mods, str)> = [
         (.Char { ch: 'g' }, ui.Mods {}, "Hold"), (.Char { ch: 'g' }, ui.Mods { shift: true }, "Hold"), (.Enter, ui.Mods {}, "Hold"),
-        (.Char { ch: 'c' }, cmd(), "taken"), (.Char { ch: 'v' }, cmd(), "taken"), (.Char { ch: 'z' }, cmd(true), "taken"), (.Char { ch: 'q' }, cmd(), "taken"), (.Left, cmd(), "taken"),
+        (.Char { ch: 'c' }, cmd(), "taken"), (.Char { ch: 'v' }, cmd(), "taken"), (.Char { ch: 'z' }, cmd(true), "taken"), (.Char { ch: 'q' }, cmd(), "taken"), (.Left, cmd(), "taken"), (.Left, opt(), "taken"), (.Right, opt(), "taken"),
         (.Home, cmd(), "Use"), (.Backspace, cmd(), "Use"),
     ]
     if !std.os.macos() { bad.push((.F { n: 4 }, opt(), "taken")); bad.push((.Char { ch: 'g' }, ui.Mods { ctrl: true }, "Hold")) }
@@ -409,6 +420,38 @@ test "a shortcut isn't reset to keys that another one has by now" {
     assert d.a.keymap == patch_gui.Keymap.default()
 }
 
+test "a shortcut with other keys can be turned off, also while another one has its default" {
+    let d = listed(front("b"))
+    d.click(button(.Refresh))
+    d.ch('g', cmd())
+    d.click(button(.Back))
+    d.ch('r', cmd())
+    let m = with(.Refresh, keys('g', cmd()))
+    assert m.set(.Back, keys('r', cmd())) && d.a.keymap == m
+    for x in [patch_gui.ShortcutAction.Refresh, .Back] { assert d.has("${row(x)}/row/act/Reset") && d.has("${row(x)}/row/act/Turn off") }
+    // Its default is Back's by now, so it can't be reset.
+    d.click("${row(.Refresh)}/row/act/Reset")
+    assert d.why(.Refresh) != "" && d.a.keymap == m
+    d.a.chores.clear()
+    d.click("${row(.Refresh)}/row/act/Turn off")
+    assert m.set(.Refresh, .Off) && d.keeps(m) && d.a.record_error is .None
+    assert d.has("${row(.Refresh)}/row/act/Reset") && !d.has("${row(.Refresh)}/row/act/Turn off")
+    let epoch = d.a.visit_epoch
+    d.ch('g', cmd())
+    assert d.a.visit_epoch == epoch
+}
+
+test "whatever has keys can be turned off, and whatever was changed can be reset" {
+    for x in patch_gui.ACTIONS {
+        for s in [x.default(), keys('j', opt()), patch_gui.Shortcut.Off] {
+            let d = listed(front("b"))
+            assert d.a.keymap.set(x, s)
+            d.show()
+            assert d.has("${row(x)}/row/act/Turn off") == (s != .Off) && d.has("${row(x)}/row/act/Reset") == (s != x.default())
+        }
+    }
+}
+
 test "Alt and a letter is no text for any action, and everything else is" {
     for x in patch_gui.ACTIONS {
         let d = writing()
@@ -441,6 +484,45 @@ test "keys with an arrow or Enter do what was chosen from a text too" {
     assert !d.a.draft.sending
     d.key(.Enter, opt())
     assert d.a.draft.sending && d.wrote() == "a"
+}
+
+test "Alt with an arrow goes by words in every text, and turns the page outside of one" {
+    for x in patch_gui.ACTIONS {
+        let d = recording(x)
+        for k in [ui.KeyIn.Left, .Right] {
+            d.key(k, opt())
+            assert d.why(x).ends_with("is taken") && d.a.keymap == patch_gui.Keymap.default() && d.keeps_nothing()
+        }
+    }
+    // Kept by hand, it is no shortcut either.
+    let d = writing()
+    d.a.keymap = patch_gui.Keymap.parse("submit=alt+left\ngo_home=alt+right", std.os.macos())
+    assert d.a.keymap == patch_gui.Keymap.default()
+    for c in std.bytes.of_str("one two") { d.text(c.to_u32()) }
+    let page = d.a.page.clone()
+    d.key(.Left, opt())
+    d.text('x')
+    assert d.wrote() == "one xtwo"
+    d.key(.Left, opt())
+    d.key(.Left, opt())
+    d.key(.Right, opt())
+    d.text('y')
+    assert d.wrote() == "oney xtwo" && !d.a.draft.sending && d.a.page == page
+    // In the title as well.
+    d.does(.Pop { menu: .None })
+    let title = d.a.in_form("Title")
+    d.put(.Focus { id: title })
+    assert d.w.eph.focus == title
+    d.key(.End)
+    d.key(.Left, opt())
+    d.text('z')
+    assert d.a.draft.title == "It zbreaks" && !d.a.draft.sending && d.a.page == page
+    let d = open_at(front("a"))
+    d.does(.Go { page: front("b") })
+    d.key(.Left, opt())
+    assert d.a.page == front("a")
+    d.key(.Right, opt())
+    assert d.a.page == front("b")
 }
 
 test "the list doesn't send what is written behind it, and gives the keyboard back" {
@@ -490,12 +572,12 @@ test "a shortcut is read as it is kept" {
     for macos in [true, false] {
         let all = [
             patch_gui.Shortcut.Off, keys('h', opt()), keys('g', ui.Mods { cmd: true, opt: true, shift: true }), keys('/', cmd()), keys('=', cmd()), keys('[', cmd()), keys('.', opt()), keys('7', opt()),
-            keys('+', cmd()), on(.F { n: 1 }, opt()), on(.F { n: 12 }, cmd()), on(.Enter, cmd()), on(.Enter, cmd(true)), on(.Left, opt()), on(.Right, opt()), on(.Up, cmd()), on(.Down, opt()),
+            keys('+', cmd()), on(.F { n: 1 }, opt()), on(.F { n: 12 }, cmd()), on(.Enter, cmd()), on(.Enter, cmd(true)), on(.Up, cmd()), on(.Down, opt()),
         ]
         for s in all { for text in [s.text(macos), " ${std.text.ascii_upper_str(s.text(macos))}\n"] { assert patch_gui.Shortcut.parse(text, macos) == .Some(s) } }
         for x in patch_gui.ACTIONS { assert x.default().problem(macos).is_empty() && patch_gui.Shortcut.parse(x.default().text(macos), macos) == .Some(x.default()) }
         for name in ["opt+h", "alt+h"] { assert patch_gui.Shortcut.parse(name, macos) == .Some(keys('h', opt())) }
-        for s in ["", " \n", "h", "shift+h", "enter", "cmd", "cmd+", "+", "cmd++", "hyper+h", "cmd+shift+hh", "cmd+c", "cmd+f13", "opt+f0", "opt+é", "false"] { assert patch_gui.Shortcut.parse(s, macos) is .None }
+        for s in ["", " \n", "h", "shift+h", "enter", "cmd", "cmd+", "+", "cmd++", "hyper+h", "cmd+shift+hh", "cmd+c", "alt+left", "opt+right", "cmd+f13", "opt+f0", "opt+é", "false"] { assert patch_gui.Shortcut.parse(s, macos) is .None }
     }
     assert on(.Enter, cmd(true)).text(true) == "cmd+shift+enter" && on(.Up, opt()).text(false) == "alt+up" && patch_gui.Shortcut.Off.text(true) == "none"
     // Ctrl is a key of its own on macOS, and the one `ui` calls `cmd` elsewhere.
@@ -514,10 +596,15 @@ test "keys of the system and of texts can't be chosen" {
     for macos in [true, false] {
         for ch in std.bytes.of_str("acvxzq") { assert keys(ch, cmd()).problem(macos).ends_with("is taken") }
         assert keys('z', cmd(true)).problem(macos).ends_with("is taken") && on(.Left, cmd()).problem(macos).ends_with("is taken") && on(.Right, opt(true)).problem(macos).ends_with("is taken")
+        // Those go by words in a text, although they turn the page outside of one.
+        for k in [ui.KeyIn.Left, .Right] {
+            assert on(k, opt()).problem(macos).ends_with("is taken")
+            for x in patch_gui.ACTIONS { assert !patch_gui.Keymap.default().problem(x, on(k, opt()), macos).is_empty() }
+        }
         for m in [ui.Mods {}, ui.Mods { shift: true }] { assert keys('g', m).problem(macos).starts_with("Hold") }
         for k in [ui.KeyIn.Backspace, .Space, .Home, .PageUp] { assert on(k, cmd()).problem(macos).starts_with("Use") }
         // Patch's own can be, by another action once they are free.
-        for s in [keys('g', cmd()), keys('k', cmd()), keys('r', cmd()), keys('[', cmd()), keys('0', cmd()), keys('g', opt()), on(.Left, opt())] { assert s.problem(macos).is_empty() }
+        for s in [keys('g', cmd()), keys('k', cmd()), keys('r', cmd()), keys('[', cmd()), keys('0', cmd()), keys('g', opt())] { assert s.problem(macos).is_empty() }
     }
     // Alt+F4 closes the window, except on macOS. The other keys beside it are free.
     for m in [opt(), opt(true), ui.Mods { cmd: true, opt: true }] {
@@ -578,8 +665,7 @@ test "keys that stand in for a default give way to what was chosen" {
         assert act(m, keys('+', cmd()), macos) == .Some(.ZoomIn) && act(m, keys('=', cmd(true)), macos) == .Some(.ZoomIn) && act(m, keys('_', cmd(true)), macos) == .Some(.ZoomOut)
         assert (act(m, keys('0', ui.Mods { ctrl: true }), macos) == .Some(.ZoomReset)) == macos
         let taken = with(.Refresh, keys('=', cmd(true)))
-        assert taken.set(.GoHome, on(.Left, opt()))
-        assert act(taken, keys('=', cmd(true)), macos) == .Some(.Refresh) && act(taken, on(.Left, opt()), macos) == .Some(.GoHome) && act(taken, keys('+', cmd()), macos) == .Some(.ZoomIn)
+        assert act(taken, keys('=', cmd(true)), macos) == .Some(.Refresh) && act(taken, keys('+', cmd()), macos) == .Some(.ZoomIn)
         // Other keys for zooming in have no such company, and an action that is off has none either.
         let other = with(.ZoomIn, keys('i', cmd()))
         assert other.set(.Back, .Off) && other.set(.Forward, keys('f', cmd(true)))
@@ -594,9 +680,11 @@ test "the shortcuts are remembered, and the one from before there were others is
             let dir = "/config/patch$macos"
             assert patch_gui.kept_shortcuts(dir, macos) == patch_gui.Keymap.default()
             std.sys.Fs.make_dir_all(dir)?
-            for x in [("alt+g\n", keys('g', opt())), ("none", patch_gui.Shortcut.Off), ("nonsense", patch_gui.ShortcutAction.GoHome.default())] {
+            for x in [("alt+g\n", keys('g', opt())), ("none", patch_gui.Shortcut.Off), ("nonsense", patch_gui.ShortcutAction.GoHome.default()),
+                // That file never said anything about other actions.
+                ("garbage\nrefresh=none", patch_gui.ShortcutAction.GoHome.default()), ("alt+g\nrefresh=none", patch_gui.ShortcutAction.GoHome.default()), ("none\nback=none", patch_gui.ShortcutAction.GoHome.default())] {
                 std.sys.write_text("$dir/home_shortcut", x.0)?
-                assert patch_gui.kept_shortcuts(dir, macos) == with(.GoHome, x.1)
+                assert patch_gui.kept_shortcuts(dir, macos) == with(.GoHome, x.1) && patch_gui.kept_shortcuts(dir, macos).get(.Refresh) == patch_gui.ShortcutAction.Refresh.default()
             }
             // Once these are kept, that file is out of date.
             std.sys.write_text("$dir/home_shortcut", "alt+g")?
@@ -636,6 +724,14 @@ test "the list fits every window, in both themes, with the longest keys" {
                 let (words, act, keys) = (d.box("${row(x)}/row/title"), d.box("${row(x)}/row/act"), d.box(button(x)))
                 assert r.y >= end && r.x >= dialog.x && r.x + r.w <= dialog.x + dialog.w
                 for b in [words, act, keys] { assert is_in(b, r) }
+                let s = d.a.keymap.get(x)
+                let (reset, off) = (d.find("${row(x)}/row/act/Reset"), d.find("${row(x)}/row/act/Turn off"))
+                // The last one waits for its keys.
+                if x != .Shortcuts { assert (reset is .Some(_)) == (s != x.default()) && (off is .Some(_)) == (s != .Off) }
+                for b in [reset, off] { if b is .Some(at) { assert is_in(at, act) && at.w >= 20.0 } }
+                if reset is .Some(p) && off is .Some(q) { assert p.x + p.w <= q.x + 0.5 }
+                // Three lines at most.
+                assert r.h <= 64.0
                 assert words.w > 60.0 && words.x + words.w <= act.x + 0.5 && act.x + act.w <= keys.x + 0.5
                 assert side == 0.0 || side == keys.x
                 side = keys.x
@@ -676,8 +772,46 @@ test "in a low window the list scrolls to what is wrong" {
                 if box is .Some(b) && port is .Some(p) { seen.push(is_in(b, p)) }
                 r.restore_slot(ix, move lw)
             }
-            if i == 1 { for c in a.take_chores(false) { if c is .Reveal { id } { patch_gui.reveal(mut r, patch_gui.shortcuts_pane(), id) } } }
+            if i == 1 { for c in a.take_chores(false) { if c is .Reveal { id } { patch_gui.reveal(mut r, patch_gui.shortcuts_pane(), id, patch_gui.ROW_BESIDE) } } }
         }
         assert seen.len() == 4 && !seen[1] && seen[3]
+    }
+}
+
+/// Scrolls to where the main loop would. True when it was asked to.
+fn Desk.reveals(mut d: Desk) -> bool {
+    let any = false
+    for c in d.a.take_chores(false) { if c is .Reveal { id } { patch_gui.reveal_in(mut d.w, patch_gui.shortcuts_pane(), id, patch_gui.ROW_BESIDE); any = true } }
+    d.show()
+    any
+}
+
+test "in a low window the list scrolls to whatever Tab goes to" {
+    for size in [(400.0f32, 250.0f32), (400.0, 400.0), (640.0, 400.0)] {
+        for back in [false, true] {
+            let d = open_in(front("b"), size.0, size.1)
+            assert d.a.keymap.set(.Submit, keys('j', opt()))
+            d.does(.Shortcuts)
+            assert !is_in(d.box(row(.Shortcuts)), d.box(PANE))
+            let seen: Vec<ui.Id> = []
+            // Once around: the 19 in the list, Reset all, Close, and what is beside the dialog.
+            for _ in 0..22 {
+                d.key(.Tab, ui.Mods { shift: back })
+                let moved = d.reveals()
+                for x in patch_gui.ACTIONS {
+                    for path in [button(x), "${row(x)}/row/act/Reset", "${row(x)}/row/act/Turn off"] {
+                        if d.w.eph.focus != d.id(path) { continue }
+                        assert moved && is_in(d.box(row(x)), d.box(PANE))
+                        if !seen.contains(d.id(path)) { seen.push(d.id(path)) }
+                    }
+                }
+            }
+            assert d.a.chores.len() == 0
+            let missed = ""
+            for x in patch_gui.ACTIONS {
+                for path in [button(x), "${row(x)}/row/act/Turn off"] { if !seen.contains(d.id(path)) { missed.push("$path $back ${size.0}x${size.1}\n") } }
+            }
+            assert missed == "" && seen.contains(d.id("${row(.Submit)}/row/act/Reset"))
+        }
     }
 }
