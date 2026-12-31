@@ -35,7 +35,30 @@ priv fn read_card(v: std.json.Value) -> RepoCard {
     }
 }
 
-priv fn read_repo(v: std.json.Value) -> RepoInfo {
+/// Whether the signed-in viewer can see draft releases on a repository.
+priv fn can_view_draft_releases(v: std.json.Value) -> bool {
+    match text(v, "viewerPermission") {
+        "WRITE" | "MAINTAIN" | "ADMIN" => true
+        _ => false
+    }
+}
+
+priv fn count_draft_releases(v: std.json.Value) -> u64 {
+    let drafts: u64 = 0
+    for is_draft in each(v, "releases.nodes", { r => flag(r, "isDraft") }) {
+        if is_draft { drafts += 1 }
+    }
+    drafts
+}
+
+/// Counts published releases, excluding any unpublished drafts visible to maintainers/owners.
+priv fn read_published_releases(v: std.json.Value, extra_drafts: u64 = 0) -> u64 {
+    let total = count(v, "releases.totalCount")
+    let drafts = count_draft_releases(v) + extra_drafts
+    if total > drafts { total - drafts } else { 0 }
+}
+
+priv fn read_repo(v: std.json.Value, extra_drafts: u64 = 0) -> RepoInfo {
     let latest: Option<ReleaseBrief> = if has(v, "latestRelease") {
         .Some(ReleaseBrief {
             name: either(text(v, "latestRelease.name"), text(v, "latestRelease.tagName")), tag: text(v, "latestRelease.tagName"),
@@ -53,7 +76,7 @@ priv fn read_repo(v: std.json.Value) -> RepoInfo {
         license, branch: text(v, "defaultBranchRef.name"),
         topics: each(v, "repositoryTopics.nodes") { t => text(t, "topic.name") },
         languages: each(v, "languages.edges") { l => Language { name: text(l, "node.name"), color: color_of(text(l, "node.color")), size: count(l, "size") } },
-        releases: count(v, "releases.totalCount"), latest,
+        releases: read_published_releases(v, extra_drafts), latest,
         branches: count(v, "branches.totalCount"), tags: count(v, "tags.totalCount"),
         packages: count(v, "packages.totalCount"), deployments: count(v, "deployments.totalCount"),
         conduct: text(v, "codeOfConduct.name"), security: text(v, "securityPolicyUrl"), contributing: text(v, "contributingGuidelines.url"),
@@ -80,11 +103,103 @@ priv fn sort_entries(mut entries: Vec<TreeEntry>) {
     }
 }
 
+priv struct AuthorEntry {
+    actor: Actor
+    has_user: bool
+    email: str
+}
+
+/// Deduplicated commit authors:
+/// - GitHub-linked users deduplicate by ASCII-lowercased login (and track any associated emails).
+/// - Unlinked git-only authors deduplicate by ASCII-lowercased email when available, falling back
+///   to ASCII-lowercased display name only when email is empty.
+/// - Upgrades an empty avatar on an existing entry if a duplicate carries one.
+priv struct AuthorList {
+    actors: Vec<Actor>
+    entries: Vec<AuthorEntry>
+    by_key: Map<str, u64>
+}
+
+priv fn AuthorList.new() -> AuthorList {
+    AuthorList { actors: [], entries: [], by_key: Map.new() }
+}
+
+priv fn AuthorList.push(mut list: AuthorList, entry: AuthorEntry) {
+    let login = entry.actor.login.trim()
+    if login.is_empty() { return }
+    let low_login = std.text.ascii_lower_str(login)
+    let email = std.text.ascii_lower_str(entry.email.trim())
+    let key = if entry.has_user {
+        "u:$low_login"
+    } else if !email.is_empty() {
+        "e:$email"
+    } else {
+        "n:$low_login"
+    }
+    let existing: Option<u64> = match list.by_key.lookup(key) {
+        .Some(idx) => .Some(idx)
+        .None => if !email.is_empty() { list.by_key.lookup("e:$email") } else { .None }
+    }
+    if existing is .Some(idx) {
+        if list.actors[idx].avatar.is_empty() && !entry.actor.avatar.is_empty() {
+            list.actors[idx].avatar = entry.actor.avatar.clone()
+            list.entries[idx].actor.avatar = entry.actor.avatar.clone()
+        }
+        if !list.by_key.contains(key) { list.by_key.insert(key, idx) }
+        if !email.is_empty() {
+            let ekey = "e:$email"
+            if !list.by_key.contains(ekey) { list.by_key.insert(ekey, idx) }
+        }
+        return
+    }
+    let idx = list.actors.len()
+    let actor = Actor { login, avatar: entry.actor.avatar.clone() }
+    list.actors.push(actor.clone())
+    list.entries.push(AuthorEntry { actor, has_user: entry.has_user, email: email.clone() })
+    list.by_key.insert(key, idx)
+    if !email.is_empty() {
+        let ekey = "e:$email"
+        if !list.by_key.contains(ekey) { list.by_key.insert(ekey, idx) }
+    }
+}
+
+priv fn read_git_actor_entry(v: std.json.Value) -> AuthorEntry {
+    let email = text(v, "email")
+    if has(v, "user.login") {
+        return AuthorEntry {
+            actor: Actor { login: text(v, "user.login"), avatar: either(text(v, "user.avatarUrl"), text(v, "avatarUrl")) },
+            has_user: true,
+            email,
+        }
+    }
+    AuthorEntry {
+        actor: Actor { login: text(v, "name"), avatar: text(v, "avatarUrl") },
+        has_user: false,
+        email,
+    }
+}
+
+priv fn read_commit_author_list(v: std.json.Value) -> AuthorList {
+    let list = AuthorList.new()
+    if at(v, "author") is .Some(a) {
+        list.push(read_git_actor_entry(a))
+    }
+    for n in move each(v, "authors.nodes", { n => read_git_actor_entry(n) }) {
+        list.push(n)
+    }
+    list
+}
+
 /// A commit from GraphQL.
 priv fn read_commit(v: std.json.Value) -> Commit {
+    let list = read_commit_author_list(v)
+    let authors = list.actors
+    let author = if authors.len() > 0 { authors[0].clone() } else { read_author(v) }
     Commit {
-        sha: text(v, "oid"), title: text(v, "messageHeadline"), body: text(v, "messageBody"), author: read_author(v),
-        at: epoch(text(v, "committedDate")), check: Check.read(text(v, "statusCheckRollup.state"), ""), parents: [],
+        sha: text(v, "oid"), title: text(v, "messageHeadline"), body: text(v, "messageBody"),
+        author, authors,
+        at: epoch(text(v, "committedDate")), check: Check.read(text(v, "statusCheckRollup.state"), ""),
+        parents: each(v, "parents.nodes") { p => text(p, "oid") },
     }
 }
 
@@ -94,17 +209,144 @@ priv fn read_commit_in(v: std.json.Value) -> Commit {
 }
 
 priv fn read_author(v: std.json.Value) -> Actor {
-    if has(v, "author.user.login") { return Actor { login: text(v, "author.user.login"), avatar: text(v, "author.user.avatarUrl") } }
+    if has(v, "author.user.login") { return Actor { login: text(v, "author.user.login"), avatar: either(text(v, "author.user.avatarUrl"), text(v, "author.avatarUrl")) } }
     Actor { login: text(v, "author.name"), avatar: text(v, "author.avatarUrl") }
 }
 
+/// Whether a line is formatted as a git trailer (`Token: value`) or a cherry-pick note.
+priv fn is_trailer_line(line: str) -> bool {
+    let t = line.trim()
+    if t.is_empty() { return false }
+    if t.starts_with("(cherry picked from commit ") && t.ends_with(")") { return true }
+    let .Some(colon) = (try t.find(":")).ok() else { return false }
+    if colon == 0 { return false }
+    for i in 0..colon {
+        let b = t.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    if colon + 1 >= t.len() { return false }
+    let after = t.byte(colon + 1)
+    if after != ' ' && after != '\t' { return false }
+    !t[(colon + 1)..t.len()].trim().is_empty()
+}
+
+/// Extracts the trailing git trailer block from the last non-empty paragraph of a commit message
+/// after a blank line, preserving original line order.
+priv fn trailing_trailer_lines(message: str) -> Vec<str> {
+    let lines = message.split("\n")
+    let end = lines.len()
+    while end > 0 && lines[end - 1].trim().is_empty() { end -= 1 }
+    if end == 0 { return [] }
+    let para_start = end
+    while para_start > 0 && !lines[para_start - 1].trim().is_empty() { para_start -= 1 }
+    let has_subject = false
+    for i in 0..para_start {
+        if !lines[i].trim().is_empty() { has_subject = true; break }
+    }
+    if !has_subject { return [] }
+    let block_start = end
+    while block_start > para_start && is_trailer_line(lines[block_start - 1]) {
+        block_start -= 1
+    }
+    let out: Vec<str> = []
+    for i in block_start..end {
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+/// Whether a trimmed line starts with `Co-authored-by:` (case-insensitive). Any other line may have a
+/// letter of several bytes across that length.
+priv fn is_coauthor_line(t: str) -> bool {
+    t.len() >= 15 && std.text.is_char_boundary(t, 15) && std.text.ascii_lower_str(t[0..15].clone()) == "co-authored-by:"
+}
+
+/// Whether a commit message's trailing trailer block contains a `Co-authored-by:` line (case-insensitive).
+priv fn has_coauthor_trailer(message: str) -> bool {
+    for line in trailing_trailer_lines(message) {
+        if is_coauthor_line(line.trim()) { return true }
+    }
+    false
+}
+
+/// Parses a single `Co-authored-by: Name <email>` line into an `AuthorEntry`.
+/// Resolves `@users.noreply.github.com` addresses to their GitHub login when available.
+priv fn parse_coauthor_line(line: str) -> Option<AuthorEntry> {
+    let t = line.trim()
+    if !is_coauthor_line(t) { return .None }
+    let rest = t[15..t.len()].clone().trim()
+    if rest.is_empty() { return .None }
+    let name = rest.clone()
+    let email = ""
+    if (try rest.find("<")).ok() is .Some(lt) {
+        if (try rest.find_from(">", lt + 1)).ok() is .Some(gt) {
+            name = rest[0..lt].clone().trim()
+            email = rest[(lt + 1)..gt].clone().trim()
+        }
+    }
+    let email_low = std.text.ascii_lower_str(email)
+    let has_user = false
+    let login = ""
+    let noreply = "@users.noreply.github.com"
+    if email_low.ends_with(noreply) && email.len() > noreply.len() {
+        let cut = email.len() - noreply.len()
+        if std.text.is_char_boundary(email, cut) {
+            let local = email[0..cut].clone()
+            if (try local.find("+")).ok() is .Some(plus) {
+                login = local[(plus + 1)..local.len()].clone().trim()
+            } else {
+                login = local.trim()
+            }
+            if !login.is_empty() { has_user = true }
+        }
+    }
+    if login.is_empty() {
+        login = if !name.is_empty() { name } else { email.clone() }
+    }
+    if login.is_empty() { return .None }
+    .Some(AuthorEntry { actor: Actor { login, avatar: "" }, has_user, email: email_low })
+}
+
+priv fn read_rest_commit_authors(v: std.json.Value, message: str) -> AuthorList {
+    let list = AuthorList.new()
+    let primary_email = text(v, "commit.author.email")
+    let primary = if has(v, "author.login") {
+        AuthorEntry { actor: read_actor(v, "author"), has_user: true, email: primary_email }
+    } else {
+        AuthorEntry { actor: Actor { login: text(v, "commit.author.name"), avatar: "" }, has_user: false, email: primary_email }
+    }
+    list.push(primary)
+    for line in trailing_trailer_lines(message) {
+        if parse_coauthor_line(line) is .Some(entry) {
+            list.push(entry)
+        }
+    }
+    list
+}
+
+/// Merges GraphQL-resolved authors with REST-parsed authors so partial GraphQL responses
+/// never drop valid REST co-authors.
+priv fn merge_commit_authors(move resolved: AuthorList, rest_authors: AuthorList) -> Vec<Actor> {
+    if resolved.actors.len() >= rest_authors.actors.len() {
+        return resolved.actors
+    }
+    let merged = move resolved
+    for entry in rest_authors.entries {
+        merged.push(entry)
+    }
+    merged.actors
+}
+
 /// A commit from REST, whose message is in one piece.
-priv fn read_rest_commit(v: std.json.Value) -> Commit {
-    let message = text(v, "commit.message")
-    let title = first_line(message)
-    let body = if message.len() > title.len() { message[title.len()..message.len()].clone().trim() } else { "" }
-    let author = if has(v, "author.login") { read_actor(v, "author") } else { Actor { login: text(v, "commit.author.name"), avatar: "" } }
-    Commit { sha: text(v, "sha"), title, body, author, at: epoch(text(v, "commit.committer.date")), check: .None, parents: each(v, "parents") { p => text(p, "sha") } }
+priv fn read_rest_commit_with_authors(v: std.json.Value, message: str, move authors: Vec<Actor>) -> Commit {
+    let (title, body) = match (try message.find("\n")).ok() {
+        .Some(nl) => (message[0..nl].trim().clone(), message[(nl + 1)..message.len()].trim().clone())
+        .None => (message.trim().clone(), "")
+    }
+    let fallback = if has(v, "author.login") { read_actor(v, "author") } else { Actor { login: text(v, "commit.author.name"), avatar: "" } }
+    let author = if authors.len() > 0 { authors[0].clone() } else { fallback }
+    Commit { sha: text(v, "sha"), title, body, author, authors, at: epoch(text(v, "commit.committer.date")), check: .None, parents: each(v, "parents") { p => text(p, "sha") } }
 }
 
 priv fn read_file(v: std.json.Value) -> FileDiff {
@@ -163,11 +405,12 @@ priv fn read_ticket(v: std.json.Value) -> Ticket {
     let check: Check = .None
     for c in each(v, "commits.nodes", { n => Check.read(text(n, "commit.statusCheckRollup.state"), "") }) { check = c }
     let is_pull = text(v, "__typename") == "PullRequest"
+    let comments = if is_pull && has(v, "totalCommentsCount") { count(v, "totalCommentsCount") } else { count(v, "comments.totalCount") }
     Ticket {
         number: count(v, "number"), title: text(v, "title"), is_pull, state: read_ticket_state(v), author: read_actor(v, "author"),
         created: epoch(text(v, "createdAt")), closed: epoch(either(text(v, "mergedAt"), text(v, "closedAt"))),
         labels: each(v, "labels.nodes") { l => read_label(l) }, assignees: each(v, "assignees.nodes") { a => read_actor(a, "") },
-        comments: count(v, "comments.totalCount"), milestone: text(v, "milestone.title"), check, review: text(v, "reviewDecision"),
+        comments, milestone: text(v, "milestone.title"), check, review: text(v, "reviewDecision"),
         linked: count(v, "closedByPullRequestsReferences.totalCount") + count(v, "closingIssuesReferences.totalCount"),
     }
 }
