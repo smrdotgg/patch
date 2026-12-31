@@ -250,3 +250,324 @@ pub fn fuzzy_filter_repos(repos: Vec<RepoCard>, query: str) -> Vec<RepoCard> {
     for item in ranked { out.push(repos[item.index].clone()) }
     out
 }
+
+/// Optimal case-insensitive Unicode codepoint subsequence score for `query` inside `text`,
+/// or `.None` if `query` is not a subsequence of `text`. Empty `query` returns `.Some(0)`.
+pub fn fuzzy_match(text: str, query: str) -> Option<i64> {
+    let q_low = to_chars(std.text.ascii_lower_str(query))
+    fuzzy_score(text, q_low)
+}
+
+priv fn is_ascii_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+priv fn split_whitespace_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && is_ascii_space(s.byte(i)) { i += 1 }
+        let start = i
+        while i < s.len() && !is_ascii_space(s.byte(i)) { i += 1 }
+        if i > start { out.push(s[start..i].clone()) }
+    }
+    out
+}
+
+priv fn is_digits_only(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn is_open_ticket_state(s: TicketState) -> bool { s == .Open || s == .Draft }
+
+priv struct RankedTicketRef {
+    tier: u8
+    score: i64
+    is_linked: bool
+    is_open: bool
+    updated: i64
+    number: u64
+    index: u64
+}
+
+/// Ranks `items` for `#` issue/PR reference autocomplete with zero I/O.
+///
+/// - When `query` is empty (bare `#`): always omits `current_number`, and ranks linked issues/PRs
+///   first, then Open/Draft ahead of Closed/Merged/NotPlanned, then `updated` descending, then
+///   `number` descending.
+/// - When `query` is non-empty: matches against both number and title (every whitespace-separated
+///   token must match either number or title). Digit-only tokens normalize leading zeros (e.g.
+///   `#0042` matches `#42`).
+///   - Tier 4: exact number match (always #1, even when matching `current_number`).
+///   - Tier 3: numeric prefix match (`"${item.number}".starts_with(normalized_query)`).
+///   - Tier 2: exact case-insensitive title match.
+///   - Tier 1: title / multi-token fuzzy & substring match ordered by score descending.
+///   - Within the same tier & score: linked → Open/Draft → `updated` desc → `number` desc.
+/// - When `keep_number > 0` matches the query and falls past `limit`, it replaces the last slot
+///   so keyboard selection stays anchored while async results arrive.
+pub fn rank_ticket_refs(
+    items: Vec<TicketRef>,
+    query: str,
+    current_number: u64 = 0,
+    linked_numbers: Vec<u64> = [],
+    limit: u64 = 8,
+    keep_number: u64 = 0,
+) -> Vec<TicketRef> {
+    if limit == 0 || items.len() == 0 { return [] }
+
+    // Deduplicate input items by number, preserving first occurrence.
+    let dedup: Vec<TicketRef> = []
+    let seen_nums: Set<u64> = Set.new()
+    for it in items {
+        if it.number > 0 && seen_nums.insert(it.number) {
+            dedup.push(it.clone())
+        }
+    }
+    if dedup.len() == 0 { return [] }
+
+    let linked: Set<u64> = Set.new()
+    for n in linked_numbers { let _ = linked.insert(n) }
+
+    let trimmed = query.trim()
+    let ranked: Vec<RankedTicketRef> = []
+
+    if trimmed.is_empty() {
+        for i in 0..dedup.len() {
+            let it = dedup[i]
+            if current_number > 0 && it.number == current_number { continue }
+            ranked.push(RankedTicketRef {
+                tier: 1,
+                score: 0,
+                is_linked: linked.contains(it.number),
+                is_open: is_open_ticket_state(it.state),
+                updated: it.updated,
+                number: it.number,
+                index: i,
+            })
+        }
+    } else {
+        let tokens = split_whitespace_tokens(trimmed)
+        let trimmed_low = std.text.ascii_lower_str(trimmed)
+        let single_digits = tokens.len() == 1 && is_digits_only(trimmed)
+        let single_parsed: Option<u64> = if single_digits { (try std.num.parse_u64(trimmed)).ok() } else { .None }
+        let single_norm: str = if single_parsed is .Some(n) && n > 0 { "$n" } else { trimmed.clone() }
+        let token_lows: Vec<str> = [std.text.ascii_lower_str(t.clone()) for t in tokens]
+        let token_chars: Vec<Vec<u32>> = [to_chars(tl.clone()) for tl in token_lows]
+        let token_digits: Vec<bool> = [is_digits_only(t.clone()) for t in tokens]
+        let token_nums: Vec<Option<u64>> = [if is_digits_only(t.clone()) { (try std.num.parse_u64(t)).ok() } else { .None } for t in tokens]
+
+        for i in 0..dedup.len() {
+            let it = dedup[i]
+            let num_str = "${it.number}"
+            let title_low = std.text.ascii_lower_str(it.title)
+            let is_linked = linked.contains(it.number)
+            let is_open = is_open_ticket_state(it.state)
+
+            if single_digits && (single_parsed == .Some(it.number) || num_str == trimmed) {
+                ranked.push(RankedTicketRef {
+                    tier: 4, score: 0, is_linked, is_open, updated: it.updated, number: it.number, index: i,
+                })
+                continue
+            }
+            if single_digits && num_str.starts_with(single_norm) {
+                ranked.push(RankedTicketRef {
+                    tier: 3, score: 0, is_linked, is_open, updated: it.updated, number: it.number, index: i,
+                })
+                continue
+            }
+            if title_low == trimmed_low {
+                ranked.push(RankedTicketRef {
+                    tier: 2, score: 0, is_linked, is_open, updated: it.updated, number: it.number, index: i,
+                })
+                continue
+            }
+
+            let all_ok = true
+            let total_score: i64 = 0
+            for ti in 0..tokens.len() {
+                let tok = tokens[ti]
+                let tok_low = token_lows[ti]
+                let best_tok: Option<i64> = .None
+                if fuzzy_score(it.title, token_chars[ti]) is .Some(fs) {
+                    let s = if title_low.contains(tok_low) { fs + 2_000 } else { fs }
+                    best_tok = .Some(s)
+                }
+                if token_digits[ti] {
+                    let tok_num = token_nums[ti]
+                    let tok_norm = if tok_num is .Some(n) && n > 0 { "$n" } else { tok.clone() }
+                    if tok_num == .Some(it.number) || num_str == tok {
+                        best_tok = match best_tok {
+                            .Some(prev) => .Some(if 10_000 > prev { 10_000 } else { prev })
+                            .None => .Some(10_000)
+                        }
+                    } else if num_str.starts_with(tok_norm) {
+                        best_tok = match best_tok {
+                            .Some(prev) => .Some(if 6_000 > prev { 6_000 } else { prev })
+                            .None => .Some(6_000)
+                        }
+                    }
+                }
+                match best_tok {
+                    .Some(s) => total_score += s
+                    .None => { all_ok = false; break }
+                }
+            }
+            if !all_ok { continue }
+            if tokens.len() > 1 && title_low.contains(trimmed_low) {
+                total_score += 1_000
+            }
+            ranked.push(RankedTicketRef {
+                tier: 1, score: total_score, is_linked, is_open, updated: it.updated, number: it.number, index: i,
+            })
+        }
+    }
+
+    ranked.sort_by { (a: RankedTicketRef, b: RankedTicketRef) -> Ordering =>
+        if a.tier != b.tier { return b.tier.cmp(a.tier) }
+        if a.score != b.score { return b.score.cmp(a.score) }
+        if a.is_linked != b.is_linked { return if a.is_linked { Ordering.Less } else { Ordering.Greater } }
+        if a.is_open != b.is_open { return if a.is_open { Ordering.Less } else { Ordering.Greater } }
+        if a.updated != b.updated { return b.updated.cmp(a.updated) }
+        b.number.cmp(a.number)
+    }
+
+    let out: Vec<TicketRef> = []
+    let has_keep = false
+    let cap = if ranked.len() < limit { ranked.len() } else { limit }
+    for i in 0..cap {
+        let item = dedup[ranked[i].index].clone()
+        if keep_number > 0 && item.number == keep_number { has_keep = true }
+        out.push(move item)
+    }
+    if keep_number > 0 && !has_keep && ranked.len() > cap && cap > 0 {
+        for i in cap..ranked.len() {
+            if ranked[i].number == keep_number {
+                out[cap - 1] = dedup[ranked[i].index].clone()
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn has_word_prefix_ci(text_low: str, q_low: str) -> bool {
+    if text_low.is_empty() || q_low.is_empty() { return false }
+    if text_low.starts_with(q_low) { return true }
+    let cs = to_chars(text_low)
+    let qs = to_chars(q_low)
+    if qs.len() > cs.len() { return false }
+    for i in 1..cs.len() {
+        if !is_sep(cs[i - 1]) || is_sep(cs[i]) { continue }
+        if i + qs.len() > cs.len() { break }
+        let ok = true
+        for k in 0..qs.len() {
+            if cs[i + k] != qs[k] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv struct RankedActor {
+    tier: u8
+    sub_tier: u8
+    score: i64
+    index: u64
+    login_low: str
+}
+
+/// Ranks `@` mention candidates (`(Actor, hint)`) against `query` using both `actor.login` and
+/// `actor.name` (display name), with zero I/O.
+///
+/// - When `query` is empty: preserves input priority order (Author → Participants → Assignable/
+///   Contributors → Me), capped at `limit`.
+/// - When `query` is non-empty:
+///   - Tier 4: login prefix match (`login` starts with `query`).
+///   - Tier 3: login substring (sub-tier 1) or login fuzzy subsequence (sub-tier 0).
+///   - Tier 2: display name word-prefix match (start of `name` or after space/`-`/`_`/`.`).
+///   - Tier 1: display name substring (sub-tier 1) or display name fuzzy subsequence (sub-tier 0).
+///   - Ties break by input order (`index` ascending) so thread authors & participants win ties.
+/// - Respects `keep_login` (case-insensitive) so keyboard selection stays anchored when async
+///   candidates arrive.
+pub fn rank_actors_fuzzy(
+    actors: Vec<(Actor, str)>,
+    query: str,
+    limit: u64 = 6,
+    keep_login: str = "",
+) -> Vec<(Actor, str)> {
+    if limit == 0 || actors.len() == 0 { return [] }
+
+    // Deduplicate by case-insensitive login while preserving first (highest-priority) entry.
+    let dedup: Vec<(Actor, str)> = []
+    let seen: Set<str> = Set.new()
+    for pair in actors {
+        let low = std.text.ascii_lower_str(pair.0.login)
+        if !low.is_empty() && seen.insert(low) {
+            dedup.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    if dedup.len() == 0 { return [] }
+
+    let trimmed = query.trim()
+    let keep_low = std.text.ascii_lower_str(keep_login)
+    let ranked: Vec<RankedActor> = []
+
+    if trimmed.is_empty() {
+        for i in 0..dedup.len() {
+            ranked.push(RankedActor {
+                tier: 4, sub_tier: 0, score: 0, index: i,
+                login_low: std.text.ascii_lower_str(dedup[i].0.login),
+            })
+        }
+    } else {
+        let q_low = std.text.ascii_lower_str(trimmed)
+        let q_chars = to_chars(q_low)
+        for i in 0..dedup.len() {
+            let actor = dedup[i].0
+            let login_low = std.text.ascii_lower_str(actor.login)
+            let name_low = std.text.ascii_lower_str(actor.name)
+            if login_low.starts_with(q_low) {
+                ranked.push(RankedActor { tier: 4, sub_tier: 1, score: 0, index: i, login_low })
+            } else if login_low.contains(q_low) {
+                ranked.push(RankedActor { tier: 3, sub_tier: 1, score: 0, index: i, login_low })
+            } else if fuzzy_score(actor.login, q_chars) is .Some(ls) {
+                ranked.push(RankedActor { tier: 3, sub_tier: 0, score: ls, index: i, login_low })
+            } else if !name_low.is_empty() && has_word_prefix_ci(name_low, q_low) {
+                ranked.push(RankedActor { tier: 2, sub_tier: 1, score: 0, index: i, login_low })
+            } else if !name_low.is_empty() && name_low.contains(q_low) {
+                ranked.push(RankedActor { tier: 1, sub_tier: 1, score: 0, index: i, login_low })
+            } else if !name_low.is_empty() && fuzzy_score(actor.name, q_chars) is .Some(ns) {
+                ranked.push(RankedActor { tier: 1, sub_tier: 0, score: ns, index: i, login_low })
+            }
+        }
+    }
+
+    ranked.sort_by { (a: RankedActor, b: RankedActor) -> Ordering =>
+        if a.tier != b.tier { return b.tier.cmp(a.tier) }
+        if a.sub_tier != b.sub_tier { return b.sub_tier.cmp(a.sub_tier) }
+        if a.score != b.score { return b.score.cmp(a.score) }
+        a.index.cmp(b.index)
+    }
+
+    let out: Vec<(Actor, str)> = []
+    let has_keep = false
+    let cap = if ranked.len() < limit { ranked.len() } else { limit }
+    for i in 0..cap {
+        if !keep_low.is_empty() && ranked[i].login_low == keep_low { has_keep = true }
+        let p = dedup[ranked[i].index]
+        out.push((p.0.clone(), p.1.clone()))
+    }
+    if !keep_low.is_empty() && !has_keep && ranked.len() > cap && cap > 0 {
+        for i in cap..ranked.len() {
+            if ranked[i].login_low == keep_low {
+                let p = dedup[ranked[i].index]
+                out[cap - 1] = (p.0.clone(), p.1.clone())
+                break
+            }
+        }
+    }
+    out
+}

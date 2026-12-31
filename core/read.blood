@@ -6,7 +6,9 @@ priv fn read_actor(v: std.json.Value, path: str) -> Actor {
     // GraphQL says which kind it is in `__typename`, and REST in `type`. The lists that say neither only have people in them.
     let login = text(a, "login")
     let is_bot = text(a, "__typename") == "Bot" || text(a, "type") == "Bot" || login.ends_with("[bot]")
-    Actor { login, avatar: either(text(a, "avatarUrl"), text(a, "avatar_url")), kind: if is_bot { .Bot } else { .Account } }
+    let raw_name = either(either(either(text(a, "userName"), text(a, "orgName")), text(a, "teamName")), text(a, "name"))
+    let name = raw_name.trim()
+    Actor { login, avatar: either(text(a, "avatarUrl"), text(a, "avatar_url")), name, kind: if is_bot { .Bot } else { .Account } }
 }
 
 priv fn either(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
@@ -509,7 +511,8 @@ priv fn read_release(v: std.json.Value) -> Release {
 }
 
 priv fn try_read_ticket_state(v: std.json.Value) -> Option<TicketState> {
-    match text(v, "state") {
+    let state = either(either(text(v, "issueState"), text(v, "prState")), text(v, "state"))
+    match state {
         "MERGED" => .Some(.Merged)
         "CLOSED" => .Some(if text(v, "stateReason") == "NOT_PLANNED" || text(v, "stateReason") == "DUPLICATE" { .NotPlanned } else { .Closed })
         "OPEN" => .Some(if flag(v, "isDraft") { .Draft } else { .Open })
@@ -541,6 +544,59 @@ priv fn read_ticket(v: std.json.Value) -> Ticket {
         comments, milestone: text(v, "milestone.title"), check, review: text(v, "reviewDecision"),
         linked: count(v, "closedByPullRequestsReferences.totalCount") + count(v, "closingIssuesReferences.totalCount"),
     }
+}
+
+priv fn read_ticket_ref(v: std.json.Value, is_pull: bool) -> Option<TicketRef> {
+    if !v.is_object() { return .None }
+    let number = count(v, "number")
+    if number == 0 { return .None }
+    .Some(TicketRef {
+        number,
+        title: text(v, "title"),
+        is_pull,
+        state: read_ticket_state(v),
+        updated: epoch(text(v, "updatedAt")),
+        author: read_actor(v, "author"),
+    })
+}
+
+priv fn read_ticket_ref_node(v: std.json.Value) -> Option<TicketRef> {
+    if !v.is_object() { return .None }
+    match text(v, "__typename") {
+        "Issue" => read_ticket_ref(v, false)
+        "PullRequest" => read_ticket_ref(v, true)
+        _ => .None
+    }
+}
+
+/// Reads recent issues and pull requests from a repository GraphQL node, deduplicated by number
+/// and sorted by `updated` descending (tie-break by `number` descending).
+priv fn read_ticket_refs_repo(v: std.json.Value) -> Vec<TicketRef> {
+    let by_num: Map<u64, TicketRef> = Map.new()
+    for item in move each(v, "issues.nodes", { n => read_ticket_ref(n, false) }) {
+        if move item is .Some(tr) {
+            let keep = match by_num.lookup(tr.number) {
+                .Some(prev) => tr.updated > prev.updated
+                .None => true
+            }
+            if keep { by_num.insert(tr.number, move tr) }
+        }
+    }
+    for item in move each(v, "pullRequests.nodes", { n => read_ticket_ref(n, true) }) {
+        if move item is .Some(tr) {
+            let keep = match by_num.lookup(tr.number) {
+                .Some(prev) => tr.updated > prev.updated
+                .None => true
+            }
+            if keep { by_num.insert(tr.number, move tr) }
+        }
+    }
+    let out: Vec<TicketRef> = []
+    by_num.for_each { _, tr => out.push(tr.clone()) }
+    out.sort_by { (a: TicketRef, b: TicketRef) -> Ordering =>
+        if a.updated != b.updated { b.updated.cmp(a.updated) } else { b.number.cmp(a.number) }
+    }
+    out
 }
 
 priv fn role_of(association: str) -> str {
@@ -692,7 +748,19 @@ priv fn read_pull(v: std.json.Value) -> Pull {
         Reviewer { who: read_actor(r, "author"), state: .Some(read_review_state(text(r, "state"))) }
     }
     let asked = each(v, "reviewRequests.nodes") { r =>
-        Reviewer { who: Actor { login: either(text(r, "requestedReviewer.login"), text(r, "requestedReviewer.name")), avatar: text(r, "requestedReviewer.avatarUrl"), kind: if text(r, "requestedReviewer.login").is_empty() { .Name } else { .Account } }, state: .None }
+        let login = text(r, "requestedReviewer.login")
+        let user_name = either(text(r, "requestedReviewer.userName"), text(r, "requestedReviewer.name")).trim()
+        let team_name = either(text(r, "requestedReviewer.teamName"), text(r, "requestedReviewer.name")).trim()
+        let avatar = either(either(text(r, "requestedReviewer.userAvatarUrl"), text(r, "requestedReviewer.teamAvatarUrl")), text(r, "requestedReviewer.avatarUrl"))
+        Reviewer {
+            who: Actor {
+                login: either(login, team_name),
+                avatar,
+                name: if login.is_empty() { "" } else { user_name },
+                kind: if login.is_empty() { .Name } else { .Account },
+            },
+            state: .None,
+        }
     }
     // GitHub leaves out the names of teams this account can't see.
     for r in move asked { if !r.who.login.is_empty() { reviewers.push(move r) } }

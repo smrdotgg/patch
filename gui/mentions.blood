@@ -1,57 +1,166 @@
-/// Naming someone with `@` in a pad: whether the caret is in a name, who it may be, and the list of
-/// them under it. Everyone in it is known already, so that it opens at once.
+/// Naming someone with `@` in a pad, or an issue or pull request with `#`: whether the caret is in one,
+/// what it may be, and the list of them under it. It opens at once with what is known already, and more
+/// arrives while it is open.
 namespace patch_gui
 
-/// The `@` at byte `at`, and what is typed of the name up to `end`, which is the caret.
+@derive(Copy, Eq, Show)
+pub enum MentionKind { Person, Ticket }
+
+/// The `@` or `#` at byte `at`, and what is typed after it up to `end`, which is the caret.
 @derive(Eq, Show)
-pub struct MentionQuery { pub at: u64, pub end: u64, pub query: str }
+pub struct MentionQuery { pub at: u64, pub end: u64, pub query: str, pub kind: MentionKind = .Person }
 
 /// Someone to mention, and their part in the thread. That is empty for everyone else.
 pub struct MentionPerson { pub actor: patch.Actor, pub hint: str }
 
 /// What a person did with the list.
 pub struct MentionState {
-    /// The row that a person went to, and who was on it. Enter takes whoever that was, also when others
-    /// come before them now, and the row once they are gone.
+    /// The row that a person went to, and who or which number was on it. Enter takes that one, also when
+    /// others come before it now, and the row once it is gone.
     pub selected: u64 = 0
     pub login: str = ""
-    /// Whether the list has yet to scroll to that row.
+    pub number: u64 = 0
+    /// Whether the list has yet to scroll to that row, and the one that it scrolled to last.
     pub reveal: bool = true
-    /// The `@` whose list was closed. It stays closed until another one is written.
+    pub revealed: u64 = 0
+    /// The `@` or `#` whose list was closed. It stays closed until another one is written.
     pub dismissed_at: Option<(PadTarget, u64)> = .None
-    /// Whether nobody closed it: the `@` was there before, and anything that is typed opens the list.
+    /// Whether nobody closed it: that was there before, and anything that is typed opens the list.
     pub until_typed: bool = false
+    pub search: TicketSearch = TicketSearch {}
 }
 
-/// Who can be chosen for the name at the caret of a pad. There is always someone.
-pub struct Mentions { pub target: PadTarget, pub query: MentionQuery, pub people: Vec<MentionPerson> }
+/// Asking GitHub for the issue or pull request that is being written, which a large repository may have
+/// without anything here knowing of it.
+pub struct TicketSearch {
+    /// What is typed, and since when.
+    pub words: str = ""
+    pub since_ms: u64 = 0
+    /// Whether GitHub was asked for that, and the errand while there is no answer yet.
+    pub asked: bool = false
+    pub id: u64 = 0
+    /// What it found for this `#`, also for less than is typed by now.
+    pub found: Vec<patch.TicketRef> = []
+    /// The last words that it had nothing for, as long as what is typed starts with them.
+    pub none_for: str = ""
+}
+
+/// What can be chosen at the caret of a pad: people after an `@`, and issues and pull requests after a
+/// `#`. There is always something.
+pub struct Mentions { pub target: PadTarget, pub query: MentionQuery, pub people: Vec<MentionPerson> = [], pub tickets: Vec<patch.TicketRef> = [] }
 
 /// The longest name GitHub gives out.
 priv const MOST_LOGIN: u64 = 39
+/// The most bytes of a title that are looked for.
+priv const MOST_TICKET_WORDS: u64 = 80
 pub const MOST_MENTIONS: u64 = 6
+pub const MOST_TICKET_REFS: u64 = 8
+/// GitHub is asked once nothing was typed for this long, and only when fewer than this many are known.
+pub const TICKET_SEARCH_AFTER_MS: u64 = 250
+priv const FEW_TICKET_REFS: u64 = 3
 pub const MENTION_ROW: f32 = 32.0
-priv const MENTION_W: f32 = 280.0
+priv const MENTION_W: f32 = 320.0
+priv const TICKET_REF_W: f32 = 440.0
+/// A display name with less room than this isn't shown.
+priv const LEAST_NAME_W: f32 = 32.0
 priv const MENTION_PAD: f32 = 8.0
 /// Between the list and the line it is about.
 priv const MENTION_GAP: f32 = 4.0
 
-/// The name at the caret of a pad that is being written in.
+/// The name or reference at the caret of a pad that is being written in.
 pub fn mention_at(p: Pad, locked: bool = false) -> Option<MentionQuery> {
     if !p.focused || locked || !p.composing.is_empty() || p.anchor != p.caret { return .None }
-    mention_in(p.text, p.caret)
+    complete_in(p.text, p.caret)
 }
 
-/// The name that ends at `caret`, unless it is a part of an address, of a word or of code.
+/// The name that ends at `caret`, or else the reference.
+pub fn complete_in(s: str, caret: u64) -> Option<MentionQuery> {
+    if mention_in(s, caret) is .Some(q) { .Some(q) } else { ticket_in(s, caret) }
+}
+
+/// The name that ends at `caret`, unless it is a part of an address, of a word or of code. What people call
+/// themselves may have any letters in it.
 pub fn mention_in(s: str, caret: u64) -> Option<MentionQuery> {
     if caret > s.len() { return .None }
     let at = caret
-    while at > 0 && caret - at <= MOST_LOGIN && is_login_byte(s.byte(at - 1)) { at -= 1 }
-    if caret - at > MOST_LOGIN || at == 0 || s.byte(at - 1) != '@' { return .None }
+    let n: u64 = 0
+    while at > 0 && n <= MOST_LOGIN {
+        let from = letter_before(s, at)
+        if !is_login_byte(s.byte(at - 1)) && letter_end(s, from) == from { break }
+        at = from
+        n += 1
+    }
+    if n > MOST_LOGIN || at == 0 || s.byte(at - 1) != '@' { return .None }
     let query = s[at..caret].clone()
     at -= 1
     if at > 0 && !opens_mention(s.byte(at - 1)) || is_in_code(s, at) { return .None }
     .Some(MentionQuery { at, end: caret, query })
 }
+
+/// The number, or the words of a title, between a `#` and `caret`. A `#` with a space or another one
+/// after it is a heading. One in an address or a word is something else, as is one in code. Code and pictures
+/// are no part of a title either: GitHub isn't asked for them.
+pub fn ticket_in(s: str, caret: u64) -> Option<MentionQuery> {
+    if caret > s.len() { return .None }
+    let at = caret
+    loop {
+        if at == 0 || caret - at > MOST_TICKET_WORDS || s.byte(at - 1) == '\n' { return .None }
+        at -= 1
+        if s.byte(at) == '`' || s.byte(at) == '[' && at > 0 && s.byte(at - 1) == '!' { return .None }
+        if s.byte(at) == '#' && (at == 0 || opens_ticket(s.byte(at - 1))) { break }
+    }
+    let query = s[at + 1..caret].clone()
+    if !query.is_empty() && (query.byte(0) == '#' || is_space(query.byte(0))) || is_whole_number(query) { return .None }
+    // The words may have gone into code since.
+    if is_in_code(s, at) || is_in_code(s, caret) { return .None }
+    .Some(MentionQuery { at, end: caret, query, kind: .Ticket })
+}
+
+/// Whether a number has ended and other text goes on after it, as in `#12 for`. What is a title may start
+/// with one all the same: `2fa`, `3-way` and `0.1`.
+priv fn is_whole_number(query: str) -> bool {
+    let n = digits_from(query, 0)
+    if n == 0 || n == query.len() { return false }
+    let b = query.byte(n)
+    !(letter_end(query, n) > n || b == '-' || b == '_' || b == '.' && n + 1 < query.len() && is_digit(query.byte(n + 1)))
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Where the letter or digit at `i` ends, with the marks on it. That is `i` when something else is there, as
+/// the punctuation of any script.
+priv fn letter_end(s: str, i: u64) -> u64 {
+    if i >= s.len() || !std.text.is_alphanumeric(std.text.Char(char_at(s, i).0)) { return i }
+    if s.byte(i) < 0x80 && (i + 1 == s.len() || s.byte(i + 1) < 0x80) { i + 1 } else { ui.next_utf8_cluster(std.bytes.of_str(s), i, s.len()) }
+}
+
+/// Where the character starts that ends at `i`, which isn't 0.
+priv fn letter_before(s: str, i: u64) -> u64 { if s.byte(i - 1) < 0x80 { i - 1 } else { ui.prev_utf8_cluster(std.bytes.of_str(s), 0, i) } }
+
+/// Whether a letter or digit is at `i`, of a script that has spaces between its words. In the others nothing
+/// tells where a word ends.
+priv fn is_spaced_letter(s: str, i: u64) -> bool {
+    letter_end(s, i) > i && !(kind_of(char_at(s, i).0) is .Han | .Kana | .Of { script: .Thai } | .Of { script: .Lao } | .Of { script: .Khmer } | .Of { script: .Myanmar } | .Of { script: .Tibetan })
+}
+
+/// How long what is at `i` is, if it may join two parts of a word: `two-way`, `is_open`, `don't`.
+priv fn joiner_len(s: str, i: u64) -> u64 {
+    if i >= s.len() { return 0 }
+    match s.byte(i) { '-' | '_' | '\'' => 1, 0xE2 => if char_at(s, i).0 == 0x2019 { 3 } else { 0 }, _ => 0 }
+}
+
+/// Where the word ends that has a part at `i`, or before it when it is `begun`.
+priv fn word_end(s: str, i: u64, begun: bool) -> u64 {
+    let hi = i
+    loop {
+        let at = if begun || hi > i { hi + joiner_len(s, hi) } else { hi }
+        if !is_spaced_letter(s, at) { return hi }
+        hi = letter_end(s, at)
+    }
+}
+
+/// Where the digits end that start at `lo`.
+priv fn digits_from(s: str, lo: u64) -> u64 { let i = lo; while i < s.len() && is_digit(s.byte(i)) { i += 1 }; i }
 
 /// Companies' own accounts have a `_` in their names.
 priv fn is_login_byte(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' }
@@ -59,6 +168,9 @@ priv fn is_login_byte(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 
 priv fn opens_mention(b: u8) -> bool {
     match b { ' ' | '\t' | '\n' | '(' | '[' | '{' | '>' | '*' | '_' | '~' | ',' | ';' | ':' | '/' => true, _ => false }
 }
+
+/// As for a name, but a `/` before it makes it a part of an address.
+priv fn opens_ticket(b: u8) -> bool { b != '/' && opens_mention(b) }
 
 /// Whether `at` is in a block of code or between backticks.
 priv fn is_in_code(s: str, at: u64) -> bool {
@@ -152,50 +264,73 @@ priv fn closing(s: str, from: u64, n: u64) -> Option<u64> {
 
 priv fn is_same_login(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
 
-/// Those whose name starts with what is typed, and then those that have it elsewhere. Whoever is called
-/// `keep` is among them if the name fits, even when there are too many before them.
+/// Those whose login has what is typed, and then those whose own name does. Whoever is called `keep` is
+/// among them if either fits, even when there are too many before them.
 pub fn rank_mentions(all: Vec<MentionPerson>, query: str, keep: str = "") -> Vec<MentionPerson> {
-    let low = std.text.ascii_lower_str(query)
-    let out: Vec<MentionPerson> = []
-    for first in [true, false] {
-        for x in all {
-            let is_full = out.len() == MOST_MENTIONS
-            if is_full && keep.is_empty() { return out }
-            let name = std.text.ascii_lower_str(x.actor.login)
-            if name.starts_with(low) != first || !name.contains(low) { continue }
-            if !is_full { out.push(x.clone()) } else if is_same_login(name, keep) { out[MOST_MENTIONS - 1] = x.clone(); return out }
-        }
-    }
-    out
+    [MentionPerson { actor: x.0.clone(), hint: x.1.clone() } for x in patch.rank_actors_fuzzy([(p.actor.clone(), p.hint.clone()) for p in all], query, MOST_MENTIONS, keep)]
 }
+
+/// People in the order that they were met, and where each of them is.
+priv struct Crowd { people: Vec<MentionPerson> = [], at: Map<str, u64> }
 
 /// Everyone who is known on this page, those who most likely are meant first.
 pub fn App.mention_people(a: App) -> Vec<MentionPerson> {
-    let out: Vec<MentionPerson> = []
-    let seen: Set<str> = Set.new()
+    let all = Crowd { at: Map.new() }
     if a.page is .Thread { repo, number, .. } && a.store.thread(repo, number) is .Some(t) {
-        add_person(mut out, mut seen, t.opening.by, "Author")
-        a.store.each_event(repo, number) { _, e => if e is .Comment { comment } | .Review { comment, .. } { add_person(mut out, mut seen, comment.by, "Participant") } }
+        all.add(t.opening.by, "Author")
+        a.store.each_event(repo, number) { _, e => if e is .Comment { comment } | .Review { comment, .. } { all.add(comment.by, "Participant") } }
         if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads }) {
-            for x in threads { for c in x.comments { add_person(mut out, mut seen, c.by, "Participant") } }
+            for x in threads { for c in x.comments { all.add(c.by, "Participant") } }
         }
-        if t.pull is .Some(p) { for r in p.reviewers { add_person(mut out, mut seen, r.who, "Participant") } }
-        for x in t.assignees { add_person(mut out, mut seen, x, "Participant") }
-        for x in t.participants { add_person(mut out, mut seen, x, "Participant") }
+        if t.pull is .Some(p) { for r in p.reviewers { all.add(r.who, "Participant") } }
+        for x in t.assignees { all.add(x, "Participant") }
+        for x in t.participants { all.add(x, "Participant") }
     }
     if a.page.repo() is .Some(repo) {
-        if a.store.issue_meta(repo) is .Some(m) { for x in m.assignees { add_person(mut out, mut seen, x, "") } }
-        if a.store.look(.Contributors { repo: repo.clone() }) is .Some(.People { people, .. }) { for x in people { add_person(mut out, mut seen, x, "") } }
+        if a.store.issue_meta(repo) is .Some(m) { for x in m.assignees { all.add(x, "") } }
+        if a.store.look(.Contributors { repo: repo.clone() }) is .Some(.People { people, .. }) { for x in people { all.add(x, "") } }
+        for x in a.store.known_ticket_refs(repo) { all.add(x.author, "") }
     }
-    if a.store.look(.Me) is .Some(.Me { me }) { add_person(mut out, mut seen, me, "") }
-    out
+    if a.store.look(.Me) is .Some(.Me { me }) { all.add(me, "") }
+    all.people
 }
 
-priv fn add_person(mut out: Vec<MentionPerson>, mut seen: Set<str>, who: patch.Actor, hint: str) {
-    let name = std.text.ascii_lower_str(who.login)
+/// Adds someone, or what is known of them now and wasn't where they were met before.
+priv fn Crowd.add(mut c: Crowd, who: patch.Actor, hint: str) {
+    let key = std.text.ascii_lower_str(who.login)
     // GitHub shows a ghost for whoever is gone.
-    if name.is_empty() || name == "ghost" || !seen.insert(name) { return }
-    out.push(MentionPerson { actor: who.clone(), hint: hint.clone() })
+    if key.is_empty() || key == "ghost" { return }
+    if c.at.lookup(key) is .Some(i) {
+        if c.people[i].actor.avatar.is_empty() { c.people[i].actor.avatar = who.avatar.clone() }
+        if c.people[i].actor.name.is_empty() { c.people[i].actor.name = who.name.clone() }
+        // A commit only has a name, and not everything says that somebody is a bot.
+        if c.people[i].actor.kind == .Name || who.kind == .Bot { c.people[i].actor.kind = who.kind }
+        return
+    }
+    c.at.insert(key, c.people.len())
+    c.people.push(MentionPerson { actor: who.clone(), hint: hint.clone() })
+}
+
+/// The issues and pull requests that are known. What GitHub found just now comes first, as the first of a number
+/// counts, and what was there before may have an old title.
+priv fn App.known_tickets(a: App, repo: patch.RepoId) -> Vec<patch.TicketRef> {
+    let all = a.mention.search.found.clone()
+    for x in a.store.known_ticket_refs(repo) { all.push(x.clone()) }
+    all
+}
+
+/// The issues and pull requests that are known and match, those that most likely are meant first: not this
+/// very thread, but what is linked to it.
+priv fn App.mention_tickets(a: App, query: str) -> Vec<patch.TicketRef> {
+    let .Some(repo) = a.page.repo() else { return [] }
+    let all = a.known_tickets(repo)
+    let current: u64 = 0
+    let linked: Vec<u64> = []
+    if a.page is .Thread { number, .. } {
+        current = number
+        if a.store.thread(repo, number) is .Some(t) { for x in t.linked { if x.repo.is_empty() || x.repo == repo.slug() { linked.push(x.number) } } }
+    }
+    patch.rank_ticket_refs(all, query, current, linked, MOST_TICKET_REFS, a.mention.number)
 }
 
 /// Whether the line with the caret shows: neither its pad nor the page is scrolled away from it.
@@ -208,8 +343,8 @@ priv fn App.sees_caret(a: App, target: PadTarget) -> bool {
     if a.pad_room is .Some((above, below)) { above + y + PAD_LEAD > 0.0 && y < below } else { true }
 }
 
-/// The name that is being written on this page, unless its list was closed, a menu is open or the name is
-/// out of sight.
+/// The name or reference that is being written on this page, unless its list was closed, a menu is open or
+/// it is out of sight.
 pub fn App.mention_query(a: App) -> Option<(PadTarget, MentionQuery)> {
     let target = a.focused_pad()?
     let q = mention_at(a.writing(target).body, a.is_locked(target))?
@@ -217,51 +352,119 @@ pub fn App.mention_query(a: App) -> Option<(PadTarget, MentionQuery)> {
     .Some((target, q))
 }
 
-/// The list as it is on this page. There is none when nobody matches.
+/// Whether a person or a ticket is being written, if any is.
+pub fn App.mention_kind(a: App) -> Option<MentionKind> { if a.mention_query() is .Some(x) { .Some(x.1.kind) } else { .None } }
+
+/// The list as it is on this page. There is none when nothing matches.
 pub fn App.mentions(a: App) -> Option<Mentions> {
     let (target, query) = a.mention_query()?
-    let people = rank_mentions(a.mention_people(), query.query, a.mention.login)
-    if people.len() == 0 { .None } else { .Some(Mentions { target, query, people }) }
+    let m = match query.kind {
+        .Person => { let people = rank_mentions(a.mention_people(), query.query, a.mention.login); Mentions { target, query, people } }
+        .Ticket => { let tickets = a.mention_tickets(query.query); Mentions { target, query, tickets } }
+    }
+    if m.len() == 0 { .None } else { .Some(m) }
 }
 
-/// The row that is chosen, also when there are other people now, or fewer.
+/// How many rows it has.
+pub fn Mentions.len(m: Mentions) -> u64 { m.people.len() + m.tickets.len() }
+
+/// The row that is chosen, also when there are others now, or fewer.
 pub fn App.mention_row(a: App, m: Mentions) -> u64 {
+    if a.mention.number > 0 { for i in 0..m.tickets.len() { if m.tickets[i].number == a.mention.number { return i } } }
     if !a.mention.login.is_empty() { for i in 0..m.people.len() { if is_same_login(m.people[i].actor.login, a.mention.login) { return i } } }
-    std.num.min(a.mention.selected, m.people.len() - 1)
+    std.num.min(a.mention.selected, m.len() - 1)
 }
 
 /// Goes to the next row or the one before. After the last comes the first.
 pub fn App.move_mention(mut a: App, down: bool) {
     let .Some(m) = a.mentions() else { return }
-    let n = m.people.len()
+    let n = m.len()
     let row = (a.mention_row(m) + (if down { 1 } else { n - 1 })) % n
     a.mention.selected = row
-    a.mention.login = m.people[row].actor.login.clone()
+    match m.query.kind {
+        .Person => a.mention.login = m.people[row].actor.login.clone()
+        .Ticket => a.mention.number = m.tickets[row].number
+    }
     a.mention.reveal = true
 }
 
-/// Writes the name that is chosen.
+/// Writes the name or number that is chosen.
 pub fn App.take_mention(mut a: App) {
     let .Some(m) = a.mentions() else { return }
-    let login = m.people[a.mention_row(m)].actor.login.clone()
-    a.pick_mention(m.target, login)
+    let row = a.mention_row(m)
+    match m.query.kind {
+        .Person => a.pick_mention(m.target, m.people[row].actor.login.clone())
+        .Ticket => a.pick_ticket(m.target, m.tickets[row].number)
+    }
 }
 
 /// Writes a name in the place of the one that the caret is in, and gives the pad the keyboard, which a press
 /// on the list took.
 pub fn App.pick_mention(mut a: App, target: PadTarget, login: str) {
+    let name = ""
+    for x in a.mention_people() { if is_same_login(x.actor.login, login) { name = x.actor.name.clone() } }
+    a.complete(target, .Person, "@$login ", name)
+}
+
+/// The same with the number of an issue or pull request.
+pub fn App.pick_ticket(mut a: App, target: PadTarget, number: u64) {
+    let title = ""
+    if a.page.repo() is .Some(repo) { for x in a.known_tickets(repo) { if x.number == number { title = x.title.clone(); break } } }
+    a.complete(target, .Ticket, "#$number ", title)
+}
+
+/// `title` is what the one that was picked is called.
+priv fn App.complete(mut a: App, target: PadTarget, kind: MentionKind, move text: str, title: str) {
     let body = a.writing(target).body
     if !a.is_pad_drawn(target) || a.is_locked(target) || body.anchor != body.caret { return }
-    let .Some(q) = mention_in(body.text, body.caret) else { return }
-    // What follows the caret is of the same name.
-    let hi = q.end
-    while hi < body.text.len() && is_login_byte(body.text.byte(hi)) { hi += 1 }
-    a.write(target, .Replace { lo: q.at, hi, text: "@$login " })
+    let .Some(q) = complete_in(body.text, body.caret) else { return }
+    if q.kind != kind { return }
+    a.write(target, .Replace { lo: q.at, hi: q.whole_end(body.text, title), text })
     a.mention = MentionState {}
     a.focus = .Pad { target }
 }
 
-/// Closes the list, also one that is still empty and that people are on their way to. True when it was open.
+/// Where what the caret is in ends: the rest of the name, of the number, or of the word of a title. Further
+/// words, and those of a script without spaces, belong to it only as far as `title` goes on like that. All else
+/// is what the person wrote.
+priv fn MentionQuery.whole_end(q: MentionQuery, s: str, title: str) -> u64 {
+    let hi = q.end
+    if q.kind == .Person {
+        while hi < s.len() && (is_login_byte(s.byte(hi)) || is_spaced_letter(s, hi)) { hi = std.num.max(letter_end(s, hi), hi + 1) }
+    } else if q.query.is_empty() {
+        hi = word_end(s, hi, false)
+    } else if digits_from(q.query, 0) == q.query.len() {
+        return digits_from(s, hi)
+    } else if is_spaced_letter(s, letter_before(s, hi)) {
+        hi = word_end(s, hi, true)
+    } else if s.byte(hi - 1) == '-' || s.byte(hi - 1) == '_' {
+        hi = word_end(s, hi, false)
+    }
+    let words = q.at + 1
+    loop {
+        // Right after a bare `#` a space makes a heading.
+        let from = if q.kind == .Ticket && hi > words && hi < s.len() && s.byte(hi) == ' ' { hi + 1 } else { hi }
+        let next = if is_spaced_letter(s, from) { word_end(s, from, false) } else { letter_end(s, from) }
+        if next == from || !has_words(title, s[words..next]) { return hi }
+        hi = next
+    }
+}
+
+/// Whether `words` are in a title just like that, and are whole ones there.
+priv fn has_words(title: str, words: str) -> bool {
+    let t = std.text.lower(title)
+    let w = std.text.lower(words)
+    let from: u64 = 0
+    while (try t.find_from(w, from)).ok() is .Some(i) {
+        if !is_in_word(t, i) && !is_in_word(t, i + w.len()) { return true }
+        from = i + w.len()
+    }
+    false
+}
+
+priv fn is_in_word(s: str, i: u64) -> bool { i > 0 && is_spaced_letter(s, i) && is_spaced_letter(s, letter_before(s, i)) }
+
+/// Closes the list, also one that is still empty and that answers are on their way to. True when it was open.
 pub fn App.dismiss_mention(mut a: App) -> bool {
     let .Some((target, q)) = a.mention_query() else { return false }
     let was_open = a.mentions() is .Some(_)
@@ -270,45 +473,108 @@ pub fn App.dismiss_mention(mut a: App) -> bool {
     was_open
 }
 
-/// Has no list open for a name that was there before anybody wrote in this pad.
+/// Has no list open for a name or number that was there before anybody wrote in this pad.
 pub fn App.hush_mention(mut a: App, target: PadTarget) {
     let body = a.writing(target).body
-    if mention_in(body.text, body.caret) is .Some(q) { a.mention = MentionState { dismissed_at: .Some((target, q.at)), until_typed: true } }
+    if complete_in(body.text, body.caret) is .Some(q) { a.mention = MentionState { dismissed_at: .Some((target, q.at)), until_typed: true } }
 }
 
 /// Forgets what was done with the list of one pad. That of another one stays as it is.
 pub fn App.forget_mention(mut a: App, target: PadTarget) {
     if a.mention.dismissed_at is .Some(x) && x.0 == target { a.mention.dismissed_at = .None; a.mention.until_typed = false }
     if a.focused_pad() is .Some(on) && on != target { return }
-    a.mention.selected = 0
-    a.mention.login = ""
-    a.mention.reveal = true
+    a.mention.restart()
+    a.mention.search = TicketSearch {}
 }
 
-/// After something was done to a pad: `was` is the name that was there before, `typed` says that an `@` was,
-/// and `changed` that the text is another one.
+/// Starts from the first row again.
+priv fn MentionState.restart(mut m: MentionState) {
+    m.selected = 0
+    m.login = ""
+    m.number = 0
+    m.reveal = true
+}
+
+/// After something was done to a pad: `was` is the name or reference that was there before, `typed` says that
+/// an `@` or `#` was, and `changed` that the text is another one.
 pub fn App.follow_mention(mut a: App, target: PadTarget, was: Option<MentionQuery>, typed: bool, changed: bool) {
     let now = mention_at(a.writing(target).body, a.is_locked(target))
-    if now != was { a.mention.selected = 0; a.mention.login = ""; a.mention.reveal = true }
+    if now != was { a.mention.restart(); a.follow_search(was, now) }
     if a.mention.dismissed_at is .Some(x) {
         let text = a.writing(target).body.text
-        let is_gone = x.0 != target || x.1 >= text.len() || text.byte(x.1) != '@'
+        let is_gone = x.0 != target || x.1 >= text.len() || !(text.byte(x.1) == '@' || text.byte(x.1) == '#')
         let is_other = now is .Some(q) && (q.at != x.1 || typed && q.query.is_empty())
         if is_gone || is_other || changed && a.mention.until_typed { a.mention.dismissed_at = .None; a.mention.until_typed = false }
     }
 }
 
-/// Asks for who else there is, or no longer, when a name came or went since `was`. A thread needs them only
-/// while someone is being named.
-pub fn App.ask_mentions(mut a: App, was: bool) {
-    if a.page is .Thread { .. } && (a.mention_query() is .Some(_)) != was { a.ask() }
+/// Waits again before GitHub is asked, as something else is typed now. What it found stays for as long as the
+/// same `#` is written on.
+priv fn App.follow_search(mut a: App, was: Option<MentionQuery>, now: Option<MentionQuery>) {
+    let .Some(q) = now else { a.mention.search = TicketSearch {}; return }
+    if q.kind != .Ticket || !(was is .Some(x) && x.kind == .Ticket && x.at == q.at) { a.mention.search = TicketSearch {} }
+    if q.kind != .Ticket { return }
+    let words = q.query.trim()
+    if words == a.mention.search.words { return }
+    if !words.starts_with(a.mention.search.none_for) { a.mention.search.none_for = "" }
+    a.mention.search.words = words
+    a.mention.search.since_ms = a.now_ms
+    a.mention.search.asked = false
+    a.mention.search.id = 0
 }
+
+/// When GitHub is to be asked for what is typed after a `#`. Never, when enough is known here that matches,
+/// and not before the repository's latest issues and pull requests are there or can't be had.
+pub fn App.ticket_search_due(a: App) -> Option<u64> {
+    let search = a.mention.search
+    if search.words.is_empty() || search.asked || a.mention_kind() != .Some(.Ticket) { return .None }
+    let repo = a.page.repo()?
+    if a.store.ticket_refs(repo) is .None && a.store.error(.TicketRefs { repo }) is .None { return .None }
+    // It finds nothing with more words either.
+    if !search.none_for.is_empty() && search.words.starts_with("${search.none_for} ") { return .None }
+    let is_number = digits_from(search.words, 0) == search.words.len()
+    let has_number = false
+    let n: u64 = 0
+    if a.mentions() is .Some(m) {
+        n = m.len()
+        for x in m.tickets { if "${x.number}" == search.words { has_number = true } }
+    }
+    if n >= FEW_TICKET_REFS && (!is_number || has_number) { return .None }
+    .Some(search.since_ms + TICKET_SEARCH_AFTER_MS)
+}
+
+/// Asks GitHub for what is typed after a `#`, once it is time to. True when it did.
+pub fn App.search_tickets(mut a: App) -> bool {
+    let .Some(due) = a.ticket_search_due() else { return false }
+    let .Some(repo) = a.page.repo() else { return false }
+    if a.now_ms < due { return false }
+    let query = a.mention.search.words.clone()
+    let id = a.run(.FindTicketRefs { repo, query })
+    a.mention.search.asked = true
+    a.mention.search.id = id
+    true
+}
+
+/// Takes what GitHub found, unless something else is typed by now or the list is closed.
+pub fn App.show_found_tickets(mut a: App, id: u64, repo: patch.RepoId, query: str, move result: Result<Vec<patch.TicketRef>, patch.ApiError>) {
+    if id != a.mention.search.id || query != a.mention.search.words || !(a.page.repo() is .Some(r) && r == repo) { return }
+    a.mention.search.id = 0
+    let .Ok(items) = move result else { return }
+    if items.len() == 0 { a.mention.search.none_for = query.clone(); return }
+    for x in a.mention.search.found { items.push(x.clone()) }
+    a.mention.search.found = items
+    a.mention.search.none_for = ""
+}
+
+/// Asks for what else there is, or no longer, when a name or reference came or went since `was`. The page
+/// needs that only while one is being written.
+pub fn App.ask_mentions(mut a: App, was: Option<MentionKind>) { if a.mention_kind() != was { a.ask() } }
 
 /// Learns where the pad with the keyboard is between the edges of the page, and scrolls the list to the row
 /// that is chosen. True when an open list has to be drawn again for that.
 pub fn App.see_pad(mut a: App, mut w: ui.Scene<Do>) -> bool {
     let was = a.mention_fit()
-    let asked = a.mention_query() is .Some(_)
+    let asked = a.mention_kind()
     a.pad_room = .None
     if a.focused_pad() is .Some(target) && w.rect_of(a.pad_id(target)) is .Some(box) && w.rect_of(ui.key("root").child("page${a.visit}")) is .Some(port) {
         a.pad_room = .Some((box.y - port.y, port.y + port.h - box.y))
@@ -324,13 +590,16 @@ priv fn App.show_mention_row(mut a: App, mut w: ui.Scene<Do>) -> bool {
     // A list that comes back starts at its top.
     let .Some(m) = a.mentions() else { a.mention.reveal = true; return false }
     let id = a.mention_list_id(m.target).child("rows")
-    if !a.mention.reveal || w.rect_of(id) is .None { return false }
+    let row = a.mention_row(m)
+    // Others may have come before the chosen one, or gone.
+    if !a.mention.reveal && row == a.mention.revealed || w.rect_of(id) is .None { return false }
     a.mention.reveal = false
+    a.mention.revealed = row
     let (_, h) = m.fit(a)
     let now_ns = w.now_ns
     let cancelled = w.eph.cancel_wheel_ease(id, now_ns)
     let at = w.eph.scroll_at(id, now_ns).x
-    let top = a.mention_row(m).to_f32() * MENTION_ROW
+    let top = row.to_f32() * MENTION_ROW
     let to = std.num.max(std.num.min(at, top), top + MENTION_ROW + MENTION_PAD * 2.0 - h)
     let moved = to != at && w.eph.scroll_by(id, to - at, m.h() - h, now_ns)
     if !moved && !cancelled { return false }
@@ -338,16 +607,17 @@ priv fn App.show_mention_row(mut a: App, mut w: ui.Scene<Do>) -> bool {
     true
 }
 
-priv fn Mentions.h(m: Mentions) -> f32 { m.people.len().to_f32() * MENTION_ROW + MENTION_PAD * 2.0 }
+priv fn Mentions.w(m: Mentions, g: Sheet) -> f32 { std.num.min(if m.query.kind == .Ticket { TICKET_REF_W } else { MENTION_W }, g.w) }
+
+priv fn Mentions.h(m: Mentions) -> f32 { m.len().to_f32() * MENTION_ROW + MENTION_PAD * 2.0 }
 
 /// Where the line with the name is in its pad: its left end, and its top.
 priv fn Mentions.spot(m: Mentions, a: App) -> (f32, f32) {
     let g = a.sheet(m.target)
     let body = a.writing(m.target).body
-    let (r, col) = body.caret_at(g)
-    // It stays under the `@` while the name grows.
-    let back = m.query.end - m.query.at
-    (PAD_X + (if col > back { col - back } else { 0 }).to_f32() * g.adv, body.row_y(r))
+    let (r, _) = body.caret_at(g)
+    // It stays under the `@` or `#` while more is typed.
+    (PAD_X + body.column_of(m.query.at, g).to_f32() * g.adv, body.row_y(r))
 }
 
 /// Whether the list is above the name, as there is no room under it and more on the other side, and how tall
@@ -373,7 +643,7 @@ pub fn mention_list(a: App, l: Look, m: Mentions, mut v: ui.View<Do>) needs { Pi
     let g = a.sheet(m.target)
     let tall = g.h(pad_rows(a.writing(m.target).body.shown(), g.cols).len())
     let (x, y) = m.spot(a)
-    let w = std.num.min(MENTION_W, g.w)
+    let w = m.w(g)
     let (up, h) = m.fit(a)
     let top = if up { y - MENTION_GAP - h } else { y + PAD_LEAD + MENTION_GAP } - tall
     let left = std.num.clamp(x - MENTION_PAD, 0.0, g.w - w)
@@ -386,16 +656,14 @@ pub fn mention_list(a: App, l: Look, m: Mentions, mut v: ui.View<Do>) needs { Pi
             let tint = l.accent.with_alpha(0.2)
             v.col("list", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets.all(MENTION_PAD), style: menu_style(mut v, l) }) { mut v =>
                 v.scroll("rows", ui.Box { h: .Fixed(h - MENTION_PAD * 2.0) }) { mut v =>
-                    for i in 0..m.people.len() {
-                        let who = m.people[i]
+                    for i in 0..m.len() {
                         let st = v.style(ui.Style { bg: .Some(if i == on { tint } else { ui.Color.clear() }), hover_bg: .Some(if i == on { tint } else { l.hover }), radius: 6.0 })
                         v.row_ix(i, ui.Box { h: .Fixed(MENTION_ROW), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
-                            avatar(mut v, l, "p", who.actor, 20.0)
-                            line(mut v, "n", who.actor.login, bold(14.0), l.fg, .Fill)
-                            if !who.hint.is_empty() { line(mut v, "hint", who.hint, regular(12.0), l.muted, .Hug) }
+                            match m.query.kind { .Person => person_row(mut v, l, m.people[i], w - (MENTION_PAD + 8.0) * 2.0), .Ticket => reference_row(mut v, l, m.tickets[i]) }
                         }
-                        on_down(mut v, .PickMention { target: m.target, login: who.actor.login.clone() }, .Resume { target: m.target })
-                        v.describe_click_label("Mention ${who.actor.login}")
+                        let act: Do = match m.query.kind { .Person => .PickMention { target: m.target, login: m.people[i].actor.login.clone() }, .Ticket => .PickTicket { target: m.target, number: m.tickets[i].number } }
+                        on_down(mut v, act, .Resume { target: m.target })
+                        v.describe_click_label(match m.query.kind { .Person => "Mention ${m.people[i].actor.login}", .Ticket => "Reference #${m.tickets[i].number} ${m.tickets[i].title}" })
                     }
                 }
             }
@@ -403,4 +671,25 @@ pub fn mention_list(a: App, l: Look, m: Mentions, mut v: ui.View<Do>) needs { Pi
             v.on_input_masked(ui.InputMask.of(.Down)) { move _e => .Send(.Resume { target: m.target }) }
         }
     }
+}
+
+/// Someone in `w`: the login whole if it can be, what they call themselves in the room that is left, and
+/// their part in the thread.
+priv fn person_row(mut v: ui.View<Do>, l: Look, who: MentionPerson, w: f32) needs { Pictures, Targets } {
+    let name = who.actor.name
+    let hint_w = if who.hint.is_empty() { 0.0 } else { wide(mut v, who.hint, regular(12.0)) + 8.0 }
+    let room = w - 20.0 - 8.0 - wide(mut v, who.actor.login, bold(14.0)) - 8.0 - hint_w
+    let is_named = !name.is_empty() && !is_same_login(name, who.actor.login) && room >= LEAST_NAME_W
+    avatar(mut v, l, "p", who.actor, 20.0)
+    line(mut v, "n", who.actor.login, bold(14.0), l.fg, if is_named { .Hug } else { .Fill })
+    if is_named { line(mut v, "name", name, regular(14.0), l.muted, .Fill) }
+    if !who.hint.is_empty() { line(mut v, "hint", who.hint, regular(12.0), l.muted, .Hug) }
+}
+
+/// An issue or pull request. Only its title gives way.
+priv fn reference_row(mut v: ui.View<Do>, l: Look, x: patch.TicketRef) needs { Pictures, Targets } {
+    let (sign, color) = ticket_sign(l, x.state, x.is_pull)
+    icon(mut v, sign, 16.0, color)
+    line(mut v, "n", "#${x.number}", medium(14.0), l.muted, .Hug)
+    line(mut v, "title", x.title, regular(14.0), l.fg, .Fill)
 }

@@ -389,3 +389,161 @@ test "fuzzy_filter_repos is UTF-8 safe and scales cleanly to 1000 repos" {
     let found2 = patch.fuzzy_filter_repos(big, "sm999")
     assert found2.len() >= 1 && found2[0].id.name == "service-module-999"
 }
+
+fn tref(number: u64, title: str, is_pull: bool, state: patch.TicketState, updated: i64) -> patch.TicketRef {
+    patch.TicketRef { number, title: title.clone(), is_pull, state, updated }
+}
+
+fn actor_named(login: str, name: str = "") -> patch.Actor {
+    patch.Actor { login: login.clone(), avatar: "", name: name.clone() }
+}
+
+test "fuzzy_match scores prefixes and word boundaries above scattered subsequences and handles UTF-8" {
+    assert patch.fuzzy_match("anything", "") == .Some(0)
+    assert patch.fuzzy_match("Dark mode", "zzz") is .None
+    let .Some(s_prefix) = patch.fuzzy_match("Dark mode toggle", "dark") else { assert false; return }
+    let .Some(s_word) = patch.fuzzy_match("Enable dark mode", "dark") else { assert false; return }
+    let .Some(s_scatter) = patch.fuzzy_match("do a rough keynote", "dark") else { assert false; return }
+    assert s_prefix > s_word && s_word > s_scatter
+    // Case-insensitive and UTF-8 codepoint safe.
+    assert patch.fuzzy_match("Café 🚀 日本語", "café") is .Some(_)
+    assert patch.fuzzy_match("àĩ-other", "é") is .None
+    assert patch.fuzzy_match("日本語ツール", "日本語") is .Some(_)
+}
+
+test "rank_ticket_refs handles bare #, current_number exclusion, exact/prefix numbers, multi-word/fuzzy titles, and keep_number stability" {
+    let items: Vec<patch.TicketRef> = [
+        tref(4, "Initial setup", false, .Closed, 100),
+        tref(40, "Dark mode polish", true, .Closed, 900),
+        tref(41, "Dark mode support", false, .Open, 800),
+        tref(42, "Linked closed PR", true, .Merged, 500),
+        tref(48, "Clicking on links doesn't work", false, .Open, 950),
+        tref(49, "Draft link preview", true, .Draft, 700),
+        tref(56, "Checkboxes are misaligned", false, .Closed, 980),
+        tref(99, "Fix issue 4 regression", false, .Open, 990),
+        tref(101, "Enable dark theme mode", false, .Open, 600),
+        tref(102, "Do a really keen modification", false, .Open, 999),
+    ]
+
+    // 1. Bare `#`: hides current_number (#48), ranks linked (#42) first, then Open/Draft (updated desc), then Closed/Merged (updated desc).
+    let bare = patch.rank_ticket_refs(items.clone(), "", 48, [42], 8)
+    assert [x.number for x in bare] == [42, 102, 99, 41, 49, 101, 56, 40]
+    // When current_number is the ONLY item, bare `#` still omits it (explicit `#48` still matches).
+    assert patch.rank_ticket_refs([tref(48, "Only one", false, .Open, 100)], "", 48, [], 8).len() == 0
+
+    // 2. Exact number `#48` matches and ranks #1 EVEN when current_number == 48!
+    let exact48 = patch.rank_ticket_refs(items.clone(), "48", 48, [42], 8)
+    assert exact48.len() >= 1 && exact48[0].number == 48
+
+    // 3. Numeric prefix "4": exact #4 ALWAYS #1, then prefix matches (linked #42 -> Open/Draft #48, #41, #49 -> Closed #40),
+    //    then title match #99 ("Fix issue 4 regression").
+    let pref4 = patch.rank_ticket_refs(items.clone(), "4", 0, [42], 8)
+    assert [x.number for x in pref4] == [4, 42, 48, 41, 49, 40, 99]
+
+    // 4. Multi-word title "dark mode": contiguous "Dark mode" titles beat separated "dark theme mode" and scattered fuzzy;
+    //    within equal score, Open (#41) beats Closed (#40).
+    let dm = patch.rank_ticket_refs(items.clone(), "dark mode", 0, [], 8)
+    assert dm.len() >= 3 && dm[0].number == 41 && dm[1].number == 40 && dm[2].number == 101
+
+    // 5. Mixed number + title token ("48 links"): matches #48 directly.
+    let mixed = patch.rank_ticket_refs(items.clone(), "48 links", 0, [], 8)
+    assert [x.number for x in mixed] == [48]
+
+    // 6. Fuzzy subsequence title match ("chkbx" -> #56 "Checkboxes are misaligned").
+    let fz = patch.rank_ticket_refs(items.clone(), "chkbx", 0, [], 8)
+    assert [x.number for x in fz] == [56]
+
+    // 7. keep_number stability: keeps #40 anchored in the last slot when limit=3 cuts it off.
+    let kept = patch.rank_ticket_refs(items.clone(), "4", 0, [42], 3, 40)
+    assert [x.number for x in kept] == [4, 42, 40]
+    // keep_number on bare `#` also keeps #4 anchored in last slot.
+    let kept_bare = patch.rank_ticket_refs(items.clone(), "", 48, [42], 3, 4)
+    assert [x.number for x in kept_bare] == [42, 102, 4]
+
+    // 8. Deduplicates duplicate numbers and handles limit == 0.
+    let dups = patch.rank_ticket_refs([tref(4, "A", false, .Open, 1), tref(4, "A dup", false, .Open, 2)], "4", 0, [], 8)
+    assert dups.len() == 1 && dups[0].number == 4
+    assert patch.rank_ticket_refs(items, "", 0, [], 0).len() == 0
+}
+
+test "rank_ticket_refs normalizes leading-zero numbers and always omits current_number on bare #" {
+    // 1. Leading zeros in digit-only query: `#0042` matches `#42` at exact tier, `#420` at prefix tier, ahead of title match.
+    let items: Vec<patch.TicketRef> = [
+        tref(7, "Error 0042 in parser", false, .Open, 999),
+        tref(420, "Four twenty", false, .Open, 800),
+        tref(42, "Thing", true, .Merged, 100),
+        tref(48, "Clicking on links doesn't work", false, .Open, 900),
+    ]
+    let got_0042 = patch.rank_ticket_refs(items.clone(), "0042", 0, [], 8)
+    assert [x.number for x in got_0042] == [42, 420, 7]
+
+    // 2. Leading zeros with multi-token query (`"0048 links"`) also match `#48`.
+    let got_multi = patch.rank_ticket_refs(items.clone(), "0048 links", 0, [], 8)
+    assert [x.number for x in got_multi] == [48]
+
+    // 3. Zero-only queries (`"0"`, `"000"`) do NOT falsely prefix-match positive numbers.
+    assert patch.rank_ticket_refs([tref(42, "Thing", false, .Open, 100)], "0", 0, [], 8).len() == 0
+    assert patch.rank_ticket_refs([tref(42, "Thing", false, .Open, 100)], "000", 0, [], 8).len() == 0
+
+    // 4. Bare `#` with ONLY current_number in cache returns empty; explicit `#48` or `#0048` still matches `#48`.
+    let only_cur: Vec<patch.TicketRef> = [tref(48, "Current thread", false, .Open, 500)]
+    assert patch.rank_ticket_refs(only_cur.clone(), "", 48, [], 8).len() == 0
+    assert [x.number for x in patch.rank_ticket_refs(only_cur.clone(), "48", 48, [], 8)] == [48]
+    assert [x.number for x in patch.rank_ticket_refs(only_cur, "0048", 48, [], 8)] == [48]
+}
+
+test "rank_actors_fuzzy ranks login prefix > login substring/fuzzy > name word-prefix > name substring/fuzzy with input-order tie-breaks and keep_login" {
+    let people: Vec<(patch.Actor, str)> = [
+        (actor_named("smrdotgg", "Semere Tereffe"), "Author"),
+        (actor_named("ALfred", "Alfred Pennyworth"), "Participant"),
+        (actor_named("al", "Al Pacino"), "Participant"),
+        (actor_named("Sal", "Sally Ride"), ""),
+        (actor_named("royal", "Royal Flush"), ""),
+        (actor_named("terry", "Terry Jones"), ""),
+        (actor_named("s_m_r", ""), ""),
+        (actor_named("jrs", "John Robert Simpson"), ""),
+        (actor_named("renee", "Renée Müller"), ""),
+    ]
+
+    // 1. Empty query preserves input priority order, capped at limit.
+    let bare = patch.rank_actors_fuzzy(people.clone(), "", 4)
+    assert [x.0.login.clone() for x in bare] == ["smrdotgg", "ALfred", "al", "Sal"]
+    assert bare[0].1 == "Author" && bare[1].1 == "Participant"
+
+    // 2. Login prefix ("ALfred", "al") > login substring ("Sal", "royal"), preserving input order within each tier.
+    let al_res = patch.rank_actors_fuzzy(people.clone(), "aL", 6)
+    assert [x.0.login.clone() for x in al_res] == ["ALfred", "al", "Sal", "royal"]
+
+    // 3. Login prefix ("terry") beats display-name word-prefix ("Semere Tereffe" -> "Tereffe") even when Author has higher input priority!
+    let ter_res = patch.rank_actors_fuzzy(people.clone(), "ter", 6)
+    assert [x.0.login.clone() for x in ter_res] == ["terry", "smrdotgg"]
+
+    // 4. Login prefix ("smrdotgg") > login fuzzy ("s_m_r") > display name fuzzy ("John Robert Simpson" / etc.).
+    let smr_res = patch.rank_actors_fuzzy(people.clone(), "smr", 6)
+    assert smr_res.len() >= 2 && smr_res[0].0.login == "smrdotgg" && smr_res[1].0.login == "s_m_r"
+
+    // 5. Display name word-prefix ("sem" -> "Semere Tereffe", "simp" -> "John Robert Simpson").
+    assert [x.0.login.clone() for x in patch.rank_actors_fuzzy(people.clone(), "sem", 6)] == ["smrdotgg"]
+    assert [x.0.login.clone() for x in patch.rank_actors_fuzzy(people.clone(), "simp", 6)] == ["jrs"]
+
+    // 6. Display name substring ("ereffe") and display name fuzzy ("smtf" -> "Semere Tereffe").
+    assert [x.0.login.clone() for x in patch.rank_actors_fuzzy(people.clone(), "ereffe", 6)] == ["smrdotgg"]
+    assert [x.0.login.clone() for x in patch.rank_actors_fuzzy(people.clone(), "smtf", 6)] == ["smrdotgg"]
+
+    // 7. Display name tie-break: Author beats Contributor when both match display name word-prefix.
+    let name_ties: Vec<(patch.Actor, str)> = [
+        (actor_named("dev1", "Chris Author"), "Author"),
+        (actor_named("dev2", "Chris Contrib"), ""),
+    ]
+    assert [x.0.login.clone() for x in patch.rank_actors_fuzzy(name_ties, "chris", 6)] == ["dev1", "dev2"]
+
+    // 8. Unicode display name matching is UTF-8 safe.
+    assert [x.0.login.clone() for x in patch.rank_actors_fuzzy(people.clone(), "müller", 6)] == ["renee"]
+    assert [x.0.login.clone() for x in patch.rank_actors_fuzzy(people.clone(), "Renée", 6)] == ["renee"]
+
+    // 9. keep_login (case-insensitive) keeps selection anchored when limit cuts it off.
+    let kept = patch.rank_actors_fuzzy(people.clone(), "aL", 2, "ROYAL")
+    assert [x.0.login.clone() for x in kept] == ["ALfred", "royal"]
+    let kept_empty = patch.rank_actors_fuzzy(people, "", 2, "terry")
+    assert [x.0.login.clone() for x in kept_empty] == ["smrdotgg", "terry"]
+}
