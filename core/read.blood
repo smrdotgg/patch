@@ -3,7 +3,10 @@ namespace patch
 
 priv fn read_actor(v: std.json.Value, path: str) -> Actor {
     let .Some(a) = at(v, path) else { return Actor.nobody() }
-    Actor { login: text(a, "login"), avatar: either(text(a, "avatarUrl"), text(a, "avatar_url")) }
+    // GraphQL says which kind it is in `__typename`, and REST in `type`. The lists that say neither only have people in them.
+    let login = text(a, "login")
+    let is_bot = text(a, "__typename") == "Bot" || text(a, "type") == "Bot" || login.ends_with("[bot]")
+    Actor { login, avatar: either(text(a, "avatarUrl"), text(a, "avatar_url")), kind: if is_bot { .Bot } else { .Account } }
 }
 
 priv fn either(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
@@ -24,7 +27,75 @@ priv fn read_issue_meta(v: std.json.Value) -> IssueMeta {
     }
 }
 
+priv fn read_license_label(spdx: str, name: str) -> str {
+    if spdx == "NOASSERTION" { return if name.is_empty() { "Other" } else { name.clone() } }
+    if !name.is_empty() { return name.clone() }
+    spdx.clone()
+}
+
+/// Linguist hex colors for common GitHub languages when REST responses omit `primaryLanguage.color`.
+priv fn language_color(lang: str) -> u32 {
+    match lang {
+        "Rust" => 0xDEA584
+        "TypeScript" => 0x3178C6
+        "JavaScript" => 0xF1E05A
+        "Python" => 0x3572A5
+        "Go" => 0x00ADD8
+        "C" => 0x555555
+        "C++" => 0xF34B7D
+        "C#" => 0x178600
+        "Java" => 0xB07219
+        "Ruby" => 0x701516
+        "Swift" => 0xF05138
+        "Kotlin" => 0xA97BFF
+        "Shell" => 0x89E051
+        "HTML" => 0xE34C26
+        "CSS" => 0x663399
+        "SCSS" => 0xC6538C
+        "PHP" => 0x4F5D95
+        "Dart" => 0x00B4AB
+        "Zig" => 0xEC915C
+        "Elixir" => 0x6E4A7E
+        "Haskell" => 0x5E5086
+        "Lua" => 0x000080
+        "Scala" => 0xC22D40
+        "R" => 0x198CE7
+        "Perl" => 0x0298C3
+        "Vue" => 0x41B883
+        "Svelte" => 0xFF3E00
+        "Jupyter Notebook" => 0xDA5B0B
+        "Nix" => 0x7E7EFF
+        "PowerShell" => 0x012456
+        "Dockerfile" => 0x384D54
+        "Makefile" => 0x427819
+        "HCL" => 0x844FBA
+        "Astro" => 0xFF5A03
+        "OCaml" => 0xEF7A08
+        "Clojure" => 0xDB5855
+        "F#" => 0xB845FC
+        "Erlang" => 0xB83998
+        "Julia" => 0xA270BA
+        "Objective-C" => 0x438EFF
+        "Assembly" => 0x6E4C13
+        "TeX" => 0x3D6117
+        "Markdown" => 0x083FA1
+        "MDX" => 0xFCB32C
+        "Bicep" => 0x519ABA
+        "Groovy" => 0x4298B8
+        "Vim Script" => 0x199F4B
+        "Emacs Lisp" => 0xC065DB
+        "CMake" => 0xDA3434
+        "Batchfile" => 0xC1F12E
+        "Solidity" => 0xAA6746
+        _ => 0x8B949E
+    }
+}
+
 priv fn read_card(v: std.json.Value) -> RepoCard {
+    let topics: Vec<str> = []
+    for t in move each(v, "repositoryTopics.nodes", { n => text(n, "topic.name") }) {
+        if !t.is_empty() && topics.len() < 7 { topics.push(t) }
+    }
     RepoCard {
         id: RepoId { owner: text(v, "owner.login"), name: text(v, "name") },
         about: text(v, "description"),
@@ -32,7 +103,44 @@ priv fn read_card(v: std.json.Value) -> RepoCard {
         stars: count(v, "stargazerCount"), forks: count(v, "forkCount"),
         is_private: flag(v, "isPrivate"), is_fork: flag(v, "isFork"), is_archived: flag(v, "isArchived"),
         pushed: epoch(text(v, "pushedAt")),
+        is_template: flag(v, "isTemplate"),
+        parent: text(v, "parent.nameWithOwner"),
+        license: read_license_label(text(v, "licenseInfo.spdxId"), text(v, "licenseInfo.name")),
+        topics,
+        open_issues: count(v, "issues.totalCount"),
+        open_pulls: count(v, "pullRequests.totalCount"),
     }
+}
+
+priv fn read_rest_card(v: std.json.Value) -> RepoCard {
+    let lang = text(v, "language")
+    let topics: Vec<str> = []
+    if at(v, "topics") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            if topics.len() >= 7 { break }
+            if arr.at_view(i) is .Some(item) && item.as_str() is .Some(s) && !s.is_empty() { topics.push(s.clone()) }
+        }
+    }
+    RepoCard {
+        id: RepoId { owner: text(v, "owner.login"), name: text(v, "name") },
+        about: text(v, "description"),
+        language: lang.clone(), language_color: if lang.is_empty() { 0 } else { language_color(lang) },
+        stars: count(v, "stargazers_count"), forks: count(v, "forks_count"),
+        is_private: flag(v, "private"), is_fork: flag(v, "fork"), is_archived: flag(v, "archived"),
+        pushed: epoch(text(v, "pushed_at")),
+        is_template: flag(v, "is_template"),
+        parent: text(v, "parent.full_name"),
+        license: read_license_label(text(v, "license.spdx_id"), text(v, "license.name")),
+        topics,
+    }
+}
+
+priv fn read_rest_cards(v: std.json.Value) -> Vec<RepoCard> {
+    let out: Vec<RepoCard> = []
+    for c in move each(v, "", { r => read_rest_card(r) }) {
+        if !c.id.name.is_empty() && !c.id.owner.is_empty() { out.push(move c) }
+    }
+    out
 }
 
 /// Whether the signed-in viewer can see draft releases on a repository.
@@ -145,6 +253,14 @@ priv fn AuthorList.push(mut list: AuthorList, entry: AuthorEntry) {
             list.actors[idx].avatar = entry.actor.avatar.clone()
             list.entries[idx].actor.avatar = entry.actor.avatar.clone()
         }
+        if !list.entries[idx].has_user && entry.has_user {
+            let kind = if entry.actor.kind == .Name { ActorKind.Account } else { entry.actor.kind }
+            list.actors[idx].login = login.clone()
+            list.actors[idx].kind = kind
+            list.entries[idx].actor.login = login.clone()
+            list.entries[idx].actor.kind = kind
+            list.entries[idx].has_user = true
+        }
         if !list.by_key.contains(key) { list.by_key.insert(key, idx) }
         if !email.is_empty() {
             let ekey = "e:$email"
@@ -153,7 +269,12 @@ priv fn AuthorList.push(mut list: AuthorList, entry: AuthorEntry) {
         return
     }
     let idx = list.actors.len()
-    let actor = Actor { login, avatar: entry.actor.avatar.clone() }
+    let kind: ActorKind = if entry.has_user {
+        if entry.actor.kind == .Name { .Account } else { entry.actor.kind }
+    } else {
+        .Name
+    }
+    let actor = Actor { login, avatar: entry.actor.avatar.clone(), kind }
     list.actors.push(actor.clone())
     list.entries.push(AuthorEntry { actor, has_user: entry.has_user, email: email.clone() })
     list.by_key.insert(key, idx)
@@ -166,14 +287,16 @@ priv fn AuthorList.push(mut list: AuthorList, entry: AuthorEntry) {
 priv fn read_git_actor_entry(v: std.json.Value) -> AuthorEntry {
     let email = text(v, "email")
     if has(v, "user.login") {
+        let login = text(v, "user.login")
+        let kind: ActorKind = if login.ends_with("[bot]") { .Bot } else { .Account }
         return AuthorEntry {
-            actor: Actor { login: text(v, "user.login"), avatar: either(text(v, "user.avatarUrl"), text(v, "avatarUrl")) },
+            actor: Actor { login, avatar: either(text(v, "user.avatarUrl"), text(v, "avatarUrl")), kind },
             has_user: true,
             email,
         }
     }
     AuthorEntry {
-        actor: Actor { login: text(v, "name"), avatar: text(v, "avatarUrl") },
+        actor: Actor { login: text(v, "name"), avatar: text(v, "avatarUrl"), kind: .Name },
         has_user: false,
         email,
     }
@@ -210,7 +333,7 @@ priv fn read_commit_in(v: std.json.Value) -> Commit {
 
 priv fn read_author(v: std.json.Value) -> Actor {
     if has(v, "author.user.login") { return Actor { login: text(v, "author.user.login"), avatar: either(text(v, "author.user.avatarUrl"), text(v, "author.avatarUrl")) } }
-    Actor { login: text(v, "author.name"), avatar: text(v, "author.avatarUrl") }
+    Actor { login: text(v, "author.name"), avatar: text(v, "author.avatarUrl"), kind: .Name }
 }
 
 /// Whether a line is formatted as a git trailer (`Token: value`) or a cherry-pick note.
@@ -305,7 +428,12 @@ priv fn parse_coauthor_line(line: str) -> Option<AuthorEntry> {
         login = if !name.is_empty() { name } else { email.clone() }
     }
     if login.is_empty() { return .None }
-    .Some(AuthorEntry { actor: Actor { login, avatar: "" }, has_user, email: email_low })
+    let kind: ActorKind = if has_user {
+        if login.ends_with("[bot]") { .Bot } else { .Account }
+    } else {
+        .Name
+    }
+    .Some(AuthorEntry { actor: Actor { login, avatar: "", kind }, has_user, email: email_low })
 }
 
 priv fn read_rest_commit_authors(v: std.json.Value, message: str) -> AuthorList {
@@ -314,7 +442,7 @@ priv fn read_rest_commit_authors(v: std.json.Value, message: str) -> AuthorList 
     let primary = if has(v, "author.login") {
         AuthorEntry { actor: read_actor(v, "author"), has_user: true, email: primary_email }
     } else {
-        AuthorEntry { actor: Actor { login: text(v, "commit.author.name"), avatar: "" }, has_user: false, email: primary_email }
+        AuthorEntry { actor: Actor { login: text(v, "commit.author.name"), avatar: "", kind: .Name }, has_user: false, email: primary_email }
     }
     list.push(primary)
     for line in trailing_trailer_lines(message) {
@@ -344,7 +472,7 @@ priv fn read_rest_commit_with_authors(v: std.json.Value, message: str, move auth
         .Some(nl) => (message[0..nl].trim().clone(), message[(nl + 1)..message.len()].trim().clone())
         .None => (message.trim().clone(), "")
     }
-    let fallback = if has(v, "author.login") { read_actor(v, "author") } else { Actor { login: text(v, "commit.author.name"), avatar: "" } }
+    let fallback = if has(v, "author.login") { read_actor(v, "author") } else { Actor { login: text(v, "commit.author.name"), avatar: "", kind: .Name } }
     let author = if authors.len() > 0 { authors[0].clone() } else { fallback }
     Commit { sha: text(v, "sha"), title, body, author, authors, at: epoch(text(v, "commit.committer.date")), check: .None, parents: each(v, "parents") { p => text(p, "sha") } }
 }
@@ -546,6 +674,17 @@ priv fn read_required_checks(v: std.json.Value) -> Vec<str> {
     out
 }
 
+/// What merged a pull request. Where the answer doesn't say, it is only a name: a bot taken for an account
+/// would lead to whoever has that name.
+priv fn read_merger_kind(v: std.json.Value) -> ActorKind {
+    if text(v, "mergedBy.login").ends_with("[bot]") { return .Bot }
+    match text(v, "mergedBy.__typename") {
+        "Bot" => .Bot
+        "" => .Name
+        _ => .Account
+    }
+}
+
 priv fn read_pull(v: std.json.Value) -> Pull {
     let check: Check = .None
     for c in each(v, "last.nodes", { n => Check.read(text(n, "commit.statusCheckRollup.state"), "") }) { check = c }
@@ -553,14 +692,14 @@ priv fn read_pull(v: std.json.Value) -> Pull {
         Reviewer { who: read_actor(r, "author"), state: .Some(read_review_state(text(r, "state"))) }
     }
     let asked = each(v, "reviewRequests.nodes") { r =>
-        Reviewer { who: Actor { login: either(text(r, "requestedReviewer.login"), text(r, "requestedReviewer.name")), avatar: text(r, "requestedReviewer.avatarUrl") }, state: .None }
+        Reviewer { who: Actor { login: either(text(r, "requestedReviewer.login"), text(r, "requestedReviewer.name")), avatar: text(r, "requestedReviewer.avatarUrl"), kind: if text(r, "requestedReviewer.login").is_empty() { .Name } else { .Account } }, state: .None }
     }
     // GitHub leaves out the names of teams this account can't see.
     for r in move asked { if !r.who.login.is_empty() { reviewers.push(move r) } }
     Pull {
         head: text(v, "headRefName"), base: text(v, "baseRefName"), head_owner: text(v, "headRepositoryOwner.login"),
         additions: count(v, "additions"), deletions: count(v, "deletions"), files: count(v, "changedFiles"), commits: count(v, "commits.totalCount"),
-        check, merged_by: text(v, "mergedBy.login"), merged_at: epoch(text(v, "mergedAt")), decision: text(v, "reviewDecision"),
+        check, merged_by: text(v, "mergedBy.login"), merged_by_kind: read_merger_kind(v), merged_at: epoch(text(v, "mergedAt")), decision: text(v, "reviewDecision"),
         mergeable: text(v, "mergeable"), reviewers,
         merge_state: text(v, "mergeStateStatus"),
         required_checks: read_required_checks(v),
@@ -878,4 +1017,294 @@ pub fn read_notification(v: std.json.Value) -> Notification {
         unread: flag(v, "unread"),
         updated_at: epoch(text(v, "updated_at")),
     }
+}
+
+/// Reads repository cards from `path`, skipping null/empty nodes.
+priv fn read_nonempty_cards(v: std.json.Value, path: str) -> Vec<RepoCard> {
+    let out: Vec<RepoCard> = []
+    for c in move each(v, path, { r => read_card(r) }) {
+        if !c.id.name.is_empty() && !c.id.owner.is_empty() { out.push(move c) }
+    }
+    out
+}
+
+priv fn read_contribution_level(s: str) -> u8 {
+    match s {
+        "FIRST_QUARTILE" => 1
+        "SECOND_QUARTILE" => 2
+        "THIRD_QUARTILE" => 3
+        "FOURTH_QUARTILE" => 4
+        _ => 0
+    }
+}
+
+priv fn read_contribution_calendar(owner: std.json.Value) -> Option<ContributionCalendar> {
+    let .Some(cal) = at(owner, "contributionsCollection.contributionCalendar") else { return .None }
+    let weeks = each(cal, "weeks") { w =>
+        ContributionWeek {
+            days: each(w, "contributionDays") { d =>
+                ContributionDay {
+                    date: text(d, "date"),
+                    count: count(d, "contributionCount"),
+                    level: read_contribution_level(text(d, "contributionLevel")),
+                }
+            },
+        }
+    }
+    .Some(ContributionCalendar { total: count(cal, "totalContributions"), weeks })
+}
+
+/// Extracts the rendered Unicode emoji from `status.emojiHTML` (stripping wrapper tags like `<div>🤓</div>`),
+/// falling back to `status.emoji` when no plain text is present.
+priv fn read_status_emoji(owner: std.json.Value) -> str {
+    let html = text(owner, "status.emojiHTML")
+    if !html.is_empty() {
+        let plain = strip_html_tags(html).trim()
+        if !plain.is_empty() { return plain }
+    }
+    text(owner, "status.emoji")
+}
+
+priv fn strip_html_tags(s: str) -> str {
+    let out = ""
+    let in_tag = false
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '<' {
+            if !in_tag && i > start { out.push(s[start..i]) }
+            in_tag = true
+        } else if b == '>' {
+            in_tag = false
+            start = i + 1
+        }
+    }
+    if !in_tag && start < s.len() { out.push(s[start..s.len()]) }
+    out
+}
+
+/// Picks a profile README filename from a GraphQL `Tree.entries` array, preferring `README.md`
+/// (case-insensitively) and falling back to other `readme.<markdown>` files.
+priv fn pick_profile_readme(entries: std.json.Value) -> str {
+    if !entries.is_array() { return "" }
+    let fallback = ""
+    for i in 0..entries.len() {
+        let .Some(e) = entries.at_view(i) else { continue }
+        if text(e, "type") != "blob" { continue }
+        let name = text(e, "name")
+        let low = std.text.ascii_lower_str(name)
+        if low == "readme.md" { return name }
+        if fallback.is_empty() && low.starts_with("readme.") && is_markdown(name) { fallback = name }
+    }
+    fallback
+}
+
+/// Detects a public profile README repository and file path from the GraphQL profile payload:
+/// `<login>/<login>` root README for Users, or `<org>/.github` `profile/README.md` for Organizations.
+priv fn find_profile_readme(v: std.json.Value, login: str, is_org: bool) -> (Option<RepoId>, str) {
+    let want_owner = std.text.ascii_lower_str(login)
+    let want_repo = if is_org { ".github" } else { want_owner.clone() }
+    let list_path = if is_org { "data.orgReadme.nodes" } else { "data.userReadme.nodes" }
+    let entries_path = if is_org { "profileDir.entries" } else { "root.entries" }
+    let .Some(nodes) = at(v, list_path) else { return (.None, "") }
+    if !nodes.is_array() { return (.None, "") }
+    for i in 0..nodes.len() {
+        let .Some(n) = nodes.at_view(i) else { continue }
+        if flag(n, "isPrivate") { continue }
+        let repo_owner = text(n, "owner.login")
+        let repo_name = text(n, "name")
+        if std.text.ascii_lower_str(repo_owner) != want_owner { continue }
+        if std.text.ascii_lower_str(repo_name) != want_repo { continue }
+        let .Some(entries) = at(n, entries_path) else { continue }
+        let file = pick_profile_readme(entries)
+        if !file.is_empty() {
+            let full_path = if is_org { "profile/$file" } else { file }
+            return (.Some(RepoId { owner: repo_owner, name: repo_name }), full_path)
+        }
+    }
+    (.None, "")
+}
+
+/// Reads REST `/users/{login}/social_accounts` array into `SocialLink`s.
+priv fn read_rest_social_accounts(v: std.json.Value) -> Vec<SocialLink> {
+    let out: Vec<SocialLink> = []
+    for item in move each(v, "", { s =>
+        let url = text(s, "url").trim()
+        let provider = std.text.ascii_upper_str(text(s, "provider").trim())
+        let display = rest_social_display(url)
+        SocialLink { provider, url, display }
+    }) {
+        if !item.url.is_empty() { out.push(move item) }
+    }
+    out
+}
+
+priv fn rest_social_display(url: str) -> str {
+    let s = url.trim()
+    for prefix in ["https://www.", "http://www.", "https://", "http://"] {
+        if std.text.ascii_lower_str(s).starts_with(prefix) {
+            s = s[prefix.len()..s.len()].clone()
+            break
+        }
+    }
+    while s.ends_with("/") { s = s[0..(s.len() - 1)].clone() }
+    s
+}
+
+/// Maximum topics displayed in an organization overview's "Most used topics" card (matches GitHub.com).
+pub const MAX_ORG_TOP_TOPICS: u64 = 5
+
+/// Accumulator for aggregating primary languages (by repo count) and organization topics (by frequency)
+/// across one or more `langSample.nodes` pages.
+struct ProfileLangSample {
+    lang_counts: Map<str, u64> = Map.new()
+    lang_colors: Map<str, u32> = Map.new()
+    lang_names: Vec<str> = []
+    topic_counts: Map<str, u64> = Map.new()
+    topic_names: Vec<str> = []
+}
+
+fn ProfileLangSample.ingest(mut s: ProfileLangSample, nodes: std.json.Value, is_org: bool, allow_private: bool) {
+    if !nodes.is_array() { return }
+    for i in 0..nodes.len() {
+        let .Some(n) = nodes.at_view(i) else { continue }
+        if !allow_private && flag(n, "isPrivate") { continue }
+        let lang = text(n, "primaryLanguage.name")
+        if !lang.is_empty() {
+            let count = (s.lang_counts.lookup(lang) ?? 0) + 1
+            if count == 1 {
+                s.lang_names.push(lang.clone())
+                let raw_color = text(n, "primaryLanguage.color")
+                let col = if raw_color.is_empty() { language_color(lang) } else { color_of(raw_color) }
+                s.lang_colors.insert(lang.clone(), col)
+            }
+            s.lang_counts.insert(lang.clone(), count)
+        }
+        if is_org {
+            for t in each(n, "repositoryTopics.nodes", { x => text(x, "topic.name") }) {
+                if t.is_empty() { continue }
+                let tc = (s.topic_counts.lookup(t) ?? 0) + 1
+                if tc == 1 { s.topic_names.push(t.clone()) }
+                s.topic_counts.insert(t.clone(), tc)
+            }
+        }
+    }
+}
+
+fn ProfileLangSample.build(mut s: ProfileLangSample) -> (Vec<Language>, Vec<str>) {
+    let lang_names = std.mem.take(mut s.lang_names)
+    lang_names.sort_by { a, b =>
+        let ca = s.lang_counts.lookup(a) ?? 0
+        let cb = s.lang_counts.lookup(b) ?? 0
+        if ca != cb { cb.cmp(ca) } else { std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) }
+    }
+    let top_languages: Vec<Language> = []
+    for lang in lang_names {
+        top_languages.push(Language {
+            name: lang.clone(),
+            color: s.lang_colors.lookup(lang) ?? 0x8B949E,
+            size: s.lang_counts.lookup(lang) ?? 0,
+        })
+    }
+    let topic_names = std.mem.take(mut s.topic_names)
+    topic_names.sort_by { a, b =>
+        let ca = s.topic_counts.lookup(a) ?? 0
+        let cb = s.topic_counts.lookup(b) ?? 0
+        if ca != cb { cb.cmp(ca) } else { std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) }
+    }
+    if topic_names.len() > MAX_ORG_TOP_TOPICS { topic_names.truncate(MAX_ORG_TOP_TOPICS) }
+    (top_languages, topic_names)
+}
+
+/// Aggregates primary languages (descending by repo count) and organization topics (descending by
+/// frequency, capped at `MAX_ORG_TOP_TOPICS`) from the GraphQL `langSample.nodes` payload.
+priv fn read_profile_lang_sample(owner: std.json.Value, is_org: bool, allow_private: bool) -> (Vec<Language>, Vec<str>) {
+    let .Some(nodes) = at(owner, "langSample.nodes") else { return ([], []) }
+    let sample = ProfileLangSample {}
+    sample.ingest(nodes, is_org, allow_private)
+    sample.build()
+}
+
+/// Parses a `Query.Profile` GraphQL response into a `Profile`, or `.None` when `repositoryOwner` is null.
+priv fn read_profile(v: std.json.Value) -> Option<Profile> {
+    let .Some(owner) = at(v, "data.repositoryOwner") else { return .None }
+    let typename = text(owner, "__typename")
+    let is_org = typename == "Organization"
+    if !is_org && typename != "User" { return .None }
+    let kind: ProfileKind = if is_org { .Organization } else { .User }
+    let login = text(owner, "login")
+    let id = text(owner, "id")
+    let pinned_raw = read_nonempty_cards(owner, "pinnedItems.nodes")
+    let has_pinned = pinned_raw.len() > 0
+    // Defense in depth: popular repositories on Overview must never include private projects.
+    let popular_public: Vec<RepoCard> = []
+    for c in move read_nonempty_cards(owner, "popular.nodes") {
+        if !c.is_private { popular_public.push(move c) }
+    }
+    let pinned = if has_pinned { move pinned_raw } else { move popular_public }
+    let recent_repos = if is_org { read_nonempty_cards(owner, "recent.nodes") } else { [] }
+    let orgs: Vec<Actor> = []
+    let member_list: Vec<Actor> = []
+    if !is_org {
+        for o in move each(owner, "organizations.nodes", { n => Actor { login: text(n, "login"), avatar: text(n, "avatarUrl") } }) {
+            if !o.login.is_empty() { orgs.push(move o) }
+        }
+    } else {
+        for m in move each(owner, "membersWithRole.nodes", { n => Actor { login: text(n, "login"), avatar: text(n, "avatarUrl") } }) {
+            if !m.login.is_empty() && member_list.len() < 12 { member_list.push(move m) }
+        }
+    }
+    let is_viewer = if is_org { false } else { flag(owner, "isViewer") }
+    let viewer_is_member = if is_org { flag(owner, "viewerIsAMember") } else { false }
+    let (top_languages, top_topics) = read_profile_lang_sample(owner, is_org, if is_org { viewer_is_member } else { is_viewer })
+    let contributions: Option<ContributionCalendar> = if is_org { .None } else { read_contribution_calendar(owner) }
+    let (readme_repo, readme_path) = find_profile_readme(v, login, is_org)
+    let socials = if is_org {
+        []
+    } else {
+        each(owner, "socialAccounts.nodes") { s =>
+            SocialLink { provider: text(s, "provider"), url: text(s, "url"), display: text(s, "displayName") }
+        }
+    }
+    let total_repos = count(owner, "repositories.totalCount")
+    let public_repos = if has(owner, "publicRepos.totalCount") { count(owner, "publicRepos.totalCount") } else { total_repos }
+    .Some(Profile {
+        id: id.clone(),
+        kind,
+        login,
+        name: text(owner, "name"),
+        avatar: text(owner, "avatarUrl"),
+        bio: if is_org { text(owner, "description") } else { text(owner, "bio") },
+        pronouns: if is_org { "" } else { text(owner, "pronouns") },
+        company: if is_org { "" } else { text(owner, "company") },
+        location: text(owner, "location"),
+        email: text(owner, "email"),
+        website: text(owner, "websiteUrl"),
+        twitter: text(owner, "twitterUsername"),
+        socials,
+        status_emoji: if is_org { "" } else { read_status_emoji(owner) },
+        status_message: if is_org { "" } else { text(owner, "status.message") },
+        followers: if is_org { 0 } else { count(owner, "followers.totalCount") },
+        following: if is_org { 0 } else { count(owner, "following.totalCount") },
+        repos: total_repos,
+        public_repos,
+        members: if is_org { count(owner, "membersWithRole.totalCount") } else { 0 },
+        starred: if is_org { 0 } else { count(owner, "starredRepositories.totalCount") },
+        created: epoch(text(owner, "createdAt")),
+        is_verified: if is_org { flag(owner, "isVerified") } else { false },
+        is_viewer,
+        viewer_is_member,
+        viewer_can_follow: if is_org { !id.is_empty() } else { flag(owner, "viewerCanFollow") },
+        viewer_is_following: flag(owner, "viewerIsFollowing"),
+        has_pinned,
+        pinned,
+        recent_repos,
+        orgs,
+        member_list,
+        top_languages,
+        top_topics,
+        contributions,
+        readme_repo,
+        readme_path,
+    })
 }

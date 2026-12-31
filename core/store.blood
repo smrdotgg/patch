@@ -133,7 +133,7 @@ priv fn is_notification_details_key(key: str) -> bool {
 }
 
 priv fn stale_time_for_key(key: str) -> u64 {
-    if key == "me" || key.starts_with("repo ") || is_notifications_key(key) || is_notification_details_key(key) { APP_STALE_MS }
+    if key == "me" || key.starts_with("repo ") || key.starts_with("profile ") || is_notifications_key(key) || is_notification_details_key(key) { APP_STALE_MS }
     else if key == "all-my-repos" { ALL_REPOS_STALE_MS }
     else { 0 }
 }
@@ -1529,6 +1529,55 @@ pub fn Store.error(s: Store, q: Query) -> Option<view ApiError> {
 /// Why a question's latest fetch failed, even while a cached answer is still held.
 pub fn Store.refresh_error(s: Store, q: Query) -> Option<view ApiError> { s.errors.get_view(q.key()) }
 
+/// Invalidates a cached `Profile` entry for `login` (case-insensitively). Active answers remain
+/// visible on screen while marked invalidated until the next `sync` reconciles with GitHub.
+pub fn Store.invalidate_profile(mut s: Store, login: str) {
+    let key = Query.Profile { login: login.clone() }.key()
+    s.cancel_disk_save(key)
+    if s.disk.remove(key) is .Some(_) { s.disk_deletes.push(key.clone()) }
+    s.disk_loads = [q.clone() for q in s.disk_loads if q.key() != key]
+    s.prefetch_queue = [q.clone() for q in s.prefetch_queue if q.key() != key]
+    if s.prefetch_inflight.contains(key) { let _ = s.prefetch_stale.insert(key.clone()) }
+    if s.asked.lookup(key) is .Some(a) {
+        let _ = s.retrying.remove(key)
+        if a.on_disk { s.disk_deletes.push(key.clone()) }
+        if a.loading {
+            s.asked.insert(key, Asked { stale: true, invalidated: true, on_disk: false, ..a })
+        } else if s.active.contains(key) && s.answers.contains(key) {
+            s.asked.insert(key, Asked { loading: false, used: a.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since: .None, retries: 0, on_disk: false })
+        } else {
+            let _ = s.answers.remove(key)
+            let _ = s.errors.remove(key)
+            let _ = s.asked.remove(key)
+            let _ = s.hydrated.remove(key)
+        }
+    }
+}
+
+/// Immediately updates `viewer_is_following` and `followers` on the cached `Profile` for `login`,
+/// cancels pending disk saves, and invalidates the profile entry so the next `sync` reconciles.
+pub fn Store.apply_follow(mut s: Store, login: str, following: bool) -> bool {
+    let key = Query.Profile { login: login.clone() }.key()
+    let .Some(ans) = s.answers.remove(key) else { return false }
+    let (next, hit): (Answer, bool) = match move ans {
+        .Profile { profile } => {
+            if profile.viewer_is_following != following {
+                profile.viewer_is_following = following
+                if following {
+                    profile.followers += 1
+                } else if profile.followers > 0 {
+                    profile.followers -= 1
+                }
+            }
+            (.Profile { profile: move profile }, true)
+        }
+        other => (move other, false)
+    }
+    s.answers.insert(key, move next)
+    if hit { s.invalidate_profile(login) }
+    hit
+}
+
 pub fn Store.repo(s: Store, id: RepoId) -> Option<view RepoInfo> {
     let .Some(a) = s.look(.Repo { repo: id.clone() }) else { return .None }
     if a is .Repo { info } { .Some(info) } else { .None }
@@ -1573,6 +1622,24 @@ pub fn Store.has_all_my_repos(s: Store) -> bool {
 /// Whether `Query.AllMyRepos` hit `MAX_ALL_REPOS_PAGES` before reaching the end of the account's repos.
 pub fn Store.all_my_repos_cut(s: Store) -> bool {
     if s.look(.AllMyRepos) is .Some(.AllRepos { is_cut, .. }) { is_cut } else { false }
+}
+
+pub fn Store.profile(s: Store, login: str) -> Option<view Profile> {
+    let .Some(a) = s.look(.Profile { login: login.clone() }) else { return .None }
+    if a is .Profile { profile } { .Some(profile) } else { .None }
+}
+
+pub fn Store.profile_repos(
+    s: Store,
+    login: str,
+    search: str,
+    page: u64,
+    repo_type: RepoTypeFilter = .All,
+    language: str = "",
+    sort: RepoSort = .Pushed,
+) -> Option<(Vec<RepoCard>, u64, bool)> {
+    let .Some(a) = s.look(.ProfileRepos { login: login.clone(), search: search.clone(), repo_type, language: language.clone(), sort, page }) else { return .None }
+    if a is .ProfileRepos { repos, total, more, .. } { .Some((repos.clone(), total, more)) } else { .None }
 }
 
 pub fn Store.dir(s: Store, repo: RepoId, rev: str, path: str) -> Option<view Vec<TreeEntry>> {

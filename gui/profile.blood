@@ -1,0 +1,1443 @@
+/// The page of a person or an organization: who they are, what they work on, and their repositories.
+namespace patch_gui
+
+/// Someone being followed, or no longer followed, until GitHub answers errand `errand`.
+pub struct Following { pub errand: u64, pub login: str, pub on: bool }
+
+/// Why following someone, or stopping, failed.
+pub struct FollowTrouble { pub login: str = "", pub on: bool = false, pub why: str = "" }
+
+/// Logins are the same in any case.
+priv fn is_same(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+/// Follows someone (or an organization) or stops, and shows that right away. One thing at a time:
+/// a click before GitHub has answered does nothing.
+pub fn App.set_following(mut a: App, login: str, on: bool) {
+    if a.follows.any({ f => is_same(f.login, login) }) { return }
+    let .Some(p) = a.store.profile(login) else { return }
+    if !can_follow(p) { return }
+    let org_id = if p.kind == .Organization { p.id.clone() } else { "" }
+    a.follow_trouble = FollowTrouble {}
+    let errand = a.run(.Follow { login: login.clone(), org_id, on })
+    a.follows.push(Following { errand, login: login.clone(), on })
+    let _ = a.store.apply_follow(login, on)
+}
+
+/// Takes what came of that.
+pub fn App.report_follow(mut a: App, id: u64, login: str, on: bool, move result: Result<(), patch.ApiError>) {
+    let n = a.follows.len()
+    a.follows.retain { f => f.errand != id }
+    if a.follows.len() == n { return }
+    // An answer that landed in between may be from before or after GitHub did it, so either way the
+    // profile is set to how it is now, and asked for again.
+    let _ = a.store.apply_follow(login, if result is .Ok(_) { on } else { !on })
+    if result is .Err(e) && a.page is .Profile { login: here, .. } && is_same(here, login) {
+        a.follow_trouble = FollowTrouble { login: login.clone(), on, why: follow_why(e) }
+    }
+    a.ask()
+}
+
+/// GitHub answers as if there were nobody when the token isn't allowed to follow, which `gh` doesn't ask for by itself.
+priv fn follow_why(e: patch.ApiError) -> str {
+    match e {
+        .NotFound | .Refused { .. } => "The GitHub CLI may not be allowed to follow people. Run gh auth refresh -h github.com -s user:follow in a terminal, then try again."
+        _ => e.message()
+    }
+}
+
+/// Also whoever is followed already, so that there is always a way back.
+priv fn can_follow(p: patch.Profile) -> bool {
+    if p.kind == .Organization { return !p.id.is_empty() && (p.viewer_can_follow || p.viewer_is_following) }
+    !p.is_viewer && (p.viewer_can_follow || p.viewer_is_following)
+}
+
+/// Whether someone is followed and by how many, as it will be once GitHub has answered, and whether that is still open.
+pub fn App.shown_following(a: App, p: patch.Profile) -> (bool, u64, bool) {
+    for f in a.follows {
+        if !is_same(f.login, p.login) { continue }
+        let n = if f.on == p.viewer_is_following { p.followers } else if f.on { p.followers + 1 } else if p.followers > 0 { p.followers - 1 } else { 0 }
+        return (f.on, n, true)
+    }
+    (p.viewer_is_following, p.followers, false)
+}
+
+// Widths, in one place so that measuring and drawing agree.
+
+pub const PROFILE_SIDE: f32 = 260.0
+priv const PROFILE_GAP: f32 = 24.0
+/// With less room than this the repositories are under each other.
+priv const TWO_CARDS_ROOM: f32 = 620.0
+priv const CARD_GAP: f32 = 16.0
+
+/// The profile that is on this page, once it has loaded.
+priv fn App.owner_here(a: App) -> Option<view patch.Profile> {
+    let .Profile { login, .. } = a.page else { return .None }
+    a.store.profile(login)
+}
+
+pub fn App.is_org(a: App) -> bool {
+    if a.owner_here() is .Some(p) { return p.kind == .Organization }
+    a.page is .Profile { org_hint: true, .. }
+}
+
+/// Whether a user's sidebar stands beside their content. Organizations use a top header instead.
+pub fn App.has_profile_side(a: App) -> bool { a.w >= 860.0 && !a.is_org() }
+/// Whether the Repositories tab shows the user sidebar beside the repository list.
+priv fn App.has_repos_side(a: App) -> bool { a.w >= 860.0 && a.owner_here() is .Some(p) && p.kind == .User }
+/// Whether the Organization Overview shows its right-hand People/Languages sidebar beside recent repos.
+priv fn App.has_org_side(a: App, p: patch.Profile) -> bool {
+    a.w >= 860.0 && p.kind == .Organization && (p.members > 0 || p.member_list.len() > 0 || org_top_languages(p).len() > 0 || org_top_topics(p).len() > 0)
+}
+pub fn App.profile_main_w(a: App) -> f32 { if a.has_profile_side() { a.full() - PROFILE_SIDE - PROFILE_GAP } else { a.full() } }
+priv fn App.repos_col_w(a: App) -> f32 { if a.has_repos_side() { a.full() - PROFILE_SIDE - PROFILE_GAP } else { a.full() } }
+priv fn App.org_feed_w(a: App, p: patch.Profile) -> f32 { if a.has_org_side(p) { a.full() - PROFILE_SIDE - PROFILE_GAP } else { a.full() } }
+priv fn App.readme_pad(a: App) -> f32 { if a.is_narrow() { 16.0 } else { 24.0 } }
+/// The README has an edge of 1 point too.
+pub fn App.profile_readme_w(a: App) -> f32 { a.profile_main_w() - a.readme_pad() * 2.0 - 2.0 }
+priv fn App.card_cols(a: App) -> u64 { if a.profile_main_w() >= TWO_CARDS_ROOM { 2 } else { 1 } }
+priv fn App.card_w(a: App) -> f32 { if a.card_cols() == 2 { std.f32.floor((a.profile_main_w() - CARD_GAP) / 2.0) } else { a.profile_main_w() } }
+/// The words in a card: 16 points and an edge on each side.
+priv fn App.card_in(a: App) -> f32 { a.card_w() - 34.0 }
+/// The words beside an organization's picture.
+priv fn App.band_w(a: App) -> f32 { a.full() - band_pic(a) - 16.0 }
+priv fn band_pic(a: App) -> f32 { if a.is_narrow() { 64.0 } else { 80.0 } }
+/// The words beside a person's picture, where that isn't above them.
+priv const SMALL_PIC: f32 = 96.0
+priv fn App.name_w(a: App) -> f32 { if a.has_profile_side() { PROFILE_SIDE } else { a.full() - SMALL_PIC - 16.0 } }
+priv fn App.row_w_in(col_w: f32) -> f32 { std.num.min(col_w, 900.0) }
+
+/// Builds a profile navigation link whose middle-click web URL uses `/orgs/<login>/repositories` for organizations.
+priv fn profile_link(to: patch.Page, is_org: bool) -> Link {
+    if is_org { .Both { act: .Go { page: to.clone() }, url: to.profile_url(true) } }
+    else { .Page { page: to.clone() } }
+}
+
+/// Whether any repository filter or non-default sort is active.
+pub fn has_repo_filter(search: str, repo_type: patch.RepoTypeFilter, language: str, sort: patch.RepoSort) -> bool {
+    !search.trim().is_empty() || repo_type != .All || !language.trim().is_empty() || sort != .Pushed
+}
+
+/// The question whose answer is the README of this page.
+pub fn App.profile_readme(a: App) -> Option<patch.Query> {
+    if !(a.page is .Profile { tab: .Overview, .. }) { return .None }
+    let .Some(p) = a.owner_here() else { return .None }
+    let .Some(repo) = p.readme_repo else { return .None }
+    if p.readme_path.is_empty() { return .None }
+    .Some(.Page { repo: repo.clone(), rev: "", path: p.readme_path.clone() })
+}
+
+/// The page that links in this page's documents start from. A profile shows a file of a repository.
+pub fn App.doc_page(a: App) -> patch.Page {
+    if a.profile_readme() is .Some(.Page { repo, rev, path }) { return .File { repo, rev, path } }
+    a.page.clone()
+}
+
+/// The text of a profile that can be selected.
+pub fn App.profile_prints(
+    a: App,
+    login: str,
+    tab: patch.ProfileTab,
+    search: str,
+    repo_type: patch.RepoTypeFilter,
+    language: str,
+    sort: patch.RepoSort,
+    page: u64,
+    mut out: Vec<(str, Print)>,
+) {
+    if tab == .Repositories {
+        if a.has_repos_side() && a.store.profile(login) is .Some(p) {
+            out.push(("name", Print { words: shown_name(p), width: a.name_w(), size: 24.0, lead: 30.0, heavy: true }))
+            if !p.bio.trim().is_empty() { out.push(("bio", Print { words: p.bio.trim(), width: a.bio_w(), size: 16.0, lead: 24.0, ink: .Fg })) }
+        }
+        let rw = App.row_w_in(a.repos_col_w())
+        if a.store.look(.ProfileRepos { login: login.clone(), search: search.clone(), repo_type, language: language.clone(), sort, page }) is .Some(.ProfileRepos { repos, .. }) {
+            for i in 0..repos.len() { if !repos[i].about.is_empty() { out.push(("repo$i", Print { words: repos[i].about.clone(), width: rw, size: 14.0, lead: 21.0, ink: .Muted })) } }
+        }
+        return
+    }
+    let .Some(p) = a.store.profile(login) else { return }
+    let is_org = p.kind == .Organization
+    let pill_w: f32 = if is_org {
+        (if p.is_verified { 84.0 } else { 0.0 }) + (if can_follow(p) && !a.is_narrow() { 108.0 } else { 0.0 })
+    } else { 0.0 }
+    out.push(("name", Print { words: shown_name(p), width: if is_org { std.num.max(a.band_w() - pill_w, 100.0) } else { a.name_w() }, size: 24.0, lead: 30.0, heavy: true, hugs: is_org }))
+    if !p.bio.trim().is_empty() { out.push(("bio", Print { words: p.bio.trim(), width: a.bio_w(), size: if is_org { 14.0 } else { 16.0 }, lead: if is_org { 21.0 } else { 24.0 }, ink: if is_org { .Muted } else { .Fg } })) }
+    for i in 0..p.pinned.len() { if !p.pinned[i].about.is_empty() { out.push(("pin$i", Print { words: p.pinned[i].about.clone(), width: a.card_in(), size: 12.0, lead: 18.0, ink: .Muted })) } }
+    if is_org {
+        let rw = App.row_w_in(a.org_feed_w(p) - 34.0)
+        for i in 0..p.recent_repos.len() {
+            if !p.recent_repos[i].about.is_empty() { out.push(("org-repo$i", Print { words: p.recent_repos[i].about.clone(), width: rw, size: 14.0, lead: 21.0, ink: .Muted })) }
+        }
+    }
+}
+
+priv fn App.bio_w(a: App) -> f32 { if a.is_org() { std.num.min(a.band_w(), 760.0) } else if a.has_profile_side() { PROFILE_SIDE } else { a.full() } }
+
+priv fn shown_name(p: patch.Profile) -> str { let name = p.name.trim(); if name.is_empty() { p.login.clone() } else { name } }
+
+/// Whose page it is, in the top bar. It gives way to the buttons.
+pub fn profile_name(a: App, l: Look, login: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let name = if a.store.profile(login) is .Some(p) { p.login.clone() } else { login.clone() }
+    link(mut v, "owner", name, bold(14.0), l.fg, l.accent, .Hug, .Page { page: profile_page(login) })
+}
+
+/// Overview, Repositories.
+pub fn profile_tabs(a: App, l: Look, login: str, at: patch.ProfileTab, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let repos: u64 = if a.store.profile(login) is .Some(p) { p.repo_badge_count() } else { 0 }
+    let is_org = a.is_org()
+    let repos_to = patch.Page.Profile { login: login.clone(), tab: .Repositories, org_hint: is_org }
+    v.row("tabs", ui.Box { h: .Fixed(48.0), gap: 8.0, align: .Start, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.inset) }) }) { mut v =>
+        tab(mut v, l, "Overview", .Book, 0, at == .Overview, .Page { page: profile_page(login) })
+        tab(mut v, l, "Repositories", .Repo, repos, at == .Repositories, profile_link(repos_to, is_org))
+    }
+    rule(mut v, "edge", l.border)
+}
+
+pub fn profile(
+    a: App,
+    l: Look,
+    login: str,
+    tab: patch.ProfileTab,
+    search: str,
+    repo_type: patch.RepoTypeFilter,
+    language: str,
+    sort: patch.RepoSort,
+    page: u64,
+    mut v: ui.View<Do>,
+) needs { Pictures, Targets } {
+    v.col("profile", ui.Box { w: .Fixed(a.full()), gap: 24.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 24.0, bottom: 0.0, specified: true } }) { mut v =>
+        let q = patch.Query.Profile { login: login.clone() }
+        if a.store.error(q) is .Some(e) { lost(a, l, q, e, mut v); return }
+        if tab == .Repositories {
+            if a.store.profile(login) is .Some(p) {
+                let t = a.follow_trouble
+                if !t.why.is_empty() && is_same(t.login, login) { banner(mut v, l, if t.on { "Couldn't follow ${p.login}" } else { "Couldn't unfollow ${p.login}" }, t.why, .Some(.HushFollow)) }
+                if a.has_repos_side() {
+                    let main_w = a.repos_col_w()
+                    v.row("cols", ui.Box { gap: PROFILE_GAP, align: .Start }) { mut v =>
+                        v.col("side", ui.Box { w: .Fixed(PROFILE_SIDE), gap: 16.0 }) { mut v => person_side(a, l, p, mut v) }
+                        v.col("main", ui.Box { w: .Fixed(main_w), gap: 16.0 }) { mut v =>
+                            profile_repositories(a, l, login, search, repo_type, language, sort, page, main_w, mut v)
+                        }
+                    }
+                    return
+                }
+            }
+            profile_repositories(a, l, login, search, repo_type, language, sort, page, a.full(), mut v)
+            return
+        }
+        let .Some(p) = a.store.profile(login) else { ghost(a, l, mut v); return }
+        let t = a.follow_trouble
+        if !t.why.is_empty() && is_same(t.login, login) { banner(mut v, l, if t.on { "Couldn't follow ${p.login}" } else { "Couldn't unfollow ${p.login}" }, t.why, .Some(.HushFollow)) }
+        if p.kind == .Organization { band(a, l, p, mut v) }
+        let box = ui.Box { gap: PROFILE_GAP, align: .Start }
+        if a.has_profile_side() {
+            v.row("cols", box) { mut v =>
+                v.col("side", ui.Box { w: .Fixed(PROFILE_SIDE), gap: 16.0 }) { mut v => person_side(a, l, p, mut v) }
+                v.col("main", ui.Box { w: .Fixed(a.profile_main_w()), gap: 24.0 }) { mut v => overview(a, l, p, mut v) }
+            }
+        } else {
+            v.col("cols", box) { mut v =>
+                if p.kind == .User { v.col("side", ui.Box { gap: 16.0 }) { mut v => person_side(a, l, p, mut v) } }
+                v.col("main", ui.Box { w: .Fixed(a.profile_main_w()), gap: 24.0 }) { mut v => overview(a, l, p, mut v) }
+            }
+        }
+    }
+}
+
+/// In place of a profile that isn't there or didn't load.
+priv fn lost(a: App, l: Look, q: patch.Query, e: patch.ApiError, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let gone = e is .NotFound
+    blank_with(mut v, l, "failed", if gone { .NoEntry } else { .Alert }, if gone { "User or organization not found" } else { "Couldn't load this profile" }) { mut v =>
+        if !gone && !printed(a, l, mut v, "why", "error/${q.key()}") { say(mut v, e.message(), regular(14.0), l.muted) }
+        v.spacer("s", .Fixed(1.0), .Fixed(4.0))
+        button(mut v, l, "Retry", .Some(.Sync), "Retry", .None, .Plain, .Plain { act: .Refresh })
+    }
+}
+
+/// The shape of a profile until it is there.
+priv fn ghost(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let pale = l.hover
+    if a.has_profile_side() {
+        v.row("ghost", ui.Box { gap: PROFILE_GAP, align: .Start }) { mut v =>
+            v.col("side", ui.Box { w: .Fixed(PROFILE_SIDE), gap: 16.0 }) { mut v =>
+                v.rect("pic", ui.Box { w: .Fixed(PROFILE_SIDE), h: .Fixed(PROFILE_SIDE), style: v.style(ui.Style { bg: .Some(pale), radius: PROFILE_SIDE / 2.0 }) })
+                bones(mut v, l, "bones", 5)
+            }
+            v.col("main", ui.Box { w: .Fixed(a.profile_main_w()), gap: 24.0 }) { mut v => ghost_cards(l, mut v) }
+        }
+        return
+    }
+    v.col("ghost", ui.Box { gap: PROFILE_GAP }) { mut v =>
+        v.row("side", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+            v.rect("pic", ui.Box { w: .Fixed(SMALL_PIC), h: .Fixed(SMALL_PIC), style: v.style(ui.Style { bg: .Some(pale), radius: SMALL_PIC / 2.0 }) })
+            bones(mut v, l, "bones", 2)
+        }
+        ghost_cards(l, mut v)
+    }
+}
+
+priv fn ghost_cards(l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.col("card", ui.Box { style: frame(mut v, l) }) { mut v => bones(mut v, l, "bones", 6) }
+    v.col("card2", ui.Box { style: frame(mut v, l) }) { mut v => bones(mut v, l, "bones", 3) }
+}
+
+/// Who a person is.
+priv fn person_side(a: App, l: Look, p: patch.Profile, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let beside = !a.has_profile_side()
+    let room = if beside { a.full() } else { PROFILE_SIDE }
+    if beside {
+        v.row("top", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+            square_or_round(mut v, l, "pic", p.login, p.avatar, SMALL_PIC, SMALL_PIC / 2.0)
+            v.col("names", ui.Box { w: .Fixed(a.name_w()), gap: 2.0 }) { mut v => person_names(a, l, p, mut v) }
+        }
+    } else {
+        square_or_round(mut v, l, "pic", p.login, p.avatar, PROFILE_SIDE, PROFILE_SIDE / 2.0)
+        v.col("names", ui.Box { gap: 2.0 }) { mut v => person_names(a, l, p, mut v) }
+    }
+    let status = "${p.status_emoji} ${p.status_message}".trim()
+    if !status.is_empty() {
+        v.row("status", ui.Box { w: .Fixed(room), pad: ui.Insets.xy(12.0, 6.0), style: frame(mut v, l) }) { mut v => prose_in(mut v, "t", status, regular(12.0), l.fg, room - 26.0) }
+    }
+    let (on, followers, busy) = a.shown_following(p)
+    if can_follow(p) {
+        let word = if on { "Unfollow" } else { "Follow" }
+        if busy { button_face(mut v, l, "follow", .None, word, .None, .Plain, false, true) }
+        else { button(mut v, l, "follow", .None, word, .None, .Plain, .Plain { act: .SetFollowing { login: p.login.clone(), on: !on } }, true) }
+    }
+    if !p.bio.trim().is_empty() && !printed(a, l, mut v, "bio", "bio") { prose_in(mut v, "bio", p.bio.trim(), regular(16.0), l.fg, room) }
+    if followers > 0 || p.following > 0 {
+        v.row("stats", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            icon(mut v, .People, 16.0, l.muted)
+            v.spacer("s", .Fixed(4.0), .Hug)
+            let url = "https://github.com/${p.login}"
+            stat_link(mut v, l, "followers", people_count(followers), if followers == 1 { "follower" } else { "followers" }, "$url?tab=followers")
+            say(mut v, "·", regular(14.0), l.muted)
+            stat_link(mut v, l, "following", people_count(p.following), "following", "$url?tab=following")
+        }
+    }
+    let facts = facts_of(p)
+    if facts.len() > 0 { v.col("facts", ui.Box { gap: 8.0 }) { mut v => for f in facts { profile_fact_wrapped(mut v, l, f, room) } } }
+    if p.orgs.len() > 0 {
+        rule(mut v, "orgs-r", l.soft)
+        v.col("orgs", ui.Box { gap: 8.0 }) { mut v =>
+            say(mut v, "Organizations", bold(16.0), l.fg)
+            let per_row: u64 = std.num.max(std.f32.floor((room + 6.0) / 38.0).to_u64(), 1)
+            let rows = (p.orgs.len() + per_row - 1) / per_row
+            for r in 0..rows {
+                v.row("r$r", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    for i in (r * per_row)..std.num.min((r + 1) * per_row, p.orgs.len()) {
+                        let o = p.orgs[i]
+                        square_or_round(mut v, l, "o$i", o.login, o.avatar, 32.0, 6.0)
+                        on_link(mut v, .Page { page: profile_page(o.login), prefetch: .Pointed })
+                        v.describe_click_label(o.login)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// GitHub-style compact counts (`8.9k`, `19.9k`, `103k`, `1.2m`).
+priv fn people_count(n: u64) -> str { patch.short_count(n) }
+
+priv fn stat_link(mut v: ui.View<Do>, l: Look, key: str, n: str, word: str, url: str) needs { Pictures, Targets } {
+    v.row(key, ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        words_in(mut v, "n", n, ui.Style { font: bold(14.0), color: .Some(l.fg), hover_color: .Some(l.accent), inherit_hover: true })
+        words_in(mut v, "t", word, ui.Style { font: regular(14.0), color: .Some(l.muted), hover_color: .Some(l.accent), inherit_hover: true })
+    }
+    on_link(mut v, .Web { url: url.clone() })
+}
+
+priv fn person_names(a: App, l: Look, p: patch.Profile, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let room = a.name_w()
+    let display = p.name.trim()
+    let has_display = !display.is_empty() && !is_same(display, p.login)
+    if !printed(a, l, mut v, "name", "name") { prose_in(mut v, "name", shown_name(p), bold(24.0), l.fg, room) }
+    if has_display {
+        // The longest logins are wider than the column in the usual size.
+        let size: f32 = if wide(mut v, p.login, regular(18.0)) + 1.0 > room { 13.0 } else { 18.0 }
+        line(mut v, "login", p.login, regular(size), l.muted, .Fill)
+    }
+    if !p.pronouns.is_empty() { line(mut v, "pronouns", p.pronouns, regular(14.0), l.muted, .Fill) }
+}
+
+/// Who an organization is.
+priv fn band(a: App, l: Look, p: patch.Profile, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let size = band_pic(a)
+    let (on, followers, busy) = a.shown_following(p)
+    let show_follow = can_follow(p)
+    let narrow = a.is_narrow()
+    v.row("band", ui.Box { gap: 16.0, align: .Start }) { mut v =>
+        square_or_round(mut v, l, "pic", p.login, p.avatar, size, 6.0)
+        v.col("words", ui.Box { w: .Fixed(a.band_w()), gap: 8.0 }) { mut v =>
+            v.row("title", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if !printed(a, l, mut v, "name", "name") { say(mut v, shown_name(p), bold(24.0), l.fg) }
+                if p.is_verified { outline_pill(mut v, "verified", "Verified", l.success, l.success) }
+                if show_follow && !narrow {
+                    v.space()
+                    let word = if on { "Unfollow" } else { "Follow" }
+                    if busy { button_face(mut v, l, "follow", .None, word, .None, .Small, false) }
+                    else { button(mut v, l, "follow", .None, word, .None, .Small, .Plain { act: .SetFollowing { login: p.login.clone(), on: !on } }) }
+                }
+            }
+            if show_follow && narrow {
+                let word = if on { "Unfollow" } else { "Follow" }
+                v.row("follow_row", ui.Box { w: .Hug }) { mut v =>
+                    if busy { button_face(mut v, l, "follow", .None, word, .None, .Small, false) }
+                    else { button(mut v, l, "follow", .None, word, .None, .Small, .Plain { act: .SetFollowing { login: p.login.clone(), on: !on } }) }
+                }
+            }
+            if !p.bio.trim().is_empty() && !printed(a, l, mut v, "bio", "bio") { prose_in(mut v, "bio", p.bio.trim(), regular(14.0), l.muted, a.bio_w()) }
+            if followers > 0 || p.members > 0 {
+                v.row("stats", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    icon(mut v, .People, 16.0, l.muted)
+                    if followers > 0 {
+                        stat_link(mut v, l, "followers", people_count(followers), if followers == 1 { "follower" } else { "followers" }, "https://github.com/orgs/${patch.encoded(p.login)}/followers")
+                    }
+                    if followers > 0 && p.members > 0 { say(mut v, "·", regular(14.0), l.muted) }
+                    if p.members > 0 {
+                        stat_link(mut v, l, "people", people_count(p.members), if p.members == 1 { "person" } else { "people" }, "https://github.com/orgs/${patch.encoded(p.login)}/people")
+                    }
+                }
+            }
+            let facts = facts_of(p)
+            if facts.len() > 0 {
+                // As many to a row as fit.
+                let rows: Vec<Vec<u64>> = [[]]
+                let used: f32 = 0.0
+                for i in 0..facts.len() {
+                    let w = fact_w(mut v, facts[i], a.band_w()) + 16.0
+                    if used + w > a.band_w() + 16.0 && rows[rows.len() - 1].len() > 0 { rows.push([]); used = 0.0 }
+                    let last = rows.len() - 1
+                    rows[last].push(i)
+                    used += w
+                }
+                v.col("facts", ui.Box { gap: 8.0 }) { mut v =>
+                    for r in 0..rows.len() { v.row_ix(r, ui.Box { gap: 16.0, align: .Center }) { mut v => for i in rows[r] { profile_fact(mut v, l, facts[i], a.band_w()) } } }
+                }
+            }
+        }
+    }
+}
+
+/// One line about someone, which leads somewhere unless `to` has no address.
+priv struct Fact { key: str, sign: Icon, words: str, to: Link }
+
+priv fn social_icon(provider: str, url: str) -> Icon {
+    let p = std.text.ascii_upper_str(provider.trim())
+    match p {
+        "YOUTUBE" | "TWITCH" => .Play
+        "TWITTER" | "X" | "MASTODON" | "BLUESKY" | "REDDIT" => .CommentDiscussion
+        "LINKEDIN" | "FACEBOOK" | "INSTAGRAM" => .People
+        "NPM" => .Package
+        _ => {
+            let low = std.text.ascii_lower_str(url)
+            if low.contains("youtube.com") || low.contains("youtu.be") || low.contains("twitch.tv") { .Play }
+            else if low.contains("bsky.app") || low.contains("mastodon") || low.contains("x.com/") || low.contains("twitter.com/") { .CommentDiscussion }
+            else { .Link }
+        }
+    }
+}
+
+/// Where someone is, works and can be found, without what they left out.
+priv fn facts_of(p: patch.Profile) -> Vec<Fact> {
+    let out: Vec<Fact> = []
+    let company = p.company.trim()
+    if !company.is_empty() {
+        let at = if company.starts_with("@") { company[1..company.len()].clone() } else { "" }
+        out.push(Fact { key: "company", sign: .Organization, words: company, to: if patch.is_profile_login(at) { .Page { page: profile_page(at), prefetch: .Pointed } } else { .Web { url: "" } } })
+    }
+    if !p.location.trim().is_empty() { out.push(Fact { key: "location", sign: .Location, words: p.location.trim(), to: .Web { url: "" } }) }
+    if !p.email.trim().is_empty() { out.push(Fact { key: "email", sign: .Mail, words: p.email.trim(), to: .Web { url: mail_url(p.email) } }) }
+    let seen: Set<str> = Set.new()
+    if !p.website.trim().is_empty() {
+        let url = web_url(p.website)
+        let _ = seen.insert(bare(url))
+        out.push(Fact { key: "website", sign: .Link, words: p.website.trim(), to: .Web { url } })
+    }
+    let handle = p.twitter.trim()
+    if handle.starts_with("@") { handle = handle[1..handle.len()].clone() }
+    if !handle.is_empty() {
+        let url = "https://x.com/${patch.encoded(handle)}"
+        let _ = seen.insert(bare(url))
+        out.push(Fact { key: "twitter", sign: .CommentDiscussion, words: "@$handle", to: .Web { url } })
+    }
+    for i in 0..p.socials.len() {
+        let s = p.socials[i]
+        let url = web_url(s.url)
+        // GitHub lists the same address here again.
+        if url.is_empty() || !seen.insert(bare(url)) { continue }
+        out.push(Fact {
+            key: "social$i",
+            sign: social_icon(s.provider, url),
+            words: if s.display.trim().is_empty() { s.url.trim() } else { s.display.trim() },
+            to: .Web { url },
+        })
+    }
+    out
+}
+
+/// An address as people write it, for the browser: `https://` goes before one without a scheme. Empty
+/// for anything that isn't an address on the web.
+pub fn web_url(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() || !is_plain(t) { return "" }
+    let low = std.text.ascii_lower_str(t)
+    // Nothing opens with its scheme in capitals.
+    for x in ["https://", "http://"] { if low.starts_with(x) { return "$x${t[x.len()..t.len()]}" } }
+    if t.starts_with("//") { return "https:$t" }
+    let end: u64 = 0
+    while end < t.len() && t.byte(end) != '/' && t.byte(end) != '?' && t.byte(end) != '#' { end += 1 }
+    // Not even a host.
+    if end == 0 || !t[0..end].clone().contains(".") { return "" }
+    for i in 0..end {
+        if t.byte(i) != ':' { continue }
+        // What is behind a host is a port. Otherwise this is another scheme, like `javascript:`.
+        if i == 0 || i + 1 == end { return "" }
+        for k in (i + 1)..end { if t.byte(k) < '0' || t.byte(k) > '9' { return "" } }
+    }
+    "https://$t"
+}
+
+/// Where to write to someone, or nothing for what is no address.
+pub fn mail_url(s: str) -> str {
+    let t = s.trim()
+    let ats: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '@' { ats += 1 }
+        if c == '?' || c == '&' || c == ',' || c == ':' || c == '%' { return "" }
+    }
+    if ats != 1 || !is_plain(t) || t.starts_with("@") || t.ends_with("@") { "" } else { "mailto:$t" }
+}
+
+/// Without spaces and what doesn't print.
+priv fn is_plain(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) <= 32 || s.byte(i) == 127 { return false } }
+    true
+}
+
+/// An address as it is compared: whatever its scheme and case, and by either name of X.
+priv fn bare(url: str) -> str {
+    let s = std.text.ascii_lower_str(url)
+    for x in ["https://", "http://", "www."] { if s.starts_with(x) { s = s[x.len()..s.len()].clone() } }
+    if s.starts_with("twitter.com/") { s = "x.com/${s[12..s.len()]}" }
+    while s.ends_with("/") { s = s[0..(s.len() - 1)].clone() }
+    s
+}
+
+priv fn fact_w(mut v: ui.View<Do>, f: Fact, room: f32) -> f32 needs { Pictures } { std.num.min(std.f32.ceil(wide(mut v, f.words, regular(14.0))) + 25.0, room) }
+
+priv fn profile_fact(mut v: ui.View<Do>, l: Look, f: Fact, room: f32) needs { Pictures, Targets } {
+    let goes = !(f.to is .Web { url: "" })
+    let ink = ui.Style { font: regular(14.0), color: .Some(l.fg), hover_color: if goes { .Some(l.accent) } else { .None }, inherit_hover: goes }
+    v.row(f.key, ui.Box { w: .Fixed(fact_w(mut v, f, room)), gap: 8.0, align: .Center }) { mut v =>
+        icon(mut v, f.sign, 16.0, l.muted)
+        line_in(mut v, "t", f.words, ink, .Fill)
+    }
+    if goes { on_link(mut v, f.to.clone()) }
+}
+
+/// Splits a long URL or fact string cleanly into lines that fit within `max_w` (breaking at spaces,
+/// `/`, `?`, `&`, `-`, `.`, or character boundaries so URLs are never ellipsized in the sidebar).
+priv fn wrap_fact_lines(mut v: ui.View<Do>, s: str, font: ui.Font, max_w: f32) -> Vec<str> needs { Pictures } {
+    let lim = std.num.max(max_w, 40.0)
+    if std.f32.ceil(wide(mut v, s, font)) <= lim { return [s.clone()] }
+    let out: Vec<str> = []
+    let start: u64 = 0
+    while start < s.len() {
+        while start < s.len() && s.byte(start) == ' ' { start += 1 }
+        if start >= s.len() { break }
+        let end = start
+        let best_break: u64 = 0
+        let last_fit = start
+        let i = start
+        while i < s.len() {
+            let next = i + 1
+            while next < s.len() && !s.is_char_boundary(next) { next += 1 }
+            let chunk = s[start..next].clone()
+            if std.f32.ceil(wide(mut v, chunk, font)) > lim {
+                if last_fit == start { last_fit = next }
+                break
+            }
+            last_fit = next
+            let b = s.byte(i)
+            if b == ' ' || b == '/' || b == '?' || b == '&' || b == '-' || b == '.' { best_break = next }
+            i = next
+            end = next
+        }
+        if end >= s.len() {
+            out.push(s[start..s.len()].trim())
+            break
+        }
+        let cut = if best_break > start && best_break <= last_fit { best_break } else { last_fit }
+        let piece = s[start..cut].trim()
+        if !piece.is_empty() { out.push(piece) }
+        start = cut
+    }
+    if out.len() == 0 { [s.clone()] } else { out }
+}
+
+/// A sidebar contact/social row whose text wraps onto multiple lines instead of truncating with ellipsis.
+priv fn profile_fact_wrapped(mut v: ui.View<Do>, l: Look, f: Fact, room: f32) needs { Pictures, Targets } {
+    let goes = !(f.to is .Web { url: "" })
+    let font = regular(14.0)
+    let text_w = std.num.max(room - 24.0, 40.0)
+    let lines = wrap_fact_lines(mut v, f.words, font, text_w)
+    let ink = ui.Style { font, color: .Some(l.fg), hover_color: if goes { .Some(l.accent) } else { .None }, inherit_hover: goes }
+    if lines.len() <= 1 {
+        profile_fact(mut v, l, f, room)
+        return
+    }
+    v.row(f.key, ui.Box { w: .Fixed(room), gap: 8.0, align: .Start }) { mut v =>
+        v.row("ic", ui.Box { w: .Fixed(16.0), h: .Fixed(20.0), align: .Center }) { mut v => icon(mut v, f.sign, 16.0, l.muted) }
+        v.col("t", ui.Box { w: .Fixed(text_w), gap: 0.0 }) { mut v =>
+            for i in 0..lines.len() {
+                line_in(mut v, "l$i", lines[i], ink, .Fill)
+            }
+        }
+    }
+    if goes { on_link(mut v, f.to.clone()) }
+}
+
+/// Top languages for an organization, preferring the 100-repo `top_languages` sample and falling
+/// back to pinned/recent repositories when absent.
+priv fn org_top_languages(p: patch.Profile) -> Vec<(str, u32)> {
+    if p.top_languages.len() > 0 {
+        let out: Vec<(str, u32)> = []
+        for l in p.top_languages {
+            if out.len() >= 5 { break }
+            if !l.name.is_empty() { out.push((l.name.clone(), l.color)) }
+        }
+        if out.len() > 0 { return out }
+    }
+    let seen_repos: Set<str> = Set.new()
+    let counts: Map<str, u64> = Map.new()
+    let colors: Map<str, u32> = Map.new()
+    let order: Vec<str> = []
+    for r in p.recent_repos {
+        if !seen_repos.insert(r.id.slug()) || r.language.is_empty() { continue }
+        let n = (counts.lookup(r.language) ?? 0) + 1
+        if n == 1 { order.push(r.language.clone()); colors.insert(r.language.clone(), r.language_color) }
+        counts.insert(r.language.clone(), n)
+    }
+    for r in p.pinned {
+        if !seen_repos.insert(r.id.slug()) || r.language.is_empty() { continue }
+        let n = (counts.lookup(r.language) ?? 0) + 1
+        if n == 1 { order.push(r.language.clone()); colors.insert(r.language.clone(), r.language_color) }
+        counts.insert(r.language.clone(), n)
+    }
+    order.sort_by { a, b =>
+        let ca = counts.lookup(a) ?? 0
+        let cb = counts.lookup(b) ?? 0
+        if ca != cb { cb.cmp(ca) } else { a.cmp(b) }
+    }
+    let out: Vec<(str, u32)> = []
+    for lang in order {
+        if out.len() >= 5 { break }
+        out.push((lang.clone(), colors.lookup(lang) ?? 0x8B949E))
+    }
+    out
+}
+
+/// Most used topics for an organization (capped at 5 to match GitHub.com), preferring the sampled
+/// `top_topics` and falling back to pinned/recent repositories when absent.
+priv fn org_top_topics(p: patch.Profile) -> Vec<str> {
+    if p.top_topics.len() > 0 {
+        let out: Vec<str> = []
+        for t in p.top_topics {
+            if out.len() >= patch.MAX_ORG_TOP_TOPICS { break }
+            if !t.is_empty() { out.push(t.clone()) }
+        }
+        if out.len() > 0 { return out }
+    }
+    let seen_repos: Set<str> = Set.new()
+    let counts: Map<str, u64> = Map.new()
+    let order: Vec<str> = []
+    for r in p.recent_repos {
+        if !seen_repos.insert(r.id.slug()) { continue }
+        for t in r.topics {
+            if t.is_empty() { continue }
+            let n = (counts.lookup(t) ?? 0) + 1
+            if n == 1 { order.push(t.clone()) }
+            counts.insert(t.clone(), n)
+        }
+    }
+    for r in p.pinned {
+        if !seen_repos.insert(r.id.slug()) { continue }
+        for t in r.topics {
+            if t.is_empty() { continue }
+            let n = (counts.lookup(t) ?? 0) + 1
+            if n == 1 { order.push(t.clone()) }
+            counts.insert(t.clone(), n)
+        }
+    }
+    order.sort_by { a, b =>
+        let ca = counts.lookup(a) ?? 0
+        let cb = counts.lookup(b) ?? 0
+        if ca != cb { cb.cmp(ca) } else { a.cmp(b) }
+    }
+    if order.len() > patch.MAX_ORG_TOP_TOPICS { order.truncate(patch.MAX_ORG_TOP_TOPICS) }
+    order
+}
+
+/// What someone shows of their work.
+priv fn overview(a: App, l: Look, p: patch.Profile, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let has_readme = readme_card(a, l, p, mut v)
+    if p.pinned.len() > 0 { cards(a, l, p, mut v) }
+    if p.kind == .Organization {
+        if p.recent_repos.len() > 0 {
+            org_overview_feed(a, l, p, mut v)
+        } else if !has_readme && p.pinned.len() == 0 {
+            blank(mut v, l, "none", .Repo, "Nothing here yet", "${p.login} doesn't have any public repositories yet.")
+        }
+        return
+    }
+    if !has_readme && p.pinned.len() == 0 {
+        blank(mut v, l, "none", .Repo, "No public repositories", "${p.login} doesn't have any public repositories yet.")
+    }
+    if p.contributions is .Some(cal) && cal.weeks.len() > 0 { contributions(a, l, cal, mut v) }
+}
+
+/// Organization Overview repository feed (top 10 recently pushed repos + "View all repositories")
+/// alongside the People, Top languages, and Most used topics sidebar.
+priv fn org_overview_feed(a: App, l: Look, p: patch.Profile, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let feed_w = a.org_feed_w(p)
+    let side = a.has_org_side(p)
+    let langs = org_top_languages(p)
+    let topics = org_top_topics(p)
+    let has_summary = p.members > 0 || p.member_list.len() > 0 || langs.len() > 0 || topics.len() > 0
+    if side {
+        v.row("org_body", ui.Box { gap: PROFILE_GAP, align: .Start }) { mut v =>
+            v.col("feed", ui.Box { w: .Fixed(feed_w), gap: 12.0 }) { mut v => org_recent_list(a, l, p, feed_w, mut v) }
+            v.col("org_side", ui.Box { w: .Fixed(PROFILE_SIDE), gap: 16.0 }) { mut v => org_side_cards(l, p, langs, topics, PROFILE_SIDE, mut v) }
+        }
+        return
+    }
+    v.col("org_body", ui.Box { gap: 24.0 }) { mut v =>
+        v.col("feed", ui.Box { w: .Fixed(feed_w), gap: 12.0 }) { mut v => org_recent_list(a, l, p, feed_w, mut v) }
+        if has_summary {
+            v.col("org_side", ui.Box { w: .Fixed(feed_w), gap: 16.0 }) { mut v => org_side_cards(l, p, langs, topics, feed_w, mut v) }
+        }
+    }
+}
+
+priv fn org_recent_list(a: App, l: Look, p: patch.Profile, col_w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        say(mut v, "Repositories", regular(16.0), l.fg)
+        if p.repo_badge_count() > 0 { counter(mut v, l, "n", if p.repo_badge_count() >= 5000 { "5k+" } else { patch.short_count(p.repo_badge_count()) }) }
+    }
+    v.col("list", ui.Box { w: .Fixed(col_w), style: frame(mut v, l) }) { mut v =>
+        let inner_w = col_w - 34.0
+        for i in 0..p.recent_repos.len() {
+            if i > 0 { rule(mut v, "r$i", l.border) }
+            v.col_ix(i, ui.Box { w: .Fixed(col_w - 2.0), pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                own_row(a, l, i, p.recent_repos[i], p.login, inner_w, "org-repo$i", mut v)
+            }
+        }
+    }
+    let all_to = patch.Page.Profile { login: p.login.clone(), tab: .Repositories, org_hint: true }
+    button(mut v, l, "view_all", .None, "View all repositories", .None, .Plain, .Link { to: profile_link(all_to, true) }, true)
+}
+
+priv fn org_side_cards(l: Look, p: patch.Profile, langs: Vec<(str, u32)>, topics: Vec<str>, side_w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    if p.members > 0 || p.member_list.len() > 0 {
+        let inner_w = std.num.max(side_w - 34.0, 32.0)
+        v.col("people", ui.Box { w: .Fixed(side_w), gap: 10.0, pad: ui.Insets.all(16.0), style: frame(mut v, l) }) { mut v =>
+            v.row("h", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                say(mut v, "People", bold(14.0), l.fg)
+                if p.members > 0 { counter(mut v, l, "n", patch.short_count(p.members)) }
+            }
+            if p.member_list.len() > 0 {
+                let per_row: u64 = std.num.max(std.f32.floor((inner_w + 6.0) / 38.0).to_u64(), 1)
+                let rows = (p.member_list.len() + per_row - 1) / per_row
+                v.col("avatars", ui.Box { w: .Fixed(inner_w), gap: 6.0 }) { mut v =>
+                    for r in 0..rows {
+                        v.row("r$r", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            for i in (r * per_row)..std.num.min((r + 1) * per_row, p.member_list.len()) {
+                                let m = p.member_list[i]
+                                avatar(mut v, l, "m$i", m, 32.0)
+                                on_link(mut v, .Page { page: profile_page(m.login), prefetch: .Pointed })
+                                v.describe_click_label(m.login)
+                            }
+                        }
+                    }
+                }
+            }
+            link(mut v, "all", "View people on GitHub", regular(12.0), l.accent, l.accent, .Hug, .Web { url: "https://github.com/orgs/${patch.encoded(p.login)}/people" })
+        }
+    }
+    if langs.len() > 0 {
+        v.col("langs", ui.Box { w: .Fixed(side_w), gap: 8.0, pad: ui.Insets.all(16.0), style: frame(mut v, l) }) { mut v =>
+            say(mut v, "Top languages", bold(14.0), l.fg)
+            for i in 0..langs.len() {
+                let (lang, color) = langs[i]
+                let to = patch.Page.Profile { login: p.login.clone(), tab: .Repositories, language: lang.clone(), org_hint: true }
+                v.row("l$i", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.rect("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(rgb(color)), radius: 6.0 }) })
+                    words_in(mut v, "t", lang, ui.Style { font: regular(13.0), color: .Some(l.muted), hover_color: .Some(l.accent), inherit_hover: true })
+                }
+                on_link(mut v, profile_link(to, true))
+            }
+        }
+    }
+    if topics.len() > 0 {
+        v.col("topics_box", ui.Box { w: .Fixed(side_w), gap: 8.0, pad: ui.Insets.all(16.0), style: frame(mut v, l) }) { mut v =>
+            say(mut v, "Most used topics", bold(14.0), l.fg)
+            topic_chips(l, topics, side_w - 34.0, .Some(p.login.clone()), true, mut v)
+        }
+    }
+}
+
+/// The README that someone put on their profile. False when there is none to show.
+priv fn readme_card(a: App, l: Look, p: patch.Profile, mut v: ui.View<Do>) -> bool needs { Pictures, Targets } {
+    let .Some(q) = a.profile_readme() else { return false }
+    let .Page { repo, path, .. } = q else { return false }
+    let error = a.store.error(q)
+    if error is .Some(.NotFound) { return false }
+    v.col("readme", ui.Box { style: frame(mut v, l) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(a.readme_pad(), 0.0) }) { mut v =>
+            icon(mut v, .Book, 16.0, l.muted)
+            let words = "${repo.owner}/${p.readme_path}"
+            let w = std.num.min(std.f32.ceil(wide(mut v, words, bold(12.0))) + 1.0, a.profile_readme_w() - 24.0)
+            link(mut v, "file", words, bold(12.0), l.fg, l.accent, .Fixed(w), .Page { page: .File { repo: repo.clone(), rev: "", path: path.clone() } })
+        }
+        rule(mut v, "r", l.border)
+        v.col("in", ui.Box { pad: ui.Insets.all(a.readme_pad()) }) { mut v =>
+            if error is .Some(e) { prose(mut v, "why", e.message(), regular(14.0), l.muted) } else { paper(a, l, mut v, "page") }
+        }
+    }
+    true
+}
+
+/// Up to six repositories: the ones someone chose, or else those with the most stars.
+priv fn cards(a: App, l: Look, p: patch.Profile, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let cols = a.card_cols()
+    let n = std.num.min(p.pinned.len(), 6)
+    v.col("repos", ui.Box { gap: CARD_GAP }) { mut v =>
+        say(mut v, if p.has_pinned { "Pinned" } else { "Popular repositories" }, regular(16.0), l.fg)
+        for r in 0..((n + cols - 1) / cols) {
+            // Cards beside each other are as tall as the taller one.
+            let h: f32 = 0.0
+            for i in (r * cols)..std.num.min((r + 1) * cols, n) { h = std.num.max(h, card_h(a, p.pinned[i], p.login, i, mut v)) }
+            v.row_ix(r, ui.Box { gap: CARD_GAP, align: .Start }) { mut v =>
+                for i in (r * cols)..std.num.min((r + 1) * cols, n) { card(a, l, i, p.pinned[i], p.login, h, mut v) }
+            }
+        }
+    }
+}
+
+priv const NAME_ROW: f32 = 24.0
+priv const PILL_ROW: f32 = 28.0
+priv const FORK_ROW: f32 = 20.0
+
+/// How tall a card is with all its words.
+priv fn card_h(a: App, r: patch.RepoCard, own: str, i: u64, mut v: ui.View<Do>) -> f32 needs { Pictures } {
+    let h: f32 = 34.0 + NAME_ROW
+    if !is_beside(mut v, r, own, bold(14.0), a.card_in() - 24.0) { h += PILL_ROW }
+    if r.is_fork && !r.parent.is_empty() { h += 4.0 + FORK_ROW }
+    if !r.about.is_empty() { h += 8.0 + if a.laid.get_view("pin$i") is .Some(d) { d.h } else { std.f32.ceil(wide(mut v, r.about, regular(12.0)) / a.card_in() + 0.5) * 18.0 } }
+    if has_facts(r) { h += 28.0 }
+    h
+}
+
+priv fn has_facts(r: patch.RepoCard) -> bool { !r.language.is_empty() || r.stars > 0 || r.forks > 0 }
+
+priv fn fork_parent_line(l: Look, parent: str, width: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let prefix = "Forked from "
+    let pw = std.f32.ceil(wide(mut v, prefix, regular(12.0))) + 1.0
+    let link_w = std.num.max(width - pw, 40.0)
+    v.row("forked", ui.Box { w: .Fixed(width), h: .Fixed(FORK_ROW), gap: 0.0, align: .Center }) { mut v =>
+        say(mut v, prefix, regular(12.0), l.muted)
+        let nw = std.num.min(std.f32.ceil(wide(mut v, parent, regular(12.0))) + 1.0, link_w)
+        if patch.RepoId.parse(parent) is .Some(pr) {
+            link(mut v, "parent", parent, regular(12.0), l.muted, l.accent, .Fixed(nw), .Page { page: .Code { repo: pr, rev: "", path: "" } })
+        } else {
+            line(mut v, "parent", parent, regular(12.0), l.muted, .Fixed(nw))
+        }
+    }
+}
+
+priv fn card(a: App, l: Look, i: u64, r: patch.RepoCard, own: str, h: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.col_ix(i, ui.Box { w: .Fixed(a.card_w()), h: .Fixed(h), pad: ui.Insets.all(17.0), style: frame(mut v, l) }) { mut v =>
+        repo_name(l, r, own, bold(14.0), .Some(.Repo), a.card_in(), mut v)
+        if r.is_fork && !r.parent.is_empty() {
+            v.spacer("fs", .Fixed(1.0), .Fixed(4.0))
+            fork_parent_line(l, r.parent, a.card_in(), mut v)
+        }
+        if !r.about.is_empty() {
+            v.spacer("s", .Fixed(1.0), .Fixed(8.0))
+            if !printed(a, l, mut v, "a", "pin$i") { prose_in(mut v, "a", r.about, regular(12.0), l.muted, a.card_in()) }
+        }
+        if has_facts(r) {
+            v.space()
+            v.row("f", ui.Box { h: .Fixed(20.0), gap: 16.0, align: .Center }) { mut v => repo_facts(l, r, mut v) }
+        }
+    }
+}
+
+/// A repository's name as it is said on its owner's page.
+priv fn name_on(r: patch.RepoCard, own: str) -> str { if is_same(r.id.owner, own) { r.id.name.clone() } else { r.id.slug() } }
+
+/// What a repository is, in pills. When a fork has a known parent, `"Forked from <parent>"` replaces
+/// the generic `Fork` pill, matching GitHub.com.
+priv fn kinds_of(r: patch.RepoCard) -> Vec<str> {
+    let vis = if r.is_template {
+        if r.is_archived { if r.is_private { "Private template archive" } else { "Public template archive" } }
+        else if r.is_private { "Private template" } else { "Public template" }
+    } else if r.is_archived {
+        if r.is_private { "Private archive" } else { "Public archive" }
+    } else if r.is_private { "Private" } else { "Public" }
+    let out: Vec<str> = [vis]
+    if r.is_fork && r.parent.is_empty() { out.push("Fork") }
+    out
+}
+
+/// Whether the pills fit behind the whole name.
+priv fn is_beside(mut v: ui.View<Do>, r: patch.RepoCard, own: str, font: ui.Font, room: f32) -> bool needs { Pictures } {
+    let w = std.f32.ceil(wide(mut v, name_on(r, own), font)) + 1.0
+    for k in kinds_of(r) { w += std.f32.ceil(wide(mut v, k, medium(12.0))) + 23.0 }
+    w <= room
+}
+
+/// The name as a link and the pills, behind it or else under it. The sign is for cards.
+priv fn repo_name(l: Look, r: patch.RepoCard, own: str, font: ui.Font, sign: Option<Icon>, width: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let room = if sign is .Some(_) { width - 24.0 } else { width }
+    let beside = is_beside(mut v, r, own, font, room)
+    v.row("n", ui.Box { h: .Fixed(std.num.max(NAME_ROW, line_box(font))), gap: 8.0, align: .Center }) { mut v =>
+        if sign is .Some(i) { icon(mut v, i, 16.0, l.muted) }
+        let name = name_on(r, own)
+        let w = std.num.min(std.f32.ceil(wide(mut v, name, font)) + 1.0, room)
+        link(mut v, "to", name, font, l.accent, l.accent, .Fixed(w), .Page { page: .Code { repo: r.id.clone(), rev: "", path: "" } })
+        if beside { for k in kinds_of(r) { outline_pill(mut v, k, k, l.muted, l.border) } }
+    }
+    if !beside { v.row("kinds", ui.Box { h: .Fixed(PILL_ROW), gap: 8.0, align: .End }) { mut v => for k in kinds_of(r) { outline_pill(mut v, k, k, l.muted, l.border) } } }
+}
+
+/// Available languages for the Language filter dropdown: collected strictly from the account's
+/// 100-repo sample, loaded profile cards, current page, and active selection (no synthetic guesses).
+priv fn available_languages(a: App, login: str, current: str, q: patch.Query) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    if !current.trim().is_empty() && seen.insert(std.text.ascii_lower_str(current.trim())) {
+        out.push(current.trim().clone())
+    }
+    if a.store.profile(login) is .Some(p) {
+        for lang in p.top_languages {
+            if !lang.name.is_empty() && seen.insert(std.text.ascii_lower_str(lang.name)) { out.push(lang.name.clone()) }
+        }
+        for r in p.pinned {
+            if !r.language.is_empty() && seen.insert(std.text.ascii_lower_str(r.language)) { out.push(r.language.clone()) }
+        }
+        for r in p.recent_repos {
+            if !r.language.is_empty() && seen.insert(std.text.ascii_lower_str(r.language)) { out.push(r.language.clone()) }
+        }
+    }
+    if a.store.look(q) is .Some(.ProfileRepos { repos, .. }) {
+        for r in repos {
+            if !r.language.is_empty() && seen.insert(std.text.ascii_lower_str(r.language)) { out.push(r.language.clone()) }
+        }
+    }
+    out.sort_by { x, y => std.text.ascii_lower_str(x).cmp(std.text.ascii_lower_str(y)) }
+    out
+}
+
+priv fn filter_dropdown_item(
+    mut v: ui.View<Do>,
+    l: Look,
+    key: str,
+    label: str,
+    chosen: bool,
+    to: patch.Page,
+    is_org: bool,
+) needs { Pictures, Targets } {
+    let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+    v.row(key, ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: item }) { mut v =>
+        v.col("tick", ui.Box { w: .Fixed(16.0) }) { mut v => if chosen { icon(mut v, .Check, 16.0, l.fg) } }
+        line(mut v, "name", label, regular(13.0), l.fg, .Fill)
+    }
+    on_link(mut v, profile_link(to, is_org))
+    v.describe_label(label)
+    v.describe_radio(chosen)
+}
+
+priv fn type_dropdown(
+    a: App,
+    l: Look,
+    login: str,
+    search: str,
+    repo_type: patch.RepoTypeFilter,
+    language: str,
+    sort: patch.RepoSort,
+    is_org: bool,
+    can_private: bool,
+    mut v: ui.View<Do>,
+) needs { Pictures, Targets } {
+    let type_label = if repo_type == .All { "Type" } else { "Type: ${repo_type.label()}" }
+    let type_w = std.f32.ceil(button_w(mut v, .None, type_label, .Some(.TriangleDown), .Plain))
+    v.col("type_dd", ui.Box { w: .Fixed(type_w), h: .Fixed(32.0), align: .Start }) { mut v =>
+        button(mut v, l, "Type", .None, type_label, .Some(.TriangleDown), .Plain, .Plain { act: .Pop { menu: .RepoType } })
+        if a.menu == .RepoType {
+            let st = menu_style(mut v, l)
+            v.col("type_menu", ui.Box { w: .Fixed(180.0), pad: ui.Insets.all(6.0), style: st }) { mut v =>
+                let types: Vec<patch.RepoTypeFilter> = if can_private {
+                    [.All, .Public, .Private, .Sources, .Forks, .Archived, .Templates]
+                } else {
+                    [.All, .Public, .Sources, .Forks, .Archived, .Templates]
+                }
+                for t in types {
+                    let to = patch.Page.Profile { login: login.clone(), tab: .Repositories, search: search.clone(), repo_type: t, language: language.clone(), sort, page: 1, org_hint: is_org }
+                    filter_dropdown_item(mut v, l, t.label(), t.label(), t == repo_type, to, is_org)
+                }
+            }
+        }
+    }
+}
+
+priv fn lang_dropdown(
+    a: App,
+    l: Look,
+    login: str,
+    search: str,
+    repo_type: patch.RepoTypeFilter,
+    language: str,
+    sort: patch.RepoSort,
+    q: patch.Query,
+    is_org: bool,
+    mut v: ui.View<Do>,
+) needs { Pictures, Targets } {
+    let lang_label = if language.is_empty() { "Language" } else { cut_short(language, 14) }
+    let lang_w = std.f32.ceil(button_w(mut v, .None, lang_label, .Some(.TriangleDown), .Plain))
+    v.col("lang_dd", ui.Box { w: .Fixed(lang_w), h: .Fixed(32.0), align: .Start }) { mut v =>
+        button(mut v, l, "Language", .None, lang_label, .Some(.TriangleDown), .Plain, .Plain { act: .Pop { menu: .RepoLanguage } })
+        if a.menu == .RepoLanguage {
+            let st = menu_style(mut v, l)
+            let langs = available_languages(a, login, language, q)
+            v.col("lang_menu", ui.Box { w: .Fixed(200.0), style: st }) { mut v =>
+                v.scroll("in", ui.Box { pad: ui.Insets.all(6.0), max_h: 280.0 }) { mut v =>
+                    let all_to = patch.Page.Profile { login: login.clone(), tab: .Repositories, search: search.clone(), repo_type, language: "", sort, page: 1, org_hint: is_org }
+                    filter_dropdown_item(mut v, l, "All", "All", language.is_empty(), all_to, is_org)
+                    for lang in langs {
+                        let to = patch.Page.Profile { login: login.clone(), tab: .Repositories, search: search.clone(), repo_type, language: lang.clone(), sort, page: 1, org_hint: is_org }
+                        filter_dropdown_item(mut v, l, lang, lang, is_same(language, lang), to, is_org)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sort_dropdown(
+    a: App,
+    l: Look,
+    login: str,
+    search: str,
+    repo_type: patch.RepoTypeFilter,
+    language: str,
+    sort: patch.RepoSort,
+    is_org: bool,
+    align_end: bool,
+    mut v: ui.View<Do>,
+) needs { Pictures, Targets } {
+    let eff_sort = patch.effective_repo_sort(search, sort)
+    let sort_label = if eff_sort == .Pushed { "Sort" } else { "Sort: ${eff_sort.label()}" }
+    let sort_w = std.f32.ceil(button_w(mut v, .None, sort_label, .Some(.TriangleDown), .Plain))
+    let clean_search = patch.strip_sort_qualifiers(search)
+    v.col("sort_dd", ui.Box { w: .Fixed(sort_w), h: .Fixed(32.0), align: if align_end { .End } else { .Start } }) { mut v =>
+        button(mut v, l, "Sort", .None, sort_label, .Some(.TriangleDown), .Plain, .Plain { act: .Pop { menu: .RepoSort } })
+        if a.menu == .RepoSort {
+            let st = menu_style(mut v, l)
+            v.col("sort_menu", ui.Box { w: .Fixed(180.0), pad: ui.Insets.all(6.0), style: st }) { mut v =>
+                for s in [patch.RepoSort.Pushed, .Name, .Stars] {
+                    let to = patch.Page.Profile { login: login.clone(), tab: .Repositories, search: clean_search.clone(), repo_type, language: language.clone(), sort: s, page: 1, org_hint: is_org }
+                    filter_dropdown_item(mut v, l, s.label(), s.label(), s == eff_sort, to, is_org)
+                }
+            }
+        }
+    }
+}
+
+/// Every repository of someone, to look through.
+priv fn profile_repositories(
+    a: App,
+    l: Look,
+    login: str,
+    search: str,
+    repo_type: patch.RepoTypeFilter,
+    language: str,
+    sort: patch.RepoSort,
+    page: u64,
+    col_w: f32,
+    mut v: ui.View<Do>,
+) needs { Pictures, Targets } {
+    let is_org = a.is_org()
+    let can_private = a.store.profile(login) is .Some(p) && ((p.kind == .User && p.is_viewer) || (p.kind == .Organization && p.viewer_is_member))
+    let q = patch.Query.ProfileRepos { login: login.clone(), search: search.clone(), repo_type, language: language.clone(), sort, page }
+    let ans = a.store.look(q)
+    let filtered = has_repo_filter(search, repo_type, language, sort)
+    let clear_to = patch.Page.Profile { login: login.clone(), tab: .Repositories, org_hint: is_org }
+    let first_to = patch.Page.Profile { login: login.clone(), tab: .Repositories, search: search.clone(), repo_type, language: language.clone(), sort, page: 1, org_hint: is_org }
+    let type_label = if repo_type == .All { "Type" } else { "Type: ${repo_type.label()}" }
+    let lang_label = if language.is_empty() { "Language" } else { cut_short(language, 14) }
+    let eff_sort = patch.effective_repo_sort(search, sort)
+    let sort_label = if eff_sort == .Pushed { "Sort" } else { "Sort: ${eff_sort.label()}" }
+    let dd_w = std.f32.ceil(button_w(mut v, .None, type_label, .Some(.TriangleDown), .Plain))
+        + std.f32.ceil(button_w(mut v, .None, lang_label, .Some(.TriangleDown), .Plain))
+        + std.f32.ceil(button_w(mut v, .None, sort_label, .Some(.TriangleDown), .Plain)) + 16.0
+    let inline_controls = col_w >= dd_w + 320.0
+
+    v.col("repos", ui.Box { w: .Fixed(col_w), gap: 16.0 }) { mut v =>
+        if inline_controls {
+            v.row("find", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
+                search_field(mut v, l, "q", "Find a repository…", a.search_words, 0.0, .Search)
+                button(mut v, l, "Search", .None, "Search", .None, .Plain, .Plain { act: .Submit { field: .Search } })
+                type_dropdown(a, l, login, search, repo_type, language, sort, is_org, can_private, mut v)
+                lang_dropdown(a, l, login, search, repo_type, language, sort, q, is_org, mut v)
+                sort_dropdown(a, l, login, search, repo_type, language, sort, is_org, true, mut v)
+            }
+        } else {
+            v.col("controls", ui.Box { w: .Fixed(col_w), gap: 8.0 }) { mut v =>
+                v.row("find", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
+                    search_field(mut v, l, "q", "Find a repository…", a.search_words, 0.0, .Search)
+                    button(mut v, l, "Search", .None, "Search", .None, .Plain, .Plain { act: .Submit { field: .Search } })
+                }
+                if dd_w <= col_w {
+                    v.row("filters", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
+                        type_dropdown(a, l, login, search, repo_type, language, sort, is_org, can_private, mut v)
+                        lang_dropdown(a, l, login, search, repo_type, language, sort, q, is_org, mut v)
+                        sort_dropdown(a, l, login, search, repo_type, language, sort, is_org, false, mut v)
+                    }
+                } else {
+                    v.row("filters", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
+                        type_dropdown(a, l, login, search, repo_type, language, sort, is_org, can_private, mut v)
+                        lang_dropdown(a, l, login, search, repo_type, language, sort, q, is_org, mut v)
+                    }
+                    v.row("filters2", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
+                        sort_dropdown(a, l, login, search, repo_type, language, sort, is_org, false, mut v)
+                    }
+                }
+            }
+        }
+        let .Some(answer) = ans else { waiting(a, l, mut v, q, 10); return }
+        let .ProfileRepos { repos, total, more, limit_reached, capped_at } = answer else { return }
+        if repos.len() == 0 {
+            if limit_reached {
+                let web_here = a.page.profile_url(is_org)
+                let msg = if capped_at > 0 {
+                    "GitHub's API limits paging past result ${patch.commas(capped_at)} for this filter."
+                } else {
+                    "GitHub's API limits paging this far for this filter."
+                }
+                blank_with(mut v, l, "limit", .Info, "GitHub API limit reached") { mut v =>
+                    prose(mut v, "why", msg, regular(14.0), l.muted, std.num.max(col_w - 66.0, 140.0))
+                    v.spacer("s", .Fixed(1.0), .Fixed(4.0))
+                    let gh_w = button_w(mut v, .Some(.LinkExternal), "Open on GitHub", .None, .Plain)
+                    let p1_w = button_w(mut v, .None, "Go to page 1", .None, .Plain)
+                    if gh_w + p1_w + 8.0 <= std.num.max(col_w - 66.0, 140.0) {
+                        v.row("actions", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            button(mut v, l, "github", .Some(.LinkExternal), "Open on GitHub", .None, .Plain, .Link { to: .Web { url: web_here.clone() } })
+                            button(mut v, l, "first", .None, "Go to page 1", .None, .Plain, .Link { to: profile_link(first_to.clone(), is_org) })
+                        }
+                    } else {
+                        v.col("actions", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            button(mut v, l, "github", .Some(.LinkExternal), "Open on GitHub", .None, .Plain, .Link { to: .Web { url: web_here.clone() } })
+                            button(mut v, l, "first", .None, "Go to page 1", .None, .Plain, .Link { to: profile_link(first_to.clone(), is_org) })
+                        }
+                    }
+                }
+                pager(mut v, l, page, false, "Previous", "Next", { n =>
+                    profile_link(.Profile { login: login.clone(), tab: .Repositories, search: search.clone(), repo_type, language: language.clone(), sort, page: n, org_hint: is_org }, is_org)
+                })
+                return
+            }
+            if page > 1 {
+                blank_with(mut v, l, "none", .Repo, "No matching repositories") { mut v =>
+                    say(mut v, "No repositories on page $page.", regular(14.0), l.muted)
+                    v.spacer("s", .Fixed(1.0), .Fixed(4.0))
+                    if filtered {
+                        button(mut v, l, "clear", .Some(.X), "Clear filter", .None, .Plain, .Link { to: profile_link(clear_to.clone(), is_org) })
+                    } else {
+                        button(mut v, l, "first", .None, "Go to page 1", .None, .Plain, .Link { to: profile_link(clear_to.clone(), is_org) })
+                    }
+                }
+                pager(mut v, l, page, false, "Previous", "Next", { n =>
+                    profile_link(.Profile { login: login.clone(), tab: .Repositories, search: search.clone(), repo_type, language: language.clone(), sort, page: n, org_hint: is_org }, is_org)
+                })
+                return
+            }
+            if filtered {
+                blank_with(mut v, l, "none", .Repo, "No repositories") { mut v =>
+                    say(mut v, "Nothing matches this filter.", regular(14.0), l.muted)
+                    v.spacer("s", .Fixed(1.0), .Fixed(4.0))
+                    button(mut v, l, "clear", .Some(.X), "Clear filter", .None, .Plain, .Link { to: profile_link(clear_to.clone(), is_org) })
+                }
+            } else {
+                blank(mut v, l, "none", .Repo, "No repositories", "$login doesn't have any public repositories yet.")
+            }
+            return
+        }
+        v.row("summary", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
+            let words = patch.plural(total, if filtered { "matching repository" } else { "repository" }, if filtered { "matching repositories" } else { "repositories" })
+            line(mut v, "count", words, bold(14.0), l.fg, .Fill)
+            if filtered {
+                button(mut v, l, "clear", .Some(.X), "Clear filter", .None, .SmallGhost, .Link { to: profile_link(clear_to, is_org) })
+            }
+        }
+        v.col("list", ui.Box { w: .Fixed(col_w) }) { mut v =>
+            for i in 0..repos.len() {
+                rule(mut v, "r$i", l.border)
+                own_row(a, l, i, repos[i], login, col_w, "repo$i", mut v)
+            }
+        }
+        pager(mut v, l, page, more, "Previous", "Next", { n =>
+            profile_link(.Profile { login: login.clone(), tab: .Repositories, search: search.clone(), repo_type, language: language.clone(), sort, page: n, org_hint: is_org }, is_org)
+        })
+        if limit_reached {
+            // When the API ceiling truncates this page (< 30 repos), linking to `page` on GitHub
+            // shows the remaining repositories on this page instead of skipping them.
+            let cont_page = if repos.len() < patch.PROFILE_REPOS_PER_PAGE { page } else { page + 1 }
+            let next_web = patch.Page.Profile {
+                login: login.clone(), tab: .Repositories, search: search.clone(),
+                repo_type, language: language.clone(), sort, page: cont_page, org_hint: is_org,
+            }.profile_url(is_org)
+            let note = if capped_at > 0 { "Showing up to result ${patch.commas(capped_at)} (GitHub API limit)." } else { "Reached GitHub API paging limit." }
+            let note_w = std.f32.ceil(wide(mut v, note, regular(12.0))) + 1.0
+            let link_w = std.f32.ceil(wide(mut v, "More results on GitHub", regular(12.0))) + 1.0
+            if note_w + link_w + 12.0 <= col_w {
+                v.row("cap_note", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                    say(mut v, note, regular(12.0), l.muted)
+                    link(mut v, "more_gh", "More results on GitHub", regular(12.0), l.accent, l.accent, .Hug, .Web { url: next_web })
+                }
+            } else {
+                v.col("cap_note", ui.Box { w: .Fixed(col_w), gap: 4.0, align: .Center }) { mut v =>
+                    prose(mut v, "note", note, regular(12.0), l.muted, col_w)
+                    link(mut v, "more_gh", "More results on GitHub", regular(12.0), l.accent, l.accent, .Hug, .Web { url: next_web })
+                }
+            }
+        }
+    }
+}
+
+priv fn topic_chips(l: Look, all: Vec<str>, room: f32, org_login: Option<str>, is_org: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let rows: Vec<Vec<str>> = [[]]
+    let used: f32 = 0.0
+    for t in all {
+        let w = std.f32.ceil(wide(mut v, t, medium(12.0))) + 20.0 + 4.0
+        if used + w > room && rows[rows.len() - 1].len() > 0 { rows.push([]); used = 0.0 }
+        let last = rows.len() - 1
+        rows[last].push(t.clone())
+        used += w
+    }
+    let st = v.style(ui.Style { bg: .Some(l.accent_tint), hover_bg: .Some(l.accent_fill), radius: 11.0 })
+    v.col("topics", ui.Box { w: .Fixed(room), gap: 6.0 }) { mut v =>
+        for i in 0..rows.len() {
+            v.row_ix(i, ui.Box { gap: 4.0 }) { mut v =>
+                for t in rows[i] {
+                    let tw = std.num.min(std.f32.ceil(wide(mut v, t, medium(12.0))) + 20.0, room)
+                    v.row(t, ui.Box { w: .Fixed(tw), h: .Fixed(22.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+                        line_in(mut v, "t", t, ui.Style { font: medium(12.0), color: .Some(l.accent), hover_color: .Some(rgb(0xFFFFFF)), inherit_hover: true }, .Fill)
+                    }
+                    let link_to: Link = if org_login is .Some(login) {
+                        profile_link(.Profile { login: login.clone(), tab: .Repositories, search: "topic:$t", org_hint: is_org }, is_org)
+                    } else {
+                        .Both { act: .Go { page: .Home { search: "topic:$t" } }, url: "https://github.com/topics/${patch.encoded(t)}" }
+                    }
+                    on_link(mut v, link_to)
+                }
+            }
+        }
+    }
+}
+
+priv enum RepoMetaItem {
+    Lang { name: str, color: u32 }
+    Stars { count: str, url: str }
+    Forks { count: str, url: str }
+    Issues { count: str, repo: patch.RepoId }
+    Pulls { count: str, repo: patch.RepoId }
+    License { text: str }
+    Updated { text: str }
+}
+
+priv fn repo_meta_w(mut v: ui.View<Do>, item: RepoMetaItem) -> f32 needs { Pictures } {
+    match item {
+        .Lang { name, .. } => 18.0 + std.f32.ceil(wide(mut v, name, regular(12.0))) + 1.0
+        .Stars { count, .. } | .Forks { count, .. } | .Issues { count, .. } | .Pulls { count, .. } => 22.0 + std.f32.ceil(wide(mut v, count, regular(12.0))) + 1.0
+        .License { text } => 22.0 + std.f32.ceil(wide(mut v, text, regular(12.0))) + 1.0
+        .Updated { text } => std.f32.ceil(wide(mut v, text, regular(12.0))) + 1.0
+    }
+}
+
+priv fn draw_repo_meta_item(l: Look, item: RepoMetaItem, col_w: f32, alone: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    match item {
+        .Lang { name, color } => {
+            v.row("lang", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(rgb(color)), radius: 6.0 }) })
+                say(mut v, name, regular(12.0), l.muted)
+            }
+        }
+        .Stars { count, url } => small_fact_link(mut v, l, "s", .Star, count, url)
+        .Forks { count, url } => small_fact_link(mut v, l, "k", .RepoForked, count, url)
+        .Issues { count, repo } => small_fact_to(mut v, l, "iss", .IssueOpened, count, .Page { page: .Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 } })
+        .Pulls { count, repo } => small_fact_to(mut v, l, "prs", .GitPullRequest, count, .Page { page: .Tickets { repo: repo.clone(), pulls: true, search: patch.OPEN, page: 1 } })
+        .License { text } => {
+            if alone && repo_meta_w(mut v, .License { text: text.clone() }) > col_w {
+                v.row("lic", ui.Box { w: .Fixed(col_w), gap: 4.0, align: .Center }) { mut v =>
+                    icon(mut v, .Law, 16.0, l.muted)
+                    line(mut v, "t", text, regular(12.0), l.muted, .Fill)
+                }
+            } else {
+                small_fact(mut v, l, "lic", .Law, text)
+            }
+        }
+        .Updated { text } => {
+            if alone && repo_meta_w(mut v, .Updated { text: text.clone() }) > col_w {
+                line(mut v, "when", text, regular(12.0), l.muted, .Fixed(col_w))
+            } else {
+                say(mut v, text, regular(12.0), l.muted)
+            }
+        }
+    }
+}
+
+priv fn own_row(a: App, l: Look, i: u64, r: patch.RepoCard, own: str, col_w: f32, print_key: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let rw = App.row_w_in(col_w)
+    v.col_ix(i, ui.Box { w: .Fixed(col_w), gap: 8.0, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+        repo_name(l, r, own, bold(20.0), .None, col_w, mut v)
+        if r.is_fork && !r.parent.is_empty() { fork_parent_line(l, r.parent, col_w, mut v) }
+        if !r.about.is_empty() && !printed(a, l, mut v, "a", print_key) { prose_in(mut v, "a", r.about, regular(14.0), l.muted, rw) }
+        if r.topics.len() > 0 { topic_chips(l, r.topics, col_w, .None, false, mut v) }
+        let items: Vec<RepoMetaItem> = []
+        if !r.language.is_empty() { items.push(.Lang { name: r.language.clone(), color: r.language_color }) }
+        if r.stars > 0 { items.push(.Stars { count: patch.short_count(r.stars), url: "https://github.com/${r.id.slug()}/stargazers" }) }
+        if r.forks > 0 { items.push(.Forks { count: patch.short_count(r.forks), url: "https://github.com/${r.id.slug()}/forks" }) }
+        if r.open_issues > 0 { items.push(.Issues { count: patch.short_count(r.open_issues), repo: r.id.clone() }) }
+        if r.open_pulls > 0 { items.push(.Pulls { count: patch.short_count(r.open_pulls), repo: r.id.clone() }) }
+        if !r.license.is_empty() { items.push(.License { text: r.license.clone() }) }
+        if r.pushed > 0 { items.push(.Updated { text: "Updated ${patch.when(r.pushed, l.now)}" }) }
+        if items.len() > 0 {
+            let rows: Vec<Vec<u64>> = [[]]
+            let used: f32 = 0.0
+            for k in 0..items.len() {
+                let iw = repo_meta_w(mut v, items[k])
+                let last = rows.len() - 1
+                let need = if rows[last].len() > 0 { 16.0 + iw } else { iw }
+                if used + need > col_w && rows[last].len() > 0 {
+                    rows.push([])
+                    used = 0.0
+                }
+                let r_idx = rows.len() - 1
+                if rows[r_idx].len() > 0 { used += 16.0 }
+                rows[r_idx].push(k)
+                used += iw
+            }
+            for r_idx in 0..rows.len() {
+                let key = if r_idx == 0 { "f" } else { "f${r_idx + 1}" }
+                let alone = rows[r_idx].len() == 1
+                v.row(key, ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                    for k in rows[r_idx] {
+                        draw_repo_meta_item(l, items[k], col_w, alone, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// GitHub's greens, from a day without anything to one of the busiest.
+pub fn heat(l: Look, level: u8) -> ui.Color {
+    let all: [u32; 5] = if l.dark { [0x151B23, 0x033A16, 0x196C2E, 0x2EA043, 0x56D364] } else { [0xEFF2F5, 0xACEEBB, 0x4AC26B, 0x2DA44E, 0x116329] }
+    rgb(all[std.num.min(level.to_u64(), 4)])
+}
+
+/// The weekdays before the squares.
+priv const DAY_NAMES: f32 = 32.0
+priv const MONTH_ROW: f32 = 18.0
+/// Scale down to 4pt pitch so all 53 weeks of a full year fit cleanly even on 400pt viewports.
+priv const LEAST_PITCH: f32 = 4.0
+priv const MOST_PITCH: f32 = 16.0
+
+/// Which week is the first to show in `room`, and how far the weeks are apart. Scales proportionally
+/// so all 53 weeks fit at 400pt and above without silently dropping half the year.
+pub fn heat_fit(weeks: u64, room: f32) -> (u64, f32) {
+    if weeks == 0 { return (0, LEAST_PITCH) }
+    let pitch = std.num.clamp(std.f32.floor(room / weeks.to_f32()), LEAST_PITCH, MOST_PITCH)
+    let first: u64 = 0
+    while first + 1 < weeks && (weeks - first).to_f32() * pitch > room { first += 1 }
+    (first, pitch)
+}
+
+/// The days since 1970 of a date like `2026-01-31`.
+priv fn day_number(date: str) -> i64 { patch.epoch("${date}T00:00:00Z") / 86_400 }
+
+/// 0 is Sunday, where GitHub's weeks begin. The first day of 1970 was a Thursday.
+pub fn weekday(date: str) -> u64 { ((day_number(date) % 7 + 11) % 7).to_u64() }
+
+/// The month a week begins in, where the week before began in another one: the week, and its name.
+pub fn heat_months(weeks: Vec<patch.ContributionWeek>, first: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let last = ""
+    for i in first..weeks.len() {
+        if weeks[i].days.len() == 0 { continue }
+        let name = patch.full_day(day_number(weeks[i].days[0].date) * 86_400)[0..3].clone()
+        if name != last { out.push((i, name.clone())); last = name }
+    }
+    out
+}
+
+/// How busy each day of the last year was.
+priv fn contributions(a: App, l: Look, cal: patch.ContributionCalendar, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let weeks = cal.weeks
+    let (first, pitch) = heat_fit(weeks.len(), a.profile_main_w() - 34.0 - DAY_NAMES)
+    let said = if first == 0 {
+        "${patch.plural(cal.total, "contribution", "contributions")} in the last year"
+    } else {
+        "${patch.plural(cal.total, "contribution", "contributions")} (showing last ${weeks.len() - first} weeks)"
+    }
+    v.col("contributions", ui.Box { gap: 8.0 }) { mut v =>
+        say(mut v, said, regular(16.0), l.fg)
+        v.col("box", ui.Box { gap: 8.0, pad: ui.Insets.all(17.0), style: frame(mut v, l) }) { mut v =>
+            let gap: f32 = if pitch >= 12.0 { 3.0 } else if pitch >= 8.0 { 2.0 } else { 1.0 }
+            let side = pitch - gap
+            let radius: f32 = if side >= 7.0 { 2.0 } else { 1.0 }
+            let width = DAY_NAMES + (weeks.len() - first).to_f32() * pitch
+            v.stack("heat", ui.Box { w: .Fixed(width), h: .Fixed(MONTH_ROW + pitch * 7.0) }) { mut v =>
+                let font = if pitch >= 9.0 { regular(12.0) } else { regular(10.0) }
+                let label_h: f32 = if pitch >= 9.0 { 16.0 } else { 13.0 }
+                let months = heat_months(weeks, first)
+                let last_end: f32 = 0.0
+                for m in 0..months.len() {
+                    let x = DAY_NAMES + (months[m].0 - first).to_f32() * pitch
+                    let w = v.measure_text(months[m].1, font)
+                    if x < last_end + 4.0 || x + w > width { continue }
+                    let _ = v.paint_text(months[m].1, ui.PaintText { at: ui.Rect { x, y: 0.0, w: w + 4.0, h: label_h }, color: l.fg, font })
+                    last_end = x + w
+                }
+                if pitch >= 9.0 {
+                    for d in [(1u64, "Mon"), (3, "Wed"), (5, "Fri")] {
+                        let _ = v.paint_text(d.1, ui.PaintText { at: ui.Rect { x: 0.0, y: MONTH_ROW + d.0.to_f32() * pitch + (side - label_h) / 2.0, w: DAY_NAMES, h: label_h }, color: l.fg, font })
+                    }
+                } else {
+                    for d in [(1u64, "Mon"), (5, "Fri")] {
+                        let _ = v.paint_text(d.1, ui.PaintText { at: ui.Rect { x: 0.0, y: MONTH_ROW + d.0.to_f32() * pitch + (side - label_h) / 2.0, w: DAY_NAMES, h: label_h }, color: l.fg, font })
+                    }
+                }
+                for i in first..weeks.len() {
+                    for d in weeks[i].days {
+                        let at = ui.Rect { x: DAY_NAMES + (i - first).to_f32() * pitch, y: MONTH_ROW + weekday(d.date).to_f32() * pitch, w: side, h: side }
+                        let _ = v.paint_rect(ui.PaintRect { at, fill: heat(l, d.level), radius })
+                    }
+                }
+            }
+            v.describe_label(said)
+            v.row("legend", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                if first > 0 { say(mut v, "Last ${weeks.len() - first} weeks", regular(12.0), l.muted) }
+                v.space()
+                say(mut v, "Less", regular(12.0), l.muted)
+                for n in 0..5u64 { v.rect("l$n", ui.Box { w: .Fixed(11.0), h: .Fixed(11.0), style: v.style(ui.Style { bg: .Some(heat(l, n.to_u8())), radius: 2.0 }) }) }
+                say(mut v, "More", regular(12.0), l.muted)
+            }
+        }
+    }
+}
