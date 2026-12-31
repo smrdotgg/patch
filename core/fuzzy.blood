@@ -295,13 +295,14 @@ priv struct RankedTicketRef {
 
 /// Ranks `items` for `#` issue/PR reference autocomplete with zero I/O.
 ///
-/// - When `query` is empty (bare `#`): hides `current_number` when other items exist, and ranks
-///   linked issues/PRs first, then Open/Draft ahead of Closed/Merged/NotPlanned, then `updated`
-///   descending, then `number` descending.
+/// - When `query` is empty (bare `#`): always omits `current_number`, and ranks linked issues/PRs
+///   first, then Open/Draft ahead of Closed/Merged/NotPlanned, then `updated` descending, then
+///   `number` descending.
 /// - When `query` is non-empty: matches against both number and title (every whitespace-separated
-///   token must match either number or title).
+///   token must match either number or title). Digit-only tokens normalize leading zeros (e.g.
+///   `#0042` matches `#42`).
 ///   - Tier 4: exact number match (always #1, even when matching `current_number`).
-///   - Tier 3: numeric prefix match (`"${item.number}".starts_with(query)`).
+///   - Tier 3: numeric prefix match (`"${item.number}".starts_with(normalized_query)`).
 ///   - Tier 2: exact case-insensitive title match.
 ///   - Tier 1: title / multi-token fuzzy & substring match ordered by score descending.
 ///   - Within the same tier & score: linked → Open/Draft → `updated` desc → `number` desc.
@@ -334,17 +335,11 @@ pub fn rank_ticket_refs(
     let ranked: Vec<RankedTicketRef> = []
 
     if trimmed.is_empty() {
-        let has_other = false
-        if current_number > 0 {
-            for it in dedup {
-                if it.number != current_number { has_other = true; break }
-            }
-        }
         for i in 0..dedup.len() {
             let it = dedup[i]
-            if has_other && it.number == current_number { continue }
+            if current_number > 0 && it.number == current_number { continue }
             ranked.push(RankedTicketRef {
-                tier: if it.number == current_number { 0 } else { 1 },
+                tier: 1,
                 score: 0,
                 is_linked: linked.contains(it.number),
                 is_open: is_open_ticket_state(it.state),
@@ -357,9 +352,12 @@ pub fn rank_ticket_refs(
         let tokens = split_whitespace_tokens(trimmed)
         let trimmed_low = std.text.ascii_lower_str(trimmed)
         let single_digits = tokens.len() == 1 && is_digits_only(trimmed)
+        let single_parsed: Option<u64> = if single_digits { (try std.num.parse_u64(trimmed)).ok() } else { .None }
+        let single_norm: str = if single_parsed is .Some(n) && n > 0 { "$n" } else { trimmed.clone() }
         let token_lows: Vec<str> = [std.text.ascii_lower_str(t.clone()) for t in tokens]
         let token_chars: Vec<Vec<u32>> = [to_chars(tl.clone()) for tl in token_lows]
         let token_digits: Vec<bool> = [is_digits_only(t.clone()) for t in tokens]
+        let token_nums: Vec<Option<u64>> = [if is_digits_only(t.clone()) { (try std.num.parse_u64(t)).ok() } else { .None } for t in tokens]
 
         for i in 0..dedup.len() {
             let it = dedup[i]
@@ -368,13 +366,13 @@ pub fn rank_ticket_refs(
             let is_linked = linked.contains(it.number)
             let is_open = is_open_ticket_state(it.state)
 
-            if single_digits && num_str == trimmed {
+            if single_digits && (single_parsed == .Some(it.number) || num_str == trimmed) {
                 ranked.push(RankedTicketRef {
                     tier: 4, score: 0, is_linked, is_open, updated: it.updated, number: it.number, index: i,
                 })
                 continue
             }
-            if single_digits && num_str.starts_with(trimmed) {
+            if single_digits && num_str.starts_with(single_norm) {
                 ranked.push(RankedTicketRef {
                     tier: 3, score: 0, is_linked, is_open, updated: it.updated, number: it.number, index: i,
                 })
@@ -397,11 +395,19 @@ pub fn rank_ticket_refs(
                     let s = if title_low.contains(tok_low) { fs + 2_000 } else { fs }
                     best_tok = .Some(s)
                 }
-                if token_digits[ti] && num_str.starts_with(tok) {
-                    let ns: i64 = if num_str == tok { 10_000 } else { 6_000 }
-                    best_tok = match best_tok {
-                        .Some(prev) => .Some(if ns > prev { ns } else { prev })
-                        .None => .Some(ns)
+                if token_digits[ti] {
+                    let tok_num = token_nums[ti]
+                    let tok_norm = if tok_num is .Some(n) && n > 0 { "$n" } else { tok.clone() }
+                    if tok_num == .Some(it.number) || num_str == tok {
+                        best_tok = match best_tok {
+                            .Some(prev) => .Some(if 10_000 > prev { 10_000 } else { prev })
+                            .None => .Some(10_000)
+                        }
+                    } else if num_str.starts_with(tok_norm) {
+                        best_tok = match best_tok {
+                            .Some(prev) => .Some(if 6_000 > prev { 6_000 } else { prev })
+                            .None => .Some(6_000)
+                        }
                     }
                 }
                 match best_tok {

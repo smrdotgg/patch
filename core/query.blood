@@ -1323,6 +1323,19 @@ priv fn sanitize_ticket_search(query: str) -> str {
     std.text.join(parts, " ")
 }
 
+/// Picks the GraphQL error attributable to `search` when available (so an accompanying `NOT_FOUND`
+/// on `repository.exact` does not mask a rate-limit or server error on `search.nodes`), falling
+/// back to the first error in `errs`.
+priv fn find_search_graphql_error(errs: std.json.Value) -> ApiError {
+    for i in 0..errs.len() {
+        let .Some(err) = errs.at_view(i) else { continue }
+        if at(err, "path") is .Some(p) && p.is_array() && p.at_view(0) is .Some(head) && head.as_str() == .Some("search") {
+            return graphql_error_item(err)
+        }
+    }
+    graphql_error(errs)
+}
+
 /// Remote lookup/search fallback for `#` autocomplete in large repositories (intended for a
 /// debounced GUI `Errand`, not cached per keystroke).
 ///
@@ -1330,7 +1343,9 @@ priv fn sanitize_ticket_search(query: str) -> str {
 /// - Positive numeric queries fitting GraphQL `Int` (`1..=2_147_483_647`) run a single GraphQL
 ///   query combining an exact `issueOrPullRequest(number:)` lookup with `search(..., first: 10)`,
 ///   putting the exact match first and deduplicating by number.
-/// - All other queries run a single repo-scoped `search(..., first: 15)` with sanitized tokens.
+/// - All other queries run a single repo-scoped `in:title` `search(..., first: 15)` with sanitized tokens.
+/// - Propagates `.Err(...)` when `data.search.nodes` is null/absent and GraphQL returned `"errors"`,
+///   while continuing to accept valid partial responses where `exact` is null and `search.nodes` is an array.
 pub fn find_ticket_refs(repo: RepoId, query: str) -> Result<Vec<TicketRef>, ApiError> needs { GitHub } {
     let trimmed = query.trim()
     if trimmed.is_empty() { return .Ok([]) }
@@ -1343,6 +1358,11 @@ pub fn find_ticket_refs(repo: RepoId, query: str) -> Result<Vec<TicketRef>, ApiE
                 query: gql,
                 vars: [("o", repo.owner.clone()), ("n", repo.name.clone()), ("q", "repo:${repo.slug()} $num")],
             })?
+            if !(at(v, "data.search.nodes") is .Some(nodes) && nodes.is_array()) {
+                if at(v, "errors") is .Some(errs) && errs.is_array() && errs.len() > 0 {
+                    fail find_search_graphql_error(errs)
+                }
+            }
             if at(v, "data.repository.exact") is .Some(ex) && read_ticket_ref_node(ex) is .Some(tr) {
                 if seen.insert(tr.number) { out.push(move tr) }
             }
@@ -1355,8 +1375,13 @@ pub fn find_ticket_refs(repo: RepoId, query: str) -> Result<Vec<TicketRef>, ApiE
             let gql = "query($$q:String!){search(query:$$q,type:ISSUE,first:15){nodes{$TICKET_REF_NODE}}} $ACTOR"
             let v = ask(.Graph {
                 query: gql,
-                vars: [("q", "repo:${repo.slug()} $sanitized")],
+                vars: [("q", "repo:${repo.slug()} in:title $sanitized")],
             })?
+            if !(at(v, "data.search.nodes") is .Some(nodes) && nodes.is_array()) {
+                if at(v, "errors") is .Some(errs) && errs.is_array() && errs.len() > 0 {
+                    fail find_search_graphql_error(errs)
+                }
+            }
             for item in move each(v, "data.search.nodes", { n => read_ticket_ref_node(n) }) {
                 if move item is .Some(tr) && seen.insert(tr.number) { out.push(move tr) }
             }
@@ -1368,7 +1393,7 @@ pub fn find_ticket_refs(repo: RepoId, query: str) -> Result<Vec<TicketRef>, ApiE
 
 // The GraphQL. `A` is an actor, `C` a commit.
 
-priv const ACTOR: str = "fragment A on Actor{__typename login avatarUrl(size:80) ...on User{name} ...on Organization{name}}"
+priv const ACTOR: str = "fragment A on Actor{__typename login avatarUrl(size:80) ...on User{userName:name} ...on Organization{orgName:name}}"
 priv const COMMIT: str = "fragment C on Commit{oid messageHeadline messageBody committedDate author{name email avatarUrl(size:80) user{login avatarUrl(size:80)}} authors(first:10){nodes{name email avatarUrl(size:80) user{login avatarUrl(size:80)}}}}"
 priv const CARD: str = "fragment R on Repository{owner{login} name description primaryLanguage{name color} stargazerCount forkCount issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount} isPrivate isFork isArchived isTemplate pushedAt parent{nameWithOwner} licenseInfo{spdxId name} repositoryTopics(first:7){nodes{topic{name}}}}"
 priv const MY_REPOS: str = "{viewer{repositories(first:60,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){nodes{...R}}}}"
@@ -1381,12 +1406,12 @@ priv const REPO: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name
 priv const REPO_RELEASES_NEXT: str = "query($$o:String!,$$n:String!,$$cursor:String!){repository(owner:$$o,name:$$n){releases(first:100,after:$$cursor){pageInfo{hasNextPage endCursor} nodes{isDraft}}}}"
 priv const ISSUE_META: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){hasIssuesEnabled viewerPermission labels(first:100,orderBy:{field:NAME,direction:ASC}){nodes{name color description}} assignableUsers(first:100){nodes{login name avatarUrl(size:80)}}}}"
 priv const TICKET_REFS: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){issues(first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title state stateReason updatedAt author{...A}}} pullRequests(first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title state isDraft updatedAt author{...A}}}}}"
-priv const TICKET_REF_NODE: str = "__typename ...on Issue{number title state stateReason updatedAt author{...A}} ...on PullRequest{number title state isDraft updatedAt author{...A}}"
+priv const TICKET_REF_NODE: str = "__typename ...on Issue{number title issueState:state stateReason updatedAt author{...A}} ...on PullRequest{number title prState:state isDraft updatedAt author{...A}}"
 priv const REFS: str = "query($$o:String!,$$n:String!,$$q:String!){repository(owner:$$o,name:$$n){branches:refs(refPrefix:\"refs/heads/\",query:$$q,first:100,orderBy:{field:ALPHABETICAL,direction:ASC}){nodes{name}} tags:refs(refPrefix:\"refs/tags/\",query:$$q,first:100,orderBy:{field:TAG_COMMIT_DATE,direction:DESC}){nodes{name}}}}"
 priv const BLOB: str = "query($$o:String!,$$n:String!,$$e:String!,$$p:String!){repository(owner:$$o,name:$$n){blob:object(expression:$$e){__typename ...on Blob{byteSize isBinary isTruncated text oid}} tree:object(expression:$$p){...on Tree{entries{name mode}}}}}"
 
 priv fn tickets_query(page: u64) -> str {
-    "query($$q:String!,$$a:String!,$$b:String!){found:search(query:$$q,type:ISSUE,first:$TICKETS_PER_PAGE${page_cursor(page)}){issueCount nodes{__typename ...on Issue{number title state stateReason author{...A} createdAt closedAt labels(first:12){nodes{name color}} assignees(first:4){nodes{login name avatarUrl(size:80)}} comments{totalCount} milestone{title} closedByPullRequestsReferences(first:1){totalCount}} ...on PullRequest{number title state isDraft author{...A} createdAt closedAt mergedAt reviewDecision labels(first:12){nodes{name color}} assignees(first:4){nodes{login name avatarUrl(size:80)}} totalCommentsCount milestone{title} closingIssuesReferences(first:1){totalCount} commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}} open:search(query:$$a,type:ISSUE,first:0){issueCount} closed:search(query:$$b,type:ISSUE,first:0){issueCount}} $ACTOR"
+    "query($$q:String!,$$a:String!,$$b:String!){found:search(query:$$q,type:ISSUE,first:$TICKETS_PER_PAGE${page_cursor(page)}){issueCount nodes{__typename ...on Issue{number title issueState:state stateReason author{...A} createdAt closedAt labels(first:12){nodes{name color}} assignees(first:4){nodes{login name avatarUrl(size:80)}} comments{totalCount} milestone{title} closedByPullRequestsReferences(first:1){totalCount}} ...on PullRequest{number title prState:state isDraft author{...A} createdAt closedAt mergedAt reviewDecision labels(first:12){nodes{name color}} assignees(first:4){nodes{login name avatarUrl(size:80)}} totalCommentsCount milestone{title} closingIssuesReferences(first:1){totalCount} commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}} open:search(query:$$a,type:ISSUE,first:0){issueCount} closed:search(query:$$b,type:ISSUE,first:0){issueCount}} $ACTOR"
 }
 
 priv const EVENT_TYPES: str = "ISSUE_COMMENT,CLOSED_EVENT,REOPENED_EVENT,LABELED_EVENT,UNLABELED_EVENT,ASSIGNED_EVENT,UNASSIGNED_EVENT,CROSS_REFERENCED_EVENT,REFERENCED_EVENT,RENAMED_TITLE_EVENT,MILESTONED_EVENT,DEMILESTONED_EVENT,LOCKED_EVENT,PINNED_EVENT,CONNECTED_EVENT"
@@ -1402,7 +1427,7 @@ priv fn thread_query(number: u64, after: str) -> str {
     } else { "number" }
     let issue = if after.is_empty() { "stateReason linked:closedByPullRequestsReferences(first:10,includeClosedPrs:true){nodes{number title state isDraft repository{nameWithOwner}}}" } else { "" }
     let pull = if after.is_empty() {
-        "isDraft headRefName baseRefName headRepositoryOwner{login} additions deletions changedFiles commits{totalCount} mergedAt mergedBy{__typename login} reviewDecision mergeable mergeStateStatus baseRef{branchProtectionRule{requiresStatusChecks requiredStatusCheckContexts} refUpdateRule{requiredStatusCheckContexts} rules(first:100){nodes{type repositoryRuleset{enforcement} parameters{...on RequiredStatusChecksParameters{requiredStatusChecks{context}}}}}} linked:closingIssuesReferences(first:10){nodes{number title state stateReason repository{nameWithOwner}}} reviewRequests(first:20){nodes{requestedReviewer{...on User{login name avatarUrl(size:80)} ...on Team{name avatarUrl(size:80)}}}} latestReviews(first:20){nodes{author{...A} state}} last:commits(last:1){nodes{commit{statusCheckRollup{state}}}}"
+        "isDraft headRefName baseRefName headRepositoryOwner{login} additions deletions changedFiles commits{totalCount} mergedAt mergedBy{__typename login} reviewDecision mergeable mergeStateStatus baseRef{branchProtectionRule{requiresStatusChecks requiredStatusCheckContexts} refUpdateRule{requiredStatusCheckContexts} rules(first:100){nodes{type repositoryRuleset{enforcement} parameters{...on RequiredStatusChecksParameters{requiredStatusChecks{context}}}}}} linked:closingIssuesReferences(first:10){nodes{number title state stateReason repository{nameWithOwner}}} reviewRequests(first:20){nodes{requestedReviewer{...on User{login userName:name userAvatarUrl:avatarUrl(size:80)} ...on Team{teamName:name teamAvatarUrl:avatarUrl(size:80)}}}} latestReviews(first:20){nodes{author{...A} state}} last:commits(last:1){nodes{commit{statusCheckRollup{state}}}}"
     } else { "" }
     "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){issueOrPullRequest(number:$number){__typename ...on Issue{$shared $issue events:timelineItems(first:100$start,itemTypes:[$EVENT_TYPES]){pageInfo{hasNextPage endCursor} nodes{__typename $EVENT_FIELDS}}} ...on PullRequest{$shared $pull events:timelineItems(first:100$start,itemTypes:[$EVENT_TYPES,$PULL_EVENT_TYPES]){pageInfo{hasNextPage endCursor} nodes{__typename $EVENT_FIELDS$PULL_EVENT_FIELDS}}}}}} $ACTOR $COMMIT"
 }
