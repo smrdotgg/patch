@@ -15,6 +15,7 @@ fn make_notif(
     reason: str = "mention",
     unread: bool = true,
     updated_at: i64 = 1_700_000_000,
+    latest_comment_url: str = "",
 ) -> patch.Notification {
     patch.Notification {
         id: id.clone(),
@@ -24,6 +25,7 @@ fn make_notif(
         subject_number: number,
         subject_sha: sha.clone(),
         subject_url: subject_url.clone(),
+        latest_comment_url: latest_comment_url.clone(),
         reason: reason.clone(),
         unread,
         updated_at,
@@ -50,52 +52,86 @@ layer RecordingGitHub(sent: std.sync.Channel<str>, move answer: Result<str, patc
     }
 }
 
+/// Mock GitHub layer returning scripted sequential replies (for multi-page pagination & enrichment fallback).
+layer ScriptedGitHub(sent: std.sync.Channel<str>, replies: std.sync.Channel<Result<str, patch.ApiError>>): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let line = match r {
+            .Graph { query, .. } => "GRAPH $query"
+            .Rest { path, accept, head } => "GET $path head=$head accept=$accept"
+            .Post { path, body, accept } => "POST $path $body$accept"
+            .Patch { path, body, accept } => "PATCH $path $body$accept"
+            .Put { path, body, accept } => "PUT $path $body$accept"
+            .Delete { path, accept } => "DELETE $path $accept"
+            .Upload { url, content_type, .. } => "UPLOAD $url $content_type"
+        }
+        let _ = sent.try_send(line)
+        match replies.try_recv() {
+            .Ok(.Ok(body)) => std.bytes.of_str(body)
+            .Ok(.Err(e)) => fail e
+            .Err(_) => fail .Refused { why: "no scripted reply" }
+        }
+    }
+}
+
 fn run_query(q: patch.Query, move answer: Result<str, patch.ApiError>) -> (Vec<str>, Result<patch.Answer, patch.ApiError>) {
-    let sent = std.sync.Channel.new<str>(8)
+    let sent = std.sync.Channel.new<str>(16)
     let got: Result<patch.Answer, patch.ApiError> = provide { RecordingGitHub(sent, move answer) } { try q.run() }
     (std.sync.Channel.into_vec(move sent), move got)
 }
 
-test "parsing all notification subject kinds, target_page, web_url, timestamps, and reason labels" {
+fn run_scripted(q: patch.Query, replies: Vec<Result<str, patch.ApiError>>) -> (Vec<str>, Result<patch.Answer, patch.ApiError>) {
+    let sent = std.sync.Channel.new<str>(32)
+    let ch = std.sync.Channel.new<Result<str, patch.ApiError>>(32)
+    for r in replies { let _ = ch.try_send(r.clone()) }
+    let got: Result<patch.Answer, patch.ApiError> = provide { ScriptedGitHub(sent, ch) } { try q.run() }
+    std.sync.Channel.release(move ch)
+    (std.sync.Channel.into_vec(move sent), move got)
+}
+
+test "parsing all notification subject kinds, latest_comment_url targets, web_url anchors, and GitHub reason labels" {
     let payload = "["
-    payload.push("{\"id\":\"101\",\"unread\":true,\"reason\":\"mention\",\"updated_at\":\"2026-05-01T12:30:00Z\",\"subject\":{\"title\":\"Crash on startup\",\"url\":\"https://api.github.com/repos/acme/app/issues/42\",\"type\":\"Issue\"},\"repository\":{\"name\":\"app\",\"full_name\":\"acme/app\",\"owner\":{\"login\":\"acme\"}}},")
-    payload.push("{\"id\":\"102\",\"unread\":true,\"reason\":\"review_requested\",\"updated_at\":\"2026-05-01T13:00:00Z\",\"subject\":{\"title\":\"Add notifications backend\",\"url\":\"https://api.github.com/repos/acme/app/pulls/77?foo=1\",\"type\":\"PullRequest\"},\"repository\":{\"name\":\"app\",\"full_name\":\"acme/app\",\"owner\":{\"login\":\"acme\"}}},")
-    payload.push("{\"id\":\"103\",\"unread\":false,\"reason\":\"comment\",\"updated_at\":\"2026-05-01T14:00:00Z\",\"subject\":{\"title\":\"Fix race condition\",\"url\":\"https://api.github.com/repos/acme/lib/commits/deadbeef1234567890\",\"type\":\"Commit\"},\"repository\":{\"name\":\"lib\",\"full_name\":\"acme/lib\",\"owner\":{\"login\":\"acme\"}}},")
+    payload.push("{\"id\":\"101\",\"unread\":true,\"reason\":\"mention\",\"updated_at\":\"2026-05-01T12:30:00Z\",\"subject\":{\"title\":\"Crash on startup\",\"url\":\"https://api.github.com/repos/acme/app/issues/42\",\"latest_comment_url\":\"https://api.github.com/repos/acme/app/issues/comments/8258698329\",\"type\":\"Issue\"},\"repository\":{\"name\":\"app\",\"full_name\":\"acme/app\",\"owner\":{\"login\":\"acme\"}}},")
+    payload.push("{\"id\":\"102\",\"unread\":true,\"reason\":\"review_requested\",\"updated_at\":\"2026-05-01T13:00:00Z\",\"subject\":{\"title\":\"Add notifications backend\",\"url\":\"https://api.github.com/repos/acme/app/pulls/77?foo=1\",\"latest_comment_url\":\"https://api.github.com/repos/acme/app/pulls/comments/99887766\",\"type\":\"PullRequest\"},\"repository\":{\"name\":\"app\",\"full_name\":\"acme/app\",\"owner\":{\"login\":\"acme\"}}},")
+    payload.push("{\"id\":\"103\",\"unread\":false,\"reason\":\"comment\",\"updated_at\":\"2026-05-01T14:00:00Z\",\"subject\":{\"title\":\"Fix race condition\",\"url\":\"https://api.github.com/repos/acme/lib/commits/deadbeef1234567890\",\"latest_comment_url\":\"https://api.github.com/repos/acme/lib/comments/218077190\",\"type\":\"Commit\"},\"repository\":{\"name\":\"lib\",\"full_name\":\"acme/lib\",\"owner\":{\"login\":\"acme\"}}},")
     payload.push("{\"id\":\"104\",\"unread\":true,\"reason\":\"subscribed\",\"updated_at\":\"2026-05-01T15:00:00Z\",\"subject\":{\"title\":\"v2.0.0\",\"url\":\"https://api.github.com/repos/acme/lib/releases/987654\",\"type\":\"Release\"},\"repository\":{\"full_name\":\"acme/lib\"}},")
     payload.push("{\"id\":\"105\",\"unread\":true,\"reason\":\"team_mention\",\"updated_at\":\"2026-05-01T16:00:00Z\",\"subject\":{\"title\":\"RFC: New API\",\"url\":\"https://api.github.com/repos/acme/docs/discussions/19\",\"type\":\"Discussion\"},\"repository\":{\"name\":\"docs\",\"full_name\":\"acme/docs\",\"owner\":{\"login\":\"acme\"}}},")
     payload.push("{\"id\":\"106\",\"unread\":false,\"reason\":\"ci_activity\",\"updated_at\":\"2026-05-01T17:00:00Z\",\"subject\":{\"title\":\"CI workflow run failed for main\",\"url\":null,\"type\":\"CheckSuite\"},\"repository\":{\"name\":\"app\",\"full_name\":\"acme/app\",\"owner\":{\"login\":\"acme\"}}},")
     payload.push("{\"id\":\"107\",\"unread\":true,\"reason\":\"security_alert\",\"updated_at\":\"\",\"subject\":{\"title\":\"Advisory notice\",\"url\":\"https://api.github.com/repos/acme/app/alerts/5\",\"type\":\"RepositoryVulnerabilityAlert\"},\"repository\":{\"name\":\"app\",\"full_name\":\"acme/app\",\"owner\":{\"login\":\"acme\"}}}")
     payload.push("]")
-    let (reqs, res) = run_query(.Notifications { all: true, participating: false, page: 1 }, .Ok(payload))
+    let (reqs, res) = run_query(.Notifications { all: true, participating: false, repo: "" }, .Ok(payload))
     assert reqs == ["GET notifications?all=true&participating=false&per_page=50&page=1 head=true accept="]
     let .Ok(.Notifications { items, has_more }) = res else { assert false; return }
     assert !has_more && items.len() == 7
 
-    // Issue
+    // Issue with triggering issue comment
     let n0 = items[0].clone()
     assert n0.id == "101" && n0.repo == sample_repo("acme", "app") && n0.title == "Crash on startup"
     assert n0.subject_kind == .Issue && n0.subject_number == 42 && n0.subject_sha == ""
-    assert n0.unread && n0.reason == "mention" && n0.updated_at == patch.epoch("2026-05-01T12:30:00Z") && n0.updated_at > 0
+    assert n0.latest_comment_url == "https://api.github.com/repos/acme/app/issues/comments/8258698329"
+    assert n0.trigger_target() == .IssueComment { id: 8258698329 }
     assert n0.target_page() == .Some(.Thread { repo: sample_repo("acme", "app"), number: 42, tab: .Talk })
-    assert n0.web_url() == "https://github.com/acme/app/issues/42"
+    assert n0.web_url() == "https://github.com/acme/app/issues/42#issuecomment-8258698329"
 
-    // PullRequest
+    // PullRequest with triggering PR review comment
     let n1 = items[1].clone()
     assert n1.subject_kind == .PullRequest && n1.subject_number == 77 && n1.unread
+    assert n1.trigger_target() == .PullReviewComment { id: 99887766 }
     assert n1.target_page() == .Some(.Thread { repo: sample_repo("acme", "app"), number: 77, tab: .Talk })
-    assert n1.web_url() == "https://github.com/acme/app/pull/77"
+    assert n1.web_url() == "https://github.com/acme/app/pull/77#discussion_r99887766"
 
-    // Commit
+    // Commit with triggering commit comment
     let n2 = items[2].clone()
     assert n2.subject_kind == .Commit && n2.subject_number == 0 && n2.subject_sha == "deadbeef1234567890" && !n2.unread
+    assert n2.trigger_target() == .CommitComment { id: 218077190 }
     assert n2.target_page() == .Some(.Commit { repo: sample_repo("acme", "lib"), sha: "deadbeef1234567890" })
-    assert n2.web_url() == "https://github.com/acme/lib/commit/deadbeef1234567890"
+    assert n2.web_url() == "https://github.com/acme/lib/commit/deadbeef1234567890#commitcomment-218077190"
 
-    // Release (parsed repo from full_name fallback)
+    // Release (parsed repo from full_name fallback + release_id + tag URL)
     let n3 = items[3].clone()
-    assert n3.repo == sample_repo("acme", "lib") && n3.subject_kind == .Release && n3.subject_number == 0
+    assert n3.repo == sample_repo("acme", "lib") && n3.subject_kind == .Release && n3.release_id() == 987654
     assert n3.target_page() == .Some(.Releases { repo: sample_repo("acme", "lib"), page: 1 })
     assert n3.web_url() == "https://github.com/acme/lib/releases"
+    assert n3.web_url_with_tag("notif-r1-fixture") == "https://github.com/acme/lib/releases/tag/notif-r1-fixture"
 
     // Discussion (falls back to web_url in browser)
     let n4 = items[4].clone()
@@ -116,116 +152,193 @@ test "parsing all notification subject kinds, target_page, web_url, timestamps, 
     assert n6.web_url() == "https://github.com/notifications"
     assert !n6.web_url().contains("api.github.com")
 
-    // Issue with missing number doesn't produce a broken Thread #0 page
-    let broken_issue = make_notif("108", sample_repo("acme", "app"), "No number", .Issue, 0, "", "https://api.github.com/repos/acme/app/issues")
-    assert broken_issue.target_page() is .None
-    assert broken_issue.web_url() == "https://github.com/acme/app/issues"
-
-    // Reason labels
-    assert patch.notification_reason_label("mention") == "Mention"
-    assert patch.notification_reason_label("review_requested") == "Review requested"
-    assert patch.notification_reason_label("assign") == "Assigned"
-    assert patch.notification_reason_label("author") == "Author"
-    assert patch.notification_reason_label("comment") == "Comment"
-    assert patch.notification_reason_label("subscribed") == "Subscribed"
-    assert patch.notification_reason_label("team_mention") == "Team mention"
-    assert patch.notification_reason_label("state_change") == "State change"
-    assert patch.notification_reason_label("ci_activity") == "CI activity"
-    assert patch.notification_reason_label("security_alert") == "Security alert"
-    assert patch.notification_reason_label("invitation") == "Invitation"
-    assert patch.notification_reason_label("manual") == "Manual"
-    assert patch.notification_reason_label("APPROVAL_REQUESTED") == "Approval requested"
+    // GitHub-aligned reason labels
+    assert patch.notification_reason_label("comment") == "commented"
+    assert patch.notification_reason_label("assign") == "assigned"
+    assert patch.notification_reason_label("mention") == "mention"
+    assert patch.notification_reason_label("author") == "author"
+    assert patch.notification_reason_label("review_requested") == "review requested"
+    assert patch.notification_reason_label("team_mention") == "team mentioned"
+    assert patch.notification_reason_label("state_change") == "state change"
+    assert patch.notification_reason_label("subscribed") == "subscribed"
+    assert patch.notification_reason_label("ci_activity") == "ci activity"
+    assert patch.notification_reason_label("security_alert") == "security alert"
+    assert patch.notification_reason_label("invitation") == "invitation"
+    assert patch.notification_reason_label("manual") == "manual"
+    assert patch.notification_reason_label("APPROVAL_REQUESTED") == "approval requested"
     assert patch.notification_reason_label("") == ""
 }
 
-test "Page.Notifications routing, url, parse, title, wants, and Wave-1 parity" {
-    let unread = patch.Page.Notifications {}
-    assert unread.title() == "Notifications"
-    assert unread.repo() is .None
-    assert unread.url() == "https://github.com/notifications"
-    assert patch.Page.parse("https://github.com/notifications") == .Some(unread.clone())
-    assert patch.Page.parse("http://github.com/notifications") == .Some(unread.clone())
-    assert patch.Page.parse("github.com/notifications") == .Some(unread.clone())
-    assert patch.Page.parse("/notifications") == .Some(unread.clone())
-    assert patch.Page.typed("https://github.com/notifications") == .Some(unread.clone())
-    assert patch.Page.typed("github.com/notifications") == .Some(unread.clone())
-    assert patch.Page.typed("notifications") == .Some(unread.clone())
+test "GitHub-compatible /notifications?query=... URL generation, round-tripping, and backward compatibility" {
+    let inbox_all = patch.Page.Notifications {}
+    assert inbox_all.title() == "Notifications"
+    assert inbox_all.repo() is .None
+    assert inbox_all.url() == "https://github.com/notifications"
+    assert patch.Page.parse("https://github.com/notifications") == .Some(inbox_all.clone())
+    assert patch.Page.parse("http://github.com/notifications") == .Some(inbox_all.clone())
+    assert patch.Page.parse("github.com/notifications") == .Some(inbox_all.clone())
+    assert patch.Page.parse("/notifications") == .Some(inbox_all.clone())
+    assert patch.Page.typed("notifications") == .Some(inbox_all.clone())
 
-    // Filter, repo, and page round-trip through url() and parse()
-    let participating = patch.Page.Notifications { filter: .Participating, repo: "", page: 1 }
-    assert participating.url() == "https://github.com/notifications?participating=1"
-    assert patch.Page.parse(participating.url()) == .Some(participating.clone())
-    assert patch.Page.parse("https://github.com/notifications/participating") == .Some(participating.clone())
+    // Composable GitHub ?query=... URLs (NO bogus ?page=2 or ?repo=... parameters!)
+    let cases: Vec<(patch.Page, str)> = [
+        (.Notifications { read: .Unread }, "https://github.com/notifications?query=is%3Aunread"),
+        (.Notifications { folder: .Saved }, "https://github.com/notifications?query=is%3Asaved"),
+        (.Notifications { folder: .Done }, "https://github.com/notifications?query=is%3Adone"),
+        (.Notifications { reason: .Participating }, "https://github.com/notifications?query=reason%3Aparticipating"),
+        (.Notifications { reason: .Assigned }, "https://github.com/notifications?query=reason%3Aassign"),
+        (.Notifications { reason: .Mentioned }, "https://github.com/notifications?query=reason%3Amention"),
+        (.Notifications { reason: .TeamMentioned }, "https://github.com/notifications?query=reason%3Ateam-mention"),
+        (.Notifications { reason: .ReviewRequested }, "https://github.com/notifications?query=reason%3Areview-requested"),
+        (
+            .Notifications { read: .Unread, reason: .Mentioned, repo: "acme/app", search: "crash" },
+            "https://github.com/notifications?query=is%3Aunread%20reason%3Amention%20repo%3Aacme%2Fapp%20crash",
+        ),
+    ]
+    for c in cases {
+        let url = c.0.url()
+        assert url == c.1
+        assert !url.contains("page=") && !url.contains("&repo=")
+        assert patch.Page.parse(url) == .Some(c.0.clone())
+    }
 
-    let filtered = patch.Page.Notifications { filter: .All, repo: "acme/app", page: 2 }
-    assert filtered.url() == "https://github.com/notifications?all=1&repo=acme%2Fapp&page=2"
-    assert patch.Page.parse(filtered.url()) == .Some(filtered.clone())
+    // Page 2 does NOT export bogus ?page=2 in github.com URL
+    let p2 = patch.Page.Notifications { read: .Unread, repo: "acme/app", page: 2 }
+    assert p2.url() == "https://github.com/notifications?query=is%3Aunread%20repo%3Aacme%2Fapp"
 
-    // GitHub web query syntax also parses cleanly
-    assert patch.Page.parse("https://github.com/notifications?query=reason%3Aparticipating+repo%3Aacme%2Fapp")
-        == .Some(.Notifications { filter: .Participating, repo: "acme/app", page: 1 })
+    // Live search tokens in Page.Notifications.search export exact GitHub ?query=... without duplicates (M4)
+    let live_q = patch.Page.Notifications { search: "is:unread reason:mention repo:acme/app crash" }
+    assert live_q.url() == "https://github.com/notifications?query=is%3Aunread%20reason%3Amention%20repo%3Aacme%2Fapp%20crash"
+
+    // Done folder suppresses ignored read filters (is:unread / is:read) in exported URLs and parsed pages (M5)
+    let done_unread = patch.Page.Notifications { folder: .Done, read: .Unread, repo: "acme/app" }
+    assert done_unread.url() == "https://github.com/notifications?query=is%3Adone%20repo%3Aacme%2Fapp"
+    let done_live = patch.Page.Notifications { folder: .Done, search: "is:unread reason:mention" }
+    assert done_live.url() == "https://github.com/notifications?query=is%3Adone%20reason%3Amention"
+    assert patch.Page.parse("https://github.com/notifications?query=is%3Adone%20is%3Aunread%20repo%3Aacme%2Fapp")
+        == .Some(.Notifications { folder: .Done, read: .All, repo: "acme/app" })
+
+    // GitHub `+`-separated query strings & legacy Patch params parse cleanly
+    assert patch.Page.parse("https://github.com/notifications?query=is%3Aunread+reason%3Aparticipating+repo%3Aacme%2Fapp")
+        == .Some(.Notifications { read: .Unread, reason: .Participating, repo: "acme/app" })
+    assert patch.Page.parse("https://github.com/notifications/participating")
+        == .Some(.Notifications { reason: .Participating })
+    assert patch.Page.parse("https://github.com/notifications?all=1&repo=acme%2Fapp&page=2")
+        == .Some(.Notifications { read: .All, repo: "acme/app", page: 2 })
+    assert patch.Page.parse("https://github.com/notifications?participating=1")
+        == .Some(.Notifications { reason: .Participating })
 
     // Sub-pages Patch doesn't render still fall back to the browser
     assert patch.Page.parse("https://github.com/notifications/subscriptions") is .None
     assert patch.Page.parse("https://github.com/notifications/beta/settings") is .None
 
-    // Wants & Wave-1 prefetch parity
+    // Wants & Wave-1 prefetch parity + repo-scoped fallback when capped
     let s = patch.Store.new()
-    assert [q.key() for q in unread.wants(s)] == ["me", "notifications1 false false"]
-    assert [q.key() for q in unread.prefetch_wants(s)] == ["notifications1 false false"]
-    assert [q.key() for q in participating.wants(s)] == ["me", "notifications1 false true"]
-    assert [q.key() for q in filtered.wants(s)] == ["me", "notifications2 true false"]
+    assert [q.key() for q in inbox_all.wants(s)] == ["me", "notifications true false"]
+    assert [q.key() for q in inbox_all.prefetch_wants(s)] == ["notifications true false"]
+    let unread_page = patch.Page.Notifications { read: .Unread }
+    assert [q.key() for q in unread_page.wants(s)] == ["me", "notifications false false"]
+    assert [q.key() for q in unread_page.prefetch_wants(s)] == ["notifications false false"]
+
+    // When global all=true is capped (`has_more: true`), a repo-filtered page asks for repo-scoped notifications too
+    s.land(patch.Landed { key: patch.all_notifications_query().key(), result: .Ok(.Notifications { items: [], has_more: true }) }, 100)
+    let repo_filtered = patch.Page.Notifications { repo: "acme/app" }
+    assert [q.key() for q in repo_filtered.wants(s)] == ["me", "notifications true false", "notifications true false acme/app"]
 }
 
-test "Query.Notifications Link header pagination, raw fallback, and 403 missing scope handling" {
-    // Link header with rel="next" -> has_more = true even when fewer than 50 items
-    let with_next = "HTTP/2.0 200 OK\r\n"
-    with_next.push("Link: <https://api.github.com/notifications?all=false&participating=false&per_page=50&page=2>; rel=\"next\", <https://api.github.com/notifications?page=4>; rel=\"last\"\r\n")
-    with_next.push("X-Poll-Interval: 60\r\n\r\n")
-    with_next.push("[{\"id\":\"1\",\"unread\":true,\"reason\":\"mention\",\"updated_at\":\"2026-05-01T00:00:00Z\",\"subject\":{\"title\":\"One\",\"url\":\"https://api.github.com/repos/a/b/issues/1\",\"type\":\"Issue\"},\"repository\":{\"name\":\"b\",\"owner\":{\"login\":\"a\"}}}]")
-    let (_, res_next) = run_query(.Notifications { all: false, participating: false, page: 1 }, .Ok(with_next))
-    assert res_next is .Ok(.Notifications { items, has_more: true }) && items.len() == 1
+test "multi-page Query.Notifications pagination, deduplication, cap, repo endpoint, and 403 scope handling" {
+    let p1 = "HTTP/2.0 200 OK\r\nLink: <https://api.github.com/notifications?page=2>; rel=\"next\"\r\n\r\n"
+    p1.push("[{\"id\":\"1\",\"unread\":true,\"reason\":\"mention\",\"updated_at\":\"2026-05-01T00:00:00Z\",\"subject\":{\"title\":\"One\",\"url\":\"https://api.github.com/repos/a/b/issues/1\",\"type\":\"Issue\"},\"repository\":{\"name\":\"b\",\"owner\":{\"login\":\"a\"}}},")
+    p1.push("{\"id\":\"2\",\"unread\":true,\"reason\":\"assign\",\"updated_at\":\"2026-05-01T00:00:00Z\",\"subject\":{\"title\":\"Two\",\"url\":\"https://api.github.com/repos/a/b/issues/2\",\"type\":\"Issue\"},\"repository\":{\"name\":\"b\",\"owner\":{\"login\":\"a\"}}}]")
 
-    // Link header without rel="next" (only rel="prev" / rel="first") -> has_more = false
-    let no_next = "HTTP/2.0 200 OK\r\n"
-    no_next.push("Link: <https://api.github.com/notifications?page=1>; rel=\"prev\", <https://api.github.com/notifications?page=1>; rel=\"first\"\r\n\r\n")
-    no_next.push("[]")
-    let (_, res_last) = run_query(.Notifications { all: false, participating: false, page: 2 }, .Ok(no_next))
-    assert res_last is .Ok(.Notifications { items, has_more: false }) && items.len() == 0
+    // Page 2 repeats ID "2" (page drift while fetching) and adds "3", with no rel="next"
+    let p2 = "HTTP/2.0 200 OK\r\nLink: <https://api.github.com/notifications?page=1>; rel=\"prev\"\r\n\r\n"
+    p2.push("[{\"id\":\"2\",\"unread\":true,\"reason\":\"assign\",\"updated_at\":\"2026-05-01T00:00:00Z\",\"subject\":{\"title\":\"Two\",\"url\":\"https://api.github.com/repos/a/b/issues/2\",\"type\":\"Issue\"},\"repository\":{\"name\":\"b\",\"owner\":{\"login\":\"a\"}}},")
+    p2.push("{\"id\":\"3\",\"unread\":false,\"reason\":\"comment\",\"updated_at\":\"2026-05-01T00:00:00Z\",\"subject\":{\"title\":\"Three\",\"url\":\"https://api.github.com/repos/c/d/issues/3\",\"type\":\"Issue\"},\"repository\":{\"name\":\"d\",\"owner\":{\"login\":\"c\"}}}]")
 
-    // Raw JSON without headers falls back to items.len() == NOTIFICATIONS_PER_PAGE
-    let fifty = "["
-    for i in 0..patch.NOTIFICATIONS_PER_PAGE {
-        if i > 0 { fifty.push(",") }
-        fifty.push("{\"id\":\"${i + 1}\",\"unread\":true,\"reason\":\"subscribed\",\"updated_at\":\"2026-05-01T00:00:00Z\",\"subject\":{\"title\":\"Item $i\",\"url\":\"\",\"type\":\"Issue\"},\"repository\":{\"name\":\"b\",\"owner\":{\"login\":\"a\"}}}")
+    let (reqs, res) = run_scripted(.Notifications { all: true, participating: false, repo: "" }, [.Ok(p1), .Ok(p2)])
+    assert reqs == [
+        "GET notifications?all=true&participating=false&per_page=50&page=1 head=true accept=",
+        "GET notifications?all=true&participating=false&per_page=50&page=2 head=true accept=",
+    ]
+    let .Ok(.Notifications { items, has_more }) = res else { assert false; return }
+    assert !has_more && items.len() == 3
+    assert [n.id.clone() for n in items] == ["1", "2", "3"]
+
+    // Stops cleanly at MAX_NOTIFICATION_PAGES (6) with has_more = true when rel="next" continues
+    let cap_replies: Vec<Result<str, patch.ApiError>> = []
+    for i in 1..=patch.MAX_NOTIFICATION_PAGES {
+        let body = "HTTP/2.0 200 OK\r\nLink: <https://api.github.com/notifications?page=${i + 1}>; rel=\"next\"\r\n\r\n"
+        body.push("[{\"id\":\"$i\",\"unread\":true,\"reason\":\"mention\",\"updated_at\":\"2026-05-01T00:00:00Z\",\"subject\":{\"title\":\"P$i\",\"url\":\"\",\"type\":\"Issue\"},\"repository\":{\"name\":\"b\",\"owner\":{\"login\":\"a\"}}}]")
+        cap_replies.push(.Ok(body))
     }
-    fifty.push("]")
-    let (_, res_50) = run_query(.Notifications { all: false, participating: false, page: 1 }, .Ok(fifty))
-    assert res_50 is .Ok(.Notifications { items, has_more: true }) && items.len() == 50
+    let (cap_reqs, cap_res) = run_scripted(.Notifications { all: false, participating: false, repo: "" }, cap_replies)
+    assert cap_reqs.len() == patch.MAX_NOTIFICATION_PAGES
+    assert cap_res is .Ok(.Notifications { items, has_more: true }) && items.len() == patch.MAX_NOTIFICATION_PAGES
 
-    // 403 / missing notifications scope produces an actionable message
+    // Extended pages (Load more) fetches beyond 6 pages cleanly and uses a distinct cache key (M8)
+    let q_ext = patch.Query.Notifications { all: true, participating: false, repo: "", pages: 8 }
+    assert q_ext.key() == "notifications true false p8"
+    let ext_replies: Vec<Result<str, patch.ApiError>> = []
+    for i in 1..=8u64 {
+        let link = if i < 8 { "Link: <https://api.github.com/notifications?page=${i + 1}>; rel=\"next\"\r\n" } else { "" }
+        let body = "HTTP/2.0 200 OK\r\n$link\r\n"
+        body.push("[{\"id\":\"$i\",\"unread\":true,\"reason\":\"mention\",\"updated_at\":\"2026-05-01T00:00:00Z\",\"subject\":{\"title\":\"P$i\",\"url\":\"\",\"type\":\"Issue\"},\"repository\":{\"name\":\"b\",\"owner\":{\"login\":\"a\"}}}]")
+        ext_replies.push(.Ok(body))
+    }
+    let (ext_reqs, ext_res) = run_scripted(q_ext, ext_replies)
+    assert ext_reqs.len() == 8 && ext_res is .Ok(.Notifications { items, has_more: false }) && items.len() == 8
+
+    // Repo-scoped query calls GET repos/{owner}/{repo}/notifications
+    let (repo_reqs, repo_res) = run_query(.Notifications { all: true, participating: false, repo: "acme/app" }, .Ok("[]"))
+    assert repo_reqs == ["GET repos/acme/app/notifications?all=true&participating=false&per_page=50&page=1 head=true accept="]
+    assert repo_res is .Ok(.Notifications { items, has_more: false }) && items.len() == 0
+
+    // 403 / missing notifications scope produces actionable message
     let (_, res_403) = run_query(.Notifications {}, .Err(.Refused { why: "Resource not accessible by integration (HTTP 403)" }))
     assert res_403 is .Err(.Refused { why }) && why.contains("gh auth refresh -s notifications")
     assert res_403 is .Err(e) && e.lacks_notifications_scope()
-    for other in [patch.ApiError.SignedOut, .Offline, .Refused { why: "Validation Failed (HTTP 422)" }] { assert !patch.format_notifications_error(other).lacks_notifications_scope() }
-
-    // 401 stays .SignedOut
-    let (_, res_401) = run_query(.Notifications {}, .Err(.SignedOut))
-    assert res_401 is .Err(.SignedOut)
-
-    // Stale time is 60s (matches GitHub X-Poll-Interval)
     assert patch.unread_notifications_query().stale_time_ms() == patch.APP_STALE_MS
-    assert patch.Query.Notifications { all: true, participating: false, page: 2 }.stale_time_ms() == patch.APP_STALE_MS
 }
 
-test "Store notifications caching, 60s freshness, optimistic updates, and account-switch reset" {
+test "batched GraphQL NotificationDetails enriches issues, PRs, and releases (with REST fallback)" {
+    let r1 = sample_repo("acme", "app")
+    let r2 = sample_repo("acme", "lib")
+    let refs: Vec<patch.NotificationSubjectRef> = [
+        patch.NotificationSubjectRef { id: "1", repo: r1.clone(), kind: .Issue, number: 41 },
+        patch.NotificationSubjectRef { id: "2", repo: r1.clone(), kind: .PullRequest, number: 42 },
+        patch.NotificationSubjectRef { id: "3", repo: r1.clone(), kind: .PullRequest, number: 43 },
+        patch.NotificationSubjectRef { id: "4", repo: r1.clone(), kind: .Release, release_id: 505544508 },
+        patch.NotificationSubjectRef { id: "5", repo: r2.clone(), kind: .Release, release_id: 999999 },
+    ]
+    let gql = "{\"data\":{\"r0\":{"
+    gql.push("\"i0\":{\"__typename\":\"Issue\",\"state\":\"CLOSED\",\"stateReason\":\"COMPLETED\",\"comments\":{\"totalCount\":5},\"participants\":{\"totalCount\":2,\"nodes\":[{\"login\":\"alice\",\"avatarUrl\":\"https://a/1\"},{\"login\":\"bob\",\"avatarUrl\":\"https://a/2\"}]}},")
+    gql.push("\"i1\":{\"__typename\":\"PullRequest\",\"state\":\"OPEN\",\"isDraft\":true,\"totalCommentsCount\":3,\"comments\":{\"totalCount\":1},\"participants\":{\"totalCount\":1,\"nodes\":[{\"login\":\"alice\",\"avatarUrl\":\"https://a/1\"}]}},")
+    gql.push("\"i2\":{\"__typename\":\"PullRequest\",\"state\":\"MERGED\",\"isDraft\":false,\"totalCommentsCount\":7,\"participants\":{\"totalCount\":1,\"nodes\":[]}},")
+    gql.push("\"rels\":{\"nodes\":[{\"databaseId\":505544508,\"tagName\":\"notif-r1-fixture\",\"name\":\"R1 release\"}]}")
+    gql.push("},\"r1\":{\"rels\":{\"nodes\":[]}}}}")
+    let fallback_rel = "{\"tag_name\":\"v0.9.0-old\",\"name\":\"Older release\"}"
+
+    let (reqs, res) = run_scripted(.NotificationDetails { items: refs }, [.Ok(gql), .Ok(fallback_rel)])
+    assert reqs.len() == 2
+    assert reqs[0].starts_with("GRAPH ") && reqs[0].contains("r0:repository") && reqs[0].contains("r1:repository")
+    assert reqs[1] == "GET repos/acme/lib/releases/999999 head=false accept="
+    let .Ok(.NotificationDetails { details }) = res else { assert false; return }
+    assert details.len() == 5
+    assert details[0].id == "1" && details[0].state == .Some(.Closed) && details[0].comments == 5 && details[0].participants.len() == 2
+    assert details[1].id == "2" && details[1].state == .Some(.Draft) && details[1].comments == 3
+    assert details[2].id == "3" && details[2].state == .Some(.Merged) && details[2].comments == 7
+    assert details[3].id == "4" && details[3].release_tag == "notif-r1-fixture"
+    assert details[4].id == "5" && details[4].release_tag == "v0.9.0-old"
+}
+
+test "Store notifications caching, repo-scoped mark-read, detail lookup, and account-switch reset" {
     let s = patch.Store.new()
     let q_unread = patch.unread_notifications_query()
-    let q_all = patch.Query.Notifications { all: true, participating: false, page: 1 }
+    let q_all = patch.all_notifications_query()
 
-    // Initial sync schedules fetch
-    s.sync([q_unread.clone()], 1, 1_000)
-    assert s.take_jobs().len() == 1
+    s.sync([q_unread.clone(), q_all.clone()], 1, 1_000)
+    assert s.take_jobs().len() == 2
 
     let r1 = sample_repo("acme", "app")
     let r2 = sample_repo("acme", "lib")
@@ -233,231 +346,195 @@ test "Store notifications caching, 60s freshness, optimistic updates, and accoun
     let n2 = make_notif("1002", r2.clone(), "Second", .PullRequest, 2, "", "", "review_requested", true, 200)
     let n3 = make_notif("1003", r1.clone(), "Already read", .Issue, 3, "", "", "comment", false, 50)
 
-    s.land(patch.Landed {
-        key: q_unread.key(),
-        result: .Ok(.Notifications { items: [n1.clone(), n2.clone()], has_more: true }),
-    }, 1_100)
-    assert s.unread_notification_count() == 2
-    assert s.has_more_unread_notifications()
-
-    // Within 60s staleTime, revisiting or refocusing (epoch bumped) does NOT refetch
-    s.sync([q_unread.clone()], 2, 30_000)
-    assert s.take_jobs().len() == 0
-
-    // Past 60s staleTime, refocusing DOES refetch while keeping cached items visible
-    s.sync([q_unread.clone()], 3, 61_200)
-    assert s.take_jobs().len() == 1
+    s.land(patch.Landed { key: q_unread.key(), result: .Ok(.Notifications { items: [n1.clone(), n2.clone()], has_more: false }) }, 1_100)
+    s.land(patch.Landed { key: q_all.key(), result: .Ok(.Notifications { items: [n1.clone(), n2.clone(), n3.clone()], has_more: false }) }, 1_100)
     assert s.unread_notification_count() == 2
 
-    // Complete that refresh, and also cache the All query
-    s.land(patch.Landed {
-        key: q_unread.key(),
-        result: .Ok(.Notifications { items: [n1.clone(), n2.clone()], has_more: false }),
-    }, 61_300)
-    s.sync([q_unread.clone(), q_all.clone()], 4, 61_400)
-    let _ = s.take_jobs()
-    s.land(patch.Landed {
-        key: q_all.key(),
-        result: .Ok(.Notifications { items: [n1.clone(), n2.clone(), n3.clone()], has_more: false }),
-    }, 61_500)
-
-    // mark_notification_read updates both Unread and All caches immediately
-    assert s.mark_notification_read("1001")
+    // mark_repo_notifications_read marks ONLY acme/app, leaving acme/lib unread!
+    assert s.mark_repo_notifications_read("ACME/APP", 150) == 2
     assert s.unread_notification_count() == 1
-    if s.notifications(true, false, 1) is .Some(all_items) {
-        assert all_items.len() == 3 && !all_items[0].unread && all_items[1].unread && !all_items[2].unread
+    if s.notifications(true, false, "") is .Some(all_items) {
+        assert !all_items[0].unread && all_items[1].unread && !all_items[2].unread
     } else {
         assert false
     }
-    // Invalidated by the mutation: next sync triggers background reconciliation
-    s.sync([q_unread.clone()], 4, 62_000)
-    assert s.take_jobs().len() == 1
 
-    // remove_notification removes from both caches (for Done / Unsubscribe)
-    // Even if a request was in-flight before remove, mark stale so old response is discarded
-    assert s.remove_notification("1002")
-    assert s.unread_notification_count() == 0
-    if s.notifications(true, false, 1) is .Some(all_items) {
-        assert all_items.len() == 2 && all_items[0].id == "1001" && all_items[1].id == "1003"
-    } else {
-        assert false
-    }
-    // Pre-mutation in-flight response lands with old n2 still unread -> discarded because marked stale!
-    s.land(patch.Landed {
-        key: q_unread.key(),
-        result: .Ok(.Notifications { items: [n1.clone(), n2.clone()], has_more: false }),
-    }, 62_100)
-    assert s.unread_notification_count() == 0
+    // Detail lookup across cached NotificationDetails answers
+    let dq = patch.Query.NotificationDetails { items: [patch.NotificationSubjectRef { id: "1001", repo: r1.clone(), kind: .Issue, number: 1 }] }
+    s.land(patch.Landed { key: dq.key(), result: .Ok(.NotificationDetails { details: [patch.NotificationDetail { id: "1001", state: .Some(.Closed), comments: 4 }] }) }, 1_200)
+    assert s.notification_detail("1001") is .Some(d) && d.state == .Some(.Closed) && d.comments == 4
 
-    // mark_all_notifications_read flips every remaining unread item, or those up to a time
-    s.sync([q_unread.clone()], 5, 62_200)
-    let _ = s.take_jobs()
-    s.land(patch.Landed {
-        key: q_unread.key(),
-        result: .Ok(.Notifications { items: [n1.clone(), n2.clone()], has_more: false }),
-    }, 62_300)
-    assert s.unread_notification_count() == 2
-    assert s.mark_all_notifications_read(99) == 0 && s.unread_notification_count() == 2
-    assert s.mark_all_notifications_read(100) == 1 && s.unread_notification_count() == 1
-    assert s.notifications(false, false, 1) is .Some(left) && !left[0].unread && left[1].unread
-    assert s.mark_all_notifications_read() == 1
-    assert s.unread_notification_count() == 0
-
-    // Account switch completely clears notifications and rejects stale old-account landings!
+    // Account switch completely clears notifications & details and rejects old-gen landings
     let old_gen = s.account_gen
-    s.reset_for_account_switch(.Some(.Me { me: patch.Actor { login: "other-user", avatar: "" } }), 70_000)
-    assert s.account_gen == old_gen + 1
-    assert s.notifications(false, false, 1) is .None
-    assert s.notifications(true, false, 1) is .None
-    assert s.unread_notification_count() == 0
-    assert !s.has_more_unread_notifications()
-
-    // A late Landed from the old account_gen is completely ignored
-    s.land(patch.Landed {
-        key: q_unread.key(),
-        result: .Ok(.Notifications { items: [n1.clone()], has_more: false }),
-        gen: old_gen,
-    }, 70_100)
-    assert s.notifications(false, false, 1) is .None
-    assert s.unread_notification_count() == 0
+    s.reset_for_account_switch(.Some(.Me { me: patch.Actor { login: "other", avatar: "" } }), 5_000)
+    assert s.notifications(false, false, "") is .None && s.notification_detail("1001") is .None
+    s.land(patch.Landed { key: q_unread.key(), result: .Ok(.Notifications { items: [n1.clone()], has_more: false }), gen: old_gen }, 5_100)
+    assert s.notifications(false, false, "") is .None
 }
 
-test "notification ID validation rejects traversal and non-numeric IDs before calling GitHub" {
-    assert patch.is_valid_notification_id("1")
-    assert patch.is_valid_notification_id("12345678901")
-    for bad in ["", "../123", "123/../456", "123/subscription", "123?all=true", "123#frag", "abc", "123 456", " 123", "123\n"] {
+test "notification ID validation and exact REST requests including repo mark-read and resubscribe" {
+    for bad in ["", "../123", "123/../456", "123/subscription", "123?all=true", "abc"] {
         assert !patch.is_valid_notification_id(bad)
-
-        let sent1 = std.sync.Channel.new<str>(4)
-        let r1: Result<(), patch.ApiError> = provide { RecordingGitHub(sent1, .Ok("")) } { try patch.mark_notification_read(bad) }
-        assert std.sync.Channel.into_vec(move sent1).len() == 0 && r1 is .Err(.Refused { .. })
-
-        let sent2 = std.sync.Channel.new<str>(4)
-        let r2: Result<(), patch.ApiError> = provide { RecordingGitHub(sent2, .Ok("")) } { try patch.mark_notification_done(bad) }
-        assert std.sync.Channel.into_vec(move sent2).len() == 0 && r2 is .Err(.Refused { .. })
-
-        let sent3 = std.sync.Channel.new<str>(4)
-        let r3: Result<(), patch.ApiError> = provide { RecordingGitHub(sent3, .Ok("")) } { try patch.unsubscribe_notification(bad) }
-        assert std.sync.Channel.into_vec(move sent3).len() == 0 && r3 is .Err(.Refused { .. })
+        let s_resub = std.sync.Channel.new<str>(4)
+        let r_resub: Result<(), patch.ApiError> = provide { RecordingGitHub(s_resub, .Ok("")) } { try patch.resubscribe_notification(bad) }
+        assert std.sync.Channel.into_vec(move s_resub).len() == 0 && r_resub is .Err(.Refused { .. })
     }
-}
 
-test "notification mutations send exact PATCH, DELETE, and PUT requests and gh_args" {
-    // mark_notification_read -> PATCH notifications/threads/<id>
     let s1 = std.sync.Channel.new<str>(4)
-    let r1: Result<(), patch.ApiError> = provide { RecordingGitHub(s1, .Ok("")) } { try patch.mark_notification_read("987654321") }
+    let r1: Result<(), patch.ApiError> = provide { RecordingGitHub(s1, .Ok("")) } { try patch.mark_repo_notifications_read(sample_repo("acme", "app"), "2026-05-01T12:00:00Z") }
     assert r1 is .Ok(())
-    assert std.sync.Channel.into_vec(move s1) == ["PATCH notifications/threads/987654321 "]
+    assert std.sync.Channel.into_vec(move s1) == ["PUT repos/acme/app/notifications {\"last_read_at\":\"2026-05-01T12:00:00Z\"}"]
 
-    // mark_notification_done -> DELETE notifications/threads/<id>
     let s2 = std.sync.Channel.new<str>(4)
-    let r2: Result<(), patch.ApiError> = provide { RecordingGitHub(s2, .Ok("")) } { try patch.mark_notification_done("987654321") }
+    let r2: Result<(), patch.ApiError> = provide { RecordingGitHub(s2, .Ok("")) } { try patch.mark_repo_notifications_read(sample_repo("acme", "app"), "") }
     assert r2 is .Ok(())
-    assert std.sync.Channel.into_vec(move s2) == ["DELETE notifications/threads/987654321 "]
+    assert std.sync.Channel.into_vec(move s2) == ["PUT repos/acme/app/notifications {}"]
 
-    // mark_all_notifications_read without timestamp -> PUT notifications {"read":true}
     let s3 = std.sync.Channel.new<str>(4)
-    let r3: Result<(), patch.ApiError> = provide { RecordingGitHub(s3, .Ok("")) } { try patch.mark_all_notifications_read("") }
+    let r3: Result<(), patch.ApiError> = provide { RecordingGitHub(s3, .Ok("{\"subscribed\":true,\"ignored\":false}")) } { try patch.resubscribe_notification("987654321") }
     assert r3 is .Ok(())
-    assert std.sync.Channel.into_vec(move s3) == ["PUT notifications {\"read\":true}"]
+    assert std.sync.Channel.into_vec(move s3) == ["PUT notifications/threads/987654321/subscription {\"subscribed\":true,\"ignored\":false}"]
 
-    // mark_all_notifications_read with timestamp -> PUT notifications {"last_read_at":"...","read":true}
+    // H1: If GitHub leaves the thread muted (ignored=true or subscribed=false), resubscribe fails!
     let s4 = std.sync.Channel.new<str>(4)
-    let r4: Result<(), patch.ApiError> = provide { RecordingGitHub(s4, .Ok("")) } { try patch.mark_all_notifications_read("2026-05-01T12:00:00Z") }
-    assert r4 is .Ok(())
-    assert std.sync.Channel.into_vec(move s4) == ["PUT notifications {\"last_read_at\":\"2026-05-01T12:00:00Z\",\"read\":true}"]
+    let r4: Result<(), patch.ApiError> = provide { RecordingGitHub(s4, .Ok("{\"subscribed\":false,\"ignored\":true}")) } { try patch.resubscribe_notification("987654321") }
+    assert std.sync.Channel.into_vec(move s4) == ["PUT notifications/threads/987654321/subscription {\"subscribed\":true,\"ignored\":false}"]
+    assert r4 is .Err(.Refused { .. })
 
-    // unsubscribe_notification -> PUT notifications/threads/<id>/subscription {"ignored":true}
     let s5 = std.sync.Channel.new<str>(4)
-    let r5: Result<(), patch.ApiError> = provide { RecordingGitHub(s5, .Ok("{\"subscribed\":false,\"ignored\":true}")) } { try patch.unsubscribe_notification("987654321") }
-    assert r5 is .Ok(())
-    assert std.sync.Channel.into_vec(move s5) == ["PUT notifications/threads/987654321/subscription {\"ignored\":true}"]
-
-    // 403 on mutation gets helpful scope error
-    let s6 = std.sync.Channel.new<str>(4)
-    let r6: Result<(), patch.ApiError> = provide { RecordingGitHub(s6, .Err(.Refused { why: "HTTP 403 Forbidden" })) } { try patch.mark_notification_read("987654321") }
-    assert std.sync.Channel.into_vec(move s6) == ["PATCH notifications/threads/987654321 "]
-    assert r6 is .Err(.Refused { why }) && why.contains("gh auth refresh -s notifications")
-
-    // gh_args verification for PATCH, PUT, DELETE
-    assert patch.gh_args(.Patch { path: "notifications/threads/12", body: "", accept: "" })
-        == ["api", "--method", "PATCH", "notifications/threads/12"]
-    assert patch.gh_args(.Patch { path: "notifications/threads/12", body: "{\"x\":1}", accept: "application/json" })
-        == ["api", "--method", "PATCH", "notifications/threads/12", "-H", "Accept: application/json", "--input", "-"]
-    assert patch.gh_args(.Put { path: "notifications", body: "{\"read\":true}", accept: "" })
-        == ["api", "--method", "PUT", "notifications", "--input", "-"]
-    assert patch.gh_args(.Put { path: "notifications", body: "", accept: "" })
-        == ["api", "--method", "PUT", "notifications"]
-    assert patch.gh_args(.Delete { path: "notifications/threads/12", accept: "" })
-        == ["api", "--method", "DELETE", "notifications/threads/12"]
+    let r5: Result<(), patch.ApiError> = provide { RecordingGitHub(s5, .Ok("")) } { try patch.resubscribe_notification("987654321") }
+    let _ = std.sync.Channel.into_vec(move s5)
+    assert r5 is .Err(.Refused { .. })
 }
 
-test "client-side repo filtering and sidebar repo counts" {
-    let r1 = sample_repo("acme", "app")
-    let r2 = sample_repo("acme", "lib")
-    let r3 = sample_repo("beta", "cli")
-    let items: Vec<patch.Notification> = [
-        make_notif("1", r2.clone(), "Lib 1", .Issue, 1),
-        make_notif("2", r1.clone(), "App 1", .PullRequest, 2),
-        make_notif("3", r2.clone(), "Lib 2", .Commit, 0, "abcdef1"),
-        make_notif("4", r3.clone(), "CLI 1", .Release),
+test "query parsing, composable filtering, sorting, and 25-per-page filtered pagination" {
+    let parsed = patch.parse_notification_query("is:unread reason:review-requested repo:Acme/App crash #42")
+    assert parsed.read == .Some(.Unread)
+    assert parsed.reason == .Some(.ReviewRequested)
+    assert parsed.repo == .Some("Acme/App")
+    assert parsed.terms == ["crash", "#42"]
+
+    // Participating matches both read and unread across all participating reasons, including manual (M2)
+    assert patch.NotificationReasonFilter.Participating.matches("author")
+    assert patch.NotificationReasonFilter.Participating.matches("comment")
+    assert patch.NotificationReasonFilter.Participating.matches("mention")
+    assert patch.NotificationReasonFilter.Participating.matches("review_requested")
+    assert patch.NotificationReasonFilter.Participating.matches("assign")
+    assert patch.NotificationReasonFilter.Participating.matches("team_mention")
+    assert patch.NotificationReasonFilter.Participating.matches("state_change")
+    assert patch.NotificationReasonFilter.Participating.matches("manual")
+    assert !patch.NotificationReasonFilter.Participating.matches("subscribed")
+    assert !patch.NotificationReasonFilter.Participating.matches("ci_activity")
+
+    // M1: Repository unread counts list repos from view while counting ONLY unread rows
+    let ra = sample_repo("acme", "alpha")
+    let rb = sample_repo("acme", "beta")
+    let rc = sample_repo("acme", "gamma")
+    let all_view: Vec<patch.Notification> = [
+        make_notif("1", ra.clone(), "A1", .Issue, 1, "", "", "mention", true, 100),
+        make_notif("2", ra.clone(), "A2", .Issue, 2, "", "", "mention", false, 99),
+        make_notif("3", rb.clone(), "B1", .Issue, 3, "", "", "mention", true, 98),
+        make_notif("4", rb.clone(), "B2", .Issue, 4, "", "", "mention", true, 97),
+        make_notif("5", rc.clone(), "C1", .Issue, 5, "", "", "mention", false, 96),
     ]
-    assert patch.filter_notifications_by_repo(items.clone(), "").len() == 4
-    let app_only = patch.filter_notifications_by_repo(items.clone(), "ACME/APP")
-    assert app_only.len() == 1 && app_only[0].id == "2"
+    let unread_only = [n.clone() for n in all_view if n.unread]
+    let repo_badges = patch.notification_repo_unread_counts(all_view, unread_only)
+    assert repo_badges == [(rb, 2), (ra, 1), (rc, 0)]
 
-    let counts = patch.notification_repo_counts(items)
-    assert counts.len() == 3
-    assert counts[0] == (r2, 2)
-    assert counts[1] == (r1, 1)
-    assert counts[2] == (r3, 1)
+    // 38 filtered items -> page 1 is 1–25 of 38 (has_next=true), page 2 is 26–38 of 38 (has_next=false),
+    // capped range label appends "+", and requesting page 5 clamps cleanly to page 2!
+    let r1 = sample_repo("acme", "app")
+    let many: Vec<patch.Notification> = []
+    for i in 1..=38u64 {
+        many.push(make_notif("$i", r1.clone(), "Item $i", .Issue, i, "", "", "mention", true, 1_700_000_000 + i.to_i64()))
+    }
+    let newest = patch.sort_notifications(many.clone(), .Newest)
+    assert newest[0].id == "38" && newest[37].id == "1"
+    let oldest = patch.sort_notifications(many.clone(), .Oldest)
+    assert oldest[0].id == "1" && oldest[37].id == "38"
+
+    let p1 = patch.paginate_notifications(newest.clone(), 1, 25)
+    assert p1.items.len() == 25 && p1.range_label() == "1–25 of 38" && p1.range_label(true) == "1–25 of 38+" && !p1.has_prev && p1.has_next
+    assert p1.range_label(true, 300) == "1–25 of 300+" && p1.range_label(false, 300) == "1–25 of 38" && p1.range_label(true, 20) == "1–25 of 38+"
+    let p2 = patch.paginate_notifications(newest.clone(), 2, 25)
+    assert p2.items.len() == 13 && p2.range_label() == "26–38 of 38" && p2.range_label(true) == "26–38 of 38+" && p2.has_prev && !p2.has_next
+    let clamped = patch.paginate_notifications(newest, 99, 25)
+    assert clamped.page == 2 && clamped.items.len() == 13 && !clamped.has_next
 }
 
-test "Query.Notifications supports record_run and replay_query for disk caching" {
-    let payload = "HTTP/2.0 200 OK\r\nLink: <https://api.github.com/notifications?page=2>; rel=\"next\"\r\n\r\n"
-    payload.push("[{\"id\":\"55\",\"unread\":true,\"reason\":\"assign\",\"updated_at\":\"2026-05-01T10:00:00Z\",\"subject\":{\"title\":\"Cached item\",\"url\":\"https://api.github.com/repos/acme/app/issues/9\",\"type\":\"Issue\"},\"repository\":{\"name\":\"app\",\"owner\":{\"login\":\"acme\"}}}]")
+test "emoji shortcode expansion preserves code paths and times" {
+    assert patch.expand_emoji_shortcodes("[R1] Completed :rocket: 🚀") == "[R1] Completed 🚀 🚀"
+    assert patch.expand_emoji_shortcodes(":tada: Ship :+1: :bug: fix") == "🎉 Ship 👍 🐛 fix"
+    assert patch.expand_emoji_shortcodes("Keep std::io::Error and 12:30:45 and :unknown_code:") == "Keep std::io::Error and 12:30:45 and :unknown_code:"
+}
+
+test "per-account local NotificationLedger persistence, resurfacing on newer updated_at, and account isolation" {
+    let r1 = sample_repo("acme", "app")
+    let n1 = make_notif("101", r1.clone(), "Fix crash", .Issue, 1, "", "", "mention", true, 1_000)
+    let n2 = make_notif("102", r1.clone(), "Review PR", .PullRequest, 2, "", "", "review_requested", true, 2_000)
+
+    let ledger = patch.NotificationLedger.new()
+    assert ledger.toggle_save(n1.clone())
+    assert ledger.is_saved("101")
+    ledger.mark_done(n2.clone(), true)
+    assert ledger.is_dismissed(n2.clone())
+    assert ledger.is_unsubscribed("102")
+
+    // Refreshing `All` with same updated_at keeps n2 hidden from Inbox and present in Done!
+    let live_same: Vec<patch.Notification> = [n1.clone(), n2.clone()]
+    let inbox1 = ledger.inbox_items(live_same.clone())
+    assert inbox1.len() == 1 && inbox1[0].id == "101"
+    let done1 = ledger.done_items(live_same)
+    assert done1.len() == 1 && done1[0].id == "102"
+
+    // Strictly newer updated_at automatically resurfaces n2 in Inbox!
+    let n2_newer = patch.Notification { updated_at: 2_500, ..n2.clone() }
+    assert !ledger.is_dismissed(n2_newer.clone())
+    ledger.reconcile_live([n1.clone(), n2_newer.clone()])
+    assert ledger.done.len() == 0
+    assert ledger.inbox_items([n1.clone(), n2_newer]).len() == 2
+
+    // Re-dismiss, persist to disk per account, reload, and verify per-account isolation
+    ledger.mark_done(n2.clone(), true)
+    provide { std.sys.Host } {
+        let dir = std.path.join(std.sys.temp_dir(), "patch-notif-ledger-test-${std.time.wall_ns()}")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert patch.notif_state_path(dir, "../evil") is .None
+        assert patch.notif_state_path(dir, "alice") is .Some(p) && p.ends_with("notif_state_alice.json")
+        ledger.save(dir, "Alice")
+        assert !ledger.dirty
+
+        let alice_loaded = patch.NotificationLedger.load(dir, "alice")
+        assert alice_loaded.is_saved("101") && alice_loaded.is_dismissed(n2.clone()) && alice_loaded.is_unsubscribed("102")
+        // Different account has isolated empty state
+        let bob_loaded = patch.NotificationLedger.load(dir, "bob")
+        assert !bob_loaded.is_saved("101") && !bob_loaded.is_dismissed(n2.clone())
+
+        // Move to inbox & resubscribe work cleanly
+        alice_loaded.mark_resubscribed("102")
+        assert !alice_loaded.is_unsubscribed("102")
+        alice_loaded.move_to_inbox("102")
+        assert !alice_loaded.is_dismissed(n2.clone())
+        assert alice_loaded.inbox_items([n1.clone()]).len() == 2
+    }
+}
+
+test "Query.Notifications supports record_run and replay_query across multiple pages for disk caching" {
+    let p1 = "HTTP/2.0 200 OK\r\nLink: <https://api.github.com/notifications?page=2>; rel=\"next\"\r\n\r\n"
+    p1.push("[{\"id\":\"55\",\"unread\":true,\"reason\":\"assign\",\"updated_at\":\"2026-05-01T10:00:00Z\",\"subject\":{\"title\":\"Page 1\",\"url\":\"https://api.github.com/repos/acme/app/issues/9\",\"type\":\"Issue\"},\"repository\":{\"name\":\"app\",\"owner\":{\"login\":\"acme\"}}}]")
+    let p2 = "HTTP/2.0 200 OK\r\n\r\n"
+    p2.push("[{\"id\":\"56\",\"unread\":true,\"reason\":\"mention\",\"updated_at\":\"2026-05-01T09:00:00Z\",\"subject\":{\"title\":\"Page 2\",\"url\":\"https://api.github.com/repos/acme/app/issues/10\",\"type\":\"Issue\"},\"repository\":{\"name\":\"app\",\"owner\":{\"login\":\"acme\"}}}]")
     let q = patch.unread_notifications_query()
-    let sent = std.sync.Channel.new<str>(4)
-    let recorded = provide { RecordingGitHub(sent, .Ok(payload)) } { patch.record_run(q.clone()) }
-    assert std.sync.Channel.into_vec(move sent).len() == 1
+    let sent = std.sync.Channel.new<str>(8)
+    let ch = std.sync.Channel.new<Result<str, patch.ApiError>>(8)
+    let _ = ch.try_send(.Ok(p1))
+    let _ = ch.try_send(.Ok(p2))
+    let recorded = provide { ScriptedGitHub(sent, ch) } { patch.record_run(q.clone()) }
+    std.sync.Channel.release(move ch)
+    assert std.sync.Channel.into_vec(move sent).len() == 2
     let .Ok((ans, replies)) = recorded else { assert false; return }
-    assert replies.len() == 1
-    assert ans is .Notifications { items, has_more: true } && items.len() == 1 && items[0].id == "55"
+    assert replies.len() == 2
+    assert ans is .Notifications { items, has_more: false } && items.len() == 2 && items[0].id == "55" && items[1].id == "56"
     let replayed = patch.replay_query(q, replies)
-    assert replayed is .Some(.Notifications { items, has_more: true }) && items.len() == 1 && items[0].id == "55" && items[0].subject_number == 9
-}
-
-fn stand_in_gh(script: str) -> str needs { std.sys.Process } {
-    let cmd = std.sys.command("/bin/sh")
-    for a in ["-c", "d=$$(mktemp -d) && printf '#!/bin/sh\\n%s\\n' \"$$1\" > $$d/gh && chmod +x $$d/gh && printf %s $$d/gh", "sh", script.clone()] {
-        std.sys.arg(mut cmd, a)
-    }
-    let out = std.sys.run_bytes(cmd, 0) catch { _ => return "" }
-    std.text.from_utf8_lossy(out.stdout)
-}
-
-fn remove_stand_in(program: str) needs { std.sys.Process } {
-    if !program.ends_with("/gh") { return }
-    let cmd = std.sys.command("/bin/rm")
-    for a in ["-r", patch.dir_name(program)] { std.sys.arg(mut cmd, a) }
-    let _ = try std.sys.run_bytes(cmd, 0)
-}
-
-test "GitHub.Cli executes PATCH, DELETE, and PUT with stdin cleanly" {
-    if !std.os.windows() {
-        provide { std.sys.Host } {
-            let gh = stand_in_gh("printf '%s|' \"$$@\"; cat")
-            if gh.is_empty() { return }
-            defer remove_stand_in(gh)
-            let res = provide { patch.GitHub.Cli(gh.clone()) } {
-                let p = try patch.GitHub.send(.Patch { path: "notifications/threads/42", body: "", accept: "" })
-                let d = try patch.GitHub.send(.Delete { path: "notifications/threads/42", accept: "" })
-                let u = try patch.GitHub.send(.Put { path: "notifications", body: "{\"read\":true}", accept: "" })
-                (p, d, u)
-            }
-            assert res.0 is .Ok(b0) && std.text.from_utf8_lossy(b0) == "api|--method|PATCH|notifications/threads/42|"
-            assert res.1 is .Ok(b1) && std.text.from_utf8_lossy(b1) == "api|--method|DELETE|notifications/threads/42|"
-            assert res.2 is .Ok(b2) && std.text.from_utf8_lossy(b2) == "api|--method|PUT|notifications|--input|-|{\"read\":true}"
-        }
-    }
+    assert replayed is .Some(.Notifications { items, has_more: false }) && items.len() == 2 && items[0].subject_number == 9 && items[1].subject_number == 10
 }

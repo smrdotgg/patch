@@ -47,8 +47,11 @@ pub enum Query {
     Log { repo: RepoId, job: u64 }
     /// An avatar, or an image in a document.
     Picture { url: str }
-    /// GitHub notifications inbox.
-    Notifications { all: bool = false, participating: bool = false, page: u64 = 1 }
+    /// GitHub notifications inbox (multi-page up to `pages`, defaulting to `MAX_NOTIFICATION_PAGES`).
+    /// When `repo` is non-empty (`owner/name`), fetches repository-scoped notifications.
+    Notifications { all: bool = false, participating: bool = false, repo: str = "", pages: u64 = MAX_NOTIFICATION_PAGES }
+    /// Batched GraphQL enrichment for one visible page of notifications (Issue/PR state, comments, participants, Release tags).
+    NotificationDetails { items: Vec<NotificationSubjectRef> }
 }
 
 pub enum Answer {
@@ -83,6 +86,7 @@ pub enum Answer {
     Log { lines: Vec<LogLine> }
     Picture { bytes: Vec<u8> }
     Notifications { items: Vec<Notification>, has_more: bool }
+    NotificationDetails { details: Vec<NotificationDetail> }
 }
 
 /// Names the question; equal questions share an answer.
@@ -120,19 +124,48 @@ pub fn Query.key(q: Query) -> str {
         .Annotations { repo, job, .. } => "annotations ${repo.slug()} $job"
         .Log { repo, job } => "log ${repo.slug()} $job"
         .Picture { url } => "picture $url"
-        .Notifications { all, participating, page } => "notifications${if page == 0 { 1 } else { page }} $all $participating"
+        .Notifications { all, participating, repo, pages } => {
+            let r = std.text.ascii_lower_str(repo.trim())
+            let lim = if pages == 0 { MAX_NOTIFICATION_PAGES } else { pages }
+            let base = if r.is_empty() { "notifications $all $participating" } else { "notifications $all $participating $r" }
+            if lim == MAX_NOTIFICATION_PAGES { base } else { "$base p$lim" }
+        }
+        .NotificationDetails { items } => {
+            let parts: Vec<str> = []
+            for it in items {
+                parts.push("${it.id}:${std.text.ascii_lower_str(it.repo.slug())}:${it.kind.api()}:${it.number}:${it.release_id}")
+            }
+            "notif-details ${std.text.join(parts, ",")}"
+        }
     }
 }
 
-/// How long app-wide metadata (`Me`, `Repo`, and `Notifications`) stays fresh before revisiting or refocusing asks again.
+/// How long app-wide metadata (`Me`, `Repo`, `Notifications`, and `NotificationDetails`) stays fresh before revisiting or refocusing asks again.
 pub const APP_STALE_MS: u64 = 60_000
 
 /// How many notifications each REST page asks GitHub for.
 pub const NOTIFICATIONS_PER_PAGE: u64 = 50
 
-/// The lightweight unread notifications query shared by the top-bar indicator and the Unread inbox view.
+/// Maximum number of REST pages fetched per default `Query.Notifications` (6 pages = 300 notifications).
+pub const MAX_NOTIFICATION_PAGES: u64 = 6
+
+/// Hard upper bound on REST pages fetched when the user explicitly clicks "Load more" (24 pages = 1,200 notifications).
+pub const MAX_NOTIFICATION_PAGES_EXTENDED: u64 = 24
+
+/// Maximum notifications fetched in one default multi-page query (300).
+pub const MAX_NOTIFICATIONS: u64 = NOTIFICATIONS_PER_PAGE * MAX_NOTIFICATION_PAGES
+
+/// Filtered notifications displayed per page in the UI (matches GitHub.com).
+pub const NOTIFICATIONS_PAGE_SIZE: u64 = 25
+
+/// The unread notifications query shared by the top-bar indicator and the Unread inbox view.
 pub fn unread_notifications_query() -> Query {
-    .Notifications { all: false, participating: false, page: 1 }
+    .Notifications { all: false, participating: false, repo: "" }
+}
+
+/// All notifications (read and unread) query for Inbox All, Saved, and Done views.
+pub fn all_notifications_query() -> Query {
+    .Notifications { all: true, participating: false, repo: "" }
 }
 
 /// How long the full repository index (`AllMyRepos`) stays fresh before revisiting or refocusing asks again (5 minutes).
@@ -144,7 +177,7 @@ pub const MAX_ALL_REPOS_PAGES: u64 = 20
 /// How long an answer stays fresh before revisiting or refocusing asks again.
 pub fn Query.stale_time_ms(q: Query) -> u64 {
     match q {
-        .Me | .Repo { .. } | .Notifications { .. } => APP_STALE_MS
+        .Me | .Repo { .. } | .Notifications { .. } | .NotificationDetails { .. } => APP_STALE_MS
         .AllMyRepos => ALL_REPOS_STALE_MS
         _ => 0
     }
@@ -156,6 +189,7 @@ pub fn Query.prefetch_cost(q: Query) -> u64 {
         // Up to 5 pages of a run's jobs.
         .RunJobs { .. } => 5
         .AllMyRepos => 5
+        .Notifications { .. } => 4
         .PullCommits { .. } => 3
         .ReviewThreads { .. } => 3
         .Contributors { .. } => 2
@@ -621,17 +655,46 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             }
             .Picture { bytes }
         }
-        .Notifications { all, participating, page } => {
-            let p = if page == 0 { 1 } else { page }
-            let path = "notifications?all=$all&participating=$participating&per_page=$NOTIFICATIONS_PER_PAGE&page=$p"
-            let body = GitHub.send(.Rest { path, accept: "", head: true }) catch { e => fail format_notifications_error(e) }
-            let whole = std.text.from_utf8_lossy(body)
-            let (head, rest_of) = if whole.starts_with("HTTP/") { split_head(whole) } else { ("", whole) }
-            let v = std.json.Value.parse(rest_of) catch { _ => fail .Refused { why: "GitHub's answer couldn't be read." } }
-            if !v.is_array() { fail .Refused { why: "GitHub's answer couldn't be read." } }
-            let items = each(v, "") { n => read_notification(n) }
-            let has_more = has_next_page(head) || (head.is_empty() && items.len() == NOTIFICATIONS_PER_PAGE)
+        .Notifications { all, participating, repo, pages } => {
+            let trimmed = repo.trim()
+            let base = if trimmed.is_empty() {
+                "notifications"
+            } else {
+                let .Some(r) = RepoId.parse(trimmed) else { fail .Refused { why: "Invalid repository filter." } }
+                "repos/${r.slug()}/notifications"
+            }
+            let max_pages = std.num.clamp(if pages == 0 { MAX_NOTIFICATION_PAGES } else { pages }, 1, MAX_NOTIFICATION_PAGES_EXTENDED)
+            let items: Vec<Notification> = []
+            let seen_ids: Set<str> = Set.new()
+            let has_more = false
+            for p in 1..=max_pages {
+                let path = "$base?all=$all&participating=$participating&per_page=$NOTIFICATIONS_PER_PAGE&page=$p"
+                let body = GitHub.send(.Rest { path, accept: "", head: true }) catch { e => fail format_notifications_error(e) }
+                let whole = std.text.from_utf8_lossy(body)
+                let (head, rest_of) = if whole.starts_with("HTTP/") { split_head(whole) } else { ("", whole) }
+                let v = std.json.Value.parse(rest_of) catch { _ => fail .Refused { why: "GitHub's answer couldn't be read." } }
+                if !v.is_array() { fail .Refused { why: "GitHub's answer couldn't be read." } }
+                let page_items = each(v, "") { n => read_notification(n) }
+                let page_len = page_items.len()
+                for n in move page_items {
+                    if !n.id.is_empty() && seen_ids.insert(n.id.clone()) {
+                        items.push(move n)
+                    }
+                }
+                let next = has_next_page(head) || (head.is_empty() && page_len == NOTIFICATIONS_PER_PAGE)
+                if !next {
+                    has_more = false
+                    break
+                }
+                if p == max_pages {
+                    has_more = true
+                    break
+                }
+            }
             .Notifications { items, has_more }
+        }
+        .NotificationDetails { items } => {
+            .NotificationDetails { details: fetch_notification_details(items)? }
         }
     }
 }
@@ -733,7 +796,7 @@ priv fn tickets_query(page: u64) -> str {
 
 priv const EVENT_TYPES: str = "ISSUE_COMMENT,CLOSED_EVENT,REOPENED_EVENT,LABELED_EVENT,UNLABELED_EVENT,ASSIGNED_EVENT,UNASSIGNED_EVENT,CROSS_REFERENCED_EVENT,REFERENCED_EVENT,RENAMED_TITLE_EVENT,MILESTONED_EVENT,DEMILESTONED_EVENT,LOCKED_EVENT,PINNED_EVENT,CONNECTED_EVENT"
 priv const PULL_EVENT_TYPES: str = "PULL_REQUEST_REVIEW,PULL_REQUEST_COMMIT,MERGED_EVENT,HEAD_REF_FORCE_PUSHED_EVENT,HEAD_REF_DELETED_EVENT,HEAD_REF_RESTORED_EVENT,BASE_REF_CHANGED_EVENT,REVIEW_REQUESTED_EVENT,REVIEW_DISMISSED_EVENT,READY_FOR_REVIEW_EVENT,CONVERT_TO_DRAFT_EVENT,AUTO_MERGE_ENABLED_EVENT"
-priv const EVENT_FIELDS: str = "...on IssueComment{id author{...A} authorAssociation createdAt body bodyHTML isMinimized minimizedReason viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}}} ...on ClosedEvent{actor{...A} createdAt stateReason closer{__typename ...on PullRequest{number} ...on Commit{abbreviatedOid}}} ...on ReopenedEvent{actor{...A} createdAt} ...on LabeledEvent{actor{...A} createdAt label{name color}} ...on UnlabeledEvent{actor{...A} createdAt label{name color}} ...on AssignedEvent{actor{...A} createdAt assignee{...on User{login} ...on Bot{login}}} ...on UnassignedEvent{actor{...A} createdAt assignee{...on User{login} ...on Bot{login}}} ...on CrossReferencedEvent{actor{...A} createdAt source{__typename ...on Issue{number title repository{nameWithOwner}} ...on PullRequest{number title repository{nameWithOwner}}}} ...on ReferencedEvent{actor{...A} createdAt commitRepository{nameWithOwner} commit{oid abbreviatedOid messageHeadline}} ...on RenamedTitleEvent{actor{...A} createdAt previousTitle currentTitle} ...on MilestonedEvent{actor{...A} createdAt milestoneTitle} ...on DemilestonedEvent{actor{...A} createdAt milestoneTitle} ...on LockedEvent{actor{...A} createdAt lockReason} ...on PinnedEvent{actor{...A} createdAt} ...on ConnectedEvent{actor{...A} createdAt subject{...on Issue{number title} ...on PullRequest{number title}}}"
+priv const EVENT_FIELDS: str = "...on IssueComment{id databaseId author{...A} authorAssociation createdAt body bodyHTML isMinimized minimizedReason viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}}} ...on ClosedEvent{actor{...A} createdAt stateReason closer{__typename ...on PullRequest{number} ...on Commit{abbreviatedOid}}} ...on ReopenedEvent{actor{...A} createdAt} ...on LabeledEvent{actor{...A} createdAt label{name color}} ...on UnlabeledEvent{actor{...A} createdAt label{name color}} ...on AssignedEvent{actor{...A} createdAt assignee{...on User{login} ...on Bot{login}}} ...on UnassignedEvent{actor{...A} createdAt assignee{...on User{login} ...on Bot{login}}} ...on CrossReferencedEvent{actor{...A} createdAt source{__typename ...on Issue{number title repository{nameWithOwner}} ...on PullRequest{number title repository{nameWithOwner}}}} ...on ReferencedEvent{actor{...A} createdAt commitRepository{nameWithOwner} commit{oid abbreviatedOid messageHeadline}} ...on RenamedTitleEvent{actor{...A} createdAt previousTitle currentTitle} ...on MilestonedEvent{actor{...A} createdAt milestoneTitle} ...on DemilestonedEvent{actor{...A} createdAt milestoneTitle} ...on LockedEvent{actor{...A} createdAt lockReason} ...on PinnedEvent{actor{...A} createdAt} ...on ConnectedEvent{actor{...A} createdAt subject{...on Issue{number title} ...on PullRequest{number title}}}"
 priv const PULL_EVENT_FIELDS: str = " ...on PullRequestReview{id databaseId author{...A} authorAssociation state createdAt submittedAt body bodyHTML isMinimized minimizedReason viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}}} ...on PullRequestCommit{commit{...C statusCheckRollup{state}}} ...on MergedEvent{actor{...A} createdAt mergeRefName commit{oid abbreviatedOid}} ...on HeadRefForcePushedEvent{actor{...A} createdAt beforeCommit{abbreviatedOid} afterCommit{abbreviatedOid}} ...on HeadRefDeletedEvent{actor{...A} createdAt headRefName} ...on HeadRefRestoredEvent{actor{...A} createdAt} ...on BaseRefChangedEvent{actor{...A} createdAt previousRefName currentRefName} ...on ReviewRequestedEvent{actor{...A} createdAt requestedReviewer{...on User{login} ...on Bot{login} ...on Team{name}}} ...on ReviewDismissedEvent{actor{...A} createdAt} ...on ReadyForReviewEvent{actor{...A} createdAt} ...on ConvertToDraftEvent{actor{...A} createdAt} ...on AutoMergeEnabledEvent{actor{...A} createdAt}"
 
 /// The thread and its first events, or, with `after`, only the events from there.
@@ -751,7 +814,7 @@ priv fn thread_query(number: u64, after: str) -> str {
 
 priv fn review_threads_query(number: u64, after: str) -> str {
     let start = if after.is_empty() { "" } else { ",after:${quoted(after)}" }
-    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){reviewThreads(first:100$start){pageInfo{hasNextPage endCursor} nodes{path line originalLine diffSide isResolved isOutdated comments(first:50){nodes{id state diffHunk author{...A} authorAssociation createdAt body bodyHTML isMinimized minimizedReason viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}} pullRequestReview{databaseId state}}}}}}}} $ACTOR"
+    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){reviewThreads(first:100$start){pageInfo{hasNextPage endCursor} nodes{path line originalLine diffSide isResolved isOutdated comments(first:50){nodes{id state diffHunk databaseId author{...A} authorAssociation createdAt body bodyHTML isMinimized minimizedReason viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}} pullRequestReview{databaseId state}}}}}}}} $ACTOR"
 }
 
 priv fn pull_commits_query(number: u64, after: str) -> str {

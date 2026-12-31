@@ -41,7 +41,7 @@ pub fn read_flags(args: Vec<str>, kept: ThemeMode, scale: Scale = Scale.default(
 /// Writes the icon font where the window can load it from.
 pub fn save_icons() -> str needs { std.sys.Env, std.sys.Fs } {
     let dir = std.path.join(std.sys.cache_dir() ?? std.sys.temp_dir(), "patch")
-    let at = std.path.join(dir, "icons-1.ttf")
+    let at = std.path.join(dir, "icons-2.ttf")
     std.sys.Fs.make_dir_all(dir) catch { _ => return at }
     std.sys.Fs.write(at, icon_font()) catch { _ => {} }
     at
@@ -135,8 +135,8 @@ priv const WORKERS: u64 = 8
 /// Pages that nobody opened yet have workers of their own, so they are never in the way of one that is.
 priv const PREFETCH_WORKERS: u64 = 6
 priv const PAINTERS: u64 = 6
-/// Errands have workers of their own, so that creating an issue never waits for a page to load. There are
-/// enough that a comment doesn't wait for a few pictures either.
+/// Errands have workers of their own, so that creating an issue or triaging notifications never waits
+/// for a page to load. There are enough that a comment doesn't wait for a few pictures either.
 priv const RUNNERS: u64 = 4
 
 /// Once this many pictures are loaded, the next page lets go of them.
@@ -293,11 +293,15 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     access: Access, auth: patch.AuthOverride, auth_req: std.sync.Channel<AuthReq>, auth_res: std.sync.Channel<AuthRes>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
     // A picture of a page asks for that page and nothing else, without touching the persistent cache.
     let ahead_of_time = flags.shot.is_empty()
+    let notif_dir = if ahead_of_time { patch.notif_state_dir() ?? "" } else { "" }
     let wall_ms = patch.wall_now_ms()
     let disk = if ahead_of_time { patch.DiskCache.open(cache_dir, wall_ms) } else { patch.DiskCache.disabled() }
     // What another account saw doesn't show, not even until GitHub says who this is.
     let account = claim_disk(mut disk, access.expected())
     let a = App.new_with_disk(flags.page.clone(), system_dark, now(), now_ms(), if account.is_empty() { [] } else { disk.seed_entries() }, wall_ms)
+    if !account.is_empty() && !notif_dir.is_empty() {
+        a.inbox.ledger = patch.NotificationLedger.load(notif_dir, account)
+    }
     // Before any worker gets something to do.
     auth.set_for(auth.get(), a.store.account_gen)
     a.auth = access.config.clone()
@@ -328,6 +332,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     let frame = Targets.Frame {}
     let asked: Set<str> = Set.new()
     let anims = Anims.new()
+    let restoring = ScrollRestore {}
     let visit = a.visit
     let named = false
     let painting: u64 = 0
@@ -397,7 +402,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 a.auth_pinned = login.clone()
                 keep_account(login)
                 painting -= drop_queued(mut a, jobs, ahead, links, wishes, wanted, errands)
-                change_account(mut r, mut a, mut disk, mut asked, mut anims, mut account, auth, .Some(tok), login, .None)
+                change_account(mut r, mut a, mut disk, mut asked, mut anims, mut account, notif_dir, auth, .Some(tok), login, .None)
             }
         }
         while move (landed.try_recv()) is .Ok(x) {
@@ -409,15 +414,20 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 if x.result is .Ok(.Me { me }) && !me.login.is_empty() {
                     if !account.is_empty() && !same_login(account, me.login) {
                         painting -= drop_queued(mut a, jobs, ahead, links, wishes, wanted, errands)
-                        change_account(mut r, mut a, mut disk, mut asked, mut anims, mut account, auth, auth.get(), me.login, .Some(.Me { me: me.clone() }))
+                        change_account(mut r, mut a, mut disk, mut asked, mut anims, mut account, notif_dir, auth, auth.get(), me.login, .Some(.Me { me: me.clone() }))
                         changed = true
                         continue
                     }
-                    if account.is_empty() { account = a.meet(mut disk, me.login, patch.wall_now_ms()) }
+                    if account.is_empty() {
+                        account = a.meet(mut disk, me.login, patch.wall_now_ms())
+                        if !account.is_empty() && !notif_dir.is_empty() {
+                            a.inbox.ledger = patch.NotificationLedger.load(notif_dir, account)
+                        }
+                    }
                 } else if x.result is .Err(.SignedOut) {
                     if !account.is_empty() || disk.len() > 0 || a.store.has_any_cached() {
                         painting -= drop_queued(mut a, jobs, ahead, links, wishes, wanted, errands)
-                        change_account(mut r, mut a, mut disk, mut asked, mut anims, mut account, auth, auth.get(), "", .None)
+                        change_account(mut r, mut a, mut disk, mut asked, mut anims, mut account, notif_dir, auth, auth.get(), "", .None)
                         // The token is still the one that GitHub refused.
                         a.note_me(x.result)
                         changed = true
@@ -460,7 +470,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
             }
             if a.prepare(mut ruler, w) { changed = true }
         }
-        for c in move page_chores(mut r, mut a, mut changed) {
+        for c in move page_chores_restoring(mut r, mut a, mut changed, mut restoring) {
             match move c {
                 .Copy { text } => { let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.clipboard_write(text) } }
                 .Paste { target, seq } => {
@@ -486,7 +496,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 }
                 .AskAgain { url } => { let _ = asked.remove(url); changed = true }
                 // Done already.
-                .Top { .. } | .Reveal { .. } | .Hold { .. } => {}
+                .Top { .. } | .RestoreScroll { .. } | .Reveal { .. } | .RevealSpan { .. } | .Hold { .. } => {}
                 .RefreshAuth => {
                     let was = a.auth.clone()
                     let switching = a.auth_switching.clone()
@@ -495,7 +505,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                         .Follow { login } => {
                             if !a.auth_pinned.is_empty() { a.auth_pinned = ""; keep_account("") }
                             painting -= drop_queued(mut a, jobs, ahead, links, wishes, wanted, errands)
-                            change_account(mut r, mut a, mut disk, mut asked, mut anims, mut account, auth, .None, login, .None)
+                            change_account(mut r, mut a, mut disk, mut asked, mut anims, mut account, notif_dir, auth, .None, login, .None)
                             changed = true
                         }
                         .Renew => {
@@ -512,17 +522,21 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                         a.auth_switching = ""
                         keep_account("")
                         painting -= drop_queued(mut a, jobs, ahead, links, wishes, wanted, errands)
-                        change_account(mut r, mut a, mut disk, mut asked, mut anims, mut account, auth, .None, own_login(a.auth), .None)
+                        change_account(mut r, mut a, mut disk, mut asked, mut anims, mut account, notif_dir, auth, .None, own_login(a.auth), .None)
                     } else { let _ = auth_req.try_send(a.ask_token(login)) }
                     changed = true
                 }
             }
         }
+        if restoring.step(mut r, a) { changed = true }
+        if !account.is_empty() && !notif_dir.is_empty() && a.inbox.ledger.dirty {
+            a.inbox.ledger.save(notif_dir, account)
+        }
         // After the chores: one of them may have found another account, which these would be sent as.
         for e in move a.take_errands() { let _ = errands.try_send(move e) }
         let gen = a.store.account_gen
         for q in move a.store.take_jobs() { let _ = jobs.try_send((move q, gen)) }
-        if !flags.shot.is_empty() && quiet == 1 && flags.down > 0.0 { scroll_to(mut r, if a.menu == .Shortcuts { shortcuts_pane() } else { pane(a.visit) }, flags.down); flags.down = 0.0; changed = true }
+        if !flags.shot.is_empty() && quiet == 1 && flags.down > 0.0 { scroll_to_id(mut r, if a.menu == .Shortcuts { shortcuts_pane() } else { pane(a.visit) }, flags.down); flags.down = 0.0; changed = true }
         if measure(mut r, mut a) { changed = true }
         // Last, when it is known how far the page is scrolled and what it still waits for.
         if ahead_of_time {
@@ -538,7 +552,10 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         }
         // Nothing moves in a window that somebody works beside.
         if anims.play(mut r, now_ms(), a.window_focused, changed) { changed = true }
-        if changed { r.invalidate(ui.app.MAIN) }
+        if changed || restoring.active || a.chores.len() > 0 {
+            r.invalidate(ui.app.MAIN)
+            if restoring.active || a.chores.len() > 0 { r.wake_now() }
+        }
         if !flags.shot.is_empty() {
             quiet = if changed || a.store.flying > 0 || a.store.next_retry_ms() is .Some(_) || a.running > 0 || painting > 0 || !a.auth_switching.is_empty() { 0 } else { quiet + 1 }
             if quiet == 6 {
@@ -547,18 +564,27 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
             }
         }
     }
+    if !account.is_empty() && !notif_dir.is_empty() && a.inbox.ledger.dirty {
+        a.inbox.ledger.save(notif_dir, account)
+    }
     disk.flush()
     if r.has_open_error(ui.app.MAIN) { 2 } else { 0 }
 }
 
 /// Goes over to another account, in the window and on disk. `token` is what it signs in with, or nothing
 /// for `gh`'s own way. `login` is empty when nobody is signed in, or when it isn't known yet who is; `me` as in `App.reset_for_account_switch`.
-priv fn change_account(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut disk: patch.DiskCache, mut asked: Set<str>, mut anims: Anims, mut account: str, auth: patch.AuthOverride, token: Option<str>, login: str, me: Option<patch.Answer>) needs { ui.WindowHost, std.sys.Fs } {
+priv fn change_account(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut disk: patch.DiskCache, mut asked: Set<str>, mut anims: Anims, mut account: str, notif_dir: str, auth: patch.AuthOverride, token: Option<str>, login: str, me: Option<patch.Answer>) needs { ui.WindowHost, std.sys.Fs } {
+    if !account.is_empty() && !notif_dir.is_empty() && a.inbox.ledger.dirty {
+        a.inbox.ledger.save(notif_dir, account)
+    }
     disk.clear_account()
     let _ = disk.set_account(login)
     account = login.clone()
     drop_pictures(mut r, mut a, mut asked, mut anims)
     a.reset_for_account_switch(me)
+    if !login.is_empty() && !notif_dir.is_empty() {
+        a.inbox.ledger = patch.NotificationLedger.load(notif_dir, login)
+    }
     // Workers turn down whatever errand is of an account before this one.
     auth.set_for(token, a.store.account_gen)
 }
@@ -604,9 +630,86 @@ priv fn drop_queued(mut a: App, jobs: std.sync.Channel<(patch.Query, u64)>, ahea
 }
 
 /// The scrolling part of the window, on the page that is shown.
-priv fn pane(visit: u64) -> ui.Id { ui.key("root").child("page$visit") }
+pub fn pane(visit: u64) -> ui.Id { ui.key("root").child("page$visit") }
 
-priv fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Do>, id: ui.Id, y: f32) {
+/// Whether `pane(visit)` has been drawn into the scene yet.
+pub fn pane_drawn(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64) -> bool {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let ok = false
+    if move (r.take_slot(ix)) is .Some(lw) {
+        ok = lw.session.scene.slab.v.decl.find(pane(visit)) is .Some(_)
+        r.restore_slot(ix, move lw)
+    }
+    ok
+}
+
+/// Bounded retry controller for restoring saved scroll offsets after a navigated pane finishes laying out.
+pub struct ScrollRestore {
+    pub active: bool = false
+    pub visit: u64 = 0
+    pub offset: f32 = 0.0
+    pub tries: u8 = 0
+}
+
+pub fn ScrollRestore.arm(mut sr: ScrollRestore, visit: u64, offset: f32) {
+    if offset <= 0.0 { sr.cancel(); return }
+    sr.active = true
+    sr.visit = visit
+    sr.offset = offset
+    sr.tries = 8
+}
+
+pub fn ScrollRestore.cancel(mut sr: ScrollRestore) {
+    sr.active = false
+    sr.tries = 0
+}
+
+/// Attempts to apply a pending scroll restoration once the recreated pane has measured scrollable
+/// height, retrying for a bounded number of frames so short/empty lists never spin forever.
+pub fn ScrollRestore.step(mut sr: ScrollRestore, mut r: ui.app.Runner<ui.app.Main, Do>, a: App) -> bool {
+    if !sr.active { return false }
+    if sr.visit != a.visit || sr.offset <= 0.0 {
+        sr.cancel()
+        return false
+    }
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let ready: Option<(f32, f32)> = .None
+    if move (r.take_slot(ix)) is .Some(lw) {
+        let id = pane(sr.visit)
+        if content_h(lw.session.scene, id) is .Some(most) {
+            ready = .Some((most, lw.session.scene.eph.scroll_of(id)))
+        }
+        r.restore_slot(ix, move lw)
+    }
+    let .Some((most, cur)) = ready else {
+        if sr.tries == 0 { sr.cancel(); return false }
+        sr.tries -= 1
+        return true
+    }
+    // If the user already scrolled manually elsewhere, stop restoring.
+    if cur > 0.5 && std.f32.abs(cur - sr.offset) > 1.0 && most >= sr.offset {
+        sr.cancel()
+        return false
+    }
+    if most > 0.0 {
+        scroll_to(mut r, sr.visit, sr.offset)
+        if most + 0.5 >= sr.offset || a.store.flying == 0 || sr.tries == 0 {
+            sr.cancel()
+        } else {
+            sr.tries -= 1
+        }
+        return true
+    }
+    if a.store.flying == 0 && sr.tries > 2 { sr.tries = 2 }
+    if sr.tries == 0 {
+        sr.cancel()
+        return false
+    }
+    sr.tries -= 1
+    true
+}
+
+priv fn scroll_to_id(mut r: ui.app.Runner<ui.app.Main, Do>, id: ui.Id, y: f32) {
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
     if move (r.take_slot(ix)) is .Some(lw) {
         let _ = scroll_scene(mut lw.session.scene, id, y)
@@ -614,17 +717,30 @@ priv fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Do>, id: ui.Id, y: f32) {
     }
 }
 
+pub fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64, y: f32) {
+    scroll_to_id(mut r, pane(visit), y)
+}
+
 /// Scrolls the page to where it is to be, and gives the keyboard to what is to have it there. Returns the
 /// chores that are about something else. `changed` is whether the window has to be drawn again.
 pub fn page_chores(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut changed: bool) -> Vec<Chore> needs { ui.WindowHost } {
+    let ignored = ScrollRestore {}
+    page_chores_restoring(mut r, mut a, mut changed, mut ignored)
+}
+
+/// Like `page_chores`, while also coordinating deferred `RestoreScroll` retries with `restoring`.
+pub fn page_chores_restoring(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut changed: bool, mut restoring: ScrollRestore) -> Vec<Chore> needs { ui.WindowHost } {
     if a.heed_press() { changed = true }
+    let stale = changed || !pane_drawn(mut r, a.visit)
     let rest: Vec<Chore> = []
-    for c in move a.take_chores(changed) {
+    for c in move a.take_chores(stale) {
         match move c {
-            .Top { offset } => { scroll_to(mut r, pane(a.visit), offset); changed = true }
+            .Top { offset } => { restoring.cancel(); scroll_to_id(mut r, pane(a.visit), offset); changed = true }
+            .RestoreScroll { offset } => { restoring.arm(a.visit, offset) }
             .Reveal { id } => { if a.menu == .Shortcuts { let _ = reveal(mut r, shortcuts_pane(), id, ROW_BESIDE) } else { let _ = reveal(mut r, pane(a.visit), id) }; changed = true }
+            .RevealSpan { id, end } => { let _ = reveal_span(mut r, pane(a.visit), id, end); changed = true }
             // After a scroll the window has to be drawn again before anything there can get the keyboard.
-            .Hold { id } => if changed { a.chores.push(.Hold { id }) } else if a.keys_at() == Option.Some(id) {
+            .Hold { id } => if changed || stale { a.chores.push(.Hold { id }) } else if a.keys_at() == Option.Some(id) {
                 if reveal(mut r, pane(a.visit), id) { a.chores.push(.Hold { id }) } else { tell(mut r, mut a, .HoldKeys) }
                 changed = true
             }
@@ -658,10 +774,16 @@ pub fn scroll_page(mut w: ui.Scene<Do>, visit: u64, y: f32) -> bool { scroll_sce
 /// Scrolls to something in the part `port` of the window, unless all of it shows already. With `beside`,
 /// as little as shows that much above and below it too. False when nothing moved.
 pub fn reveal(mut r: ui.app.Runner<ui.app.Main, Do>, port: ui.Id, id: ui.Id, beside: f32 = 0.0) -> bool {
+    reveal_span(mut r, port, id, ui.Id.none(), beside)
+}
+
+/// Scrolls to the bounding box spanning `id` through `end` (falling back to `id` alone when `end`
+/// is absent or not drawn), unless all of it shows already. False when nothing moved.
+pub fn reveal_span(mut r: ui.app.Runner<ui.app.Main, Do>, port: ui.Id, id: ui.Id, end: ui.Id, beside: f32 = 0.0) -> bool {
     let moved = false
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
     if move (r.take_slot(ix)) is .Some(lw) {
-        moved = reveal_in_box(mut lw.session.scene, port, id, beside)
+        moved = reveal_span_in_box(mut lw.session.scene, port, id, end, beside)
         r.restore_slot(ix, move lw)
     }
     moved
@@ -672,13 +794,28 @@ pub fn reveal_in(mut w: ui.Scene<Do>, port: ui.Id, id: ui.Id, beside: f32 = 0.0)
 /// Scrolls the page to something in it, unless all of that shows. False when nothing moved.
 pub fn reveal_page(mut w: ui.Scene<Do>, visit: u64, id: ui.Id) -> bool { reveal_in_box(mut w, pane(visit), id, 0.0) }
 
+/// Scrolls the page to the span covering `id` through `end`, unless all of it shows.
+pub fn reveal_page_span(mut w: ui.Scene<Do>, visit: u64, id: ui.Id, end: ui.Id) -> bool {
+    reveal_span_in_box(mut w, pane(visit), id, end, 0.0)
+}
+
 priv fn reveal_in_box(mut w: ui.Scene<Do>, port: ui.Id, id: ui.Id, beside: f32) -> bool {
+    reveal_span_in_box(mut w, port, id, ui.Id.none(), beside)
+}
+
+priv fn reveal_span_in_box(mut w: ui.Scene<Do>, port: ui.Id, id: ui.Id, end: ui.Id, beside: f32) -> bool {
     let .Some(room) = w.rect_of(port) else { return false }
     let .Some(box) = w.rect_of(id) else { return false }
+    let top = box.y
+    let bottom = box.y + box.h
+    if !end.is_none() && w.rect_of(end) is .Some(end_box) {
+        top = std.num.min(top, end_box.y)
+        bottom = std.num.max(bottom, end_box.y + end_box.h)
+    }
     // How far it is out at the top and at the bottom.
-    let (above, below) = (room.y - (box.y - beside), box.y + box.h + beside - room.y - room.h)
+    let (above, below) = (room.y - (top - beside), bottom + beside - room.y - room.h)
     if above <= 0.0 && below <= 0.0 { return false }
-    let by = if beside == 0.0 { box.y - room.y - 24.0 } else if above > 0.0 { -above } else { below }
+    let by = if beside == 0.0 { top - room.y - 24.0 } else if above > 0.0 { -above } else { below }
     scroll_scene(mut w, port, std.num.max(w.eph.scroll_of(port) + by, 0.0))
 }
 

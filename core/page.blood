@@ -7,8 +7,17 @@ pub enum ThreadTab { Talk, Commits, Checks, Files }
 @derive(Eq, Hash)
 pub enum Page {
     Home { search: str }
-    /// GitHub notifications inbox. `repo` is an optional client-side `owner/name` filter.
-    Notifications { filter: NotificationFilter = .Unread, repo: str = "", page: u64 = 1 }
+    /// GitHub notifications inbox with composable folders, read/reason/repo/search filters, grouping, and sorting.
+    Notifications {
+        folder: NotificationFolder = .Inbox,
+        read: NotificationReadFilter = .All,
+        reason: NotificationReasonFilter = .All,
+        repo: str = "",
+        search: str = "",
+        group: NotificationGroupBy = .Date,
+        sort: NotificationSort = .Newest,
+        page: u64 = 1,
+    }
     /// A folder. `rev` empty means the default branch.
     Code { repo: RepoId, rev: str, path: str }
     File { repo: RepoId, rev: str, path: str }
@@ -63,20 +72,29 @@ pub fn Page.url(p: Page) -> str {
             std.url.encode_component(mut q, search)
             "$site/search?type=repositories&q=$q"
         }
-        .Notifications { filter, repo, page } => {
-            let parts: Vec<str> = []
-            match filter {
-                .Unread => {}
-                .Participating => parts.push("participating=1")
-                .All => parts.push("all=1")
+        .Notifications { folder, read, reason, repo, search, .. } => {
+            let parsed = parse_notification_query(search)
+            let eff_folder = parsed.folder ?? folder
+            let eff_read = parsed.read ?? read
+            let eff_reason = parsed.reason ?? reason
+            let eff_repo = parsed.repo ?? repo.trim()
+            let tokens: Vec<str> = []
+            let ft = eff_folder.query_token()
+            if !ft.is_empty() { tokens.push(ft) }
+            // Done threads are archived/read, so suppress ignored read filters in exported GitHub URLs.
+            if eff_folder != .Done {
+                let rt = eff_read.query_token()
+                if !rt.is_empty() { tokens.push(rt) }
             }
-            if !repo.is_empty() {
-                let r = ""
-                std.url.encode_component(mut r, repo)
-                parts.push("repo=$r")
+            let rsn = eff_reason.query_token()
+            if !rsn.is_empty() { tokens.push(rsn) }
+            if !eff_repo.is_empty() { tokens.push("repo:$eff_repo") }
+            for t in parsed.terms { tokens.push(t.clone()) }
+            if tokens.len() == 0 { "$site/notifications" } else {
+                let q = ""
+                std.url.encode_component(mut q, std.text.join(tokens, " "))
+                "$site/notifications?query=$q"
             }
-            if page > 1 { parts.push("page=$page") }
-            if parts.len() == 0 { "$site/notifications" } else { "$site/notifications?${std.text.join(parts, "&")}" }
         }
         .Code { repo, rev, path } => {
             if rev.is_empty() && path.is_empty() { return "$site/${repo.slug()}" }
@@ -341,43 +359,46 @@ priv fn query_of(s: str) -> str {
 }
 
 priv fn read_notifications_address(p: Vec<str>, query: str) -> Option<Page> {
-    let filter: NotificationFilter = .Unread
+    let folder: NotificationFolder = .Inbox
+    let read: NotificationReadFilter = .All
+    let reason: NotificationReasonFilter = .All
     if p.len() == 2 {
-        if p[1] == "participating" { filter = .Participating } else { return .None }
+        if p[1] == "participating" { reason = .Participating } else { return .None }
     } else if p.len() != 1 {
         return .None
     }
     let repo = ""
+    let search = ""
     let page: u64 = 1
     if !query.is_empty() {
         for pair in query.split("&") {
             if pair.is_empty() { continue }
             let eq = pair.find("=") catch { _ => pair.len() }
             let k = decoded(pair[0..eq].clone())
-            let v = if eq < pair.len() { decoded(pair[(eq + 1)..pair.len()].clone()) } else { "" }
+            let raw_v = if eq < pair.len() { pair[(eq + 1)..pair.len()].clone() } else { "" }
+            let v = decoded(raw_v.replace("+", " "))
             match k {
-                "all" => if v == "1" || v == "true" { filter = .All }
-                "participating" => if v == "1" || v == "true" { filter = .Participating }
+                "all" => if v == "1" || v == "true" { read = .All }
+                "participating" => if v == "1" || v == "true" { reason = .Participating }
                 "repo" => if RepoId.parse(v) is .Some(r) { repo = r.slug() }
                 "page" => {
                     let n = std.num.parse_u64(v) ?? 0
                     if n >= 1 { page = n }
                 }
                 "query" => {
-                    let low = std.text.ascii_lower_str(v)
-                    if low.contains("reason:participating") { filter = .Participating }
-                    else if low.contains("is:all") || low.contains("is:read") { filter = .All }
-                    for tok in v.split(" ") {
-                        if tok.starts_with("repo:") {
-                            if RepoId.parse(tok[5..tok.len()]) is .Some(r) { repo = r.slug() }
-                        }
-                    }
+                    let parsed = parse_notification_query(v)
+                    if parsed.folder is .Some(f) { folder = f }
+                    if parsed.read is .Some(r) { read = r }
+                    if parsed.reason is .Some(rsn) { reason = rsn }
+                    if parsed.repo is .Some(rp) { repo = rp }
+                    if parsed.terms.len() > 0 { search = std.text.join(parsed.terms, " ") }
                 }
                 _ => {}
             }
         }
     }
-    .Some(.Notifications { filter, repo, page })
+    if folder == .Done { read = .All }
+    .Some(.Notifications { folder, read, reason, repo, search, page })
 }
 
 /// Parses a GitHub web address (such as `https://github.com/notifications` or `https://github.com/a/b/issues/1`) into a `Page`.
@@ -498,9 +519,15 @@ priv fn push_wave1_wants(p: Page, s: Store, mut out: Vec<Query>) {
     if p.repo() is .Some(repo) { out.push(.Repo { repo }) }
     match p {
         .Home { search } => out.push(if search.is_empty() { Query.MyRepos } else { .FindRepos { text: search.clone() } })
-        .Notifications { filter, page, .. } => {
-            let p_num = if page == 0 { 1 } else { page }
-            out.push(.Notifications { all: filter.all_flag(), participating: filter.participating_flag(), page: p_num })
+        .Notifications { folder, read, search, .. } => {
+            let parsed = parse_notification_query(search)
+            let eff_folder = parsed.folder ?? folder
+            let eff_read = if eff_folder == .Done { NotificationReadFilter.All } else { parsed.read ?? read }
+            if eff_folder == .Inbox && eff_read == .Unread {
+                out.push(unread_notifications_query())
+            } else {
+                out.push(all_notifications_query())
+            }
         }
         .Code { repo, rev, path } => {
             out.push(.Dir { repo: repo.clone(), rev: rev.clone(), path: path.clone() })
@@ -571,6 +598,18 @@ pub fn Page.wants(p: Page, s: Store) -> Vec<Query> {
     match p {
         .Home { search } => {
             if search.is_empty() { out.push(.AllMyRepos) }
+        }
+        .Notifications { folder, read, repo, search, .. } => {
+            let parsed = parse_notification_query(search)
+            let eff_folder = parsed.folder ?? folder
+            let eff_read = if eff_folder == .Done { NotificationReadFilter.All } else { parsed.read ?? read }
+            let eff_repo = parsed.repo ?? repo.trim()
+            if !eff_repo.is_empty() && RepoId.parse(eff_repo) is .Some(r) {
+                let want_all = eff_folder != .Inbox || eff_read != .Unread
+                if s.notifications_has_more(want_all, false, "") {
+                    out.push(.Notifications { all: want_all, participating: false, repo: r.slug() })
+                }
+            }
         }
         .Code { repo, rev, path } => {
             if s.dir(repo, rev, path) is .Some(entries) {

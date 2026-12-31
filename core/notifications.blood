@@ -1,4 +1,5 @@
-/// GitHub Notifications mutations, input validation, error formatting, and client-side filtering.
+/// GitHub Notifications mutations, batched enrichment, query parsing, filtering, sorting,
+/// emoji shortcode expansion, and per-account Saved/Done local ledger persistence.
 namespace patch
 
 /// Validates that a GitHub notification thread ID is a non-empty string of ASCII digits.
@@ -58,10 +59,211 @@ pub fn mark_all_notifications_read(last_read_at: str) needs { GitHub } fails { A
     let _ = GitHub.send(.Put { path: "notifications", body, accept: "" }) catch { e => fail format_notifications_error(e) }
 }
 
+/// Marks all notifications in a single repository as read (`PUT /repos/{owner}/{repo}/notifications`).
+/// Never touches notifications in other repositories.
+pub fn mark_repo_notifications_read(repo: RepoId, last_read_at: str) needs { GitHub } fails { ApiError } {
+    if repo.owner.is_empty() || repo.name.is_empty() || repo.owner.contains("/") || repo.name.contains("/") || repo.owner.contains("..") || repo.name.contains("..") {
+        fail .Refused { why: "Invalid repository." }
+    }
+    let ts = last_read_at.trim()
+    let body = if ts.is_empty() {
+        "{}"
+    } else {
+        "{\"last_read_at\":${quoted(ts)}}"
+    }
+    let _ = GitHub.send(.Put { path: "repos/${repo.slug()}/notifications", body, accept: "" }) catch { e => fail format_notifications_error(e) }
+}
+
 /// Ignores future notifications for a thread (`PUT /notifications/threads/{thread_id}/subscription`).
 pub fn unsubscribe_notification(id: str) needs { GitHub } fails { ApiError } {
     if !is_valid_notification_id(id) { fail .Refused { why: "Invalid notification ID." } }
     let _ = GitHub.send(.Put { path: "notifications/threads/$id/subscription", body: "{\"ignored\":true}", accept: "" }) catch { e => fail format_notifications_error(e) }
+}
+
+/// Restores subscription on a thread (`PUT /notifications/threads/{thread_id}/subscription`)
+/// and verifies GitHub reports `subscribed == true` and `ignored == false`.
+pub fn resubscribe_notification(id: str) needs { GitHub } fails { ApiError } {
+    if !is_valid_notification_id(id) { fail .Refused { why: "Invalid notification ID." } }
+    let raw = GitHub.send(.Put { path: "notifications/threads/$id/subscription", body: "{\"subscribed\":true,\"ignored\":false}", accept: "" }) catch { e => fail format_notifications_error(e) }
+    let v = std.json.Value.parse_bytes(raw) catch { _ => fail .Refused { why: "GitHub's subscription response couldn't be read." } }
+    if !flag(v, "subscribed") || flag(v, "ignored") {
+        fail .Refused { why: "GitHub kept this thread muted." }
+    }
+}
+
+// --- Batched GraphQL enrichment ---
+
+priv struct RepoBatch {
+    repo: RepoId
+    refs: Vec<NotificationSubjectRef>
+    has_release: bool
+}
+
+/// Fetches Issue/PR states, comment counts, participants, and Release tag names for up to one page
+/// of notifications in a single batched GraphQL query (with soft-caught REST fallback for older releases).
+pub fn fetch_notification_details(items: Vec<NotificationSubjectRef>) -> Vec<NotificationDetail> needs { GitHub } fails { ApiError } {
+    if items.len() == 0 { return [] }
+    let batches: Vec<RepoBatch> = []
+    let repo_ix: Map<str, u64> = Map.new()
+    for it in items {
+        if it.id.is_empty() || it.repo.owner.is_empty() || it.repo.name.is_empty() { continue }
+        let is_issue_pr = (it.kind == .Issue || it.kind == .PullRequest) && it.number > 0
+        let is_release = it.kind == .Release
+        if !is_issue_pr && !is_release { continue }
+        let key = std.text.ascii_lower_str(it.repo.slug())
+        if repo_ix.lookup(key) is .Some(idx) {
+            batches[idx].refs.push(it.clone())
+            if is_release { batches[idx].has_release = true }
+        } else {
+            let idx = batches.len()
+            repo_ix.insert(key, idx)
+            batches.push(RepoBatch { repo: it.repo.clone(), refs: [it.clone()], has_release: is_release })
+        }
+    }
+    if batches.len() == 0 { return [] }
+    let q = "{"
+    for b_i in 0..batches.len() {
+        let b = batches[b_i]
+        q.push("r$b_i:repository(owner:${quoted(b.repo.owner)},name:${quoted(b.repo.name)}){")
+        for r_i in 0..b.refs.len() {
+            let r = b.refs[r_i]
+            if (r.kind == .Issue || r.kind == .PullRequest) && r.number > 0 {
+                q.push("i$r_i:issueOrPullRequest(number:${r.number}){__typename ...on Issue{state stateReason comments{totalCount} participants(first:4){totalCount nodes{login avatarUrl(size:40)}}} ...on PullRequest{state isDraft totalCommentsCount comments{totalCount} participants(first:4){totalCount nodes{login avatarUrl(size:40)}}}} ")
+            }
+        }
+        if b.has_release {
+            q.push("rels:releases(first:20,orderBy:{field:CREATED_AT,direction:DESC}){nodes{databaseId tagName name}}")
+        }
+        q.push("} ")
+    }
+    q.push("}")
+    let raw = GitHub.send(.Graph { query: q, vars: [] })?
+    let v = std.json.Value.parse_bytes(raw) catch { _ => fail .Refused { why: "GitHub's answer couldn't be read." } }
+    let out: Vec<NotificationDetail> = []
+    for b_i in 0..batches.len() {
+        let b = batches[b_i]
+        let .Some(repo_v) = at(v, "data.r$b_i") else { continue }
+        for r_i in 0..b.refs.len() {
+            let r = b.refs[r_i]
+            if (r.kind == .Issue || r.kind == .PullRequest) && r.number > 0 {
+                let .Some(node) = at(repo_v, "i$r_i") else { continue }
+                let state = try_read_ticket_state(node)
+                let comments = if has(node, "totalCommentsCount") { count(node, "totalCommentsCount") } else { count(node, "comments.totalCount") }
+                let participants = each(node, "participants.nodes") { p =>
+                    Actor { login: text(p, "login"), avatar: either(text(p, "avatarUrl"), text(p, "avatar_url")) }
+                }
+                let participant_count = count(node, "participants.totalCount")
+                out.push(NotificationDetail {
+                    id: r.id.clone(),
+                    state,
+                    comments,
+                    participants,
+                    participant_count,
+                })
+            } else if r.kind == .Release {
+                let tag = ""
+                let name = ""
+                if r.release_id > 0 {
+                    if at(repo_v, "rels.nodes") is .Some(rels) && rels.is_array() {
+                        for k in 0..rels.len() {
+                            if rels.at_view(k) is .Some(rel) && count(rel, "databaseId") == r.release_id {
+                                tag = text(rel, "tagName")
+                                name = text(rel, "name")
+                                break
+                            }
+                        }
+                    }
+                    if tag.is_empty() {
+                        // Fallback for releases older than the 20 most recent.
+                        if (try GitHub.send(.Rest { path: "repos/${b.repo.slug()}/releases/${r.release_id}", accept: "", head: false })) is .Ok(rb) {
+                            if (try std.json.Value.parse_bytes(rb)) is .Ok(rv) {
+                                tag = text(rv, "tag_name")
+                                name = text(rv, "name")
+                            }
+                        }
+                    }
+                }
+                if !tag.is_empty() || !name.is_empty() {
+                    out.push(NotificationDetail {
+                        id: r.id.clone(),
+                        release_tag: tag,
+                        release_name: name,
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+// --- Query parsing, composable filtering, sorting, and pagination ---
+
+/// Structured filters and free-text terms parsed from a GitHub notifications query string.
+@derive(Eq, Show)
+pub struct ParsedNotificationQuery {
+    pub folder: Option<NotificationFolder> = .None
+    pub read: Option<NotificationReadFilter> = .None
+    pub reason: Option<NotificationReasonFilter> = .None
+    pub repo: Option<str> = .None
+    pub terms: Vec<str> = []
+}
+
+/// Parses GitHub notifications query syntax (`is:unread`, `is:read`, `is:saved`, `is:done`,
+/// `repo:owner/name`, `reason:participating`, `reason:mention`, `reason:assign`,
+/// `reason:review-requested`, `reason:team-mention`) plus free-text search terms.
+pub fn parse_notification_query(raw: str) -> ParsedNotificationQuery {
+    let out = ParsedNotificationQuery {}
+    for tok in raw.trim().split(" ") {
+        let t = tok.trim()
+        if t.is_empty() { continue }
+        let low = std.text.ascii_lower_str(t)
+        match low {
+            "is:unread" => out.read = .Some(.Unread)
+            "is:read" => out.read = .Some(.Read)
+            "is:all" => out.read = .Some(.All)
+            "is:inbox" => out.folder = .Some(.Inbox)
+            "is:saved" => out.folder = .Some(.Saved)
+            "is:done" => out.folder = .Some(.Done)
+            "reason:participating" => out.reason = .Some(.Participating)
+            "reason:mention" | "reason:mentioned" => out.reason = .Some(.Mentioned)
+            "reason:assign" | "reason:assigned" => out.reason = .Some(.Assigned)
+            "reason:review-requested" | "reason:review_requested" => out.reason = .Some(.ReviewRequested)
+            "reason:team-mention" | "reason:team_mention" | "reason:team-mentioned" => out.reason = .Some(.TeamMentioned)
+            _ => {
+                if low.starts_with("repo:") {
+                    if RepoId.parse(t[5..t.len()]) is .Some(r) {
+                        out.repo = .Some(r.slug())
+                        continue
+                    }
+                }
+                out.terms.push(t.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Whether `n` matches every free-text search term (against title, repo slug, `#number`, commit SHA, or reason).
+pub fn notification_matches_terms(n: Notification, terms: Vec<str>) -> bool {
+    if terms.len() == 0 { return true }
+    let title = std.text.ascii_lower_str(n.title)
+    let slug = std.text.ascii_lower_str(n.repo.slug())
+    let num = if n.subject_number > 0 { "#${n.subject_number}" } else { "" }
+    let sha = std.text.ascii_lower_str(n.subject_sha)
+    let reason = std.text.ascii_lower_str(n.reason)
+    let reason_label = std.text.ascii_lower_str(notification_reason_label(n.reason))
+    for term in terms {
+        let q = std.text.ascii_lower_str(term.trim())
+        if q.is_empty() { continue }
+        let matched = title.contains(q)
+            || slug.contains(q)
+            || (!num.is_empty() && (num.contains(q) || "${n.subject_number}" == q))
+            || (!sha.is_empty() && sha.starts_with(q))
+            || reason.contains(q)
+            || reason_label.contains(q)
+        if !matched { return false }
+    }
+    true
 }
 
 /// Filters notifications client-side by `owner/name` slug (case-insensitive); empty slug keeps all items.
@@ -77,6 +279,94 @@ pub fn filter_notifications_by_repo(items: Vec<Notification>, repo_slug: str) ->
         }
     }
     out
+}
+
+/// Filters notifications by read state, reason filter, optional repository slug, and free-text terms.
+pub fn filter_notifications(
+    items: Vec<Notification>,
+    read: NotificationReadFilter,
+    reason: NotificationReasonFilter,
+    repo_slug: str,
+    terms: Vec<str>,
+) -> Vec<Notification> {
+    let want_repo = std.text.ascii_lower_str(repo_slug.trim())
+    let out: Vec<Notification> = []
+    for n in items {
+        match read {
+            .All => {}
+            .Unread => if !n.unread { continue }
+            .Read => if n.unread { continue }
+        }
+        if !reason.matches(n.reason) { continue }
+        if !want_repo.is_empty() && std.text.ascii_lower_str(n.repo.slug()) != want_repo { continue }
+        if !notification_matches_terms(n, terms) { continue }
+        out.push(n.clone())
+    }
+    out
+}
+
+/// Sorts notifications chronologically (`Newest` or `Oldest`), with deterministic tie-breaking by `id`.
+pub fn sort_notifications(items: Vec<Notification>, sort: NotificationSort) -> Vec<Notification> {
+    let out = [n.clone() for n in items]
+    out.sort_by { a, b =>
+        if a.updated_at != b.updated_at {
+            match sort {
+                .Newest => b.updated_at.cmp(a.updated_at)
+                .Oldest => a.updated_at.cmp(b.updated_at)
+            }
+        } else {
+            b.id.cmp(a.id)
+        }
+    }
+    out
+}
+
+/// One paginated slice of filtered notifications, with 1-based inclusive range metadata.
+pub struct NotificationPageSlice {
+    pub items: Vec<Notification>
+    pub page: u64
+    pub total_pages: u64
+    pub total: u64
+    pub start: u64
+    pub end: u64
+    pub has_prev: bool
+    pub has_next: bool
+}
+
+/// Paginates an already-filtered list at `per_page` items per page, clamping `page` into `1..=total_pages`
+/// so clicking Next can never land on an empty page past the end of the filtered set.
+pub fn paginate_notifications(items: Vec<Notification>, page: u64, per_page: u64 = NOTIFICATIONS_PAGE_SIZE) -> NotificationPageSlice {
+    let size = if per_page == 0 { NOTIFICATIONS_PAGE_SIZE } else { per_page }
+    let total = items.len()
+    if total == 0 {
+        return NotificationPageSlice { items: [], page: 1, total_pages: 1, total: 0, start: 0, end: 0, has_prev: false, has_next: false }
+    }
+    let total_pages = (total + size - 1) / size
+    let p = if page == 0 { 1 } else if page > total_pages { total_pages } else { page }
+    let from = (p - 1) * size
+    let to = std.num.min(from + size, total)
+    let slice: Vec<Notification> = []
+    for i in from..to { slice.push(items[i].clone()) }
+    NotificationPageSlice {
+        items: slice,
+        page: p,
+        total_pages,
+        total,
+        start: from + 1,
+        end: to,
+        has_prev: p > 1,
+        has_next: p < total_pages,
+    }
+}
+
+/// Human-readable pager range label, matching GitHub.com (`1–25 of 38`, `26–38 of 38`, or `1–25 of 300+` when capped).
+/// When `capped` is true, `min_total` can enforce a lower-bound floor (e.g. `300`) so transient
+/// single-item mutations on an unfiltered capped feed do not flicker `300+` down to `299+`.
+pub fn NotificationPageSlice.range_label(s: NotificationPageSlice, capped: bool = false, min_total: u64 = 0) -> str {
+    if s.total == 0 { return "" }
+    let shown_total = if capped { std.num.max(s.total, min_total) } else { s.total }
+    let plus = if capped { "+" } else { "" }
+    "${commas(s.start)}–${commas(s.end)} of ${commas(shown_total)}$plus"
 }
 
 /// Counts notifications per repository, ordered by count descending then repository slug ascending.
@@ -99,4 +389,501 @@ pub fn notification_repo_counts(items: Vec<Notification>) -> Vec<(RepoId, u64)> 
         else { std.text.ascii_lower_str(a.0.slug()).cmp(std.text.ascii_lower_str(b.0.slug())) }
     }
     out
+}
+
+/// Lists repositories present in `repos_from` alongside each repository's **unread** count from
+/// `unread_from` (matching GitHub's sidebar badges, independent of read rows or search terms).
+/// Ordered by unread count descending, then repository slug ascending.
+pub fn notification_repo_unread_counts(repos_from: Vec<Notification>, unread_from: Vec<Notification>) -> Vec<(RepoId, u64)> {
+    let repos: Map<str, RepoId> = Map.new()
+    let unread_counts: Map<str, u64> = Map.new()
+    for n in repos_from {
+        if n.repo.owner.is_empty() || n.repo.name.is_empty() { continue }
+        let key = std.text.ascii_lower_str(n.repo.slug())
+        if !repos.contains(key) { repos.insert(key, n.repo.clone()) }
+    }
+    for n in unread_from {
+        if !n.unread || n.repo.owner.is_empty() || n.repo.name.is_empty() { continue }
+        let key = std.text.ascii_lower_str(n.repo.slug())
+        let prev = unread_counts.lookup(key) ?? 0
+        unread_counts.insert(key, prev + 1)
+    }
+    let out: Vec<(RepoId, u64)> = []
+    repos.for_each { key, r =>
+        let cnt = unread_counts.lookup(key) ?? 0
+        out.push((r.clone(), cnt))
+    }
+    out.sort_by { a, b =>
+        if a.1 != b.1 { b.1.cmp(a.1) }
+        else { std.text.ascii_lower_str(a.0.slug()).cmp(std.text.ascii_lower_str(b.0.slug())) }
+    }
+    out
+}
+
+/// Counts unread notifications matching a specific reason filter.
+pub fn count_unread_for_reason(items: Vec<Notification>, reason: NotificationReasonFilter) -> u64 {
+    let n: u64 = 0
+    for item in items {
+        if item.unread && reason.matches(item.reason) { n += 1 }
+    }
+    n
+}
+
+// --- Emoji shortcode expansion ---
+
+priv fn shortcode_to_emoji(code: str) -> Option<str> {
+    match std.text.ascii_lower_str(code) {
+        "rocket" => .Some("🚀")
+        "tada" => .Some("🎉")
+        "sparkles" => .Some("✨")
+        "bug" => .Some("🐛")
+        "fire" => .Some("🔥")
+        "wrench" => .Some("🔧")
+        "hammer" => .Some("🔨")
+        "gear" => .Some("⚙️")
+        "memo" => .Some("📝")
+        "art" => .Some("🎨")
+        "zap" => .Some("⚡")
+        "white_check_mark" => .Some("✅")
+        "heavy_check_mark" => .Some("✔️")
+        "x" => .Some("❌")
+        "warning" => .Some("⚠️")
+        "package" => .Some("📦")
+        "lock" => .Some("🔒")
+        "bookmark" => .Some("🔖")
+        "recycle" => .Some("♻️")
+        "truck" => .Some("🚚")
+        "lipstick" => .Some("💄")
+        "construction" => .Some("🚧")
+        "green_heart" => .Some("💚")
+        "heart" => .Some("❤️")
+        "+1" | "thumbsup" => .Some("👍")
+        "-1" | "thumbsdown" => .Some("👎")
+        "eyes" => .Some("👀")
+        "wave" => .Some("👋")
+        "pray" => .Some("🙏")
+        "100" => .Some("💯")
+        "bulb" => .Some("💡")
+        "shield" => .Some("🛡️")
+        "bell" => .Some("🔔")
+        "star" => .Some("⭐")
+        "star2" => .Some("🌟")
+        "clap" => .Some("👏")
+        "thinking" => .Some("🤔")
+        "smile" => .Some("😄")
+        "laughing" => .Some("😆")
+        "confused" => .Some("😕")
+        "ship" | "shipit" => .Some("🚢")
+        "boom" | "collision" => .Some("💥")
+        "dart" => .Some("🎯")
+        "checkered_flag" => .Some("🏁")
+        "mag" => .Some("🔍")
+        "link" => .Some("🔗")
+        "pushpin" => .Some("📌")
+        "clipboard" => .Some("📋")
+        "book" => .Some("📖")
+        "books" => .Some("📚")
+        "pencil" | "pencil2" => .Some("✏️")
+        "wastebasket" => .Some("🗑️")
+        "arrow_up" => .Some("⬆️")
+        "arrow_down" => .Some("⬇️")
+        "soon" => .Some("🔜")
+        "new" => .Some("🆕")
+        "ok" => .Some("🆗")
+        "cool" => .Some("🆒")
+        "sos" => .Some("🆘")
+        "information_source" => .Some("ℹ️")
+        "question" => .Some("❓")
+        "exclamation" => .Some("❗")
+        "mega" => .Some("📣")
+        "loudspeaker" => .Some("📢")
+        "speech_balloon" => .Some("💬")
+        "thought_balloon" => .Some("💭")
+        "robot" => .Some("🤖")
+        "ghost" => .Some("👻")
+        "alien" => .Some("👽")
+        "unicorn" => .Some("🦄")
+        "crab" => .Some("🦀")
+        "snake" => .Some("🐍")
+        "whale" => .Some("🐳")
+        "globe_with_meridians" => .Some("🌐")
+        "label" => .Some("🏷️")
+        "seedling" => .Some("🌱")
+        "trophy" => .Some("🏆")
+        "medal" => .Some("🏅")
+        "hourglass" => .Some("⌛")
+        "stopwatch" => .Some("⏱️")
+        "alarm_clock" => .Some("⏰")
+        "key" => .Some("🔑")
+        "hammer_and_wrench" => .Some("🛠️")
+        "test_tube" => .Some("🧪")
+        "microscope" => .Some("🔬")
+        "chart_with_upwards_trend" => .Some("📈")
+        "chart_with_downwards_trend" => .Some("📉")
+        "bar_chart" => .Some("📊")
+        "triangular_flag_on_post" => .Some("🚩")
+        "raised_hands" => .Some("🙌")
+        "muscle" => .Some("💪")
+        "point_right" => .Some("👉")
+        "point_up" => .Some("☝️")
+        "check" => .Some("✅")
+        "poop" => .Some("💩")
+        "joy" => .Some("😂")
+        "sob" => .Some("😭")
+        "sunglasses" => .Some("😎")
+        "partying_face" => .Some("🥳")
+        "mind_blown" | "exploding_head" => .Some("🤯")
+        _ => .None
+    }
+}
+
+priv fn is_sc_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_sc_char(b: u8) -> bool { is_sc_alnum(b) || b == '_' || b == '+' || b == '-' }
+
+/// Expands GitHub `:shortcode:` emoji tokens in a title or label while preserving unknown
+/// shortcodes, times (`12:30:45`), and code paths (`std::io::Error`).
+pub fn expand_emoji_shortcodes(s: str) -> str {
+    if !s.contains(":") { return s.clone() }
+    let n = s.len()
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == ':' {
+            let left_ok = i == 0 || (!is_sc_alnum(s.byte(i - 1)) && s.byte(i - 1) != ':' && s.byte(i - 1) != '/')
+            if left_ok {
+                let j = i + 1
+                let lim = std.num.min(i + 48, n)
+                let close: u64 = 0
+                while j < lim {
+                    let c = s.byte(j)
+                    if c == ':' {
+                        if j > i + 1 { close = j }
+                        break
+                    }
+                    if !is_sc_char(c) { break }
+                    j += 1
+                }
+                if close > 0 {
+                    let right_ok = close + 1 >= n || (!is_sc_alnum(s.byte(close + 1)) && s.byte(close + 1) != '/')
+                    if right_ok {
+                        let code = s[(i + 1)..close].clone()
+                        if shortcode_to_emoji(code) is .Some(em) {
+                            out.push(em)
+                            i = close + 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        let next = std.text.next_grapheme(s, i)
+        if next <= i { next = i + 1 }
+        out.push(s[i..next])
+        i = next
+    }
+    out
+}
+
+// --- Per-account persistent Saved / Done local ledger ---
+
+/// One locally dismissed (Done or Unsubscribed) notification record.
+@derive(Eq, Show)
+pub struct DoneRecord {
+    pub id: str
+    /// `updated_at` timestamp at the time the thread was marked Done/Unsubscribed.
+    /// Any newer `updated_at` from GitHub automatically resurfaces the thread in Inbox.
+    pub dismissed_at: i64
+    pub unsubscribed: bool
+    /// Snapshot of the notification so Done remains inspectable even if GitHub stops listing it.
+    pub item: Notification
+}
+
+/// Per-account persisted local state for Saved bookmarks and Done/Unsubscribed records.
+pub struct NotificationLedger {
+    pub saved: Map<str, Notification>
+    pub done: Map<str, DoneRecord>
+    /// Threads explicitly moved back to Inbox from Done when GitHub no longer lists them.
+    pub restored: Map<str, Notification>
+    pub dirty: bool
+}
+
+priv const LEDGER_VERSION: u64 = 1
+priv const MAX_LEDGER_ITEMS: u64 = 500
+priv const MAX_LEDGER_BYTES: u64 = 2 * 1024 * 1024
+
+pub fn NotificationLedger.new() -> NotificationLedger {
+    NotificationLedger { saved: Map.new(), done: Map.new(), restored: Map.new(), dirty: false }
+}
+
+pub fn NotificationLedger.is_saved(l: NotificationLedger, id: str) -> bool { l.saved.contains(id) }
+
+pub fn NotificationLedger.is_unsubscribed(l: NotificationLedger, id: str) -> bool {
+    l.done.lookup(id) is .Some(rec) && rec.unsubscribed
+}
+
+/// Whether `n` is currently suppressed in Inbox by a Done/Unsubscribed record.
+/// Returns `false` if GitHub reports newer activity (`n.updated_at > rec.dismissed_at`).
+pub fn NotificationLedger.is_dismissed(l: NotificationLedger, n: Notification) -> bool {
+    let .Some(rec) = l.done.lookup(n.id) else { return false }
+    if n.updated_at > rec.dismissed_at { return false }
+    true
+}
+
+pub fn NotificationLedger.set_saved(mut l: NotificationLedger, item: Notification, save: bool) {
+    if item.id.is_empty() { return }
+    if save {
+        l.saved.insert(item.id.clone(), item.clone())
+    } else {
+        let _ = l.saved.remove(item.id)
+    }
+    l.dirty = true
+}
+
+pub fn NotificationLedger.toggle_save(mut l: NotificationLedger, item: Notification) -> bool {
+    let next = !l.is_saved(item.id)
+    l.set_saved(item, next)
+    next
+}
+
+pub fn NotificationLedger.mark_done(mut l: NotificationLedger, item: Notification, unsubscribed: bool) {
+    if item.id.is_empty() { return }
+    let prev_unsub = if l.done.lookup(item.id) is .Some(r) { r.unsubscribed } else { false }
+    let snap = Notification { unread: false, ..item.clone() }
+    l.done.insert(item.id.clone(), DoneRecord {
+        id: item.id.clone(),
+        dismissed_at: item.updated_at,
+        unsubscribed: unsubscribed || prev_unsub,
+        item: snap,
+    })
+    let _ = l.restored.remove(item.id)
+    l.dirty = true
+}
+
+pub fn NotificationLedger.move_to_inbox(mut l: NotificationLedger, id: str) {
+    if id.is_empty() { return }
+    if l.done.remove(id) is .Some(rec) {
+        l.restored.insert(id.clone(), rec.item.clone())
+        l.dirty = true
+    }
+}
+
+pub fn NotificationLedger.mark_resubscribed(mut l: NotificationLedger, id: str) {
+    if id.is_empty() { return }
+    if l.done.lookup(id) is .Some(rec) && rec.unsubscribed {
+        l.done.insert(id.clone(), DoneRecord { unsubscribed: false, ..rec.clone() })
+        l.dirty = true
+    }
+}
+
+/// Drops Done records whose threads received newer activity (`live.updated_at > dismissed_at`),
+/// refreshes metadata snapshots for Saved/Done entries seen in `live`, and drops `restored` entries
+/// once GitHub includes them directly.
+pub fn NotificationLedger.reconcile_live(mut l: NotificationLedger, live: Vec<Notification>) {
+    for n in live {
+        if l.done.lookup(n.id) is .Some(rec) {
+            if n.updated_at > rec.dismissed_at {
+                let _ = l.done.remove(n.id)
+                l.dirty = true
+            } else {
+                // Keep snapshot up to date (title/reason may have refreshed).
+                let snap = Notification { unread: false, ..n.clone() }
+                if snap != rec.item {
+                    l.done.insert(n.id.clone(), DoneRecord { item: snap, ..rec.clone() })
+                    l.dirty = true
+                }
+            }
+        }
+        if l.saved.lookup(n.id) is .Some(prev) && prev != n {
+            l.saved.insert(n.id.clone(), n.clone())
+            l.dirty = true
+        }
+        if l.restored.contains(n.id) {
+            let _ = l.restored.remove(n.id)
+        }
+    }
+}
+
+/// All items belonging to the Saved folder (merging live state when present).
+pub fn NotificationLedger.saved_items(l: NotificationLedger, live: Vec<Notification>) -> Vec<Notification> {
+    let by_id: Map<str, Notification> = Map.new()
+    for n in live { by_id.insert(n.id.clone(), n.clone()) }
+    let out: Vec<Notification> = []
+    l.saved.for_each { id, snap =>
+        if by_id.lookup(id) is .Some(cur) { out.push(cur.clone()) } else { out.push(snap.clone()) }
+    }
+    out
+}
+
+/// All items belonging to the Done folder (excluding any that resurfaced with newer activity in `live`).
+pub fn NotificationLedger.done_items(l: NotificationLedger, live: Vec<Notification>) -> Vec<Notification> {
+    let live_at: Map<str, Notification> = Map.new()
+    for n in live { live_at.insert(n.id.clone(), n.clone()) }
+    let out: Vec<Notification> = []
+    l.done.for_each { id, rec =>
+        if live_at.lookup(id) is .Some(cur) {
+            if cur.updated_at > rec.dismissed_at { return }
+            out.push(Notification { unread: false, ..cur.clone() })
+        } else {
+            out.push(rec.item.clone())
+        }
+    }
+    out
+}
+
+/// All active Inbox items: live items not currently dismissed in `done`, plus any locally restored items
+/// not present in `live`.
+pub fn NotificationLedger.inbox_items(l: NotificationLedger, live: Vec<Notification>) -> Vec<Notification> {
+    let out: Vec<Notification> = []
+    let seen: Set<str> = Set.new()
+    for n in live {
+        if l.is_dismissed(n) { continue }
+        if seen.insert(n.id.clone()) { out.push(n.clone()) }
+    }
+    l.restored.for_each { id, snap =>
+        if !l.done.contains(id) && seen.insert(id.clone()) { out.push(snap.clone()) }
+    }
+    out
+}
+
+/// Default directory for per-account notification state files (`<cache_dir>/patch`), or `.None`.
+pub fn notif_state_dir() -> Option<str> needs { std.sys.Env } {
+    match std.sys.cache_dir() {
+        .Some(dir) => if dir.is_empty() { .None } else { .Some(std.path.join(dir, "patch")) }
+        .None => .None
+    }
+}
+
+/// Safe per-account path `<dir>/notif_state_<login>.json`, or `.None` if `dir` or `login` is invalid.
+pub fn notif_state_path(dir: str, login: str) -> Option<str> {
+    if dir.is_empty() { return .None }
+    let clean = std.text.ascii_lower_str(login.trim())
+    if clean.is_empty() || clean.len() > 64 { return .None }
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return .None }
+    }
+    .Some(std.path.join(dir, "notif_state_$clean.json"))
+}
+
+priv fn encode_notif_json(n: Notification) -> str {
+    let s = "{"
+    s.push("\"id\":${quoted(n.id)},")
+    s.push("\"repo\":${quoted(n.repo.slug())},")
+    s.push("\"title\":${quoted(n.title)},")
+    s.push("\"kind\":${quoted(n.subject_kind.api())},")
+    s.push("\"number\":${n.subject_number},")
+    s.push("\"sha\":${quoted(n.subject_sha)},")
+    s.push("\"subject_url\":${quoted(n.subject_url)},")
+    s.push("\"latest_comment_url\":${quoted(n.latest_comment_url)},")
+    s.push("\"reason\":${quoted(n.reason)},")
+    s.push("\"unread\":${if n.unread { "true" } else { "false" }},")
+    s.push("\"updated_at\":${n.updated_at}")
+    s.push("}")
+    s
+}
+
+priv fn decode_notif_json(v: std.json.Value) -> Option<Notification> {
+    let id = text(v, "id")
+    if id.is_empty() { return .None }
+    let repo = RepoId.parse(text(v, "repo")) ?? RepoId { owner: "", name: "" }
+    let updated: i64 = match at(v, "updated_at") {
+        .Some(x) => x.as_i64() ?? 0
+        .None => 0
+    }
+    .Some(Notification {
+        id,
+        repo,
+        title: text(v, "title"),
+        subject_kind: NotificationSubjectKind.parse(text(v, "kind")),
+        subject_number: count(v, "number"),
+        subject_sha: text(v, "sha"),
+        subject_url: text(v, "subject_url"),
+        latest_comment_url: text(v, "latest_comment_url"),
+        reason: text(v, "reason"),
+        unread: flag(v, "unread"),
+        updated_at: updated,
+    })
+}
+
+/// Encodes the ledger to JSON, capping stored entries to `MAX_LEDGER_ITEMS` (newest first).
+pub fn NotificationLedger.encode_json(l: NotificationLedger) -> str {
+    let saved_list: Vec<Notification> = []
+    l.saved.for_each { _, n => saved_list.push(n.clone()) }
+    saved_list.sort_by { a, b => b.updated_at.cmp(a.updated_at) }
+    if saved_list.len() > MAX_LEDGER_ITEMS { saved_list.truncate(MAX_LEDGER_ITEMS) }
+
+    let done_list: Vec<DoneRecord> = []
+    l.done.for_each { _, r => done_list.push(r.clone()) }
+    done_list.sort_by { a, b => b.dismissed_at.cmp(a.dismissed_at) }
+    if done_list.len() > MAX_LEDGER_ITEMS { done_list.truncate(MAX_LEDGER_ITEMS) }
+
+    let out = "{\"version\":$LEDGER_VERSION,\"saved\":["
+    for i in 0..saved_list.len() {
+        if i > 0 { out.push(",") }
+        out.push(encode_notif_json(saved_list[i]))
+    }
+    out.push("],\"done\":[")
+    for i in 0..done_list.len() {
+        if i > 0 { out.push(",") }
+        let r = done_list[i]
+        out.push("{\"id\":${quoted(r.id)},\"dismissed_at\":${r.dismissed_at},\"unsubscribed\":${if r.unsubscribed { "true" } else { "false" }},\"item\":${encode_notif_json(r.item)}}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Decodes a persisted ledger JSON string; returns an empty ledger on malformed input.
+pub fn NotificationLedger.decode_json(raw: str) -> NotificationLedger {
+    let out = NotificationLedger.new()
+    let v = std.json.Value.parse(raw) catch { _ => return out }
+    if count(v, "version") != LEDGER_VERSION { return out }
+    if at(v, "saved") is .Some(arr) && arr.is_array() {
+        let lim = std.num.min(arr.len(), MAX_LEDGER_ITEMS)
+        for i in 0..lim {
+            if arr.at_view(i) is .Some(x) && decode_notif_json(x) is .Some(n) {
+                out.saved.insert(n.id.clone(), move n)
+            }
+        }
+    }
+    if at(v, "done") is .Some(arr) && arr.is_array() {
+        let lim = std.num.min(arr.len(), MAX_LEDGER_ITEMS)
+        for i in 0..lim {
+            if arr.at_view(i) is .Some(x) {
+                let id = text(x, "id")
+                if id.is_empty() { continue }
+                let dismissed_at: i64 = match at(x, "dismissed_at") {
+                    .Some(t) => t.as_i64() ?? 0
+                    .None => 0
+                }
+                let unsubscribed = flag(x, "unsubscribed")
+                let parsed_item: Option<Notification> = if at(x, "item") is .Some(iv) { decode_notif_json(iv) } else { .None }
+                let item = parsed_item ?? Notification { id: id.clone(), repo: RepoId { owner: "", name: "" }, title: "", subject_kind: .Other, reason: "", unread: false, updated_at: dismissed_at }
+                out.done.insert(id.clone(), DoneRecord { id, dismissed_at, unsubscribed, item })
+            }
+        }
+    }
+    out
+}
+
+/// Loads the per-account notification ledger from `<dir>/notif_state_<login>.json`.
+pub fn NotificationLedger.load(dir: str, login: str) -> NotificationLedger needs { std.sys.Fs } {
+    let .Some(path) = notif_state_path(dir, login) else { return NotificationLedger.new() }
+    let raw = (try std.sys.Fs.read_regular_bounded(path, MAX_LEDGER_BYTES)).ok() ?? std.bytes.Bytes.new()
+    let bytes = raw.view_of()
+    if bytes.len() == 0 { return NotificationLedger.new() }
+    NotificationLedger.decode_json(std.text.from_utf8_lossy(bytes))
+}
+
+/// Atomically persists the per-account notification ledger with `0o600` permissions when dirty.
+pub fn NotificationLedger.save(mut l: NotificationLedger, dir: str, login: str) needs { std.sys.Fs } {
+    if !l.dirty { return }
+    let .Some(path) = notif_state_path(dir, login) else { return }
+    let _ = try ensure_private_cache_dir(dir)
+    if (try write_private_atomic(path, std.bytes.of_str(l.encode_json()))) is .Ok(_) {
+        l.dirty = false
+    }
 }

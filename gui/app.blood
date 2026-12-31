@@ -96,11 +96,49 @@ pub enum Do {
     Select { pick: Pick }
     /// Open what a notification is about, which also marks it as read.
     OpenNotification { item: patch.Notification }
-    /// Mark one notification as read or as done, or unsubscribe from it.
+    /// Mark one notification as read or as done, or unsubscribe/resubscribe it.
     Notice { act: NoticeAct, id: str }
+    /// Direct global mark-all-as-read (after confirmation).
     MarkAllNotificationsRead
+    /// Scoped mark-as-read: single repo -> repo endpoint, filtered -> matching IDs, unfiltered -> confirm then global.
+    NotifMarkScopedRead
+    NotifCancelMarkAll
+    /// Toggle bookmark (Saved) on one notification.
+    NotifToggleSave { item: patch.Notification }
+    /// Move a Done notification back into Inbox.
+    NotifMoveToInbox { id: str }
+    /// Resubscribe to an unsubscribed notification thread.
+    NotifResubscribe { id: str }
+    /// Row selection & bulk actions in the notifications inbox.
+    NotifToggleSelect { id: str }
+    NotifToggleSelectPage
+    NotifSelectAllMatching
+    NotifClearSelection
+    NotifBulk { act: NoticeAct }
+    NotifBulkSave { save: bool }
+    NotifBulkMoveToInbox
+    NotifBulkSubscribe
+    /// Keyboard triage in the notifications inbox.
+    NotifMove { down: bool }
+    NotifToggleFocused
+    NotifOpenFocused
+    NotifKeyAct { act: NoticeAct }
+    /// Clear the inbox search query.
+    NotifClearSearch
+    /// Change grouping or sort order in the notifications inbox.
+    NotifSetGroup { group: patch.NotificationGroupBy }
+    NotifSetSort { sort: patch.NotificationSort }
+    /// Load additional pages of notifications beyond the default 300-item cap.
+    NotifLoadMore
+    /// Triage bar actions when viewing a destination opened from a notification.
+    BackToNotifications
+    TriageDone
+    TriageUnsubscribe
+    TriageToggleSave
     /// Take away what went wrong with a notification.
     CloseInboxError
+    /// Track text field focus so single-key shortcuts don't fire while typing.
+    FieldFocus { field: Field, on: bool }
     /// Open the start page, ready to type a repository's name.
     GoHome
     /// Go up or down your repositories on the start page.
@@ -137,13 +175,13 @@ pub enum Do {
 }
 
 @derive(Copy, Eq)
-pub enum Menu { None, Refs, Clone, State, App, Theme, Shortcuts, Assignees, Labels, CloseReason, Comment, React }
+pub enum Menu { None, Refs, Clone, State, App, Theme, Shortcuts, Assignees, Labels, CloseReason, Comment, React, NotifRepos, NotifReason }
 
 @derive(Copy, Eq)
 pub enum Field { GoTo, Ref, File, Search, Title, Pick }
 
 /// Something only the main loop can do.
-pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, Reveal { id: ui.Id }, Hold { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, KeepShortcuts { shortcuts: Keymap }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth, AskAgain { url: str } }
+pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, RestoreScroll { offset: f32 }, Reveal { id: ui.Id }, RevealSpan { id: ui.Id, end: ui.Id }, Hold { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, KeepShortcuts { shortcuts: Keymap }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth, AskAgain { url: str } }
 
 /// Where each line of a long text starts, in rows, when lines wrap at `cols` columns. One more
 /// entry than there are lines: the last is the total.
@@ -167,6 +205,9 @@ pub struct App {
     pub page: patch.Page
     pub back: Vec<patch.Page>
     pub forward: Vec<patch.Page>
+    /// Scroll offsets parallel to `back` and `forward` history entries.
+    pub back_scroll: Vec<f32>
+    pub forward_scroll: Vec<f32>
     pub swipe: Swipe
     /// Whether the page was scrolled up or down since the last sideways scroll. Noted while drawing.
     pub crossed: std.cell.Cell<bool>
@@ -283,6 +324,22 @@ pub struct App {
     pub record_error: Option<(ShortcutAction, str)>
     /// The pad that had the keyboard when the shortcuts were opened.
     pub pad_behind: Option<PadTarget>
+    /// Which text field currently has keyboard focus (used to guard single-key triage shortcuts).
+    pub focused_field: Option<Field>
+    /// Originating notification when the current destination page was opened from the inbox.
+    pub from_notification: Option<patch.Notification>
+    /// Exact originating `Page.Notifications` (with filters/search) saved when opening a notification.
+    pub from_notification_page: Option<patch.Page>
+    /// Saved inbox scroll offset when opening a notification.
+    pub from_notification_scroll: f32
+    /// Pending comment/review scroll target parsed from `Notification.latest_comment_url`.
+    pub pending_target: patch.NotificationTarget
+    /// Numeric `database_id` of the comment/review highlighted after deep-linking, or 0.
+    pub highlighted_comment_id: u64
+    /// Pending release tag name to scroll to on `Page.Releases`.
+    pub pending_release_tag: str
+    /// Release tag name highlighted after deep-linking on `Page.Releases`.
+    pub highlighted_release_tag: str
 }
 
 @derive(Copy, Eq)
@@ -305,14 +362,15 @@ pub fn App.new_at(page: patch.Page, system_dark: bool, now: i64, now_ms: u64) ->
 /// The app at a page, seeded with unexpired persistent disk cache entries before the initial `ask`.
 pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: u64, disk_entries: Vec<(str, u64)>, wall_now_ms: u64) -> App {
     let a = App {
-        store: patch.Store.new(), page: page.clone(), back: [], forward: [], swipe: Swipe {}, crossed: std.cell.Cell.new(false), theme_mode: .Auto, system_dark, dark: system_dark,
+        store: patch.Store.new(), page: page.clone(), back: [], forward: [], back_scroll: [], forward_scroll: [], swipe: Swipe {}, crossed: std.cell.Cell.new(false), theme_mode: .Auto, system_dark, dark: system_dark,
         scale: Scale.default(), prefetch_mode: .Viewport, prefetcher: Prefetcher.new(),
         now, now_ms, visit_epoch: 1, window_focused: false, has_focused: false, last_focus_refetch_ms: .None, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
         scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, auth_scope_refused: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: .None,
-        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, inbox: Inbox {}, pad_seq: 0, mention: MentionState {}, pad_room: .None, selection: Selection {},
+        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, inbox: Inbox.new(), pad_seq: 0, mention: MentionState {}, pad_room: .None, selection: Selection {},
         repos: [], repos_found: 0, repo_at: .None, repo_held: false, pressed_search: std.cell.Cell.new(false), keymap: Keymap.default(), recording: .None, record_error: .None, pad_behind: .None,
+        focused_field: .None, from_notification: .None, from_notification_page: .None, from_notification_scroll: 0.0, pending_target: .None, highlighted_comment_id: 0, pending_release_tag: "", highlighted_release_tag: "",
     }
     if disk_entries.len() > 0 { a.store.seed_disk(disk_entries, now_ms, wall_now_ms) }
     a.start_draft()
@@ -339,7 +397,15 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.turns.clear()
     a.trouble = Trouble {}
     a.unselect()
-    a.inbox = Inbox {}
+    a.inbox = Inbox.new()
+    a.from_notification = .None
+    a.from_notification_page = .None
+    a.from_notification_scroll = 0.0
+    a.pending_target = .None
+    a.highlighted_comment_id = 0
+    a.pending_release_tag = ""
+    a.highlighted_release_tag = ""
+    a.focused_field = .None
     a.auth_token_refused = false
     a.auth_scope_refused = false
     a.prefetcher = Prefetcher.new()
@@ -371,7 +437,7 @@ pub fn App.take_chores(mut a: App, stale: bool) -> Vec<Chore> {
     if !stale { return all }
     let out: Vec<Chore> = []
     for c in move all {
-        if c is .Reveal { .. } | .Hold { .. } { a.chores.push(move c); continue }
+        if c is .Reveal { .. } | .RevealSpan { .. } | .Hold { .. } | .RestoreScroll { .. } { a.chores.push(move c); continue }
         // This comes after those that wait, so it is the one that counts.
         if c is .Top { .. } { a.chores.clear() }
         out.push(move c)
@@ -395,7 +461,12 @@ pub fn App.page_wants(a: App) -> Vec<patch.Query> {
         qs.push(.Paths { repo: repo.clone(), rev: rev.clone() })
     }
     // The bell on the top bar is on every page.
-    if !a.is_signed_out() { qs.push(patch.unread_notifications_query()) }
+    if !a.is_signed_out() { qs.push(.Notifications { all: false, participating: false, repo: "", pages: a.notif_page_limit() }) }
+    // On the Notifications view, also request batched subject enrichment for the visible page
+    // and repo-scoped notifications when a repo filter is active under a capped global inbox.
+    if !a.is_signed_out() && a.page is .Notifications { .. } {
+        a.push_notification_wants(mut qs)
+    }
     // Whoever is in the thread shows meanwhile.
     if a.page is .Thread { repo, .. } && a.mention_query() is .Some(_) { qs.push(.IssueMeta { repo: repo.clone() }) }
     qs
@@ -434,6 +505,7 @@ pub fn App.menu_visible(a: App) -> bool {
         }
         .Assignees | .Labels => !a.is_signed_out() && !a.draft.sending && a.page is .NewIssue { repo } && a.store.issue_meta(repo) is .Some(meta) && meta.can_triage
         .CloseReason | .Comment | .React => !a.is_signed_out() && a.thread_menu_visible()
+        .NotifRepos | .NotifReason => !a.is_signed_out() && a.page is .Notifications { .. } && !a.has_inbox_side()
     }
 }
 
@@ -459,16 +531,37 @@ pub fn App.ref_find(a: App) -> str {
 /// What the search box starts with on a page.
 priv fn words_of(p: patch.Page) -> str {
     match p {
-        .Tickets { search, .. } | .Home { search } => search.clone()
+        .Tickets { search, .. } | .Home { search } | .Notifications { search, .. } => search.clone()
         _ => ""
     }
 }
 
+priv fn is_same_notif_destination(a: patch.Page, b: patch.Page) -> bool {
+    if a is .Thread { repo: ra, number: na, .. } && b is .Thread { repo: rb, number: nb, .. } {
+        return ra == rb && na == nb
+    }
+    if a is .Releases { repo: ra, .. } && b is .Releases { repo: rb, .. } {
+        return ra == rb
+    }
+    false
+}
+
 pub fn App.go(mut a: App, move page: patch.Page) {
-    if page == a.page { a.chores.push(.Top { offset: 0.0 }); return }
+    if page == a.page {
+        if a.page is .Notifications { search, .. } && a.search_words != search {
+            a.search_words = search.clone()
+            a.ask()
+        }
+        a.chores.push(.Top { offset: 0.0 })
+        return
+    }
+    let keep_notif = is_same_notif_destination(a.page, page)
+    let saved_scroll = a.scrolled
     a.back.push(std.mem.replace(mut a.page, move page))
+    a.back_scroll.push(saved_scroll)
     a.forward.clear()
-    a.arrive()
+    a.forward_scroll.clear()
+    a.arrive(keep_notif)
 }
 
 /// Opens a menu, or none. The account's menu has shown why a switch failed once it closes.
@@ -481,7 +574,7 @@ pub fn App.set_menu(mut a: App, menu: Menu) {
 }
 
 /// Between the tabs of one pull request, the views of one file: nothing else changes.
-pub fn App.arrive(mut a: App) {
+pub fn App.arrive(mut a: App, keep_notif: bool = false) {
     a.set_menu(.None)
     a.unselect()
     a.mention = MentionState {}
@@ -495,7 +588,26 @@ pub fn App.arrive(mut a: App) {
     a.ref_words = ""
     a.file_words = ""
     a.copied = ""
+    a.focused_field = .None
     a.search_words = words_of(a.page)
+    if !keep_notif {
+        a.from_notification = .None
+        a.from_notification_page = .None
+        a.from_notification_scroll = 0.0
+        a.pending_target = .None
+        a.highlighted_comment_id = 0
+        a.pending_release_tag = ""
+        a.highlighted_release_tag = ""
+    }
+    if a.page is .Notifications { group, sort, .. } {
+        a.inbox.preferred_group = group
+        a.inbox.preferred_sort = sort
+        a.inbox.selected.clear()
+        a.inbox.select_all_matching = false
+        a.inbox.confirm_mark_all = false
+    } else {
+        a.inbox.confirm_mark_all = false
+    }
     a.laid.clear()
     a.rows.clear()
     a.start_draft()
@@ -503,6 +615,7 @@ pub fn App.arrive(mut a: App) {
     a.store.clear_prefetch_queue()
     a.store.sweep(a.now_ms)
     a.ask()
+    a.try_reveal_target()
 }
 
 /// Does something, and gives the keyboard to what it asks for.
@@ -537,16 +650,40 @@ pub fn App.act(mut a: App, move act: Do) {
             if n == 0 { return }
             let last = a.back[n - 1].clone()
             a.back.truncate(n - 1)
+            let saved_scroll: f32 = if a.back_scroll.len() >= n {
+                let s = a.back_scroll[n - 1]
+                a.back_scroll.truncate(n - 1)
+                s
+            } else { 0.0 }
+            let cur_scroll = a.scrolled
             a.forward.push(std.mem.replace(mut a.page, move last))
+            a.forward_scroll.push(cur_scroll)
             a.arrive()
+            if saved_scroll > 0.0 {
+                a.scroll = std.f32.floor(saved_scroll / STRIDE) * STRIDE
+                a.scrolled = saved_scroll
+                a.chores.push(.RestoreScroll { offset: saved_scroll })
+            }
         }
         .Forward => {
             let n = a.forward.len()
             if n == 0 { return }
             let last = a.forward[n - 1].clone()
             a.forward.truncate(n - 1)
+            let saved_scroll: f32 = if a.forward_scroll.len() >= n {
+                let s = a.forward_scroll[n - 1]
+                a.forward_scroll.truncate(n - 1)
+                s
+            } else { 0.0 }
+            let cur_scroll = a.scrolled
             a.back.push(std.mem.replace(mut a.page, move last))
+            a.back_scroll.push(cur_scroll)
             a.arrive()
+            if saved_scroll > 0.0 {
+                a.scroll = std.f32.floor(saved_scroll / STRIDE) * STRIDE
+                a.scrolled = saved_scroll
+                a.chores.push(.RestoreScroll { offset: saved_scroll })
+            }
         }
         .Swipe { dx, at } => a.swipe_by(dx, at)
         .Follow { href } => {
@@ -569,7 +706,23 @@ pub fn App.act(mut a: App, move act: Do) {
             a.draft.find = ""
             a.ask()
         }
-        .Shut => { if a.recording is .Some(_) { a.stop_recording(); return }; if a.menu == .Shortcuts { a.close_shortcuts(); return }; if a.dismiss_mention() { return }; if a.selection.is_on() && !a.is_floating() { a.unselect(); return }; a.set_menu(.None); a.confirm = false; a.go_words = ""; a.file_words = ""; a.let_go_of_repos(); a.ask() }
+        .Shut => {
+            if a.recording is .Some(_) { a.stop_recording(); return }
+            if a.menu == .Shortcuts { a.close_shortcuts(); return }
+            if a.dismiss_mention() { return }
+            if a.inbox.confirm_mark_all { a.inbox.confirm_mark_all = false; return }
+            if a.selection.is_on() && !a.is_floating() { a.unselect(); return }
+            if a.page is .Notifications { .. } && !a.inbox.selected.is_empty() && !a.is_floating() {
+                a.inbox.clear_selection()
+                return
+            }
+            a.set_menu(.None)
+            a.confirm = false
+            a.go_words = ""
+            a.file_words = ""
+            a.let_go_of_repos()
+            a.ask()
+        }
         .Dismiss => {
             if a.menu == .Shortcuts { a.close_shortcuts(); return }
             if a.dismiss_mention() { return }
@@ -596,7 +749,18 @@ pub fn App.act(mut a: App, move act: Do) {
                 a.file_words = text
                 a.ask()
             }
-            .Search => { a.search_words = text; a.typed_repo() }
+            .Search => {
+                a.search_words = text
+                a.typed_repo()
+                if a.page is .Notifications { folder, read, reason, repo, group, sort, .. } {
+                    // Keep `a.page` synchronized in place with live search typing (without pushing history)
+                    // so Open on github.com, Back history, and filter toggles always agree with what is shown.
+                    a.page = .Notifications { folder, read, reason, repo: repo.clone(), search: a.search_words.clone(), group, sort, page: 1 }
+                    a.inbox.clear_selection()
+                    a.inbox.confirm_mark_all = false
+                    a.ask()
+                }
+            }
             .Title => if !a.draft.sending { a.draft.title = text }
             .Pick => a.draft.find = text
         } }
@@ -674,7 +838,40 @@ pub fn App.act(mut a: App, move act: Do) {
         .OpenNotification { item } => a.open_notification(item)
         .Notice { act, id } => a.act_on_notification(act, id)
         .MarkAllNotificationsRead => a.mark_all_notifications_read()
+        .NotifMarkScopedRead => a.mark_scoped_notifications_read()
+        .NotifCancelMarkAll => a.inbox.confirm_mark_all = false
+        .NotifToggleSave { item } => a.toggle_save_notification(item)
+        .NotifMoveToInbox { id } => a.move_notification_to_inbox(id)
+        .NotifResubscribe { id } => a.act_on_notification(.Resubscribe, id)
+        .NotifToggleSelect { id } => a.toggle_select_notification(id)
+        .NotifToggleSelectPage => a.toggle_select_notifications_page()
+        .NotifSelectAllMatching => a.select_all_matching_notifications()
+        .NotifClearSelection => a.inbox.clear_selection()
+        .NotifBulk { act } => a.bulk_act_notifications(act)
+        .NotifBulkSave { save } => a.bulk_save_notifications(save)
+        .NotifBulkMoveToInbox => a.bulk_move_to_inbox()
+        .NotifBulkSubscribe => a.bulk_resubscribe()
+        .NotifMove { down } => a.move_notification_focus(down)
+        .NotifToggleFocused => a.toggle_focused_notification()
+        .NotifOpenFocused => a.open_focused_notification()
+        .NotifKeyAct { act } => a.key_act_notification(act)
+        .NotifClearSearch => a.clear_notification_search()
+        .NotifSetGroup { group } => a.set_notification_group(group)
+        .NotifSetSort { sort } => a.set_notification_sort(sort)
+        .NotifLoadMore => a.load_more_notifications()
+        .BackToNotifications => a.back_to_notifications()
+        .TriageDone => a.triage_current(.Done)
+        .TriageUnsubscribe => a.triage_current(.Unsubscribe)
+        .TriageToggleSave => a.triage_toggle_save()
         .CloseInboxError => a.inbox.forget_error()
+        .FieldFocus { field, on } => {
+            if on {
+                a.unselect()
+                a.focused_field = .Some(field)
+            } else if a.focused_field == .Some(field) {
+                a.focused_field = .None
+            }
+        }
         .GoHome => a.go_home()
         .MoveRepo { down } => a.move_repo(down, a.repo_held)
         .TabRepo { down } => a.move_repo(down, true)
@@ -755,6 +952,7 @@ priv fn App.submit(mut a: App, field: Field) {
         .Search => {
             let words = a.search_words.trim()
             if a.page is .Tickets { repo, pulls, .. } { a.go(.Tickets { repo: repo.clone(), pulls, search: words, page: 1 }) }
+            else if a.page is .Notifications { .. } { a.submit_notification_search() }
             else if a.page is .Home { .. } {
                 if patch.Page.typed(words) is .Some(page) { a.go(page) } else { a.go(.Home { search: words }) }
             }
@@ -823,6 +1021,7 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
     if l.gen != a.store.account_gen { a.store.land(move l, a.now_ms); return }
     if l.key == "me" { a.note_me(l.result) }
     if l.result is .Err(e) { a.note_scope(e) }
+    if l.result is .Ok(.Notifications { items, .. }) { a.inbox.ledger.reconcile_live(items) }
     // Nothing on screen waits for a prefetch.
     if a.store.is_prefetching(l.key) { a.store.land(move l, a.now_ms); return }
     // An answer that replaces another may read differently. Other layouts stay.
@@ -833,6 +1032,7 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
     a.restock(move l)
     a.drop_hidden_focus()
     a.ask()
+    a.try_reveal_target()
 }
 
 /// Takes what the worker that looks for updates says.
