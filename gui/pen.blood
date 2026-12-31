@@ -6,6 +6,8 @@ namespace patch_gui
 @derive(Copy, Eq)
 pub enum Ink {
     Fg, Muted, Accent, Tone { tone: syntax.Tone }, Code, Subtle, Canvas, Border, Soft, Alert { kind: patch.AlertKind }, Clear, Hex { hex: u32 }
+    /// A ticked box, and the tick on it.
+    Ticked, Tick
     /// The colours of a diff: a line, its number, and the words that changed.
     AddLine, AddNum, AddWord, DelLine, DelNum, DelWord
 }
@@ -13,6 +15,8 @@ pub enum Ink {
 pub enum Mark {
     Words { x: f32, y: f32, w: f32, text: str, font: ui.Font, ink: Ink }
     Slab { x: f32, y: f32, w: f32, h: f32, fill: Ink, edge: Ink, radius: f32 }
+    /// An icon, by the middle of its square: how a font places it is only `draw.blood`'s business.
+    Sign { cx: f32, cy: f32, size: f32, icon: Icon, ink: Ink }
     Image { x: f32, y: f32, w: f32, h: f32, url: str, alt: str, link: str }
     /// Where a click follows a link.
     Link { x: f32, y: f32, w: f32, h: f32, to: str }
@@ -54,7 +58,7 @@ pub struct Ruler {
     /// The faces it measures other scripts in.
     pub scripts: Scripts
     priv widths: Map<str, f32>
-    priv lines: Map<u64, (f32, f32)>
+    priv lines: Map<u64, (f32, f32, f32)>
     priv mono: f32
 }
 
@@ -92,9 +96,20 @@ pub fn Ruler.wide(mut r: Ruler, w: ui.Window, s: str, f: ui.Font, lean: Lean) ->
 
 /// How far a font reaches above and below its baseline.
 pub fn Ruler.reach(mut r: Ruler, w: ui.Window, f: ui.Font) -> (f32, f32) needs { ui.WindowHost } {
+    let (up, down, _) = r.metrics(w, f)
+    (up, down)
+}
+
+/// How tall a font's capitals are.
+pub fn Ruler.cap(mut r: Ruler, w: ui.Window, f: ui.Font) -> f32 needs { ui.WindowHost } {
+    let (_, _, cap) = r.metrics(w, f)
+    cap
+}
+
+priv fn Ruler.metrics(mut r: Ruler, w: ui.Window, f: ui.Font) -> (f32, f32, f32) needs { ui.WindowHost } {
     let key = f.face.to_u64() * 100_000 + std.f32.round(f.size_pt * 8.0).to_u64()
     if r.lines.lookup(key) is .Some(x) { return x }
-    let m = if w.font_metrics(f.size_pt, f.face) is .Some(m) { (m.ascent, m.descent) } else { (f.size_pt * 1.07, f.size_pt * 0.29) }
+    let m = if w.font_metrics(f.size_pt, f.face) is .Some(m) { (m.ascent, m.descent, if m.cap_height > 0.0 { m.cap_height } else { f.size_pt * 0.73 }) } else { (f.size_pt * 1.07, f.size_pt * 0.29, f.size_pt * 0.73) }
     r.lines.insert(key, m)
     m
 }
@@ -290,7 +305,7 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
                 let from = y
                 y += 8.0
                 let (sign, name) = alert_title(kind)
-                p.marks.push(.Words { x: x + 20.0, y: y + 3.0, w: 16.0, text: sign.text(), font: ui.Font.sized(16.0, ICONS), ink: .Alert { kind } })
+                p.marks.push(.Sign { cx: x + 28.0, cy: y + 1.0 + word_box(medium(way.size)) / 2.0, size: 16.0, icon: sign, ink: .Alert { kind } })
                 p.marks.push(.Words { x: x + 44.0, y: y + 1.0, w: 200.0, text: name.clone(), font: medium(way.size), ink: .Alert { kind } })
                 p.line += 1
                 p.run(name, ui.Rect { x: x + 44.0, y, w: r.width(sh, name, medium(way.size)), h: std.f32.round(way.size * 1.5) }, medium(way.size), .Words)
@@ -309,7 +324,7 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
                 let key = "${facts.key}/fold${p.folds}"
                 // The keys are of the folds that aren't as they start.
                 let is_open = facts.open.contains(key) != open
-                p.marks.push(.Words { x, y: y + 3.0, w: 16.0, text: if is_open { Icon.TriangleDown.text() } else { Icon.TriangleRight.text() }, font: ui.Font.sized(16.0, ICONS), ink: way.ink })
+                p.marks.push(.Sign { cx: x + 8.0, cy: y + std.f32.round(way.size * way.pitch) / 2.0, size: 16.0, icon: if is_open { .TriangleDown } else { .TriangleRight }, ink: way.ink })
                 let h = flow(mut p, summary, x + 18.0, y, w - 18.0, way, mut r, sh, facts)
                 p.marks.push(.Fold { x, y, w, h, key })
                 y += h
@@ -385,6 +400,13 @@ pub fn slug_of(s: str) -> str {
     out.to_str() ?? ""
 }
 
+/// The box of a task, and the icon of the tick in it.
+priv const TASK_BOX: f32 = 13.0
+priv const TICK: f32 = 10.0
+/// How far below the middle of its square the tick is drawn, as a part of the square: it goes from 4 to
+/// 12.75 of 16.
+priv const TICK_LOW: f32 = 0.375 / 16.0
+
 priv fn list_block(mut p: Pen, ordered: bool, start: u64, items: Vec<patch.Item>, x: f32, y0: f32, w: f32, way: Way, mut r: Ruler, sh: ui.Window, facts: Facts) -> f32 needs { ui.WindowHost } {
     let indent = way.size * 2.0
     let y = y0
@@ -397,9 +419,11 @@ priv fn list_block(mut p: Pen, ordered: bool, start: u64, items: Vec<patch.Item>
         let item = items[i]
         match item.task {
             .Some(done) => {
-                let at = x + indent - 22.0
-                p.marks.push(.Slab { x: at, y: y + (row - 13.0) / 2.0, w: 13.0, h: 13.0, fill: if done { .Accent } else { .Canvas }, edge: if done { .Accent } else { .Border }, radius: 3.0 })
-                if done { p.marks.push(.Words { x: at + 0.5, y: y + (row - 12.0) / 2.0, w: 12.0, text: Icon.Check.text(), font: ui.Font.sized(12.0, ICONS), ink: .Canvas }) }
+                // Beside the middle of the capitals, on whole points so that its edges are sharp.
+                let at = std.f32.round(x + indent - 22.0)
+                let top = std.f32.round(y + drop + up - (r.cap(sh, font) + TASK_BOX) / 2.0)
+                p.marks.push(.Slab { x: at, y: top, w: TASK_BOX, h: TASK_BOX, fill: if done { .Ticked } else { .Canvas }, edge: if done { .Ticked } else { .Border }, radius: 3.0 })
+                if done { p.marks.push(.Sign { cx: at + TASK_BOX / 2.0, cy: top + TASK_BOX / 2.0 - TICK * TICK_LOW, size: TICK, icon: .Check, ink: .Tick }) }
             }
             .None => {
                 if ordered {
