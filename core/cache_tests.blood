@@ -655,17 +655,78 @@ test "disk cache round-trips pending reviews/comments and minimized comments and
         assert threads.len() == 1 && threads[0].comments.len() == 1
         assert threads[0].comments[0].is_pending && threads[0].comments[0].is_minimized && threads[0].comments[0].minimized_reason == "spam"
 
-        // Stale v2..v6 encoded entries are rejected by decode_entry (CACHE_VERSION bumped to 7).
-        assert patch.CACHE_VERSION == 7
-        let .Some(v7_bytes) = patch.encode_entry(q_thread.key(), wall_t0, rec_t) else { assert false; return }
-        assert patch.decode_entry(v7_bytes, q_thread.key()) is .Some(_)
-        for old_v in [2u8, 3u8, 4u8, 5u8, 6u8] {
-            let old_bytes = v7_bytes.clone()
+        // Stale v2..v7 encoded entries are rejected by decode_entry (CACHE_VERSION bumped to 8).
+        assert patch.CACHE_VERSION == 8
+        let .Some(v8_bytes) = patch.encode_entry(q_thread.key(), wall_t0, rec_t) else { assert false; return }
+        assert patch.decode_entry(v8_bytes, q_thread.key()) is .Some(_)
+        for old_v in [2u8, 3u8, 4u8, 5u8, 6u8, 7u8] {
+            let old_bytes = v8_bytes.clone()
             old_bytes[4] = old_v
             old_bytes[5] = 0
             old_bytes[6] = 0
             old_bytes[7] = 0
             assert patch.decode_entry(old_bytes, q_thread.key()) is .None
         }
+    }
+}
+
+test "disk cache v8 round-trips Actor.name and TicketRefs with 2m staleTime and rejects stale v7 index" {
+    assert patch.CACHE_VERSION == 8
+    provide { std.sys.MemFs() } {
+        let dir = "/cache/v8-ticket-refs"
+        let r = repo()
+        let wall_t0: u64 = 1_700_000_000_000
+
+        let me_json = "{\"login\":\"smrdotgg\",\"name\":\"Semere Tereffe\",\"avatar_url\":\"https://a/1\"}"
+        let refs_json = "{\"data\":{\"repository\":{\"issues\":{\"nodes\":[{\"number\":56,\"title\":\"Checkboxes are misaligned\",\"state\":\"CLOSED\",\"stateReason\":\"COMPLETED\",\"updatedAt\":\"2026-12-31T17:40:56Z\",\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"name\":\"Semere Tereffe\",\"avatarUrl\":\"https://a/1\"}},{\"number\":60,\"title\":\"Open bug\",\"state\":\"OPEN\",\"stateReason\":null,\"updatedAt\":\"2026-12-31T18:00:00Z\",\"author\":{\"__typename\":\"User\",\"login\":\"alice\",\"name\":null,\"avatarUrl\":\"https://a/2\"}}]},\"pullRequests\":{\"nodes\":[{\"number\":67,\"title\":\"Notifications parity\",\"state\":\"MERGED\",\"isDraft\":false,\"updatedAt\":\"2026-12-31T17:51:28Z\",\"author\":{\"__typename\":\"User\",\"login\":\"bob\",\"name\":\"  Bob Builder  \",\"avatarUrl\":\"https://a/3\"}}]}}}}"
+
+        let q_me = patch.Query.Me
+        let q_refs = patch.Query.TicketRefs { repo: r.clone() }
+        let .Ok((a_me, rec_me)) = run_scripted(q_me.clone(), [ok_str(me_json)]) else { assert false; return }
+        let .Ok((a_refs, rec_refs)) = run_scripted(q_refs.clone(), [ok_str(refs_json)]) else { assert false; return }
+        assert a_me is .Me { me } && me.login == "smrdotgg" && me.name == "Semere Tereffe"
+        assert a_refs is .TicketRefs { items } && items.len() == 3 && items[0].number == 60 && items[0].author.name == "" && items[1].number == 67 && items[1].author.name == "Bob Builder" && items[2].number == 56 && items[2].author.name == "Semere Tereffe"
+
+        let disk = patch.DiskCache.open(dir.clone(), wall_t0)
+        let .Some(s_me) = patch.write_cache_entry(dir.clone(), q_me.key(), wall_t0, rec_me) else { assert false; return }
+        let .Some(s_refs) = patch.write_cache_entry(dir.clone(), q_refs.key(), wall_t0, rec_refs) else { assert false; return }
+        let _ = disk.commit(q_me.key(), s_me)
+        let _ = disk.commit(q_refs.key(), s_refs)
+        let _ = disk.set_account("smrdotgg")
+        disk.flush()
+
+        // Reopen 60s later (< TICKET_REFS_STALE_MS = 120s): TicketRefs hydrates and skips network fetch.
+        let wall_t1 = wall_t0 + 60_000
+        let boot1: u64 = 1_000
+        let disk2 = patch.DiskCache.open(dir.clone(), wall_t1)
+        let .Some(.Me { me: me2 }) = disk2.read_and_replay(q_me.clone(), wall_t1) else { assert false; return }
+        assert me2.login == "smrdotgg" && me2.name == "Semere Tereffe"
+        let .Some(.TicketRefs { items: items2 }) = disk2.read_and_replay(q_refs.clone(), wall_t1) else { assert false; return }
+        assert items2.len() == 3 && items2[1].number == 67 && items2[1].author.name == "Bob Builder" && items2[2].author.name == "Semere Tereffe"
+
+        let s1 = patch.Store.new()
+        s1.seed_disk(disk2.seed_entries(), boot1, wall_t1)
+        s1.sync([q_refs.clone()], 1, boot1)
+        let loads1 = [q.key() for q in s1.take_disk_loads()]
+        let jobs1 = [q.key() for q in s1.take_jobs()]
+        assert loads1 == [q_refs.key()] && jobs1.len() == 0
+
+        // Reopen 130s later (>= TICKET_REFS_STALE_MS): hydrates from disk AND schedules SWR refresh.
+        let wall_t2 = wall_t0 + 130_000
+        let boot2: u64 = 2_000
+        let s2 = patch.Store.new()
+        s2.seed_disk(disk2.seed_entries(), boot2, wall_t2)
+        s2.sync([q_refs.clone()], 1, boot2)
+        let loads2 = [q.key() for q in s2.take_disk_loads()]
+        let jobs2 = [q.key() for q in s2.take_jobs()]
+        assert loads2 == [q_refs.key()] && jobs2 == [q_refs.key()]
+
+        // Stale v7 index.json is wiped on DiskCache.open.
+        let dir_v7 = "/cache/stale-v7"
+        patch.ensure_private_cache_dir(dir_v7.clone()) catch { _ => { assert false; return } }
+        let v7_idx = "{\"version\":7,\"account\":\"smrdotgg\",\"entries\":[]}"
+        patch.write_private_atomic(std.path.join(dir_v7.clone(), "index.json"), std.bytes.of_str(v7_idx)) catch { _ => { assert false; return } }
+        let opened_v7 = patch.DiskCache.open(dir_v7, wall_t0)
+        assert opened_v7.len() == 0 && opened_v7.account == ""
     }
 }
