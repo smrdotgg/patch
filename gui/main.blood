@@ -333,6 +333,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     let asked: Set<str> = Set.new()
     let anims = Anims.new()
     let restoring = ScrollRestore {}
+    let scrolling = false
     let visit = a.visit
     let named = false
     let painting: u64 = 0
@@ -369,6 +370,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 // The system's theme changes while nothing else happens here.
                 if s.theme_mode == .Auto && flags.shot.is_empty() { sh.every("theme", std.time.seconds(THEME_EVERY_S), .Tick) }
                 if anims.wake_ns is .Some(at) { sh.at("anim", at, .Tick) }
+                if scrolling { sh.every("scroll", std.time.millis(16), .Tick) }
                 if s.is_live() { sh.every("live", std.time.seconds(5), .Poll) }
             },
             { _, s, mut v =>
@@ -455,7 +457,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
             let .Some(order) = a.order(url) else { continue }
             if asked.insert(url) { let _ = wanted.try_send(move order); painting += 1 }
         }
-        // The window has room for 256 pictures, so a new page starts without the old ones.
+        // Drop pictures from earlier pages once more than `PICTURES` are loaded (the window holds up to 1,024).
         if a.visit != visit && painting == 0 && a.pictures.len() > PICTURES {
             visit = a.visit
             drop_pictures(mut r, mut a, mut asked, mut anims)
@@ -541,6 +543,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         for q in move a.store.take_jobs() { let _ = jobs.try_send((move q, gen)) }
         if !flags.shot.is_empty() && quiet == 1 && flags.down > 0.0 { scroll_to_id(mut r, if a.menu == .Shortcuts { shortcuts_pane() } else { pane(a.visit) }, flags.down); flags.down = 0.0; changed = true }
         if measure(mut r, mut a) { changed = true }
+        scrolling = scroll_busy(mut r)
         // Last, when it is known how far the page is scrolled and what it still waits for.
         if ahead_of_time {
             frame.read(links)
@@ -560,7 +563,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
             if restoring.active || a.chores.len() > 0 { r.wake_now() }
         }
         if !flags.shot.is_empty() {
-            quiet = if changed || a.store.flying > 0 || a.store.next_retry_ms() is .Some(_) || a.running > 0 || painting > 0 || !a.auth_switching.is_empty() { 0 } else { quiet + 1 }
+            quiet = if changed || scrolling || a.store.flying > 0 || a.store.next_retry_ms() is .Some(_) || a.running > 0 || painting > 0 || !a.auth_switching.is_empty() { 0 } else { quiet + 1 }
             if quiet == 6 {
                 let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.screenshot(flags.shot) }
                 return 0
@@ -764,9 +767,11 @@ priv fn tell(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, move act: Do) ne
 priv fn scroll_scene(mut w: ui.Scene<Do>, id: ui.Id, y: f32) -> bool {
     let now_ns = w.now_ns
     let most: f32 = if content_h(w, id) is .Some(m) { m } else { 0.0 }
-    let by = std.num.min(y, most) - w.eph.scroll_of(id)
+    let cancelled = w.eph.cancel_wheel_ease(id, now_ns)
+    let cur = w.eph.scroll_at(id, now_ns).x
+    let by = std.num.clamp(y, 0.0, most) - cur
     let moved = w.eph.scroll_by(id, by, most, now_ns)
-    if moved { w.scroll_moved = true }
+    if moved || cancelled { w.scroll_moved = true }
     w.invalidate()
     moved
 }
@@ -817,9 +822,15 @@ priv fn reveal_span_in_box(mut w: ui.Scene<Do>, port: ui.Id, id: ui.Id, end: ui.
     }
     // How far it is out at the top and at the bottom.
     let (above, below) = (room.y - (top - beside), bottom + beside - room.y - room.h)
-    if above <= 0.0 && below <= 0.0 { return false }
+    if above <= 0.0 && below <= 0.0 {
+        if w.eph.cancel_wheel_ease(port, w.now_ns) {
+            w.scroll_moved = true
+            w.invalidate()
+        }
+        return false
+    }
     let by = if beside == 0.0 { top - room.y - 24.0 } else if above > 0.0 { -above } else { below }
-    scroll_scene(mut w, port, std.num.max(w.eph.scroll_of(port) + by, 0.0))
+    scroll_scene(mut w, port, std.num.max(w.eph.scroll_at(port, w.now_ns).x + by, 0.0))
 }
 
 /// Lets the app choose what to load ahead of time from what the window shows.
@@ -876,6 +887,17 @@ priv fn content_h(w: ui.Scene<Do>, id: ui.Id) -> Option<f32> {
     .Some(std.num.max(w.slab.laid.target[all.to_u64()].h - w.slab.laid.target[port.to_u64()].h, 0.0))
 }
 
+/// Whether any scroll pane in the window is still easing or settling.
+pub fn scroll_busy(mut r: ui.app.Runner<ui.app.Main, Do>) -> bool {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let busy = false
+    if move (r.take_slot(ix)) is .Some(lw) {
+        busy = lw.session.scene.eph.scroll_busy(lw.session.scene.now_ns)
+        r.restore_slot(ix, move lw)
+    }
+    busy
+}
+
 /// Learns how far the page is scrolled and where its long text starts. True when it has to be
 /// drawn again for that.
 pub fn measure(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
@@ -886,7 +908,7 @@ pub fn measure(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
     if move (r.take_slot(ix)) is .Some(lw) {
         flips = a.see_pad(mut lw.session.scene)
         let id = pane(a.visit)
-        at = lw.session.scene.eph.scroll_of(id)
+        at = lw.session.scene.eph.scroll_at(id, lw.session.scene.now_ns).x
         let inner = id.child("in")
         if lw.session.scene.slab.v.decl.find(inner) is .Some(all) && lw.session.scene.slab.v.decl.find(a.long_id(inner)) is .Some(long) {
             top = lw.session.scene.slab.laid.target[long.to_u64()].y - lw.session.scene.slab.laid.target[all.to_u64()].y
