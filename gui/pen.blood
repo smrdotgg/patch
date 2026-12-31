@@ -6,6 +6,8 @@ namespace patch_gui
 @derive(Copy, Eq)
 pub enum Ink {
     Fg, Muted, Accent, Tone { tone: syntax.Tone }, Code, Subtle, Canvas, Border, Soft, Alert { kind: patch.AlertKind }, Clear, Hex { hex: u32 }
+    /// A ticked box, and the tick on it.
+    Ticked, Tick
     /// The colours of a diff: a line, its number, and the words that changed.
     AddLine, AddNum, AddWord, DelLine, DelNum, DelWord
 }
@@ -13,6 +15,8 @@ pub enum Ink {
 pub enum Mark {
     Words { x: f32, y: f32, w: f32, text: str, font: ui.Font, ink: Ink }
     Slab { x: f32, y: f32, w: f32, h: f32, fill: Ink, edge: Ink, radius: f32 }
+    /// An icon, by the middle of its square: how a font places it is only `draw.blood`'s business.
+    Sign { cx: f32, cy: f32, size: f32, icon: Icon, ink: Ink }
     Image { x: f32, y: f32, w: f32, h: f32, url: str, alt: str, link: str }
     /// Where a click follows a link.
     Link { x: f32, y: f32, w: f32, h: f32, to: str }
@@ -54,7 +58,7 @@ pub struct Ruler {
     /// The faces it measures other scripts in.
     pub scripts: Scripts
     priv widths: Map<str, f32>
-    priv lines: Map<u64, (f32, f32)>
+    priv lines: Map<u64, (f32, f32, f32)>
     priv mono: f32
 }
 
@@ -92,9 +96,27 @@ pub fn Ruler.wide(mut r: Ruler, w: ui.Window, s: str, f: ui.Font, lean: Lean) ->
 
 /// How far a font reaches above and below its baseline.
 pub fn Ruler.reach(mut r: Ruler, w: ui.Window, f: ui.Font) -> (f32, f32) needs { ui.WindowHost } {
+    let (up, down, _) = r.metrics(w, f)
+    (up, down)
+}
+
+/// How tall a font's capitals are.
+pub fn Ruler.cap(mut r: Ruler, w: ui.Window, f: ui.Font) -> f32 needs { ui.WindowHost } {
+    let (_, _, cap) = r.metrics(w, f)
+    cap
+}
+
+/// How far the middle of a font's capitals is below the top of its line of words, which the window
+/// paints in the middle of a box `word_box` tall.
+priv fn Ruler.middle(mut r: Ruler, w: ui.Window, f: ui.Font) -> f32 needs { ui.WindowHost } {
+    let (up, down, cap) = r.metrics(w, f)
+    (word_box(f) + up - down - cap) / 2.0
+}
+
+priv fn Ruler.metrics(mut r: Ruler, w: ui.Window, f: ui.Font) -> (f32, f32, f32) needs { ui.WindowHost } {
     let key = f.face.to_u64() * 100_000 + std.f32.round(f.size_pt * 8.0).to_u64()
     if r.lines.lookup(key) is .Some(x) { return x }
-    let m = if w.font_metrics(f.size_pt, f.face) is .Some(m) { (m.ascent, m.descent) } else { (f.size_pt * 1.07, f.size_pt * 0.29) }
+    let m = if w.font_metrics(f.size_pt, f.face) is .Some(m) { (m.ascent, m.descent, if m.cap_height > 0.0 { m.cap_height } else { f.size_pt * 0.73 }) } else { (f.size_pt * 1.07, f.size_pt * 0.29, f.size_pt * 0.73) }
     r.lines.insert(key, m)
     m
 }
@@ -122,6 +144,22 @@ priv struct Pen {
     line: u32 = 0
     /// What comes between the last run and the next.
     gap: Gap = Gap.None
+    /// The lines that say something, for what stands beside them.
+    levels: Vec<Level> = []
+}
+
+/// The top of a line and the middle of its capitals. A picture on the line can push those down.
+@derive(Copy)
+priv struct Level { y: f32, mid: f32 }
+
+/// The middle of the capitals of the line at `y`, when it is the first since there were `from` lines.
+/// Where something else is there, such as a picture, code or nothing, it is where a line of plain
+/// words would have it.
+priv fn Pen.level(p: Pen, from: u64, y: f32, way: Way, mut r: Ruler, sh: ui.Window) -> f32 needs { ui.WindowHost } {
+    if from < p.levels.len() && p.levels[from].y == y { return p.levels[from].mid }
+    let font = font_for(way, 0)
+    let (up, down) = r.reach(sh, font)
+    y + (std.f32.round(way.size * way.pitch) - up - down) / 2.0 + r.middle(sh, font)
 }
 
 /// What is between two runs in the text, the stronger ones last.
@@ -290,7 +328,7 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
                 let from = y
                 y += 8.0
                 let (sign, name) = alert_title(kind)
-                p.marks.push(.Words { x: x + 20.0, y: y + 3.0, w: 16.0, text: sign.text(), font: ui.Font.sized(16.0, ICONS), ink: .Alert { kind } })
+                p.marks.push(.Sign { cx: x + 28.0, cy: y + 1.0 + word_box(medium(way.size)) / 2.0, size: 16.0, icon: sign, ink: .Alert { kind } })
                 p.marks.push(.Words { x: x + 44.0, y: y + 1.0, w: 200.0, text: name.clone(), font: medium(way.size), ink: .Alert { kind } })
                 p.line += 1
                 p.run(name, ui.Rect { x: x + 44.0, y, w: r.width(sh, name, medium(way.size)), h: std.f32.round(way.size * 1.5) }, medium(way.size), .Words)
@@ -309,8 +347,10 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
                 let key = "${facts.key}/fold${p.folds}"
                 // The keys are of the folds that aren't as they start.
                 let is_open = facts.open.contains(key) != open
-                p.marks.push(.Words { x, y: y + 3.0, w: 16.0, text: if is_open { Icon.TriangleDown.text() } else { Icon.TriangleRight.text() }, font: ui.Font.sized(16.0, ICONS), ink: way.ink })
+                let (at, from) = (p.marks.len(), p.levels.len())
                 let h = flow(mut p, summary, x + 18.0, y, w - 18.0, way, mut r, sh, facts)
+                let cy = p.level(from, y, way, mut r, sh)
+                let _ = try p.marks.insert(at, .Sign { cx: x + 8.0, cy, size: 16.0, icon: if is_open { .TriangleDown } else { .TriangleRight }, ink: way.ink })
                 p.marks.push(.Fold { x, y, w, h, key })
                 y += h
                 if is_open && inner.len() > 0 { y += 8.0; y += blocks(mut p, inner, x, y, w, way, mut r, sh, facts) }
@@ -385,6 +425,13 @@ pub fn slug_of(s: str) -> str {
     out.to_str() ?? ""
 }
 
+/// The box of a task, and the icon of the tick in it.
+priv const TASK_BOX: f32 = 13.0
+priv const TICK: f32 = 10.0
+/// How far below the middle of its square the tick is drawn, as a part of the square: it goes from 4 to
+/// 12.75 of 16.
+priv const TICK_LOW: f32 = 0.375 / 16.0
+
 priv fn list_block(mut p: Pen, ordered: bool, start: u64, items: Vec<patch.Item>, x: f32, y0: f32, w: f32, way: Way, mut r: Ruler, sh: ui.Window, facts: Facts) -> f32 needs { ui.WindowHost } {
     let indent = way.size * 2.0
     let y = y0
@@ -396,11 +443,8 @@ priv fn list_block(mut p: Pen, ordered: bool, start: u64, items: Vec<patch.Item>
         if i > 0 { y += way.size * 0.25 }
         let item = items[i]
         match item.task {
-            .Some(done) => {
-                let at = x + indent - 22.0
-                p.marks.push(.Slab { x: at, y: y + (row - 13.0) / 2.0, w: 13.0, h: 13.0, fill: if done { .Accent } else { .Canvas }, edge: if done { .Accent } else { .Border }, radius: 3.0 })
-                if done { p.marks.push(.Words { x: at + 0.5, y: y + (row - 12.0) / 2.0, w: 12.0, text: Icon.Check.text(), font: ui.Font.sized(12.0, ICONS), ink: .Canvas }) }
-            }
+            // Placed below, once its line is.
+            .Some(_) => {}
             .None => {
                 if ordered {
                     let n = "${start + i}."
@@ -411,7 +455,15 @@ priv fn list_block(mut p: Pen, ordered: bool, start: u64, items: Vec<patch.Item>
                 }
             }
         }
+        let (at, from) = (p.marks.len(), p.levels.len())
         let h = blocks(mut p, item.blocks, x + indent, y, w - indent, way, mut r, sh, facts)
+        if item.task is .Some(done) {
+            // Beside the middle of the capitals, on whole points so that its edges are sharp.
+            let left = std.f32.round(x + indent - 22.0)
+            let top = std.f32.round(p.level(from, y, way, mut r, sh) - TASK_BOX / 2.0)
+            let _ = try p.marks.insert(at, .Slab { x: left, y: top, w: TASK_BOX, h: TASK_BOX, fill: if done { .Ticked } else { .Canvas }, edge: if done { .Ticked } else { .Border }, radius: 3.0 })
+            if done { let _ = try p.marks.insert(at + 1, .Sign { cx: left + TASK_BOX / 2.0, cy: top + TASK_BOX / 2.0 - TICK * TICK_LOW, size: TICK, icon: .Check, ink: .Tick }) }
+        }
         y += if h < row { row } else { h }
     }
     y - y0
@@ -801,6 +853,9 @@ priv fn image_size(nw: f32, nh: f32, aw: f32, ah: f32, most: f32) -> (f32, f32) 
     if w <= most { (w, h) } else { (most, h * most / w) }
 }
 
+/// How far above the line's ground text stands.
+priv fn lift_of(marks: u8) -> f32 { if marks & patch.SMALL != 0 { 4.0 } else { 0.0 } }
+
 /// Places a filled line and empties it; answers its height. A space it still ends in goes before
 /// whatever is next in the text.
 priv fn put_line(mut p: Pen, mut line: Line, x0: f32, y: f32, w: f32, row: f32, up: f32, down: f32, way: Way, mut r: Ruler, sh: ui.Window) -> f32 needs { ui.WindowHost } {
@@ -823,6 +878,23 @@ priv fn put_line(mut p: Pen, mut line: Line, x0: f32, y: f32, w: f32, row: f32, 
         k -= 1
         if words[k] is .Text { x: bx, w: bw, .. } { ends[k] = if k + 1 < words.len() && words[k + 1] is .Text { joins: true, .. } { ends[k + 1] } else { bx + bw } }
     }
+    // What stands beside the line is level with its largest letters: code and small text have smaller ones.
+    let says = false
+    let (cap, mid): (f32, f32) = (0.0, ground - up + r.middle(sh, font_for(way, 0)))
+    for b in words {
+        match b {
+            .Text { text, marks, .. } => {
+                if text.trim().is_empty() { continue }
+                says = true
+                let look = font_for(way, marks)
+                let own = r.cap(sh, look)
+                if own > cap { cap = own; mid = ground - r.reach(sh, look).0 - lift_of(marks) + r.middle(sh, look) }
+            }
+            .Picture { url, .. } => { if url.starts_with(EMOJI) { says = true } }
+            .Tag { .. } => says = true
+        }
+    }
+    if says { p.levels.push(Level { y, mid }) }
     let at: u64 = 0
     for b in move words {
         let end = ends[at]
@@ -846,7 +918,7 @@ priv fn put_line(mut p: Pen, mut line: Line, x0: f32, y: f32, w: f32, row: f32, 
                     p.marks.push(.Link { x: x + bx, y: ground - a, w: bw, h: a + d, to: link })
                 }
                 if marks & patch.STRIKE != 0 && !joins { p.marks.push(.Slab { x: x + bx, y: ground - a * 0.32, w: bw, h: 1.0, fill: ink, edge: .Clear, radius: 0.0 }) }
-                let lift: f32 = if marks & patch.SMALL != 0 { 4.0 } else { 0.0 }
+                let lift = lift_of(marks)
                 // The window puts a line in the middle of its box, so a face with another reach is moved
                 // to stand on the same ground.
                 let (own_a, own_d) = r.reach(sh, font)
