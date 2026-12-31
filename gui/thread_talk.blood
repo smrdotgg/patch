@@ -87,7 +87,10 @@ pub fn App.sheet(a: App, target: PadTarget = .NewIssue) -> Sheet {
     match target {
         .NewIssue => Sheet.of(a.main_w() - 2.0, a.adv)
         .Reply => Sheet.of(a.reply_w() - 2.0, a.adv, PAD_SHORT_H)
-        .Edit => Sheet.of(a.comment_w() - 2.0, a.adv, PAD_SHORT_H)
+        .Edit => {
+            let w = if a.page is .Thread { tab: .Files, .. } { std.num.max(80.0, a.inline_w() - 34.0) } else { a.comment_w() }
+            Sheet.of(w - 2.0, a.adv, PAD_SHORT_H)
+        }
     }
 }
 
@@ -117,7 +120,21 @@ pub fn App.write_id(a: App, target: PadTarget) -> ui.Id {
             .None => return ui.Id.none()
             .Opening => main_.child("row-c0").child("box").child("body").child("edit")
             .Event { i } => main_.child("row-e$i").child("box").child("body").child("edit")
-            .Inner { k, i } => main_.child("t$k").child("open").child("b$i").child("edit")
+            .Inner { k, i } => {
+                if a.page is .Thread { repo, number, tab: .Files } {
+                    let diffs_ = a.thread_id().child("cols").child("diffs")
+                    if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads, .. }) && k < threads.len() {
+                        let rt = threads[k]
+                        if a.is_thread_attached(rt) && a.talk_open(k, rt) {
+                            diffs_.child("long").child(rt.path).child("talk$k").child("w").child("talk").child("b$i").child("edit")
+                        } else {
+                            diffs_.child("talks-panel").child("item$k").child("body").child("card").child("b$i").child("edit")
+                        }
+                    } else { return ui.Id.none() }
+                } else {
+                    main_.child("t$k").child("open").child("b$i").child("edit")
+                }
+            }
         }
     }
     at.child("write")
@@ -303,6 +320,13 @@ priv fn App.here(a: App) -> Option<Place> {
     if a.page is .Thread { repo, number, tab: .Talk } && !a.is_signed_out() { .Some(Place { repo: repo.clone(), number }) } else { .None }
 }
 
+/// The thread shown on either Conversation or Files changed (where inline review comments live).
+priv fn App.thread_place(a: App) -> Option<Place> {
+    if a.page is .Thread { repo, number, tab } && (tab is .Talk | .Files) && !a.is_signed_out() {
+        .Some(Place { repo: repo.clone(), number })
+    } else { .None }
+}
+
 priv fn App.is_at(a: App, at: Place) -> bool { a.page is .Thread { repo, number, .. } && repo == at.repo && number == at.number }
 
 pub fn App.compose_state(a: App, repo: patch.RepoId, number: u64) -> ComposeState {
@@ -352,8 +376,23 @@ pub fn App.each_drawn(a: App, f: (Spot, patch.Comment) -> () from { f }) {
 }
 
 priv fn App.each_placed(a: App, f: (Spot, patch.Comment) -> () from { f }) {
-    let .Some(at) = a.here() else { return }
+    let .Some(at) = a.thread_place() else { return }
     let .Some(t) = a.store.thread(at.repo, at.number) else { return }
+    if a.page is .Thread { tab: .Files, .. } {
+        let .Some(answer) = a.store.look(.ReviewThreads { repo: at.repo.clone(), number: at.number }) else { return }
+        let .ReviewThreads { threads, .. } = answer else { return }
+        let panel_open = a.open.contains("files-talks/${at.repo.slug()}/${at.number}")
+        for k in 0..threads.len() {
+            let rt = threads[k]
+            let attached = a.is_thread_attached(rt)
+            let inline_open = attached && a.talk_open(k, rt)
+            let default_open = !rt.is_resolved && !attached
+            let item_open = panel_open && (a.open.contains("files-talk-item/$k") != default_open)
+            if !inline_open && !item_open { continue }
+            for i in 0..rt.comments.len() { f(.Inner { k, i }, rt.comments[i]) }
+        }
+        return
+    }
     f(.Opening, t.opening)
     let reviews: Vec<u64> = []
     a.store.each_event(at.repo, at.number) { i, e =>
@@ -364,7 +403,7 @@ priv fn App.each_placed(a: App, f: (Spot, patch.Comment) -> () from { f }) {
         }
     }
     let .Some(answer) = a.store.look(.ReviewThreads { repo: at.repo, number: at.number }) else { return }
-    let .ReviewThreads { threads } = answer else { return }
+    let .ReviewThreads { threads, .. } = answer else { return }
     for k in 0..threads.len() {
         let has_review = false
         for id in reviews { if is_in_review(threads[k], id) { has_review = true } }
@@ -379,7 +418,7 @@ priv fn App.each_comment(a: App, repo: patch.RepoId, number: u64, f: patch.Comme
     f(t.opening)
     a.store.each_event(repo, number) { _, e => if e is .Comment { comment } | .Review { comment, .. } { f(comment) } }
     let .Some(answer) = a.store.look(.ReviewThreads { repo: repo.clone(), number }) else { return }
-    if answer is .ReviewThreads { threads } {
+    if answer is .ReviewThreads { threads, .. } {
         for t in threads { for c in t.comments { f(c) } }
     }
 }
@@ -411,10 +450,11 @@ pub fn mark_of(c: patch.Comment, key: str) -> str { if c.id.is_empty() { key.clo
 
 /// Whether the open menu, one of a thread's, is drawn.
 pub fn App.thread_menu_visible(a: App) -> bool {
-    let .Thread { repo, number, tab: .Talk } = a.page else { return false }
+    let .Thread { repo, number, tab } = a.page else { return false }
+    if !(tab is .Talk | .Files) { return false }
     let .Some(t) = a.store.thread(repo, number) else { return false }
     let quotes = a.compose_state(repo, number) == .Open
-    if a.menu == .CloseReason { return quotes && a.compose.sending == .None && turn_of(t) == .CloseIssue && a.turning(repo, number) == .None }
+    if a.menu == .CloseReason { return tab == .Talk && quotes && a.compose.sending == .None && turn_of(t) == .CloseIssue && a.turning(repo, number) == .None }
     let is_pull = t.pull is .Some(_)
     let menu = a.menu
     let shows = false
@@ -427,7 +467,8 @@ pub fn App.thread_menu_visible(a: App) -> bool {
         }
         if mark_of(c, s.key()) == a.menu_on {
             let (quote, edit, delete) = comment_actions(c, target, quotes)
-            shows = if menu == .React { can_react(c) } else { (quote || edit || delete) && !a.deleting.contains(c.id) }
+            let has_link = !comment_url(a, c, target).is_empty()
+            shows = if menu == .React { can_react(c) } else { (has_link || quote || edit || delete) && !a.deleting.contains(c.id) }
         }
     }
     shows
@@ -500,6 +541,9 @@ pub fn run_turn(at: Place, subject: str, turn: Turn, reason: patch.CloseReason, 
 pub fn App.quote(mut a: App, raw: str) {
     a.menu = .None
     let quote = patch.quote_markdown(raw)
+    if a.page is .Thread { repo, number, tab: .Files } {
+        a.go(.Thread { repo: repo.clone(), number, tab: .Talk })
+    }
     let .Some(at) = a.here() else { return }
     if quote.is_empty() || a.subject(at).is_empty() { return }
     let text = if a.compose.text.body.text.is_empty() || a.compose.text.body.text.ends_with("\n") { quote } else { "\n$quote" }
@@ -513,7 +557,7 @@ pub fn App.quote(mut a: App, raw: str) {
 /// Opens a comment for editing, in place of another one that was. One that is open stays as it is.
 pub fn App.edit_comment(mut a: App, target: patch.CommentTarget, id: str, raw: str) {
     a.menu = .None
-    if id.is_empty() || a.here() is .None { return }
+    if id.is_empty() || a.thread_place() is .None { return }
     if a.edit.id != id {
         // What it says is about to change.
         if a.is_changing(id) { return }
@@ -530,7 +574,7 @@ pub fn App.edit_comment(mut a: App, target: patch.CommentTarget, id: str, raw: s
 }
 
 pub fn App.save_edit(mut a: App) {
-    let .Some(at) = a.here() else { return }
+    let .Some(at) = a.thread_place() else { return }
     if !a.edit.is_ready() || a.is_changing(a.edit.id) || a.spot(a.edit.id) == .None { return }
     if a.edit.text.body.text == a.edit.was { a.edit = Edit {}; a.ask(); return }
     a.edit.sending = true
@@ -547,7 +591,7 @@ pub fn App.delete_comment(mut a: App, target: patch.CommentTarget, id: str) {
     let asked = a.confirm && a.menu == .Comment && a.menu_on == id
     a.menu = .None
     a.confirm = false
-    let .Some(at) = a.here() else { return }
+    let .Some(at) = a.thread_place() else { return }
     if !asked || id.is_empty() || !(target is .IssueComment | .ReviewComment) || a.is_changing(id) { return }
     a.forget_trouble(id)
     if a.edit.id == id { a.edit = Edit {}; a.ask() }
@@ -560,7 +604,7 @@ priv fn App.forget_trouble(mut a: App, id: str) { if a.trouble.id == id { a.trou
 /// Adds a reaction, or takes it back. While one is on its way, another click on it does nothing.
 pub fn App.react(mut a: App, id: str, kind: patch.ReactionKind) {
     a.menu = .None
-    let .Some(at) = a.here() else { return }
+    let .Some(at) = a.thread_place() else { return }
     let .Some(now) = a.reactions_to(at, id) else { return }
     if id.is_empty() { return }
     for t in a.toggles { if t.subject == id && t.kind == kind { return } }

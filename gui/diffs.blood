@@ -10,7 +10,7 @@ priv fn App.spots(a: App, f: patch.FileDiff) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let .Thread { repo, number, .. } = a.page else { return out }
     let .Some(answer) = a.store.look(.ReviewThreads { repo: repo.clone(), number }) else { return out }
-    let .ReviewThreads { threads } = answer else { return out }
+    let .ReviewThreads { threads, .. } = answer else { return out }
     for i in 0..threads.len() {
         let t = threads[i]
         if t.is_outdated || t.path != f.path { continue }
@@ -33,18 +33,100 @@ priv fn App.spots(a: App, f: patch.FileDiff) -> Vec<(u64, u64)> {
     out
 }
 
+/// Summary of review conversations for a pull request's Files changed view.
+pub struct ReviewThreadStats {
+    pub total: u64 = 0
+    pub unresolved: u64 = 0
+    pub outdated: u64 = 0
+    pub hidden_unresolved: u64 = 0
+    pub is_cut: bool = false
+    pub reported_total: u64 = 0
+    pub truncated_replies: u64 = 0
+    pub hidden_truncated_replies: u64 = 0
+}
+
+/// Whether review thread `t` attaches to a displayed line in the currently loaded diff files.
+pub fn App.is_thread_attached(a: App, t: patch.ReviewThread) -> bool {
+    if t.is_outdated || t.line == 0 { return false }
+    let found = false
+    a.store.each_file(a.page) { f =>
+        if found || f.path != t.path { return }
+        for r in f.rows {
+            let here = if t.is_old { r.old == t.line && r.kind != .Added } else { r.new == t.line && r.kind != .Removed }
+            if here { found = true; break }
+        }
+    }
+    found
+}
+
+/// Counts total, unresolved, outdated, and unattached-unresolved review threads on this pull request.
+pub fn App.review_thread_stats(a: App, repo: patch.RepoId, number: u64) -> ReviewThreadStats {
+    let stats = ReviewThreadStats {}
+    let .Some(answer) = a.store.look(.ReviewThreads { repo: repo.clone(), number }) else { return stats }
+    let .ReviewThreads { threads, is_cut, total } = answer else { return stats }
+    stats.total = threads.len()
+    stats.is_cut = is_cut || total > threads.len()
+    stats.reported_total = if total > threads.len() { total } else { threads.len() }
+    for rt in threads {
+        let attached = a.is_thread_attached(rt)
+        if !rt.is_resolved { stats.unresolved += 1 }
+        if rt.is_outdated { stats.outdated += 1 }
+        if !rt.is_resolved && !attached { stats.hidden_unresolved += 1 }
+        if rt.has_more_comments {
+            stats.truncated_replies += 1
+            if !attached { stats.hidden_truncated_replies += 1 }
+        }
+    }
+    stats
+}
+
+/// Whether a diff file matches the active Files Changed tree filter (`a.diff_filter`).
+pub fn App.matches_diff_filter(a: App, f: patch.FileDiff) -> bool {
+    let q = a.diff_filter.trim()
+    if q.is_empty() { return true }
+    let low_path = std.text.ascii_lower_str(f.path)
+    let low_old = std.text.ascii_lower_str(f.old_path)
+    for token in std.text.ascii_lower_str(q).split(" ") {
+        if token.is_empty() { continue }
+        if !low_path.contains(token) && (low_old.is_empty() || !low_old.contains(token)) { return false }
+    }
+    true
+}
+
+/// First changed file path matching `a.diff_filter`, used on Enter in the filter box.
+pub fn App.first_filtered_file(a: App) -> Option<str> {
+    let hit: Option<str> = .None
+    a.store.each_file(a.page) { f =>
+        if hit is .None && a.matches_diff_filter(f) { hit = .Some(f.path.clone()) }
+    }
+    hit
+}
+
 /// A conversation starts open unless it is resolved.
 pub fn App.talk_open(a: App, i: u64, t: patch.ReviewThread) -> bool { a.open.contains("talk/$i") == t.is_resolved }
 
 priv fn App.talk_h(a: App, i: u64, t: patch.ReviewThread) -> f32 {
     if !a.talk_open(i, t) { return 60.0 }
-    let h: f32 = 34.0
+    // Range bar (32 + 1) + bottom rule (1) + fold (40) + talk0 vertical padding (16) + border (2) + 4pt buffer.
+    let h: f32 = 96.0
+    let body_w = std.num.max(80.0, a.inline_w() - 34.0)
     for k in 0..t.comments.len() {
-        h += said_h(t.comments[k], a.inline_w())
-        if a.is_tucked(t.comments[k], "t$i/$k") { continue }
-        h += 12.0 + (if a.laid.get_view("t$i/$k") is .Some(d) { d.h } else { 40.0 })
+        let c = t.comments[k]
+        h += said_h(c, a.inline_w())
+        if a.is_tucked(c, "t$i/$k") { continue }
+        if !c.id.is_empty() && a.edit.id == c.id {
+            h += 41.0 + a.sheet(.Edit).min_h + 42.0 + if !a.edit.error.is_empty() { 64.0 } else { 0.0 }
+        } else if c.body.is_empty() {
+            h += 21.0
+        } else {
+            h += if a.laid.get_view("t$i/$k") is .Some(d) { d.h } else { 40.0 }
+        }
+        h += reactions_h(a, c, body_w)
+        if !c.id.is_empty() && a.trouble.id == c.id { h += 68.0 }
+        h += 12.0
     }
-    h + 40.0
+    if t.has_more_comments { h += 36.0 }
+    h
 }
 
 priv fn App.is_shut(a: App, f: patch.FileDiff) -> bool { a.open.contains("file/${f.path}") }
@@ -52,15 +134,21 @@ priv fn App.is_shut(a: App, f: patch.FileDiff) -> bool { a.open.contains("file/$
 priv fn App.file_h(a: App, f: patch.FileDiff, spots: Vec<(u64, u64)>) -> f32 {
     let h = HEAD + 2.0 + GAP
     if a.is_shut(f) { return h }
-    if f.rows.len() == 0 { return h + 72.0 }
+    if f.rows.len() == 0 { return h + if f.is_large { 96.0 } else { 72.0 } }
     let .Some(rows) = a.rows.get_view("d/${f.path}") else { return h + 200.0 }
     h += rows.total().to_f32() * ROW
     if spots.len() > 0 && a.page is .Thread { repo, number, .. } {
-        if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads }) {
+        if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads, .. }) {
             for s in spots { h += a.talk_h(s.1, threads[s.1]) }
         }
     }
     h
+}
+
+/// Expected diff column count for the current width and Unified/Split mode, matching `App.diff_rows`.
+priv fn App.diff_cols(a: App) -> u64 {
+    let w = a.diff_w()
+    if a.split { columns((w - 1.0) / 2.0 - HALF_GUTTER - 8.0, a.adv) } else { columns(w - DIFF_GUTTER - 10.0, a.adv) }
 }
 
 /// How far down the page a file starts.
@@ -72,6 +160,47 @@ pub fn App.file_top(a: App, path: str) -> Option<f32> {
         if !found { y += a.file_h(f, a.spots(f)) }
     }
     if found { .Some(y) } else { .None }
+}
+
+/// Exact page offset where `path` starts, or `.None` until `"long"` has been measured for the current
+/// layout and all preceding files (and their open inline review threads) have prepared heights.
+pub fn App.file_top_ready(a: App, path: str) -> Option<f32> {
+    if !a.long_measured || a.drawn_gen.get() != a.layout_gen { return .None }
+    let threads_opt: Option<Vec<patch.ReviewThread>> = .None
+    if a.page is .Thread { repo, number, tab: .Files } {
+        let rt_q = patch.Query.ReviewThreads { repo: repo.clone(), number }
+        match a.store.look(rt_q) {
+            .Some(.ReviewThreads { threads, .. }) => threads_opt = .Some(threads.clone())
+            _ => if a.store.is_loading(rt_q) { return .None }
+        }
+    }
+    let cols = a.diff_cols()
+    let y = a.long_top
+    let found = false
+    let ready = true
+    a.store.each_file(a.page) { f =>
+        if !ready || found { return }
+        if !a.is_shut(f) && f.rows.len() > 0 {
+            let .Some(rows) = a.rows.get_view("d/${f.path}") else { ready = false; return }
+            if rows.cols != cols { ready = false; return }
+        }
+        if f.path == path { found = true; return }
+        let spots = a.spots(f)
+        if spots.len() > 0 && threads_opt is .Some(threads) {
+            for s in spots {
+                let ti = s.1
+                let t = threads[ti]
+                if !a.talk_open(ti, t) { continue }
+                for k in 0..t.comments.len() {
+                    let c = t.comments[k]
+                    if a.is_tucked(c, "t$ti/$k") || (!c.id.is_empty() && a.edit.id == c.id) || c.body.is_empty() { continue }
+                    if a.laid.get_view("t$ti/$k") is .None { ready = false; return }
+                }
+            }
+        }
+        y += a.file_h(f, spots)
+    }
+    if found && ready { .Some(y) } else { .None }
 }
 
 /// All the files. It has to be the one called `long` on its page: see `App.long_id`.
@@ -101,12 +230,20 @@ priv fn near_files(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Target
 
 priv fn diff_file(a: App, l: Look, f: patch.FileDiff, spots: Vec<(u64, u64)>, y0: f32, h: f32, top: f32, end: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let shut = a.is_shut(f)
-    v.col(f.path, ui.Box { h: .Fixed(h), style: frame(mut v, l) }) { mut v =>
-        file_head(l, f, shut, mut v)
+    let box_st = if spots.len() > 0 { loose_frame(mut v, l) } else { frame(mut v, l) }
+    let box_pad = if spots.len() > 0 { ui.Insets.all(1.0) } else { ui.Insets.all(0.0) }
+    v.col(f.path, ui.Box { h: .Fixed(h), pad: box_pad, style: box_st }) { mut v =>
+        file_head(a, l, f, shut, spots.len() > 0, mut v)
         if shut { return }
         rule(mut v, "r", l.border)
         if f.rows.len() == 0 {
-            v.col("note", ui.Box { h: .Fixed(71.0), align: .Center, justify: .Center }) { mut v => say(mut v, if f.note.is_empty() { "Nothing to show" } else { f.note }, regular(14.0), l.muted) }
+            v.col("note", ui.Box { h: .Fixed(if f.is_large { 95.0 } else { 71.0 }), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                say(mut v, if f.note.is_empty() { "Nothing to show" } else { f.note }, regular(14.0), l.muted)
+                if f.is_large {
+                    let url = if !f.blob_url.is_empty() { f.blob_url.clone() } else { a.page.url() }
+                    button(mut v, l, "view-gh", .Some(.LinkExternal), "View on GitHub", .None, .Small, .Link { to: .Web { url } })
+                }
+            }
             return
         }
         let .Some(rows) = a.rows.get_view("d/${f.path}") else { bones(mut v, l, "bones", 5); return }
@@ -117,7 +254,7 @@ priv fn diff_file(a: App, l: Look, f: patch.FileDiff, spots: Vec<(u64, u64)>, y0
         // The conversations are between the lines, and no part of what is selected.
         let gaps: Vec<(f32, f32)> = []
         let over = false
-        if a.page is .Thread { repo, number, .. } && a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads }) {
+        if a.page is .Thread { repo, number, .. } && a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads, .. }) {
             for s in spots { gaps.push((rows.tops[s.0 + 1].to_f32() * ROW, a.talk_h(s.1, threads[s.1]))) }
         }
         if v.is_probe {
@@ -152,7 +289,7 @@ priv fn diff_file(a: App, l: Look, f: patch.FileDiff, spots: Vec<(u64, u64)>, y0
                 start = stop
             }
             if k < spots.len() && a.page is .Thread { repo, number, .. } {
-                if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads }) {
+                if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads, .. }) {
                     let i = spots[k].1
                     let th = a.talk_h(i, threads[i])
                     if y + th > top && y < end {
@@ -167,15 +304,63 @@ priv fn diff_file(a: App, l: Look, f: patch.FileDiff, spots: Vec<(u64, u64)>, y0
     }
 }
 
-priv fn file_head(l: Look, f: patch.FileDiff, shut: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    v.row("head", ui.Box { h: .Fixed(HEAD - 1.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+/// Destination for a changed file's "View file" button: head blob for added/modified/renamed/copied
+/// files, or base blob for deletions.
+pub fn file_view_link(a: App, f: patch.FileDiff) -> Option<Link> {
+    match a.page {
+        .Thread { repo, number, .. } => {
+            if a.store.thread(repo, number) is .Some(t) && t.pull is .Some(p) {
+                if f.status == .Removed {
+                    let rev = if !p.base_oid.is_empty() { p.base_oid.clone() } else { p.base.clone() }
+                    let path = if !f.old_path.is_empty() { f.old_path.clone() } else { f.path.clone() }
+                    if !rev.is_empty() { return .Some(.Page { page: .File { repo: repo.clone(), rev, path } }) }
+                } else {
+                    let rev = if !p.head_oid.is_empty() { p.head_oid.clone() } else { p.head.clone() }
+                    let target_repo = if !p.head_oid.is_empty() || p.head_repo.is_empty() {
+                        repo.clone()
+                    } else {
+                        patch.RepoId.parse(p.head_repo) ?? repo.clone()
+                    }
+                    if !rev.is_empty() { return .Some(.Page { page: .File { repo: target_repo, rev, path: f.path.clone() } }) }
+                }
+            }
+        }
+        .Commit { repo, sha } => {
+            if f.status == .Removed {
+                if a.store.look(.Commit { repo: repo.clone(), sha: sha.clone() }) is .Some(.Commit { commit: c, .. }) && c.parents.len() > 0 {
+                    let path = if !f.old_path.is_empty() { f.old_path.clone() } else { f.path.clone() }
+                    return .Some(.Page { page: .File { repo: repo.clone(), rev: c.parents[0].clone(), path } })
+                }
+            } else if !sha.is_empty() {
+                return .Some(.Page { page: .File { repo: repo.clone(), rev: sha.clone(), path: f.path.clone() } })
+            }
+        }
+        _ => {}
+    }
+    if !f.blob_url.is_empty() {
+        if patch.Page.parse(f.blob_url) is .Some(pg) { return .Some(.Page { page: pg }) }
+        return .Some(.Web { url: f.blob_url.clone() })
+    }
+    .None
+}
+
+priv fn file_head(a: App, l: Look, f: patch.FileDiff, shut: bool, loose: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let head_radii: Option<ui.CornerRadii> = if loose {
+        if shut { .Some(ui.CornerRadii.new(5.0, 5.0, 5.0, 5.0)) } else { .Some(FRAME_TOP) }
+    } else { .None }
+    v.row("head", ui.Box { h: .Fixed(HEAD - 1.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle), radii: head_radii }) }) { mut v =>
         round_button(mut v, l, if shut { "Show file" } else { "Hide file" }, if shut { .ChevronRight } else { .ChevronDown }, true, .Plain { act: .Flip { key: "file/${f.path}" } })
-        let name = if f.status == .Renamed && !f.old_path.is_empty() { "${f.old_path} → ${f.path}" } else { f.path.clone() }
+        let name = if (f.status == .Renamed || f.status == .Copied) && !f.old_path.is_empty() { "${f.old_path} → ${f.path}" } else { f.path.clone() }
         // Text that hugs its box has the bottom of its underscores cut off, so this isn't `say`.
         line(mut v, "path", name, mono(12.0), l.fg, .Hug)
         round_button(mut v, l, "Copy path", .Copy, true, .Plain { act: .Copy { text: f.path.clone() } })
         v.space()
-        if f.status != .Modified { outline_pill(mut v, "st", match f.status { .Added => "Added", .Removed => "Deleted", .Renamed => "Renamed", .Modified => "" }, l.muted, l.border) }
+        if f.status != .Modified {
+            outline_pill(mut v, "st", match f.status { .Added => "Added", .Removed => "Deleted", .Renamed => "Renamed", .Copied => "Copied", .Modified => "" }, l.muted, l.border)
+        }
+        if file_view_link(a, f) is .Some(to) {
+            button(mut v, l, "view-file", .None, "View file", .None, .Ghost, .Link { to })
+        }
         stat(l, f.additions, f.deletions, true, mut v)
         v.spacer("end", .Fixed(4.0), .Hug)
     }
@@ -184,8 +369,8 @@ priv fn file_head(l: Look, f: patch.FileDiff, shut: bool, mut v: ui.View<Do>) ne
 /// `+12 −3`, and the five squares that say how much of each.
 pub fn stat(l: Look, added: u64, removed: u64, squares: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("stat", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-        say(mut v, "+${patch.commas(added)}", bold(12.0), l.success)
-        say(mut v, "−${patch.commas(removed)}", bold(12.0), l.danger)
+        line(mut v, "add", "+${patch.commas(added)}", bold(12.0), l.success, .Hug)
+        line(mut v, "del", "−${patch.commas(removed)}", bold(12.0), l.danger, .Hug)
         if squares {
             let all = added + removed
             let (g, r): (u64, u64) = if all == 0 { (0, 0) } else if all <= 5 { (added, removed) } else { ((added * 5 + all / 2) / all, 5 - (added * 5 + all / 2) / all) }
@@ -285,22 +470,45 @@ priv fn half_line(a: App, l: Look, f: patch.FileDiff, line: u64, which: Option<u
 pub fn talk(a: App, l: Look, i: u64, t: patch.ReviewThread, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let open = a.talk_open(i, t)
     let has_highlighted = a.highlighted_comment_id != 0 && t.comments.any { c => c.database_id == a.highlighted_comment_id }
+    let (quotes, author_login, thread_url): (bool, str, str) = if a.page is .Thread { repo, number, .. } {
+        let q = a.compose_state(repo, number) == .Open
+        let auth = if a.store.thread(repo, number) is .Some(th) { th.opening.by.login.clone() } else { "" }
+        (q, auth, "https://github.com/${repo.slug()}/pull/$number")
+    } else { (false, "", "") }
+    let body_w = std.num.max(80.0, a.inline_w() - 34.0)
     let st = v.style(ui.Style {
         bg: .Some(l.canvas),
         border: .Some(if has_highlighted { l.accent } else { l.border }),
         border_w: if has_highlighted { 1.5 } else { 1.0 },
         radius: 6.0,
-        clip_children: true,
     })
-    v.col("talk", ui.Box { style: st }) { mut v =>
+    v.col("talk", ui.Box { pad: ui.Insets.all(1.0), style: st }) { mut v =>
         if open {
+            v.row("range", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle), radii: .Some(FRAME_TOP) }) }) { mut v =>
+                say(mut v, t.range_label(), medium(12.0), l.muted)
+                v.space()
+                if t.is_outdated { outline_pill(mut v, "old", "Outdated", l.warn, l.warn) }
+                if t.is_resolved { outline_pill(mut v, "done", "Resolved", l.muted, l.border) }
+            }
+            rule(mut v, "rr", l.soft)
             for k in 0..t.comments.len() {
                 let c = t.comments[k]
                 let is_highlighted = a.highlighted_comment_id != 0 && c.database_id == a.highlighted_comment_id
-                who_said(a, l, k, c, "t$i/$k", a.inline_w(), 16.0, mut v) { mut _v => {} }
+                let is_author = !author_login.is_empty() && c.by.login == author_login
+                who_said_by(a, l, k, c, "t$i/$k", a.inline_w(), 8.0, is_author, mut v) { mut v =>
+                    comment_menu(a, l, "t$i/$k", c, .ReviewComment, quotes, mut v)
+                }
                 if a.is_tucked(c, "t$i/$k") { continue }
                 let body_st = if is_highlighted { v.style(ui.Style { bg: .Some(l.accent_tint) }) } else { ui.StyleId.none() }
-                v.col("b$k", ui.Box { pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 12.0, specified: true }, style: body_st }) { mut v => paper(a, l, mut v, "t$i/$k") }
+                v.col("b$k", ui.Box { gap: 12.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 12.0, specified: true }, style: body_st }) { mut v =>
+                    comment_body(a, l, "t$i/$k", c, mut v, body_w)
+                }
+            }
+            if t.has_more_comments && !thread_url.is_empty() {
+                v.row("more-replies", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                    say(mut v, "Some replies aren’t shown.", regular(12.0), l.muted)
+                    link(mut v, "gh", "View full thread on GitHub", medium(12.0), l.accent, l.accent, .Hug, .Web { url: thread_url })
+                }
             }
             rule(mut v, "r", l.soft)
         }
@@ -308,16 +516,151 @@ pub fn talk(a: App, l: Look, i: u64, t: patch.ReviewThread, mut v: ui.View<Do>) 
         v.row("fold", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: ghost }) { mut v =>
             icon(mut v, if open { .Fold } else { .Unfold }, 16.0, l.muted)
             let n = patch.plural(t.comments.len(), "comment", "comments")
-            say(mut v, if t.is_resolved { if open { "Resolved. Hide" } else { "Resolved conversation, $n" } } else if open { "Hide conversation" } else { "Conversation, $n" }, regular(12.0), l.muted)
+            if open {
+                say(mut v, if t.is_resolved { "Resolved. Hide" } else { "Hide conversation" }, regular(12.0), l.muted)
+            } else {
+                line(mut v, "lbl", "${t.range_label()} · $n", regular(12.0), l.muted, .Fill)
+                if t.is_resolved { outline_pill(mut v, "done", "Resolved", l.muted, l.border) }
+            }
         }
         on_act(mut v, .Flip { key: "talk/$i" })
     }
 }
 
-/// The changed files as folders. A folder that only holds one other folder shares its row.
+/// Expandable index of all review conversations on Files changed (including outdated and file-level threads).
+pub fn files_conversations_panel(a: App, l: Look, repo: patch.RepoId, number: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let .Some(answer) = a.store.look(.ReviewThreads { repo: repo.clone(), number }) else { return }
+    let .ReviewThreads { threads, is_cut, total } = answer else { return }
+    let panel_key = "files-talks/${repo.slug()}/$number"
+    let filter_key = "files-talks-open-only/${repo.slug()}/$number"
+    let only_unresolved = a.open.contains(filter_key)
+    let stats = a.review_thread_stats(repo, number)
+    let quotes = a.compose_state(repo, number) == .Open
+    let author_login = if a.store.thread(repo, number) is .Some(th) { th.opening.by.login.clone() } else { "" }
+    let body_w = std.num.max(80.0, a.inline_w() - 34.0)
+    let cols = columns(std.num.max(120.0, a.diff_w() - DIFF_GUTTER - 36.0), a.adv)
+    v.col("talks-panel", ui.Box { style: loose_frame(mut v, l), pad: ui.Insets.all(1.0) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle), radii: .Some(FRAME_TOP) }) }) { mut v =>
+            icon(mut v, .CommentDiscussion, 16.0, l.muted)
+            say(mut v, "Conversations", bold(14.0), l.fg)
+            counter(mut v, l, "cnt", "${stats.total}")
+            if stats.unresolved > 0 { outline_pill(mut v, "unres", "${stats.unresolved} unresolved", l.warn, l.warn) }
+            if stats.outdated > 0 { outline_pill(mut v, "outd", "${stats.outdated} outdated", l.muted, l.border) }
+            v.space()
+            button(mut v, l, "all-btn", .None, "All", .None, if only_unresolved { .Ghost } else { .Small }, .Plain { act: if only_unresolved { .Flip { key: filter_key.clone() } } else { .Tick } })
+            button(mut v, l, "open-btn", .None, "Unresolved (${stats.unresolved})", .None, if only_unresolved { .Small } else { .Ghost }, .Plain { act: if only_unresolved { .Tick } else { .Flip { key: filter_key.clone() } } })
+            round_button(mut v, l, "Close conversations", .X, true, .Plain { act: .Flip { key: panel_key.clone() } })
+        }
+        let shown: u64 = 0
+        for k in 0..threads.len() {
+            let rt = threads[k]
+            if only_unresolved && rt.is_resolved { continue }
+            shown += 1
+            rule(mut v, "r$k", l.border)
+            let attached = a.is_thread_attached(rt)
+            let default_open = !rt.is_resolved && !attached
+            let item_key = "files-talk-item/$k"
+            let expanded = a.open.contains(item_key) != default_open
+            let first_cid: u64 = if rt.comments.len() > 0 { rt.comments[0].database_id } else { 0 }
+            v.col("item$k", ui.Box {}) { mut v =>
+                v.row("h", ui.Box { h: .Fixed(38.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(l.canvas), hover_bg: .Some(l.subtle) }) }) { mut v =>
+                    v.row("toggle", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        icon(mut v, if expanded { .ChevronDown } else { .ChevronRight }, 14.0, l.muted)
+                        line(mut v, "p", rt.path, mono(12.0), l.fg, .Fill)
+                        outline_pill(mut v, "rng", rt.short_range(), l.muted, l.border)
+                        if rt.is_outdated { outline_pill(mut v, "old", "Outdated", l.warn, l.warn) }
+                        if rt.is_resolved { outline_pill(mut v, "done", "Resolved", l.muted, l.border) }
+                        let c_label = if rt.has_more_comments { "${rt.comments.len()}+ comments" } else { patch.plural(rt.comments.len(), "comment", "comments") }
+                        say(mut v, c_label, regular(12.0), l.muted)
+                    }
+                    on_act(mut v, .Flip { key: item_key })
+                    if attached {
+                        button(mut v, l, "jump-file", .None, "Jump to file", .None, .Ghost, .Plain { act: .Jump { path: rt.path.clone() } })
+                    }
+                    button(mut v, l, "jump-talk", .None, "Conversation", .None, .Small, .Plain { act: .JumpToTalk { repo: repo.clone(), number, thread_ix: k, comment_id: first_cid } })
+                }
+                if expanded {
+                    v.col("body", ui.Box { pad: ui.Insets { left: 12.0, right: 12.0, top: 4.0, bottom: 12.0, specified: true }, style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+                        v.col("card", ui.Box { pad: ui.Insets.all(1.0), style: loose_frame(mut v, l) }) { mut v =>
+                            let first = if rt.hunk.len() > 5 { rt.hunk.len() - 5 } else { 0 }
+                            let hunk_rows: u64 = 0
+                            for hi in first..rt.hunk.len() { hunk_rows += patch.rows_for(rt.hunk[hi].text, cols) }
+                            if hunk_rows > 0 {
+                                let hw = std.num.max(200.0, a.diff_w() - 28.0)
+                                v.stack("code", ui.Box { h: .Fixed(hunk_rows.to_f32() * ROW) }) { mut v =>
+                                    let hy: f32 = 0.0
+                                    for hi in first..rt.hunk.len() {
+                                        let lh = patch.rows_for(rt.hunk[hi].text, cols).to_f32() * ROW
+                                        whole_line(a, l, rt.hunk[hi], hy, lh, cols, hw, mut v)
+                                        hy += lh
+                                    }
+                                }
+                                rule(mut v, "hr", l.border)
+                            }
+                            for ci in 0..rt.comments.len() {
+                                let c = rt.comments[ci]
+                                let is_author = !author_login.is_empty() && c.by.login == author_login
+                                who_said_by(a, l, ci, c, "t$k/$ci", a.inline_w(), 8.0, is_author, mut v) { mut v =>
+                                    comment_menu(a, l, "t$k/$ci", c, .ReviewComment, quotes, mut v)
+                                }
+                                if a.is_tucked(c, "t$k/$ci") { continue }
+                                v.col("b$ci", ui.Box { gap: 12.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 12.0, specified: true } }) { mut v =>
+                                    comment_body(a, l, "t$k/$ci", c, mut v, body_w)
+                                }
+                            }
+                            if rt.has_more_comments {
+                                rule(mut v, "rm", l.soft)
+                                let url = "https://github.com/${repo.slug()}/pull/$number"
+                                v.row("more-replies", ui.Box { h: .Fixed(36.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                                    say(mut v, "Showing first ${patch.plural(rt.comments.len(), "reply", "replies")} ·", regular(12.0), l.muted)
+                                    link(mut v, "gh", "View all on GitHub", medium(12.0), l.accent, l.accent, .Hug, .Web { url })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if shown == 0 {
+            rule(mut v, "re", l.border)
+            v.row("empty", ui.Box { h: .Fixed(48.0), align: .Center, justify: .Center }) { mut v =>
+                say(mut v, if only_unresolved { "No unresolved conversations." } else { "No review conversations." }, regular(13.0), l.muted)
+            }
+        }
+        if is_cut || total > threads.len() {
+            rule(mut v, "rc", l.border)
+            let url = "https://github.com/${repo.slug()}/pull/$number"
+            v.row("cut", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+                say(mut v, "Showing ${threads.len()} of ${stats.reported_total} conversations.", regular(12.0), l.muted)
+                v.space()
+                link(mut v, "gh", "View all on GitHub", medium(12.0), l.accent, l.accent, .Hug, .Web { url })
+            }
+        }
+    }
+}
+
+/// The changed files as folders, with a text filter box. A folder that only holds one other folder shares its row.
 pub fn diff_tree(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let all_count: u64 = 0
     let files: Vec<(str, patch.FileStatus)> = []
-    a.store.each_file(a.page) { f => files.push((f.path.clone(), f.status)) }
+    a.store.each_file(a.page) { f =>
+        all_count += 1
+        if a.matches_diff_filter(f) { files.push((f.path.clone(), f.status)) }
+    }
+    let filtering = !a.diff_filter.trim().is_empty()
+    v.row("filter-row", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        search_field(mut v, l, "diff-filter", "Filter files…", a.diff_filter, 0.0, .DiffFilter)
+        if filtering {
+            round_button(mut v, l, "Clear filter", .X, true, .Plain { act: .Type { field: .DiffFilter, text: "" } })
+        }
+    }
+    if filtering {
+        say(mut v, "Showing ${files.len()} of $all_count files", regular(12.0), l.muted)
+    }
+    if filtering && files.len() == 0 {
+        say(mut v, "No files match filter.", regular(13.0), l.muted)
+        return
+    }
     let leaves = patch.diff_leaves(files, a.open)
     let row = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
     v.col("tree", ui.Box {}) { mut v =>
@@ -335,7 +678,7 @@ pub fn diff_tree(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets 
                     icon(mut v, .File, 16.0, l.muted)
                     line(mut v, "n", x.name, regular(14.0), l.fg, .Fill)
                     let (sign, ink): (Icon, ui.Color) = match x.status {
-                        .Added => (.DiffAdded, l.success)
+                        .Added | .Copied => (.DiffAdded, l.success)
                         .Removed => (.DiffRemoved, l.danger)
                         .Renamed => (.DiffRenamed, l.muted)
                         .Modified => (.DiffModified, l.warn)
