@@ -355,3 +355,139 @@ test "measure tracks displayed scroll_at during active wheel easing and updates 
         assert !patch_gui.scroll_busy(mut r)
     }
 }
+
+test "typing on Home at frame 0 of a notched wheel ease cancels the ease and stays at top" {
+    let d = open_home(80)
+    let id = d.pane()
+    d.a.focus = .HomeSearch
+    d.a.chores.clear()
+    // Focus the Home search input before starting the wheel ease.
+    ui.dispatch_with(mut d.w, mut d.a, .Tick, draw, step)
+    d.show()
+    d.a.chores.clear()
+
+    // Start a 240pt notched wheel ease; on frame 0 displayed scroll is still 0.
+    d.put(.Wheel { x: 400.0, y: 300.0, dx: 0.0, dy: 240.0, notch: true })
+    d.a.scrolled = d.displayed()
+    assert d.a.scrolled == 0.0
+    assert d.w.scroll_of(id) == 240.0
+    assert d.w.eph.scroll_busy(d.w.now_ns)
+
+    // Immediately type into the Home search field on frame 0.
+    d.put(.Commit { text: "r" })
+    d.show()
+    assert d.a.search_words == "r" && d.a.repos.len() > 40
+    let saw_top = false
+    for c in move d.a.take_chores(false) {
+        if c is .Top { offset } {
+            saw_top = true
+            let _ = patch_gui.scroll_page(mut d.w, d.a.visit, offset)
+        }
+    }
+    assert saw_top
+    assert !d.w.eph.scroll_busy(d.w.now_ns)
+    assert d.displayed() == 0.0
+    assert d.w.scroll_of(id) == 0.0
+
+    // Advancing timestamps must keep the filtered Home list pinned at 0.
+    let t: u64 = FRAME_NS
+    for _ in 0..35 {
+        d.tick(t)
+        assert d.displayed() == 0.0
+        t += FRAME_NS
+    }
+    assert d.w.scroll_of(id) == 0.0
+}
+
+fn gif_bytes(frames: u64, delay_cs: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"GIF89a\x01\x00\x01\x00\x81\x00\x00\xff\x00\x00\x00\xff\x00\x00\x00\xff\x00\x00\x00")
+    out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00")
+    for f in 0..frames {
+        out.push_bytes(b"\x21\xf9\x04\x04")
+        out.push((delay_cs & 0xFF).to_u8())
+        out.push((delay_cs >> 8).to_u8())
+        out.push_bytes(b"\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02")
+        // 3-bit codes: Clear (4), colour (f % 3), EOI (5) -> 0b101_ccc_100
+        let bits: u64 = 4 | ((f % 3) << 3) | (5 << 6)
+        out.push(2)
+        out.push((bits & 0xFF).to_u8())
+        out.push(((bits >> 8) & 0xFF).to_u8())
+        out.push(0)
+    }
+    out.push(0x3b)
+    out
+}
+
+fn make_anim(id: u32, frames: u64, delay_ms: u64) -> patch_gui.Anim {
+    let bytes = gif_bytes(frames, delay_ms / 10)
+    let all: Vec<patch_gui.Gif> = []
+    if patch_gui.Gif.open(bytes) is .Some(g) { all.push(g.clone()) }
+    let (pw, ph) = (all[0].reader.frame().w, all[0].reader.frame().h)
+    patch_gui.Anim.new(ui.ImageId { raw: id }, pw, ph, all[0].clone(), 0)
+}
+
+test "GIF at offset 0 remains visible and ticking on frame 0 of a 600pt wheel ease until it scrolls out of view" {
+    let at: Vec<(u32, f32)> = [(1, 0.0), (2, 600.0)]
+    let w = ui.Scene.new<patch_gui.Do>(800.0, 400.0)
+    w.prefer(.Full)
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(at, mut sh, ui.OutlineText {}, { items, mut v =>
+        v.scroll("pane", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.stack("in", ui.Box { w: .Fixed(300.0), h: .Fixed(6000.0) }) { mut v =>
+                for i in 0..items.len() {
+                    v.col("at$i", ui.Box { pad: ui.Insets { left: 0.0, top: items[i].1, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                        v.image("p", ui.Size { w: 100.0, h: 50.0 }, ui.ImageId { raw: items[i].0 })
+                    }
+                }
+            }
+        }
+    })
+
+    let s = patch_gui.Anims.new()
+    assert s.add("a", make_anim(1, 20, 20)).len() == 0
+    assert s.add("b", make_anim(2, 20, 20)).len() == 0
+
+    let id = ui.key("pane")
+    assert w.eph.scroll_wheel_notch(id, 600.0, 5600.0, w.now_ns)
+    assert w.eph.scroll_at(id, w.now_ns).x == 0.0
+    assert w.scroll_of(id) == 600.0
+
+    // Frame 0: GIF "a" at offset 0 is still displayed in the 400pt viewport, while "b" at 600 is not.
+    s.look(w)
+    let ticked0 = [x.0.clone() for x in s.tick(100)]
+    assert ticked0 == ["a"]
+
+    // Advance the ease frame by frame: "a" stays ticking while its 50pt box overlaps [0, 400),
+    // then stops once displayed scroll moves past 50pt, and "b" starts ticking once it enters view.
+    let t: u64 = FRAME_NS
+    let now_ms: u64 = 200
+    let saw_a_after_frame0 = false
+    let saw_a_gone = false
+    let saw_b_visible = false
+    for _ in 0..35 {
+        w.now_ns = t
+        let _ = w.eph.advance_wheel_eases(t, false)
+        let cur = w.eph.scroll_at(id, t).x
+        s.look(w)
+        let moved = [x.0.clone() for x in s.tick(now_ms)]
+        if cur < 50.0 {
+            assert moved.contains("a")
+            saw_a_after_frame0 = true
+        } else {
+            assert !moved.contains("a")
+            saw_a_gone = true
+        }
+        if cur > 200.0 {
+            assert moved.contains("b")
+            saw_b_visible = true
+        } else {
+            assert !moved.contains("b")
+        }
+        t += FRAME_NS
+        now_ms += 100
+    }
+    assert saw_a_after_frame0 && saw_a_gone && saw_b_visible
+    assert w.eph.scroll_at(id, w.now_ns).x == 600.0
+}
