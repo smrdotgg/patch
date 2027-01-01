@@ -206,22 +206,209 @@ test "what comes for a page that was left is thrown away with its file" {
     assert s.look(dir("y")) is .Some(_)
 }
 
-test "within one visit an answer stays although nothing uses it for a while" {
-    // A longer list that loads in the place of a shorter one shows that until then, and a page that is
-    // refreshed wants the second half of its questions only once the first is answered.
+fn refs(find: str = "") -> patch.Query { .Refs { repo: repo(), find: find.clone() } }
+
+test "a menu that opens again asks again, also within one visit" {
+    for q in [refs(), refs("dev"), .CommitStatus { repo: repo(), sha: "abc" }, .PullCommits { repo: repo(), number: 1 }, .IssueMeta { repo: repo() }] {
+        for disabled in [false, true] {
+            let s = patch.Store.new()
+            s.set_cache_disabled(disabled)
+            s.sync([.Me, dir("x")], 1, 1_000)
+            let _ = serve(mut s, 1_000)
+            for n in 0..3 {
+                s.sync([.Me, dir("x"), q.clone()], 1, 1_010)
+                assert serve(mut s, 1_020) == (if disabled || n == 0 { [q.key()] } else { [] })
+                // For as long as it is open it stays, whatever else comes in.
+                s.sync([.Me, dir("x"), q.clone()], 1, 1_030)
+                assert s.look(q) is .Some(_) && s.take_jobs().len() == 0
+                s.sync([.Me, dir("x")], 1, 1_040)
+                assert (s.look(q) is .None) == disabled && s.look(dir("x")) is .Some(_) && s.take_jobs().len() == 0
+            }
+        }
+    }
+}
+
+test "a menu that closed before its answer came asks again, unless that is still on its way" {
     let s = patch.Store.new()
     s.set_cache_disabled(true)
-    s.sync([.Me, dir("x")], 1, 1_000)
+    s.sync([.Me, refs()], 1, 1_000)
     let _ = s.take_jobs()
     s.sync([.Me], 1, 1_010)
-    s.land(patch.Landed { key: dir("x").key(), result: .Ok(entries("x")) }, 1_020)
-    s.sync([.Me, dir("x")], 1, 1_030)
-    assert s.look(dir("x")) is .Some(_) && s.take_jobs().len() == 0
-    s.sync([.Me], 1, 1_040)
-    assert s.look(dir("x")) is .Some(_)
-    // And no longer, also when the next visit wants just that.
-    s.sync([.Me, dir("x")], 2, 1_050)
-    assert s.look(dir("x")) is .None && keys(s.take_jobs()) == [dir("x").key()]
+    s.sync([.Me, refs()], 1, 1_020)
+    assert s.take_jobs().len() == 0 && s.is_loading(refs())
+    s.sync([.Me], 1, 1_030)
+    s.land(patch.Landed { key: refs().key(), result: .Ok(entries("x")) }, 1_040)
+    assert s.look(refs()) is .None
+    s.sync([.Me, refs()], 1, 1_050)
+    assert keys(s.take_jobs()) == [refs().key()]
+}
+
+test "what a refreshed page wants later on is asked for once" {
+    // It wants the second half of its questions only once the first is answered.
+    let s = patch.Store.new()
+    s.set_cache_disabled(true)
+    let (half, all): (Vec<patch.Query>, Vec<patch.Query>) = ([.Me, dir("x")], [.Me, dir("x"), dir("y")])
+    s.sync(all.clone(), 1, 1_000)
+    let _ = serve(mut s, 1_000)
+    // Also when it is refreshed again before it has them.
+    for again in [false, true] {
+        s.refresh(all.clone(), 2, 1_010)
+        assert s.take_jobs().len() == 3
+        s.sync(half.clone(), 2, 1_020)
+        s.land(patch.Landed { key: dir("y").key(), result: .Ok(entries("y")) }, 1_030)
+        s.sync(half.clone(), 2, 1_040)
+        assert s.look(dir("y")) is .Some(_)
+        if again {
+            s.refresh(half.clone(), 3, 1_050)
+            assert s.look(dir("y")) is .None && s.take_jobs().len() == 0
+        }
+        s.land(patch.Landed { key: "me", result: .Ok(me()) }, 1_060)
+        s.land(patch.Landed { key: dir("x").key(), result: .Ok(entries("x")) }, 1_060)
+        s.sync(all.clone(), if again { 3 } else { 2 }, 1_070)
+        assert keys(s.take_jobs()) == (if again { [dir("y").key()] } else { [] })
+        if again { s.land(patch.Landed { key: dir("y").key(), result: .Ok(entries("y")) }, 1_080) }
+        assert s.look(dir("x")) is .Some(_) && s.look(dir("y")) is .Some(_) && s.flying == 0
+        // From here on it is like any other.
+        s.sync(half.clone(), if again { 3 } else { 2 }, 1_090)
+        assert s.look(dir("y")) is .None
+        s.sync(all.clone(), if again { 3 } else { 2 }, 1_100)
+        assert serve(mut s, 1_110) == [dir("y").key()]
+    }
+}
+
+fn notes(pages: u64, all: bool = true, at: str = "") -> patch.Query { .Notifications { all, repo: at.clone(), pages } }
+fn noted(more: bool) -> patch.Answer { .Notifications { items: [], has_more: more } }
+
+test "a shorter list of notifications stays until the longer one is there" {
+    for at in ["", "a/p8"] {
+        let s = patch.Store.new()
+        s.set_cache_disabled(true)
+        let (short, long) = (notes(6, true, at), notes(12, true, at))
+        s.sync([.Me, short.clone(), notes(6, false, at)], 1, 1_000)
+        let _ = s.take_jobs()
+        s.land(patch.Landed { key: "me", result: .Ok(me()) }, 1_010)
+        for q in [short.clone(), notes(6, false, at)] { s.land(patch.Landed { key: q.key(), result: .Ok(noted(true)) }, 1_010) }
+        // Also over a visit that begins meanwhile, as when the person comes back to the window.
+        for epoch in [1u64, 1, 2] {
+            s.sync([.Me, long.clone()], epoch, 1_020)
+            // The other list isn't what this one goes on with.
+            assert s.look(short) is .Some(_) && s.look(notes(6, false, at)) is .None
+        }
+        s.land(patch.Landed { key: long.key(), result: .Ok(noted(false)) }, 1_030)
+        s.sync([.Me, long.clone()], 2, 1_040)
+        assert s.look(long) is .Some(_) && s.look(short) is .None
+    }
+}
+
+test "disabling the cache while more notifications load leaves those that show" {
+    let s = patch.Store.new()
+    s.sync([.Me, notes(6), refs()], 1, 1_000)
+    for q in s.take_jobs() { s.land(patch.Landed { key: q.key(), result: .Ok(if q is .Notifications { .. } { noted(true) } else { answer(q) }) }, 1_000) }
+    s.sync([.Me, notes(12)], 1, 1_010)
+    s.set_cache_disabled(true)
+    assert s.look(notes(6)) is .Some(_) && s.look(refs()) is .None && s.is_loading(notes(12))
+    s.sync([.Me, notes(12)], 1, 1_020)
+    assert s.look(notes(6)) is .Some(_)
+}
+
+test "a refresh without a cache drops the shorter list too" {
+    // Whether the shorter one had come before the refresh, or only comes after it.
+    for late in [false, true] {
+        let s = patch.Store.new()
+        s.set_cache_disabled(true)
+        s.sync([.Me, notes(6)], 1, 1_000)
+        let _ = s.take_jobs()
+        s.land(patch.Landed { key: "me", result: .Ok(me()) }, 1_000)
+        if !late { s.land(patch.Landed { key: notes(6).key(), result: .Ok(noted(true)) }, 1_000) }
+        s.sync([.Me, notes(12)], 1, 1_010)
+        s.refresh([.Me, notes(12)], 2, 1_020)
+        assert s.look(notes(6)) is .None && s.look(.Me) is .Some(_)
+        if late { s.land(patch.Landed { key: notes(6).key(), result: .Ok(noted(true)) }, 1_030) }
+        s.sync([.Me, notes(12)], 2, 1_040)
+        assert s.look(notes(6)) is .None && s.is_loading(notes(12)) && s.flying == 2
+    }
+}
+
+fn about(id: str) -> patch.Query { .NotificationDetails { items: [patch.NotificationSubjectRef { id: id.clone(), repo: repo(), kind: .Issue, number: 1 }] } }
+
+test "what is known about notifications stays while the same is asked about others" {
+    let s = patch.Store.new()
+    s.set_cache_disabled(true)
+    s.sync([.Me, about("1")], 1, 1_000)
+    let _ = serve(mut s, 1_000)
+    s.sync([.Me, about("2")], 1, 1_010)
+    assert s.look(about("1")) is .Some(_)
+    // Back to it before that, it was there all along.
+    s.sync([.Me, about("1")], 1, 1_020)
+    assert s.look(about("1")) is .Some(_) && keys(s.take_jobs()) == [about("2").key()]
+    s.sync([.Me, about("2")], 1, 1_030)
+    s.land(patch.Landed { key: about("2").key(), result: .Ok(answer(about("2"))) }, 1_040)
+    s.sync([.Me, about("2")], 1, 1_050)
+    assert s.look(about("1")) is .None && s.look(about("2")) is .Some(_)
+    // Another visit has nothing of this one's.
+    s.sync([.Me, about("3")], 2, 1_060)
+    assert s.look(about("2")) is .None
+}
+
+/// GitHub as `own` is signed in to it, which notes the token of every request.
+layer Door(own: patch.AuthOverride, sent: std.sync.Channel<str>): patch.GitHub {
+    fn send(_r: patch.Request) -> Vec<u8> fails { patch.ApiError } { let _ = sent.try_send(own.get() ?? "none"); std.bytes.of_str("{\"login\":\"mona\",\"avatar_url\":\"\"}") }
+}
+
+/// A clock that has another account sign in once it is at `at_ms`.
+layer Turnstile(time: std.sync.Shared<std.sync.Mutex<Time>>, auth: patch.AuthOverride, at_ms: u64): std.sys.Clock {
+    fn now() -> u64 { time.with_mutex { mut t => t.ns } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        let now = time.with_mutex { mut t => t.ns += d.ns.to_u64(); t.ns }
+        if now >= nanos(at_ms) { auth.set_for(.Some("tok-hubot"), 2) }
+    }
+}
+
+test "a request never goes out as an account that it isn't for" {
+    // The account changes while the first request waits, or only while the second one does.
+    for at_ms in [500u64, 2_100] {
+        let (auth, own, net) = (patch.AuthOverride.new(), patch.AuthOverride.new(), patch.NetworkDebug.new())
+        defer patch.AuthOverride.release(move auth)
+        defer patch.AuthOverride.release(move own)
+        defer patch.NetworkDebug.release(move net)
+        auth.set_for(.Some("tok-mona"), 1)
+        net.set_throttle(.Slow3G)
+        let time = std.sync.Shared.new_mutex<Time>(Time {})
+        let sent = std.sync.Channel.new<str>(0)
+        let jobs = std.sync.Channel.new<(patch.Query, u64)>(0)
+        let out = std.sync.Channel.new<patch.Landed>(0)
+        // The last is the new account's own.
+        for gen in [1u64, 1, 2] { let _ = jobs.try_send((.Me, gen)) }
+        jobs.close()
+        provide { std.sys.MemFs(), Turnstile(time, auth, at_ms), Door(own, sent) } { patch.work_cached_debug("", net, auth, own, jobs, out) { => {} } }
+        std.sync.Shared.release_mutex<Time>(move time)
+        std.sync.Channel.release(move jobs)
+        let landed = std.sync.Channel.into_vec(move out)
+        let tokens = std.sync.Channel.into_vec(move sent)
+        assert tokens == (if at_ms == 500 { ["tok-hubot"] } else { ["tok-mona", "tok-hubot"] })
+        assert [l.gen for l in landed] == [1u64, 1, 2] && landed[1].result is .Err(.SignedOut) && landed[2].result is .Ok(.Me { .. })
+        assert (landed[0].result is .Ok(_)) == (at_ms > 500)
+        // The window doesn't take the refusals for the new account's.
+        let s = patch.Store.new()
+        s.account_gen = 2
+        for l in move landed { s.land(move l, 1_000) }
+        assert s.error(.Me) is .None && !s.is_prefetch_paused(1_000)
+    }
+}
+
+test "a worker takes over a token only with its account" {
+    let (auth, own) = (patch.AuthOverride.new(), patch.AuthOverride.new())
+    defer patch.AuthOverride.release(move auth)
+    defer patch.AuthOverride.release(move own)
+    auth.set_for(.Some("a"), 3)
+    assert !own.follow(auth, 2) && own.get() is .None && own.current_gen() == 0
+    assert own.follow(auth, 3) && own.get() == .Some("a") && own.current_gen() == 3
+    // What it took stays, whoever signs in after that.
+    auth.set_for(.None, 4)
+    assert own.get() == .Some("a") && !own.follow(auth, 3) && own.get() == .Some("a")
+    assert own.follow(auth, 4) && own.get() is .None
 }
 
 test "a disabled cache neither reads the disk nor writes there" {
@@ -322,13 +509,17 @@ test "a worker writes no file while the cache is disabled" {
         let _ = patch.DiskCache.open(folder, patch.wall_now_ms())
         let net = patch.NetworkDebug.new()
         defer patch.NetworkDebug.release(move net)
+        let (auth, own) = (patch.AuthOverride.new(), patch.AuthOverride.new())
+        defer patch.AuthOverride.release(move auth)
+        defer patch.AuthOverride.release(move own)
+        auth.set_for(.None, 7)
         for disabled in [true, false] {
             net.set_cache_disabled(disabled)
             let jobs = std.sync.Channel.new<(patch.Query, u64)>(1)
             let out = std.sync.Channel.new<patch.Landed>(1)
             let _ = jobs.try_send((.Me, 7))
             jobs.close()
-            patch.work_cached_debug(folder, net, jobs, out) { => {} }
+            patch.work_cached_debug(folder, net, auth, own, jobs, out) { => {} }
             std.sync.Channel.release(move jobs)
             let landed = std.sync.Channel.into_vec(move out)
             assert landed.len() == 1 && landed[0].gen == 7 && landed[0].result is .Ok(.Me { .. }) && (landed[0].disk is .None) == disabled

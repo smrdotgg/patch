@@ -216,6 +216,9 @@ test "avatars are neither read from disk nor kept there while the cache is disab
         let .Ok(dir) = try std.r#test.TempDir.with_prefix("patch-net-avatars") else { assert false; return }
         let net = patch.NetworkDebug.new()
         defer patch.NetworkDebug.release(move net)
+        let (auth, own) = (patch.AuthOverride.new(), patch.AuthOverride.new())
+        defer patch.AuthOverride.release(move auth)
+        defer patch.AuthOverride.release(move own)
         let bytes = patch_gui.anim_tests.small(30, 50, .None)
         let asked = std.sync.Channel.new<()>(0)
         // Whether the cache is disabled, how many requests there were by then, and how many files.
@@ -225,7 +228,7 @@ test "avatars are neither read from disk nor kept there while the cache is disab
             let out = std.sync.Channel.new<patch_gui.Art>(0)
             let _ = jobs.try_send(patch_gui.Order { url: "https://avatars.githubusercontent.com/u/1", gen: 0 })
             jobs.close()
-            provide { Hub(bytes, asked) } { patch_gui.paint_worker_debug(dir.path(), true, net, jobs, out) }
+            provide { Hub(bytes, asked) } { patch_gui.paint_worker_debug(dir.path(), true, net, auth, own, jobs, out) }
             assert out.try_recv() is .Ok(a) && a.w == 1 && asked.len() == x.1
             assert ((try std.sys.Fs.list(dir.path())).ok() ?? []).len() == x.2
             std.sync.Channel.release(move jobs)
@@ -233,5 +236,89 @@ test "avatars are neither read from disk nor kept there while the cache is disab
         }
         std.sync.Channel.release(move asked)
         let _ = try dir.close()
+    }
+}
+
+const PICTURE: str = "https://avatars.githubusercontent.com/u/1"
+
+/// What a painter makes of an order, which carries its numbers.
+fn made(o: patch_gui.Order) -> patch_gui.Art { patch_gui.Art { url: o.url.clone(), gen: o.gen, pic_gen: o.pic_gen, w: 1, h: 1 } }
+
+test "a painter that had begun before the pictures were dropped comes too late" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        let a = patch_gui.App.new(.Home { search: "" }, true, 0)
+        let asked: Set<str> = Set.new()
+        let anims = patch_gui.Anims.new()
+        let _ = asked.insert(PICTURE.clone())
+        let .Some(old) = a.order(PICTURE) else { assert false; return }
+        assert a.takes(asked, made(old))
+        // Refresh drops them, and the next frame asks for the same one again.
+        patch_gui.drop_pictures(mut r, mut a, mut asked, mut anims)
+        assert !a.takes(asked, made(old))
+        let _ = asked.insert(PICTURE.clone())
+        let .Some(new) = a.order(PICTURE) else { assert false; return }
+        assert new.pic_gen != old.pic_gen && !a.takes(asked, made(old)) && a.takes(asked, made(new))
+        a.show(PICTURE, patch_gui.Picture { id: ui.ImageId { raw: 1 }, w: 1.0, h: 1.0 })
+        assert !a.takes(asked, made(new))
+        // Nor is one for another account taken.
+        let _ = a.pictures.remove(PICTURE)
+        assert a.takes(asked, made(new))
+        a.store.account_gen += 1
+        assert !a.takes(asked, made(new))
+    }
+}
+
+test "a painter says which order a picture is for, and only asks as its account" {
+    provide { std.sys.Host } {
+        let .Ok(dir) = try std.r#test.TempDir.with_prefix("patch-net-orders") else { assert false; return }
+        let (auth, own, net) = (patch.AuthOverride.new(), patch.AuthOverride.new(), patch.NetworkDebug.new())
+        defer patch.AuthOverride.release(move auth)
+        defer patch.AuthOverride.release(move own)
+        defer patch.NetworkDebug.release(move net)
+        auth.set_for(.Some("tok-hubot"), 2)
+        let bytes = patch_gui.anim_tests.small(30, 50, .None)
+        let asked = std.sync.Channel.new<()>(0)
+        let jobs = std.sync.Channel.new<patch_gui.Order>(0)
+        let out = std.sync.Channel.new<patch_gui.Art>(0)
+        for gen in [1u64, 2] { let _ = jobs.try_send(patch_gui.Order { url: PICTURE, gen, pic_gen: 5 + gen }) }
+        let _ = jobs.try_send(patch_gui.Order { url: "x", gen: 1, pic_gen: 8, svg: .Some("not a drawing") })
+        jobs.close()
+        provide { Hub(bytes, asked) } { patch_gui.paint_worker_debug(dir.path(), true, net, auth, own, jobs, out) }
+        std.sync.Channel.release(move jobs)
+        let art = std.sync.Channel.into_vec(move out)
+        assert [(x.url.clone(), x.gen, x.pic_gen, x.w) for x in art] == [(PICTURE, 1u64, 6u64, 0u32), (PICTURE, 2, 7, 1), ("x", 1, 8, 0)]
+        assert asked.len() == 1 && own.get() == .Some("tok-hubot")
+        std.sync.Channel.release(move asked)
+        let _ = try dir.close()
+    }
+}
+
+/// Answers all that is asked, and says how often that was `q`.
+fn serve(mut a: patch_gui.App, q: patch.Query) -> u64 {
+    let n: u64 = 0
+    for _ in 0..4 {
+        for x in a.store.take_jobs() {
+            if x.key() == q.key() { n += 1 }
+            if patch_gui.menu_tests.answer(x) is .Some(y) { a.land(patch.Landed { key: x.key(), result: .Ok(y) }) }
+        }
+    }
+    n
+}
+
+test "without a cache the branches load each time their menu opens" {
+    let a = patch_gui.App.new(patch_gui.menu_tests.front(), true, 0)
+    let q = patch.Query.Refs { repo: patch_gui.menu_tests.repo(), find: "" }
+    a.ask()
+    let _ = serve(mut a, q)
+    for x in [(false, 1u64), (false, 0), (true, 1), (true, 1)] {
+        a.act(.SetCacheDisabled { disabled: x.0 })
+        a.act(.Pop { menu: .Refs })
+        a.ask()
+        assert serve(mut a, q) == x.1 && a.store.look(q) is .Some(_)
+        a.act(.Pop { menu: .Refs })
+        a.ask()
+        assert a.menu == .None && (a.store.look(q) is .None) == x.0
     }
 }

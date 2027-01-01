@@ -18,8 +18,9 @@
 /// waits for nothing, and nobody hears of them: not in `flying`, not when they fail. When the view
 /// turns out to want a question that is already out, it takes that one over.
 ///
-/// With the cache disabled (`set_cache_disabled`) an answer lasts only for the visit that asked for it:
-/// every new `epoch` asks GitHub again, nothing is read from disk, written there, or prefetched.
+/// With the cache disabled (`set_cache_disabled`) an answer lasts only for as long as the view uses it:
+/// every new `epoch` asks GitHub again, and so does a menu that opens again. Nothing is read from disk,
+/// written there, or prefetched. `is_kept` has the few answers that outlast their use.
 namespace patch
 
 /// How long an unused cached entry stays cached before garbage collection (24 hours).
@@ -106,6 +107,8 @@ priv struct DiskMeta {
 /// - `unused_since`: monotonic ms when this key stopped being in `active`, or `.None` while active.
 /// - `retries`: number of retries already scheduled in the current failure streak (`0..=MAX_RETRIES`).
 /// - `on_disk`: whether a corresponding entry is known to exist on disk.
+/// - `awaited`: asked again by a `refresh` without a cache, and not wanted since. The view wants it once
+///   it has the answers that lead to it.
 @derive(Copy)
 priv struct Asked {
     loading: bool
@@ -118,6 +121,7 @@ priv struct Asked {
     unused_since: Option<u64> = .None
     retries: u64 = 0
     on_disk: bool = false
+    awaited: bool = false
 }
 
 priv struct PendingRetry {
@@ -137,6 +141,17 @@ priv fn is_notifications_key(key: str) -> bool {
 
 priv fn is_notification_details_key(key: str) -> bool {
     key.starts_with("notif-details ")
+}
+
+/// What a key of notifications lists, and how many pages of that. None for any other key.
+priv fn notification_list(key: str) -> Option<(str, u64)> {
+    if !is_notifications_key(key) { return .None }
+    let words = key.split(" ")
+    let last = words[words.len() - 1].clone()
+    // A repository has a slash in it.
+    let pages: Option<u64> = if last.starts_with("p") { try std.num.parse_u64(last[1..last.len()]) } else { .None }
+    if pages is .Some(pages) { return .Some((key[0..key.len() - last.len() - 1].clone(), pages)) }
+    .Some((key.clone(), MAX_NOTIFICATION_PAGES))
 }
 
 priv fn stale_time_for_key(key: str) -> u64 {
@@ -203,7 +218,8 @@ pub fn Store.forget_disk(mut s: Store, keys: Vec<str>) {
 
 /// Disables the cache, or enables it again. Disabling lets go at once of what the view doesn't use, and of
 /// what was about to be read from disk, written there, or prefetched. What is on screen stays until the
-/// next visit or refresh. Entries already on disk stay there, unused, for when the cache is back.
+/// next visit or refresh, also where it stands in for what is loading. Entries already on disk stay there,
+/// unused, for when the cache is back.
 pub fn Store.set_cache_disabled(mut s: Store, disabled: bool) {
     if s.cache_disabled == disabled { return }
     s.cache_disabled = disabled
@@ -217,9 +233,47 @@ pub fn Store.set_cache_disabled(mut s: Store, disabled: bool) {
         if s.asked.lookup(key) is .Some(a) { s.asked.insert(key.clone(), Asked { on_disk: false, ..a }) }
         s.disk_deletes.push(move key)
     }
+    let waiting = s.waiting_lists(s.active)
     let unused: Vec<str> = []
-    s.asked.for_each { key, _ => if !s.active.contains(key) && !s.retrying.contains(key) { unused.push(key.clone()) } }
+    s.asked.for_each { key, a => if !s.active.contains(key) && !s.retrying.contains(key) && !is_kept(key, a, waiting, s.epoch) { unused.push(key.clone()) } }
     for key in unused { s.forget(key) }
+}
+
+/// Those of `active` without an answer that the view shows another one for meanwhile.
+priv fn Store.waiting_lists(s: Store, active: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    active.for_each { key => if (is_notifications_key(key) || is_notification_details_key(key)) && !s.answers.contains(key) { out.push(key.clone()) } }
+    out
+}
+
+/// Whether an answer that the view doesn't ask for stays although the cache is disabled: one that a
+/// refresh asked for, until the view gets to it, and one that shows in the place of one of `waiting`. That
+/// is a shorter list of the same notifications, and what this visit knows about some of them.
+priv fn is_kept(key: str, a: Asked, waiting: Vec<str>, epoch: u64) -> bool {
+    if a.validated_epoch >= epoch && (a.awaited || is_notification_details_key(key) && waiting.any({ w => is_notification_details_key(w) })) { return true }
+    let .Some((list, pages)) = notification_list(key) else { return false }
+    for w in waiting { if notification_list(w) is .Some((longer, more)) && longer == list && pages < more { return true } }
+    false
+}
+
+/// With the cache disabled: forgets what the view has stopped using, before it uses `next` at `epoch`.
+/// What it comes back to is asked for again, unless it was there all along.
+priv fn Store.drop_unused(mut s: Store, next: Set<str>, epoch: u64) {
+    let waiting = s.waiting_lists(s.active)
+    let old: Vec<str> = []
+    let found: Vec<str> = []
+    s.asked.for_each { key, a =>
+        if !next.contains(key) { return }
+        if !s.active.contains(key) && !is_kept(key, a, waiting, epoch) { old.push(key.clone()) }
+        if a.awaited { found.push(key.clone()) }
+    }
+    for key in found { if s.asked.lookup(key) is .Some(a) { s.asked.insert(key.clone(), Asked { awaited: false, ..a }) } }
+    for key in old { s.forget(key) }
+    // Only now is it known what `next` has to wait for.
+    let waiting = s.waiting_lists(next)
+    let left: Vec<str> = []
+    s.asked.for_each { key, a => if !next.contains(key) && !is_kept(key, a, waiting, epoch) { left.push(key.clone()) } }
+    for key in left { s.forget(key) }
 }
 
 /// Takes an answer out of memory. Where it is on disk too, it can still be loaded from there.
@@ -378,8 +432,7 @@ priv fn Store.unqueue(mut s: Store, key: str) {
 /// - Deduplicates queries already in-flight or waiting on retry, and takes over prefetches that are out.
 /// - Serves strictly fresh cached answers (`now_ms < fetched_at_ms + q.stale_time_ms()`) without fetching.
 /// - Revalidates stale or missing queries at most once per `epoch`, keeping cached answers visible.
-/// - With the cache disabled, forgets what earlier visits loaded unless the view kept using it, and
-///   takes nothing for fresh.
+/// - With the cache disabled, forgets what the view doesn't use any more, and takes nothing for fresh.
 pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
     s.sweep(now_ms)
     s.turn += 1
@@ -407,11 +460,7 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
             }
         }
     }
-    if s.cache_disabled {
-        let old: Vec<str> = []
-        s.asked.for_each { key, a => if a.validated_epoch < epoch && !(s.active.contains(key) && next_active.contains(key)) { old.push(key.clone()) } }
-        for key in old { s.forget(key) }
-    }
+    if s.cache_disabled { s.drop_unused(next_active, epoch) }
     s.epoch = epoch
     s.active = move next_active
     for item in move unique {
@@ -454,7 +503,8 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
 
 /// Forces immediate re-fetch of `qs` (ignoring `staleTime`, cancelling any backoff wait, and
 /// resetting retries), keeping existing cached answers visible until the new answers land. With the
-/// cache disabled only `.Me` stays, so that the top bar keeps saying who is signed in.
+/// cache disabled only `.Me` stays, so that the top bar keeps saying who is signed in. That also goes for
+/// what isn't in `qs`, or a shorter list would show in the place of the one that loads.
 pub fn Store.refresh(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
     let _ = now_ms
     s.turn += 1
@@ -465,17 +515,29 @@ pub fn Store.refresh(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64)
         if !seen.insert(key.clone()) { continue }
         let _ = s.active.insert(key.clone())
         let _ = s.retrying.remove(key)
+        let awaited = s.cache_disabled
         if s.cache_disabled && !(q is .Me) { s.unload(key) }
         let old = s.asked.lookup(key)
         if old is .Some(a) && a.loading {
-            s.asked.insert(key, Asked { used: s.turn, validated_epoch: epoch, unused_since: .None, retries: 0, ..a })
+            s.asked.insert(key, Asked { used: s.turn, validated_epoch: epoch, unused_since: .None, retries: 0, awaited, ..a })
             continue
         }
         let fetched_at_ms = if old is .Some(a) { a.fetched_at_ms } else { 0 }
         let fresh_until_ms = if old is .Some(a) { a.fresh_until_ms } else { 0 }
         let on_disk = if old is .Some(a) { a.on_disk } else { false }
         let _ = s.errors.remove(key)
-        s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, fresh_until_ms, validated_epoch: epoch, on_disk })
+        s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, fresh_until_ms, validated_epoch: epoch, on_disk, awaited })
+    }
+    if !s.cache_disabled { return }
+    let rest: Vec<(str, Asked)> = []
+    s.asked.for_each { key, a => if key != "me" && !seen.contains(key) { rest.push((key.clone(), a)) } }
+    for item in move rest {
+        let (key, a) = move item
+        // What the last refresh asked for is as new as this one needs. Anything else on its way is from before it.
+        if a.loading && a.awaited { s.asked.insert(key.clone(), Asked { validated_epoch: epoch, ..a }) }
+        else if a.loading { s.asked.insert(key.clone(), Asked { stale: true, ..a }) }
+        let _ = s.retrying.remove(key)
+        s.forget(key)
     }
 }
 
@@ -660,8 +722,8 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
         return
     }
     let is_active = s.active.contains(key)
-    if s.cache_disabled && !is_active && !(old is .Some(a) && a.validated_epoch >= s.epoch) {
-        // For a page that the person has left.
+    if s.cache_disabled && !is_active && !(old is .Some(a) && is_kept(key, a, s.waiting_lists(s.active), s.epoch)) {
+        // For a page that the person has left, or a menu that has closed.
         if old is .Some(a) { s.asked.insert(key.clone(), Asked { loading: false, ..a }) }
         s.forget(key)
         return
@@ -672,6 +734,7 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
     let prev_fresh = if old is .Some(a) { a.fresh_until_ms } else { 0 }
     let prev_on_disk = if old is .Some(a) { a.on_disk } else { false }
     let prev_retries = if old is .Some(a) { a.retries } else { 0 }
+    let awaited = !is_active && old is .Some(a) && a.awaited
     let unused_since: Option<u64> = if is_active { .None } else if old is .Some(a) && a.unused_since is .Some(t) { .Some(t) } else { .Some(now_ms) }
     match move result {
         .Ok(answer) => {
@@ -691,7 +754,7 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
             let stale_ms = stale_time_for_key(key)
             let fresh_until_ms: u64 = if stale_ms > 0 { now_ms + stale_ms } else { 0 }
             s.reconcile_pending(key, answer)
-            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: now_ms, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk })
+            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: now_ms, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk, awaited })
             s.answers.insert(key, move answer)
             s.make_room()
         }
@@ -2303,38 +2366,58 @@ pub fn work_cached(
 ) needs { GitHub, std.sys.Fs, std.sys.Clock } {
     let net = NetworkDebug.new()
     defer NetworkDebug.release(move net)
-    work_cached_debug(cache_dir, net, jobs, out, done)
+    while (try jobs.recv()).ok() is .Some(item) {
+        let (q, gen) = move item
+        let _ = out.send(run_cached(cache_dir, net, q, gen))
+        done()
+    }
 }
 
-/// The same, writing nothing while `net` has the cache disabled.
+/// The same over the connection that `net` pretends to have, writing nothing while that has the cache
+/// disabled. Requests go out as the account that they are for or not at all: see `GitHub.Pinned`.
 pub fn work_cached_debug(
     cache_dir: str,
     net: NetworkDebug,
+    auth: AuthOverride,
+    own: AuthOverride,
     jobs: std.sync.Channel<(Query, u64)>,
     out: std.sync.Channel<Landed>,
     done: () -> (),
 ) needs { GitHub, std.sys.Fs, std.sys.Clock } {
     while (try jobs.recv()).ok() is .Some(item) {
         let (q, gen) = move item
-        let key = q.key()
-        let saved: Option<DiskSaved> = .None
-        let result: Result<Answer, ApiError> = if cache_dir.is_empty() || net.cache_disabled() {
-            try q.run()
-        } else {
-            match record_run(q) {
-                .Ok(pair) => {
-                    let (answer, replies) = move pair
-                    if replies.len() > 0 && !net.cache_disabled() {
-                        saved = write_cache_entry(cache_dir, key, wall_now_ms(), replies)
-                    }
-                    .Ok(move answer)
-                }
-                .Err(e) => .Err(move e)
-            }
-        }
-        let _ = out.send(Landed { key, result: move result, disk: move saved, gen })
+        let _ = out.send(run_pinned(cache_dir, net, auth, own, q, gen))
         done()
     }
+}
+
+// The account is looked at after the wait, so it is the layer underneath.
+priv fn run_pinned(cache_dir: str, net: NetworkDebug, auth: AuthOverride, own: AuthOverride, q: Query, gen: u64) -> Landed needs { GitHub, std.sys.Fs, std.sys.Clock } {
+    provide { GitHub.Pinned(auth, own, gen) } { run_throttled(cache_dir, net, q, gen) }
+}
+
+priv fn run_throttled(cache_dir: str, net: NetworkDebug, q: Query, gen: u64) -> Landed needs { GitHub, std.sys.Fs, std.sys.Clock } {
+    provide { GitHub.Throttled(net) } { run_cached(cache_dir, net, q, gen) }
+}
+
+priv fn run_cached(cache_dir: str, net: NetworkDebug, q: Query, gen: u64) -> Landed needs { GitHub, std.sys.Fs, std.sys.Clock } {
+    let key = q.key()
+    let saved: Option<DiskSaved> = .None
+    let result: Result<Answer, ApiError> = if cache_dir.is_empty() || net.cache_disabled() {
+        try q.run()
+    } else {
+        match record_run(q) {
+            .Ok(pair) => {
+                let (answer, replies) = move pair
+                if replies.len() > 0 && !net.cache_disabled() {
+                    saved = write_cache_entry(cache_dir, key, wall_now_ms(), replies)
+                }
+                .Ok(move answer)
+            }
+            .Err(e) => .Err(move e)
+        }
+    }
+    Landed { key, result: move result, disk: move saved, gen }
 }
 
 /// Files whose path has every typed word in it, best first: the name beats the folder, and short beats long.

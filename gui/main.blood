@@ -158,19 +158,31 @@ pub fn main() -> u8 {
         let access = open_access(gh, env, auth)
         let net = patch.NetworkDebug.new()
         defer patch.NetworkDebug.release(move net)
-        provide { patch.GitHub.CliWithOverride(gh.clone(), auth, env.clone()) } {
-            provide { patch.GitHub.Throttled(net) } { run(flags, icons, gh, env, access, auth, net) }
-        }
+        run(flags, icons, gh, env, access, auth, net)
     }
 }
 
 priv fn now() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
+/// Loads what is asked for in `jobs`, signed in as the account that each of them is for.
+priv fn load_answers(gh: str, env: Vec<(str, str)>, auth: patch.AuthOverride, net: patch.NetworkDebug, cache_dir: str, jobs: std.sync.Channel<(patch.Query, u64)>, landed: std.sync.Channel<patch.Landed>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let own = patch.AuthOverride.new()
+    defer patch.AuthOverride.release(move own)
+    provide { patch.GitHub.CliWithOverride(gh.clone(), own, env.clone()) } { patch.work_cached_debug(cache_dir, net, auth, own, jobs, landed) { => {} } }
+}
+
+/// The same for pictures.
+priv fn load_pictures(gh: str, env: Vec<(str, str)>, auth: patch.AuthOverride, net: patch.NetworkDebug, avatars: str, animate: bool, wanted: std.sync.Channel<Order>, art: std.sync.Channel<Art>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let own = patch.AuthOverride.new()
+    defer patch.AuthOverride.release(move own)
+    provide { patch.GitHub.CliWithOverride(gh.clone(), own, env.clone()) } { paint_worker_debug(avatars, animate, net, auth, own, wanted, art) }
+}
+
 /// How often the window sweeps unused cached entries while any exist.
 priv const GC_SWEEP_EVERY_S: i64 = 15
 
-priv fn run(flags: Flags, icons: str, gh: str, env: Vec<(str, str)>, access: Access, auth: patch.AuthOverride, net: patch.NetworkDebug) -> u8 needs { std.os.Libc, patch.GitHub, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+priv fn run(flags: Flags, icons: str, gh: str, env: Vec<(str, str)>, access: Access, auth: patch.AuthOverride, net: patch.NetworkDebug) -> u8 needs { std.os.Libc, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
     let jobs = std.sync.Channel.new<(patch.Query, u64)>(0)
     defer std.sync.Channel.release(move jobs)
     let landed = std.sync.Channel.new<patch.Landed>(0)
@@ -214,13 +226,13 @@ priv fn run(flags: Flags, icons: str, gh: str, env: Vec<(str, str)>, access: Acc
     if !cache_dir.is_empty() { let _ = try patch.ensure_private_cache_dir(cache_dir) }
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..WORKERS { let t = fork { patch.work_cached_debug(cache_dir.clone(), net, jobs, landed) { => {} } }; tasks.push_linear(move t) }
-        for _ in 0..PAINTERS { let t = fork { paint_worker_debug(avatars, flags.shot.is_empty(), net, wanted, art) }; tasks.push_linear(move t) }
+        for _ in 0..WORKERS { let t = fork { load_answers(gh, env, auth, net, cache_dir, jobs, landed) }; tasks.push_linear(move t) }
+        for _ in 0..PAINTERS { let t = fork { load_pictures(gh, env, auth, net, avatars, flags.shot.is_empty(), wanted, art) }; tasks.push_linear(move t) }
         for _ in 0..RUNNERS { let t = fork { run_errands(gh.clone(), env.clone(), auth, net, errands, reports) }; tasks.push_linear(move t) }
         let t = fork { auth_worker(gh.clone(), env.clone(), auth_req, auth_res) }
         tasks.push_linear(move t)
         if flags.shot.is_empty() {
-            for _ in 0..PREFETCH_WORKERS { let t = fork { patch.work_cached_debug(cache_dir.clone(), net, ahead, landed) { => {} } }; tasks.push_linear(move t) }
+            for _ in 0..PREFETCH_WORKERS { let t = fork { load_answers(gh, env, auth, net, cache_dir, ahead, landed) }; tasks.push_linear(move t) }
             let t = fork { patch.keep_updated(site, bucket, ask_update, news) }
             tasks.push_linear(move t)
             let auto = flags.theme == .Auto
@@ -491,10 +503,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         let _ = r.with_window(ui.app.MAIN) { mut w =>
             while move (art.try_recv()) is .Ok(x) {
                 painting -= 1
-                // Asked for as another account, which may see more pictures than this one, or fewer.
-                if x.gen != a.store.account_gen { continue }
-                // Dropped since it was asked for, and not wanted again, or here already for having been asked for twice.
-                if !asked.contains(x.url) || a.pictures.contains(x.url) { continue }
+                if !a.takes(asked, x) { continue }
                 hang(mut w, mut a, mut asked, mut anims, move x, ruler.scripts)
                 changed = true
             }
@@ -652,6 +661,7 @@ pub fn hang(mut w: ui.Window, mut a: App, mut asked: Set<str>, mut anims: Anims,
 pub fn drop_pictures(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut asked: Set<str>, mut anims: Anims) needs { ui.WindowHost } {
     let old = std.mem.replace(mut a.pictures, Map.new())
     let _ = r.with_window(ui.app.MAIN) { mut w => old.for_each { _, p => if !p.id.is_none() { w.release_image(p.id) } } }
+    a.pic_gen += 1
     // Their numbers go to other pictures, which no frame may replace.
     anims.clear()
     asked.clear()
