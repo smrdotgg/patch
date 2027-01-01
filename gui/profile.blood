@@ -14,9 +14,15 @@ priv fn is_same(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.tex
 /// a click before GitHub has answered does nothing.
 pub fn App.set_following(mut a: App, login: str, on: bool) {
     if a.follows.any({ f => is_same(f.login, login) }) { return }
-    let .Some(p) = a.store.profile(login) else { return }
-    if !can_follow(p) { return }
-    let org_id = if p.kind == .Organization { p.id.clone() } else { "" }
+    let org_id = ""
+    if a.store.profile(login) is .Some(p) {
+        if !can_follow(p) { return }
+        if p.kind == .Organization { org_id = p.id.clone() }
+    } else {
+        // Someone on the People tab, whose own page wasn't here yet.
+        let .Some(m) = a.member_here(login) else { return }
+        if !can_follow_member(m) { return }
+    }
     a.follow_trouble = FollowTrouble {}
     let errand = a.run(.Follow { login: login.clone(), org_id, on })
     a.follows.push(Following { errand, login: login.clone(), on })
@@ -31,7 +37,7 @@ pub fn App.report_follow(mut a: App, id: u64, login: str, on: bool, move result:
     // An answer that landed in between may be from before or after GitHub did it, so either way the
     // profile is set to how it is now, and asked for again.
     let _ = a.store.apply_follow(login, if result is .Ok(_) { on } else { !on })
-    if result is .Err(e) && a.page is .Profile { login: here, .. } && is_same(here, login) {
+    if result is .Err(e) && a.page is .Profile { login: here, .. } && (is_same(here, login) || a.member_here(login) is .Some(_)) {
         a.follow_trouble = FollowTrouble { login: login.clone(), on, why: follow_why(e) }
     }
     a.ask()
@@ -49,6 +55,21 @@ priv fn follow_why(e: patch.ApiError) -> str {
 priv fn can_follow(p: patch.Profile) -> bool {
     if p.kind == .Organization { return !p.id.is_empty() && (p.viewer_can_follow || p.viewer_is_following) }
     !p.is_viewer && (p.viewer_can_follow || p.viewer_is_following)
+}
+
+/// The member of this organization with that login, on its People tab.
+priv fn App.member_here(a: App, login: str) -> Option<patch.OrgMember> {
+    let .Profile { login: org, tab: .People, .. } = a.page else { return .None }
+    a.store.org_member(org, login)
+}
+
+priv fn can_follow_member(m: patch.OrgMember) -> bool { m.viewer_can_follow || m.viewer_is_following }
+
+/// Why someone on this page couldn't be followed, with a button that puts it away.
+priv fn follow_banner(a: App, l: Look, login: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let t = a.follow_trouble
+    if t.why.is_empty() || !is_same(t.login, login) && a.member_here(t.login) is .None { return }
+    banner(mut v, l, if t.on { "Couldn't follow ${t.login}" } else { "Couldn't unfollow ${t.login}" }, t.why, .Some(.HushFollow))
 }
 
 /// Whether someone is followed and by how many, as it will be once GitHub has answered, and whether that is still open.
@@ -78,19 +99,21 @@ priv fn App.owner_here(a: App) -> Option<view patch.Profile> {
 /// A profile's page as it is once it is known whose it is: a tab that they don't have is their overview. Until
 /// then, and for any other page, that is the same page.
 pub fn App.settled_profile(a: App, page: patch.Page) -> patch.Page {
-    let .Profile { login, tab, search, repo_type, language, sort, page: n, org_hint, star_sort } = page else { return page.clone() }
+    let .Profile { login, tab, search, repo_type, language, sort, page: n, org_hint, star_sort, after, before, odd_type } = page else { return page.clone() }
     let .Some(p) = a.store.profile(login) else { return page.clone() }
     let is_org = p.kind == .Organization
     if tab == .Stars && is_org || tab == .People && !is_org { return .Profile { login: login.clone(), tab: .Overview, org_hint: is_org } }
+    // Only an organization's overview can be searched.
+    if tab == .Overview && !is_org && patch.has_repo_filter(search, repo_type, language, sort) { return .Profile { login: login.clone(), tab: .Overview } }
     if !org_hint || is_org { return page.clone() }
-    .Profile { login: login.clone(), tab, search: search.clone(), repo_type, language: language.clone(), sort, page: n, org_hint: false, star_sort }
+    .Profile { login: login.clone(), tab, search: search.clone(), repo_type, language: language.clone(), sort, page: n, org_hint: false, star_sort, after: after.clone(), before: before.clone(), odd_type: odd_type.clone() }
 }
 
 /// Makes the page that one in place, as it was never another.
 pub fn App.settle_profile(mut a: App) {
     let page = a.settled_profile(a.page)
     if page == a.page { return }
-    let moved = page is .Profile { tab: .Overview, .. } && !(a.page is .Profile { tab: .Overview, .. })
+    let moved = page is .Profile { tab: .Overview, search: "", .. } && !(a.page is .Profile { tab: .Overview, search: "", .. })
     a.page = page
     if !moved { return }
     a.search_words = ""
@@ -157,11 +180,6 @@ priv fn profile_link(to: patch.Page, is_org: bool) -> Link {
     else { .Page { page: to.clone() } }
 }
 
-/// Whether any repository filter or non-default sort is active.
-pub fn has_repo_filter(search: str, repo_type: patch.RepoTypeFilter, language: str, sort: patch.RepoSort) -> bool {
-    !search.trim().is_empty() || repo_type != .All || !language.trim().is_empty() || sort != .Pushed
-}
-
 /// The question whose answer is the README of this page.
 pub fn App.profile_readme(a: App) -> Option<patch.Query> {
     if !(a.page is .Profile { tab: .Overview, .. }) { return .None }
@@ -186,7 +204,6 @@ pub fn App.profile_prints(
     language: str,
     sort: patch.RepoSort,
     page: u64,
-    star_sort: patch.StarSort,
     mut out: Vec<(str, Print)>,
 ) {
     let tab = a.profile_tab() ?? .Overview
@@ -198,7 +215,7 @@ pub fn App.profile_prints(
         }
         let rw = App.row_w_in(a.repos_col_w())
         if tab == .Stars {
-            if a.store.profile_stars(login, search, language, star_sort, page) is .Some(found) {
+            if a.stars_here() is .Some(x) && a.stars_found(x) is .Some(found) {
                 for i in 0..found.items.len() { if !found.items[i].about.is_empty() { out.push(("repo$i", Print { words: found.items[i].about.clone(), width: rw, size: 14.0, lead: 21.0, ink: .Muted })) } }
             }
             return
@@ -218,8 +235,9 @@ pub fn App.profile_prints(
     for i in 0..p.pinned.len() { if !p.pinned[i].about.is_empty() { out.push(("pin$i", Print { words: p.pinned[i].about.clone(), width: a.card_in(), size: 12.0, lead: 18.0, ink: .Muted })) } }
     if is_org {
         let rw = App.row_w_in(a.org_feed_w(p) - 34.0)
-        for i in 0..p.recent_repos.len() {
-            if !p.recent_repos[i].about.is_empty() { out.push(("org-repo$i", Print { words: p.recent_repos[i].about.clone(), width: rw, size: 14.0, lead: 21.0, ink: .Muted })) }
+        let shown = a.org_feed(p, search, repo_type, language, sort) ?? []
+        for i in 0..shown.len() {
+            if !shown[i].about.is_empty() { out.push(("org-repo$i", Print { words: shown[i].about.clone(), width: rw, size: 14.0, lead: 21.0, ink: .Muted })) }
         }
     }
 }
@@ -243,7 +261,7 @@ pub fn profile_tabs(a: App, l: Look, login: str, mut v: ui.View<Do>) needs { Pic
     v.row("tabs", ui.Box { h: .Fixed(48.0), gap: 8.0, align: .Start, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.inset) }) }) { mut v =>
         tab(mut v, l, "Overview", .Book, 0, at == .Overview, .Page { page: profile_page(login) })
         tab(mut v, l, "Repositories", .Repo, repos, at == .Repositories, profile_link(repos_to, is_org))
-        if is_org { tab(mut v, l, "People", .People, people, at == .People, .Page { page: people_page(login) }) }
+        if is_org { tab(mut v, l, "People", .People, people, at == .People, people_link(people_page(login))) }
         else { tab(mut v, l, "Stars", .Star, stars, at == .Stars, .Page { page: .Profile { login: login.clone(), tab: .Stars } }) }
     }
     rule(mut v, "edge", l.border)
@@ -258,7 +276,6 @@ pub fn profile(
     language: str,
     sort: patch.RepoSort,
     page: u64,
-    star_sort: patch.StarSort,
     mut v: ui.View<Do>,
 ) needs { Pictures, Targets } {
     v.col("profile", ui.Box { w: .Fixed(a.full()), gap: 24.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 24.0, bottom: 0.0, specified: true } }) { mut v =>
@@ -267,14 +284,13 @@ pub fn profile(
         let tab = a.profile_tab() ?? .Overview
         if tab != .Overview {
             if a.store.profile(login) is .Some(p) {
-                let t = a.follow_trouble
-                if !t.why.is_empty() && is_same(t.login, login) { banner(mut v, l, if t.on { "Couldn't follow ${p.login}" } else { "Couldn't unfollow ${p.login}" }, t.why, .Some(.HushFollow)) }
+                follow_banner(a, l, login, mut v)
                 if a.has_repos_side() {
                     let main_w = a.repos_col_w()
                     v.row("cols", ui.Box { gap: PROFILE_GAP, align: .Start }) { mut v =>
                         v.col("side", ui.Box { w: .Fixed(PROFILE_SIDE), gap: 16.0 }) { mut v => person_side(a, l, p, mut v) }
                         v.col("main", ui.Box { w: .Fixed(main_w), gap: 16.0 }) { mut v =>
-                            if tab == .Stars { profile_stars(a, l, login, search, language, star_sort, page, main_w, mut v) }
+                            if tab == .Stars { profile_stars(a, l, main_w, mut v) }
                             else { profile_repositories(a, l, login, search, repo_type, language, sort, page, main_w, mut v) }
                         }
                     }
@@ -282,15 +298,14 @@ pub fn profile(
                 }
             }
             match tab {
-                .Stars => profile_stars(a, l, login, search, language, star_sort, page, a.full(), mut v)
+                .Stars => profile_stars(a, l, a.full(), mut v)
                 .People => org_people(a, l, login, search, page, a.full(), mut v)
                 _ => profile_repositories(a, l, login, search, repo_type, language, sort, page, a.full(), mut v)
             }
             return
         }
         let .Some(p) = a.store.profile(login) else { ghost(a, l, mut v); return }
-        let t = a.follow_trouble
-        if !t.why.is_empty() && is_same(t.login, login) { banner(mut v, l, if t.on { "Couldn't follow ${p.login}" } else { "Couldn't unfollow ${p.login}" }, t.why, .Some(.HushFollow)) }
+        follow_banner(a, l, login, mut v)
         if p.kind == .Organization { band(a, l, p, mut v) }
         let box = ui.Box { gap: PROFILE_GAP, align: .Start }
         if a.has_profile_side() {
@@ -520,7 +535,7 @@ priv fn band(a: App, l: Look, p: patch.Profile, mut v: ui.View<Do>) needs { Pict
                     }
                     if followers > 0 && p.members > 0 { say(mut v, "·", regular(14.0), l.muted) }
                     if p.members > 0 {
-                        stat_link(mut v, l, "people", people_count(p.members), if p.members == 1 { "person" } else { "people" }, .Page { page: people_page(p.login) })
+                        stat_link(mut v, l, "people", people_count(p.members), if p.members == 1 { "person" } else { "people" }, people_link(people_page(p.login)))
                     }
                 }
             }
@@ -871,23 +886,51 @@ priv fn org_overview_feed(a: App, l: Look, p: patch.Profile, mut v: ui.View<Do>)
     }
 }
 
+/// How many repositories an organization's overview has.
+priv const ORG_FEED: u64 = 10
+
+/// What finds those that match a filter: the first page of the Repositories tab.
+priv fn org_feed_query(login: str, search: str, repo_type: patch.RepoTypeFilter, language: str, sort: patch.RepoSort) -> patch.Query {
+    .ProfileRepos { login: login.clone(), search: search.clone(), repo_type, language: language.clone(), sort, page: 1 }
+}
+
+/// The repositories on an organization's overview: the latest, or the first that match, once those are here.
+priv fn App.org_feed(a: App, p: patch.Profile, search: str, repo_type: patch.RepoTypeFilter, language: str, sort: patch.RepoSort) -> Option<Vec<patch.RepoCard>> {
+    if !patch.has_repo_filter(search, repo_type, language, sort) { return .Some(p.recent_repos.clone()) }
+    let .Some(.ProfileRepos { repos, .. }) = a.store.look(org_feed_query(p.login, search, repo_type, language, sort)) else { return .None }
+    .Some([r.clone() for r in repos.slice(0, std.num.min(repos.len(), ORG_FEED))])
+}
+
 priv fn org_recent_list(a: App, l: Look, p: patch.Profile, col_w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         say(mut v, "Repositories", regular(16.0), l.fg)
         if p.repo_badge_count() > 0 { counter(mut v, l, "n", if p.repo_badge_count() >= 5000 { "5k+" } else { patch.short_count(p.repo_badge_count()) }) }
     }
-    // Choosing something here shows what it finds on the Repositories tab.
-    repo_controls(a, l, p.login, "", .All, "", .Pushed, 1, col_w, mut v)
+    let .Profile { search, repo_type, language, sort, .. } = a.page else { return }
+    // Choosing something here shows the first of what it finds right here.
+    repo_controls(a, l, p.login, .Overview, search, repo_type, language, sort, 1, col_w, mut v)
+    let all_to = patch.Page.Profile { login: p.login.clone(), tab: .Repositories, search: search.clone(), repo_type, language: language.clone(), sort, org_hint: true }
+    let shown = a.org_feed(p, search, repo_type, language, sort)
+    if patch.has_repo_filter(search, repo_type, language, sort) {
+        let q = org_feed_query(p.login, search, repo_type, language, sort)
+        v.row("summary", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
+            let words = if a.store.look(q) is .Some(.ProfileRepos { total, .. }) { patch.plural(total, "matching repository", "matching repositories") } else { "" }
+            line(mut v, "count", words, bold(14.0), l.fg, .Fill)
+            button(mut v, l, "clear", .Some(.X), "Clear filter", .None, .SmallGhost, .Link { to: .Page { page: profile_page(p.login) } })
+        }
+        let .Some(found) = shown else { waiting(a, l, mut v, q, 10); return }
+        if found.len() == 0 { blank(mut v, l, "none", .Repo, "No repositories", "Nothing matches this filter."); return }
+    }
+    let repos = shown ?? []
     v.col("list", ui.Box { w: .Fixed(col_w), style: frame(mut v, l) }) { mut v =>
         let inner_w = col_w - 34.0
-        for i in 0..p.recent_repos.len() {
+        for i in 0..repos.len() {
             if i > 0 { rule(mut v, "r$i", l.border) }
             v.col_ix(i, ui.Box { w: .Fixed(col_w - 2.0), pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
-                own_row(a, l, i, p.recent_repos[i], p.login, inner_w, "org-repo$i", mut v)
+                own_row(a, l, i, repos[i], p.login, inner_w, "org-repo$i", mut v)
             }
         }
     }
-    let all_to = patch.Page.Profile { login: p.login.clone(), tab: .Repositories, org_hint: true }
     button(mut v, l, "view_all", .None, "View all repositories", .None, .Plain, .Link { to: profile_link(all_to, true) }, true)
 }
 
@@ -896,7 +939,7 @@ priv fn org_side_cards(l: Look, p: patch.Profile, langs: Vec<(str, u32)>, topics
         let inner_w = std.num.max(side_w - 34.0, 32.0)
         v.col("people", ui.Box { w: .Fixed(side_w), gap: 10.0, pad: ui.Insets.all(16.0), style: frame(mut v, l) }) { mut v =>
             v.row("h", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                link(mut v, "to", "People", bold(14.0), l.fg, l.accent, .Hug, .Page { page: people_page(p.login) })
+                link(mut v, "to", "People", bold(14.0), l.fg, l.accent, .Hug, people_link(people_page(p.login)))
                 if p.members > 0 { counter(mut v, l, "n", patch.short_count(p.members)) }
             }
             if p.member_list.len() > 0 {
@@ -915,7 +958,7 @@ priv fn org_side_cards(l: Look, p: patch.Profile, langs: Vec<(str, u32)>, topics
                     }
                 }
             }
-            link(mut v, "all", "View all", regular(12.0), l.accent, l.accent, .Hug, .Page { page: people_page(p.login) })
+            link(mut v, "all", "View all", regular(12.0), l.accent, l.accent, .Hug, people_link(people_page(p.login)))
         }
     }
     if langs.len() > 0 {
@@ -1126,6 +1169,7 @@ priv fn type_dropdown(
     a: App,
     l: Look,
     login: str,
+    tab: patch.ProfileTab,
     repo_type: patch.RepoTypeFilter,
     language: str,
     sort: patch.RepoSort,
@@ -1141,13 +1185,13 @@ priv fn type_dropdown(
             let st = menu_style(mut v, l)
             v.col("type_menu", ui.Box { w: .Fixed(180.0), pad: ui.Insets.all(6.0), style: st }) { mut v =>
                 let types: Vec<patch.RepoTypeFilter> = if can_private {
-                    [.All, .Public, .Private, .Sources, .Forks, .Archived, .Templates]
+                    [.All, .Public, .Private, .Sources, .Forks, .Archived, .Mirrors, .Templates]
                 } else {
-                    [.All, .Public, .Sources, .Forks, .Archived, .Templates]
+                    [.All, .Public, .Sources, .Forks, .Archived, .Mirrors, .Templates]
                 }
                 let (typed, order) = a.typed_search(sort)
                 for t in types {
-                    let to = patch.Page.Profile { login: login.clone(), tab: .Repositories, search: typed.clone(), repo_type: t, language: language.clone(), sort: order, page: 1, org_hint: is_org }
+                    let to = patch.Page.Profile { login: login.clone(), tab, search: typed.clone(), repo_type: t, language: language.clone(), sort: order, page: 1, org_hint: is_org }
                     filter_dropdown_item(mut v, l, t.label(), t.label(), t == repo_type, to, is_org)
                 }
             }
@@ -1159,6 +1203,7 @@ priv fn lang_dropdown(
     a: App,
     l: Look,
     login: str,
+    tab: patch.ProfileTab,
     repo_type: patch.RepoTypeFilter,
     language: str,
     sort: patch.RepoSort,
@@ -1176,10 +1221,10 @@ priv fn lang_dropdown(
             v.col("lang_menu", ui.Box { w: .Fixed(200.0), style: st }) { mut v =>
                 v.scroll("in", ui.Box { pad: ui.Insets.all(6.0), max_h: 280.0 }) { mut v =>
                     let (typed, order) = a.typed_search(sort)
-                    let all_to = patch.Page.Profile { login: login.clone(), tab: .Repositories, search: typed.clone(), repo_type, language: "", sort: order, page: 1, org_hint: is_org }
+                    let all_to = patch.Page.Profile { login: login.clone(), tab, search: typed.clone(), repo_type, language: "", sort: order, page: 1, org_hint: is_org }
                     filter_dropdown_item(mut v, l, "All", "All", language.is_empty(), all_to, is_org)
                     for lang in langs {
-                        let to = patch.Page.Profile { login: login.clone(), tab: .Repositories, search: typed.clone(), repo_type, language: lang.clone(), sort: order, page: 1, org_hint: is_org }
+                        let to = patch.Page.Profile { login: login.clone(), tab, search: typed.clone(), repo_type, language: lang.clone(), sort: order, page: 1, org_hint: is_org }
                         filter_dropdown_item(mut v, l, lang, lang, is_same(language, lang), to, is_org)
                     }
                 }
@@ -1192,6 +1237,7 @@ priv fn sort_dropdown(
     a: App,
     l: Look,
     login: str,
+    tab: patch.ProfileTab,
     search: str,
     repo_type: patch.RepoTypeFilter,
     language: str,
@@ -1210,7 +1256,7 @@ priv fn sort_dropdown(
             let st = menu_style(mut v, l)
             v.col("sort_menu", ui.Box { w: .Fixed(180.0), pad: ui.Insets.all(6.0), style: st }) { mut v =>
                 for s in [patch.RepoSort.Pushed, .Name, .Stars] {
-                    let to = patch.Page.Profile { login: login.clone(), tab: .Repositories, search: clean_search.clone(), repo_type, language: language.clone(), sort: s, page: 1, org_hint: is_org }
+                    let to = patch.Page.Profile { login: login.clone(), tab, search: clean_search.clone(), repo_type, language: language.clone(), sort: s, page: 1, org_hint: is_org }
                     filter_dropdown_item(mut v, l, s.label(), s.label(), s == eff_sort, to, is_org)
                 }
             }
@@ -1218,11 +1264,12 @@ priv fn sort_dropdown(
     }
 }
 
-/// The search field and filters over a list of repositories, which all lead to the Repositories tab.
+/// The search field and filters over a list of repositories, which stay on `tab`.
 priv fn repo_controls(
     a: App,
     l: Look,
     login: str,
+    tab: patch.ProfileTab,
     search: str,
     repo_type: patch.RepoTypeFilter,
     language: str,
@@ -1246,9 +1293,9 @@ priv fn repo_controls(
         v.row("find", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
             search_field(mut v, l, "q", "Find a repository…", a.search_words, 0.0, .Search)
             button(mut v, l, "Search", .None, "Search", .None, .Plain, .Plain { act: .Submit { field: .Search } })
-            type_dropdown(a, l, login, repo_type, language, sort, is_org, can_private, mut v)
-            lang_dropdown(a, l, login, repo_type, language, sort, q, is_org, mut v)
-            sort_dropdown(a, l, login, search, repo_type, language, sort, is_org, true, mut v)
+            type_dropdown(a, l, login, tab, repo_type, language, sort, is_org, can_private, mut v)
+            lang_dropdown(a, l, login, tab, repo_type, language, sort, q, is_org, mut v)
+            sort_dropdown(a, l, login, tab, search, repo_type, language, sort, is_org, true, mut v)
         }
     } else {
         v.col("controls", ui.Box { w: .Fixed(col_w), gap: 8.0 }) { mut v =>
@@ -1258,17 +1305,17 @@ priv fn repo_controls(
             }
             if dd_w <= col_w {
                 v.row("filters", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
-                    type_dropdown(a, l, login, repo_type, language, sort, is_org, can_private, mut v)
-                    lang_dropdown(a, l, login, repo_type, language, sort, q, is_org, mut v)
-                    sort_dropdown(a, l, login, search, repo_type, language, sort, is_org, false, mut v)
+                    type_dropdown(a, l, login, tab, repo_type, language, sort, is_org, can_private, mut v)
+                    lang_dropdown(a, l, login, tab, repo_type, language, sort, q, is_org, mut v)
+                    sort_dropdown(a, l, login, tab, search, repo_type, language, sort, is_org, false, mut v)
                 }
             } else {
                 v.row("filters", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
-                    type_dropdown(a, l, login, repo_type, language, sort, is_org, can_private, mut v)
-                    lang_dropdown(a, l, login, repo_type, language, sort, q, is_org, mut v)
+                    type_dropdown(a, l, login, tab, repo_type, language, sort, is_org, can_private, mut v)
+                    lang_dropdown(a, l, login, tab, repo_type, language, sort, q, is_org, mut v)
                 }
                 v.row("filters2", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
-                    sort_dropdown(a, l, login, search, repo_type, language, sort, is_org, false, mut v)
+                    sort_dropdown(a, l, login, tab, search, repo_type, language, sort, is_org, false, mut v)
                 }
             }
         }
@@ -1291,12 +1338,12 @@ priv fn profile_repositories(
     let is_org = a.is_org()
     let q = patch.Query.ProfileRepos { login: login.clone(), search: search.clone(), repo_type, language: language.clone(), sort, page }
     let ans = a.store.look(q)
-    let filtered = has_repo_filter(search, repo_type, language, sort)
+    let filtered = patch.has_repo_filter(search, repo_type, language, sort)
     let clear_to = patch.Page.Profile { login: login.clone(), tab: .Repositories, org_hint: is_org }
     let first_to = patch.Page.Profile { login: login.clone(), tab: .Repositories, search: search.clone(), repo_type, language: language.clone(), sort, page: 1, org_hint: is_org }
 
     v.col("repos", ui.Box { w: .Fixed(col_w), gap: 16.0 }) { mut v =>
-        repo_controls(a, l, login, search, repo_type, language, sort, page, col_w, mut v)
+        repo_controls(a, l, login, .Repositories, search, repo_type, language, sort, page, col_w, mut v)
         let .Some(answer) = ans else { waiting(a, l, mut v, q, 10); return }
         let .ProfileRepos { repos, total, more, limit_reached, capped_at } = answer else { return }
         if repos.len() == 0 {
@@ -1400,6 +1447,9 @@ priv fn profile_repositories(
 /// All of someone's stars that can be listed.
 pub fn all_stars(login: str) -> patch.Query { .ProfileStars { login: login.clone(), sort: .MostStars } }
 
+/// A link to an organization's people, who may take many requests: they only load ahead of time once it is pointed at.
+priv fn people_link(page: patch.Page) -> Link { .Page { page: page.clone(), prefetch: .Pointed } }
+
 pub fn people_page(login: str) -> patch.Page { .Profile { login: login.clone(), tab: .People, org_hint: true } }
 
 /// What many people's stars are written in.
@@ -1407,89 +1457,178 @@ priv const COMMON_LANGUAGES: [str; 16] = ["C", "C#", "C++", "CSS", "Go", "HTML",
 /// How many pages of each order are looked at for languages.
 priv const LANGUAGE_PAGES: u64 = 10
 
+/// What a Stars tab shows, and with other fields where its filters and pages lead.
+pub struct StarsView {
+    pub login: str
+    pub search: str = ""
+    pub repo_type: patch.RepoTypeFilter = .All
+    pub language: str = ""
+    pub sort: patch.StarSort = .Default
+    pub page: u64 = 1
+    pub after: str = ""
+    pub before: str = ""
+    pub odd_type: str = ""
+}
+
+/// The same on the first page.
+pub fn StarsView.first(x: StarsView) -> StarsView { StarsView { page: 1, after: "", before: "", ..x.clone() } }
+
+pub fn StarsView.page(x: StarsView) -> patch.Page {
+    .Profile { login: x.login.clone(), tab: .Stars, search: x.search.clone(), repo_type: x.repo_type, language: x.language.clone(), page: x.page, star_sort: x.sort, after: x.after.clone(), before: x.before.clone(), odd_type: x.odd_type.clone() }
+}
+
+priv fn StarsView.query(x: StarsView) -> patch.Query { patch.stars_query_at(x.login, x.search, x.repo_type, x.language, x.sort, x.page, x.after, x.before) }
+
+priv fn StarsView.is_filtered(x: StarsView) -> bool { !x.odd_type.is_empty() || patch.has_star_filter(x.search, x.repo_type, x.language) }
+
+/// The order that shows, whether or not someone chose it.
+priv fn StarsView.order(x: StarsView) -> patch.StarSort { x.sort.effective(patch.has_star_filter(x.search, x.repo_type, x.language)) }
+
+priv fn StarsView.type_label(x: StarsView) -> str {
+    if !x.odd_type.is_empty() { return "Type: ${cut_short(type_words(x.odd_type), 18)}" }
+    if x.repo_type == .All { "Type" } else { "Type: ${x.repo_type.label()}" }
+}
+
+priv fn StarsView.language_label(x: StarsView) -> str { if x.language.is_empty() { "Language" } else { cut_short(x.language, 14) } }
+
+priv fn StarsView.sort_label(x: StarsView) -> str { let s = x.order(); if s == .RecentlyStarred { "Sort" } else { "Sort: ${s.label()}" } }
+
+/// A type that only GitHub knows, in words: `Can be sponsored` for `can_be_sponsored`.
+priv fn type_words(raw: str) -> str {
+    let words = raw.replace("_", " ").trim()
+    if words.is_empty() || words.byte(0) < 'a' || words.byte(0) > 'z' { return words }
+    "${std.text.ascii_upper_str(words[0..1].clone())}${words[1..words.len()]}"
+}
+
+/// What the page is about when it is someone's stars.
+pub fn App.stars_here(a: App) -> Option<StarsView> {
+    let .Profile { login, tab: .Stars, search, repo_type, language, page, star_sort, after, before, odd_type, .. } = a.page else { return .None }
+    .Some(StarsView { login: login.clone(), search: search.clone(), repo_type, language: language.clone(), sort: star_sort, page, after: after.clone(), before: before.clone(), odd_type: odd_type.clone() })
+}
+
+pub fn App.stars_found(a: App, x: StarsView) -> Option<patch.Listed<patch.RepoCard>> {
+    if !x.odd_type.is_empty() { return .None }
+    a.store.profile_stars(x.login, x.search, x.language, x.sort, x.page, x.repo_type, x.after, x.before)
+}
+
 /// The languages of the stars that are loaded, so that the menu is there at once. Unless those are all the stars
 /// that a filter goes through, there are common ones too.
-priv fn star_languages(a: App, login: str, current: str, q: patch.Query) -> Vec<str> {
+priv fn star_languages(a: App, x: StarsView) -> Vec<str> {
     let seen: Set<str> = Set.new()
     let out: Vec<str> = []
     let is_whole = false
-    let loaded: Vec<patch.Query> = [all_stars(login), q.clone()]
-    for page in 1..(LANGUAGE_PAGES + 1) { for sort in [patch.StarSort.RecentlyStarred, .RecentlyActive] { loaded.push(.ProfileStars { login: login.clone(), sort, page }) } }
+    let add: Vec<str> = []
+    let loaded: Vec<patch.Query> = [all_stars(x.login), x.query()]
+    for page in 1..(LANGUAGE_PAGES + 1) { loaded.push(.ProfileStars { login: x.login.clone(), sort: .RecentlyActive, page }) }
+    // The latest ones each say where the next are.
+    let next: patch.Query = .ProfileStars { login: x.login.clone() }
+    for _ in 0..LANGUAGE_PAGES {
+        loaded.push(next.clone())
+        let .Some(.ProfileStars { more: true, end_cursor, .. }) = a.store.look(next) else { break }
+        next = .ProfileStars { login: x.login.clone(), after: end_cursor.clone() }
+    }
     for from in loaded {
         let .Some(.ProfileStars { repos, more, .. }) = a.store.look(from) else { continue }
-        if from.is_whole_list() || !more && from is .ProfileStars { page: 1, .. } { is_whole = true }
-        for r in repos { if !r.language.is_empty() && seen.insert(std.text.ascii_lower_str(r.language)) { out.push(r.language.clone()) } }
+        if from.is_whole_list() || !more && from is .ProfileStars { page: 1, after: "", before: "", .. } { is_whole = true }
+        for r in repos { if !r.language.is_empty() { add.push(r.language.clone()) } }
     }
-    if !is_whole { for x in COMMON_LANGUAGES { if seen.insert(std.text.ascii_lower_str(x)) { out.push(x.clone()) } } }
-    if !current.is_empty() && seen.insert(std.text.ascii_lower_str(current)) { out.push(current.clone()) }
-    out.sort_by { x, y => std.text.ascii_lower_str(x).cmp(std.text.ascii_lower_str(y)) }
+    if !is_whole { for c in COMMON_LANGUAGES { add.push(c.clone()) } }
+    if !x.language.is_empty() { add.push(x.language.clone()) }
+    for name in move add { if seen.insert(std.text.ascii_lower_str(name)) { out.push(move name) } }
+    out.sort_by { p, q => std.text.ascii_lower_str(p).cmp(std.text.ascii_lower_str(q)) }
     out
 }
 
-priv fn stars_page(login: str, search: str, language: str, sort: patch.StarSort, page: u64) -> patch.Page {
-    .Profile { login: login.clone(), tab: .Stars, search: search.clone(), language: language.clone(), star_sort: sort, page }
-}
-
-priv fn star_filters(
-    a: App,
-    l: Look,
-    login: str,
-    language: str,
-    sort: patch.StarSort,
-    q: patch.Query,
-    lang_label: str,
-    lang_w: f32,
-    sort_label: str,
-    sort_w: f32,
-    end: bool,
-    mut v: ui.View<Do>,
-) needs { Pictures, Targets } {
-    v.col("lang_dd", ui.Box { w: .Fixed(lang_w), h: .Fixed(32.0), align: if end { .End } else { .Start } }) { mut v =>
-        button(mut v, l, "Language", .None, lang_label, .Some(.TriangleDown), .Plain, .Plain { act: .Pop { menu: .RepoLanguage } })
-        if a.menu == .RepoLanguage {
-            let langs = star_languages(a, login, language, q)
-            let typed = a.search_words.trim()
+/// A button over someone's stars with a menu under it, as wide as `w` since the menu floats in the same box.
+priv fn star_menu(a: App, l: Look, key: str, name: str, label: str, menu: Menu, menu_w: f32, scrolls: bool, end: bool, mut v: ui.View<Do>, items: (mut ui.View<Do>) -> () from { items }) needs { Pictures, Targets } {
+    let w = menu_button_w(mut v, label)
+    v.col("${key}_dd", ui.Box { w: .Fixed(w), h: .Fixed(32.0), align: if end { .End } else { .Start } }) { mut v =>
+        button(mut v, l, name, .None, label, .Some(.TriangleDown), .Plain, .Plain { act: .Pop { menu } })
+        if a.menu == menu {
             let st = menu_style(mut v, l)
-            v.col("lang_menu", ui.Box { w: .Fixed(200.0), style: st }) { mut v =>
-                v.scroll("in", ui.Box { pad: ui.Insets.all(6.0), max_h: 280.0 }) { mut v =>
-                    filter_dropdown_item(mut v, l, "All", "All", language.is_empty(), stars_page(login, typed, "", sort, 1), false, true)
-                    for x in langs { filter_dropdown_item(mut v, l, x, x, is_same(language, x), stars_page(login, typed, x, sort, 1), false, true) }
-                }
+            v.col("${key}_menu", ui.Box { w: .Fixed(menu_w), pad: ui.Insets.all(if scrolls { 0.0 } else { 6.0 }), style: st }) { mut v =>
+                if scrolls { v.scroll("in", ui.Box { pad: ui.Insets.all(6.0), max_h: 280.0 }) { mut v => items(mut v) } } else { items(mut v) }
             }
         }
     }
-    v.col("sort_dd", ui.Box { w: .Fixed(sort_w), h: .Fixed(32.0), align: if end { .End } else { .Start } }) { mut v =>
-        button(mut v, l, "Sort", .None, sort_label, .Some(.TriangleDown), .Plain, .Plain { act: .Pop { menu: .RepoSort } })
-        if a.menu == .RepoSort {
-            let st = menu_style(mut v, l)
-            v.col("sort_menu", ui.Box { w: .Fixed(180.0), pad: ui.Insets.all(6.0), style: st }) { mut v =>
-                for s in [patch.StarSort.RecentlyStarred, .RecentlyActive, .MostStars] { filter_dropdown_item(mut v, l, s.label(), s.label(), s == sort, stars_page(login, a.search_words.trim(), language, s, 1), false, true) }
+}
+
+priv fn menu_button_w(mut v: ui.View<Do>, label: str) -> f32 needs { Pictures } { std.f32.ceil(button_w(mut v, .None, label, .Some(.TriangleDown), .Plain)) }
+
+/// What a filter shows takes along what is typed, as if it had been searched for.
+priv fn star_type_menu(a: App, l: Look, x: StarsView, end: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    star_menu(a, l, "type", "Type", x.type_label(), .RepoType, 180.0, false, end, mut v) { mut v =>
+        let base = StarsView { search: a.search_words.trim(), odd_type: "", ..x.first() }
+        for t in patch.STAR_TYPES { filter_dropdown_item(mut v, l, t.label(), t.label(), x.odd_type.is_empty() && t == x.repo_type, StarsView { repo_type: t, ..base.clone() }.page(), false, true) }
+    }
+}
+
+priv fn star_language_menu(a: App, l: Look, x: StarsView, end: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    star_menu(a, l, "lang", "Language", x.language_label(), .RepoLanguage, 200.0, true, end, mut v) { mut v =>
+        let base = StarsView { search: a.search_words.trim(), ..x.first() }
+        filter_dropdown_item(mut v, l, "All", "All", x.language.is_empty(), StarsView { language: "", ..base.clone() }.page(), false, true)
+        for name in star_languages(a, x) { filter_dropdown_item(mut v, l, name, name, is_same(x.language, name), StarsView { language: name.clone(), ..base.clone() }.page(), false, true) }
+    }
+}
+
+priv fn star_sort_menu(a: App, l: Look, x: StarsView, end: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    star_menu(a, l, "sort", "Sort", x.sort_label(), .RepoSort, 180.0, false, end, mut v) { mut v =>
+        let base = StarsView { search: a.search_words.trim(), ..x.first() }
+        for s in [patch.StarSort.RecentlyStarred, .RecentlyActive, .MostStars] { filter_dropdown_item(mut v, l, s.label(), s.label(), s == x.order(), StarsView { sort: s, ..base.clone() }.page(), false, true) }
+    }
+}
+
+priv fn star_controls(a: App, l: Look, x: StarsView, col_w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let all_w = menu_button_w(mut v, x.type_label()) + menu_button_w(mut v, x.language_label()) + menu_button_w(mut v, x.sort_label()) + 16.0
+    let beside = col_w >= all_w + 320.0
+    let row = ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }
+    v.col("controls", ui.Box { w: .Fixed(col_w), gap: 8.0 }) { mut v =>
+        v.row("find", row) { mut v =>
+            search_field(mut v, l, "q", "Search stars…", a.search_words, 0.0, .Search)
+            button(mut v, l, "Search", .None, "Search", .None, .Plain, .Plain { act: .Submit { field: .Search } })
+            if beside { star_type_menu(a, l, x, true, mut v); star_language_menu(a, l, x, true, mut v); star_sort_menu(a, l, x, true, mut v) }
+        }
+        if beside { return }
+        // As many beside each other as there is room for.
+        let rows: Vec<Vec<u64>> = [[]]
+        let used: f32 = 0.0
+        let widths = [menu_button_w(mut v, x.type_label()), menu_button_w(mut v, x.language_label()), menu_button_w(mut v, x.sort_label())]
+        for i in 0..3u64 {
+            if used > 0.0 && used + 8.0 + widths[i] > col_w { rows.push([]); used = 0.0 }
+            used += widths[i] + if used > 0.0 { 8.0 } else { 0.0 }
+            rows[rows.len() - 1].push(i)
+        }
+        for r in 0..rows.len() {
+            v.row(if r == 0 { "filters" } else { "filters${r + 1}" }, row) { mut v =>
+                for i in rows[r] { if i == 0 { star_type_menu(a, l, x, false, mut v) } else if i == 1 { star_language_menu(a, l, x, false, mut v) } else { star_sort_menu(a, l, x, false, mut v) } }
             }
         }
     }
 }
 
 /// What someone starred, to look through.
-priv fn profile_stars(a: App, l: Look, login: str, search: str, language: str, sort: patch.StarSort, page: u64, col_w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    let q = patch.Query.ProfileStars { login: login.clone(), search: search.clone(), language: language.clone(), sort, page }
-    let all_to = patch.Page.Profile { login: login.clone(), tab: .Stars }
-    let filtered = !search.trim().is_empty() || !language.is_empty()
-    let lang_label = if language.is_empty() { "Language" } else { cut_short(language, 14) }
-    let sort_label = if sort == .RecentlyStarred { "Sort" } else { "Sort: ${sort.label()}" }
-    let lang_w = std.f32.ceil(button_w(mut v, .None, lang_label, .Some(.TriangleDown), .Plain))
-    let sort_w = std.f32.ceil(button_w(mut v, .None, sort_label, .Some(.TriangleDown), .Plain))
-    let beside = col_w >= lang_w + sort_w + 328.0
+priv fn profile_stars(a: App, l: Look, col_w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let .Some(x) = a.stars_here() else { return }
+    let q = x.query()
+    let all_to = StarsView { login: x.login.clone() }.page()
+    let filtered = x.is_filtered()
+    let by_cursor = patch.has_star_cursors(x.search, x.repo_type, x.language, x.sort)
+    let is_first = x.page == 1 && x.after.is_empty() && x.before.is_empty()
     v.col("repos", ui.Box { w: .Fixed(col_w), gap: 16.0 }) { mut v =>
-        v.col("controls", ui.Box { w: .Fixed(col_w), gap: 8.0 }) { mut v =>
-            v.row("find", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
-                search_field(mut v, l, "q", "Search stars…", a.search_words, 0.0, .Search)
-                button(mut v, l, "Search", .None, "Search", .None, .Plain, .Plain { act: .Submit { field: .Search } })
-                if beside { star_filters(a, l, login, language, sort, q, lang_label, lang_w, sort_label, sort_w, true, mut v) }
+        star_controls(a, l, x, col_w, mut v)
+        if !x.odd_type.is_empty() {
+            blank_with(mut v, l, "odd", .Info, "Patch can't show this type") { mut v =>
+                prose(mut v, "why", "Stars can't be filtered by “${type_words(x.odd_type)}” here.", regular(14.0), l.muted, std.num.max(col_w - 66.0, 140.0))
+                v.spacer("s", .Fixed(1.0), .Fixed(4.0))
+                v.row("actions", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    button(mut v, l, "github", .Some(.LinkExternal), "View on GitHub", .None, .Plain, .Link { to: .Web { url: x.page().url() } })
+                    button(mut v, l, "clear", .Some(.X), "Clear filter", .None, .Plain, .Link { to: .Page { page: all_to.clone() } })
+                }
             }
-            if !beside { v.row("filters", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v => star_filters(a, l, login, language, sort, q, lang_label, lang_w, sort_label, sort_w, false, mut v) } }
+            return
         }
-        let .Some(found) = a.store.profile_stars(login, search, language, sort, page) else {
-            let n = if a.store.profile(login) is .Some(p) { std.num.min(p.stars_count, patch.MAX_STARS_LISTED) } else { 0 }
+        let .Some(found) = a.stars_found(x) else {
+            let n = if a.store.profile(x.login) is .Some(p) { std.num.min(p.stars_count, patch.MAX_STARS_LISTED) } else { 0 }
             // That takes GitHub seconds for every hundred.
             if q.is_whole_list() && n > 100 && a.store.error(q) is .None { say(mut v, "Going through ${patch.commas(n)} stars…", regular(14.0), l.muted) }
             waiting(a, l, mut v, q, 10)
@@ -1497,20 +1636,20 @@ priv fn profile_stars(a: App, l: Look, login: str, search: str, language: str, s
         }
         if found.is_capped {
             let note = "Only looked through the ${patch.commas(patch.MAX_STARS_LISTED)} most recently starred repositories."
-            cap_note(l, note, "View all on GitHub", stars_page(login, search, language, sort, 1).url(), col_w, mut v)
+            cap_note(l, note, "View all on GitHub", x.first().page().url(), col_w, mut v)
         }
         if found.items.len() == 0 {
-            if page > 1 || filtered {
+            if !is_first || filtered {
                 blank_with(mut v, l, "none", .Star, "No matching stars") { mut v =>
-                    say(mut v, if page > 1 { "There are no stars on page $page." } else { "Nothing matches this filter." }, regular(14.0), l.muted)
+                    say(mut v, if x.page > 1 { "There are no stars on page ${x.page}." } else if !is_first { "There are no stars on this page." } else { "Nothing matches this filter." }, regular(14.0), l.muted)
                     v.spacer("s", .Fixed(1.0), .Fixed(4.0))
                     if filtered { button(mut v, l, "clear", .Some(.X), "Clear filter", .None, .Plain, .Link { to: .Page { page: all_to.clone() } }) }
-                    else { button(mut v, l, "first", .None, "Go to page 1", .None, .Plain, .Link { to: .Page { page: stars_page(login, search, language, sort, 1) } }) }
+                    else { button(mut v, l, "first", .None, "Go to page 1", .None, .Plain, .Link { to: .Page { page: x.first().page() } }) }
                 }
-            } else { blank(mut v, l, "none", .Star, "No stars", "$login hasn't starred any repositories yet.") }
+            } else { blank(mut v, l, "none", .Star, "No stars", "${x.login} hasn't starred any repositories yet.") }
         } else {
             v.row("summary", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
-                let all = if a.store.profile(login) is .Some(p) { p.stars_count } else { 0 }
+                let all = if a.store.profile(x.login) is .Some(p) { p.stars_count } else { 0 }
                 let words = if filtered { patch.plural(found.total, "matching star", "matching stars") }
                     else if found.is_capped && all > found.total { "${patch.commas(found.total)} of ${patch.commas(all)} stars" }
                     else { patch.plural(found.total, "star", "stars") }
@@ -1525,7 +1664,23 @@ priv fn profile_stars(a: App, l: Look, login: str, search: str, language: str, s
                 }
             }
         }
-        if found.items.len() > 0 || page > 1 { pager(mut v, l, page, found.more, "Previous", "Next", { n => .Page { page: stars_page(login, search, language, sort, n) } }) }
+        if by_cursor { cursor_pager(l, x, found, mut v) }
+        else if found.items.len() > 0 || x.page > 1 { pager(mut v, l, x.page, found.more, "Previous", "Next", { n => .Page { page: StarsView { page: n, ..x.first() }.page() } }) }
+        if patch.stars_open_first(x.search, x.repo_type, x.language, x.sort, x.page) {
+            v.row("first_note", ui.Box { w: .Fixed(col_w), justify: .Center }) { mut v => say(mut v, "On GitHub, this view opens at page 1.", regular(12.0), l.muted) }
+        }
+    }
+}
+
+/// Goes to the stars before and after these. Which page it is isn't known after an address that doesn't say.
+priv fn cursor_pager(l: Look, x: StarsView, found: patch.Listed<patch.RepoCard>, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let back = found.has_previous && !found.start_cursor.is_empty()
+    let on = found.more && !found.end_cursor.is_empty()
+    if !back && !on { return }
+    v.row("pager", ui.Box { gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+        if back { button(mut v, l, "back", .Some(.ChevronLeft), "Previous", .None, .Ghost, .Link { to: .Page { page: StarsView { page: if x.page > 1 { x.page - 1 } else { 0 }, before: found.start_cursor.clone(), ..x.first() }.page() } }) }
+        if x.page > 0 { say(mut v, "Page ${x.page}", regular(14.0), l.muted) }
+        if on { button(mut v, l, "on", .None, "Next", .Some(.ChevronRight), .Ghost, .Link { to: .Page { page: StarsView { page: if x.page > 0 { x.page + 1 } else { 0 }, after: found.end_cursor.clone(), ..x.first() }.page() } }) }
     }
 }
 
@@ -1546,7 +1701,7 @@ priv fn members_page(login: str, search: str, page: u64) -> patch.Page { .Profil
 
 /// Who is in an organization.
 priv fn org_people(a: App, l: Look, login: str, search: str, page: u64, col_w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    let q = patch.Query.OrgPeople { login: login.clone(), search: search.clone(), page }
+    let q = a.store.org_people_query(login, search, page)
     let filtered = !search.trim().is_empty()
     v.col("people", ui.Box { w: .Fixed(col_w), gap: 16.0 }) { mut v =>
         v.row("find", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
@@ -1564,8 +1719,8 @@ priv fn org_people(a: App, l: Look, login: str, search: str, page: u64, col_w: f
                 blank_with(mut v, l, "none", .People, "No matching people") { mut v =>
                     say(mut v, if page > 1 { "There is nobody on page $page." } else { "Nobody here has that name." }, regular(14.0), l.muted)
                     v.spacer("s", .Fixed(1.0), .Fixed(4.0))
-                    if filtered { button(mut v, l, "clear", .Some(.X), "Clear search", .None, .Plain, .Link { to: .Page { page: people_page(login) } }) }
-                    else { button(mut v, l, "first", .None, "Go to page 1", .None, .Plain, .Link { to: .Page { page: members_page(login, search, 1) } }) }
+                    if filtered { button(mut v, l, "clear", .Some(.X), "Clear search", .None, .Plain, .Link { to: people_link(people_page(login)) }) }
+                    else { button(mut v, l, "first", .None, "Go to page 1", .None, .Plain, .Link { to: people_link(members_page(login, search, 1)) }) }
                 }
             } else {
                 blank(mut v, l, "none", .People, "This organization has no public members", "You must be a member to see who's a part of this organization.")
@@ -1573,20 +1728,20 @@ priv fn org_people(a: App, l: Look, login: str, search: str, page: u64, col_w: f
         } else {
             v.row("summary", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
                 line(mut v, "count", patch.plural(found.total, if filtered { "matching person" } else { "person" }, if filtered { "matching people" } else { "people" }), bold(14.0), l.fg, .Fill)
-                if filtered { button(mut v, l, "clear", .Some(.X), "Clear search", .None, .SmallGhost, .Link { to: .Page { page: people_page(login) } }) }
+                if filtered { button(mut v, l, "clear", .Some(.X), "Clear search", .None, .SmallGhost, .Link { to: people_link(people_page(login)) }) }
             }
             v.col("list", ui.Box { w: .Fixed(col_w), style: frame(mut v, l) }) { mut v =>
                 for i in 0..members.len() {
                     if i > 0 { rule(mut v, "r$i", l.border) }
-                    member_row(l, i, members[i], mut v)
+                    member_row(a, l, i, members[i], mut v)
                 }
             }
         }
-        if members.len() > 0 || page > 1 { pager(mut v, l, page, found.more, "Previous", "Next", { n => .Page { page: members_page(login, search, n) } }) }
+        if members.len() > 0 || page > 1 { pager(mut v, l, page, found.more, "Previous", "Next", { n => people_link(members_page(login, search, n)) }) }
     }
 }
 
-priv fn member_row(l: Look, i: u64, m: patch.OrgMember, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn member_row(a: App, l: Look, i: u64, m: patch.OrgMember, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.subtle) })
     let named = !m.name.is_empty() && !is_same(m.name, m.login)
     v.row_ix(i, ui.Box { h: .Fixed(64.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: st }) { mut v =>
@@ -1596,6 +1751,15 @@ priv fn member_row(l: Look, i: u64, m: patch.OrgMember, mut v: ui.View<Do>) need
             line(mut v, "login", "@${m.login}", regular(12.0), l.muted, .Fill)
         }
         if m.is_owner() { outline_pill(mut v, "owner", "Owner", l.muted, l.border) }
+        // A button of its own in the row, which leads to their page.
+        if !a.is_signed_out() && can_follow_member(m) {
+            let pending = a.follows.any({ f => is_same(f.login, m.login) })
+            let word = if m.viewer_is_following { "Unfollow" } else { "Follow" }
+            button_face(mut v, l, "follow", .None, word, .None, .Small, !pending)
+            // While GitHub hasn't answered this does nothing, and without it a click would be one on the row.
+            on_act(mut v, .SetFollowing { login: m.login.clone(), on: !m.viewer_is_following })
+            v.describe_click_label("$word ${m.login}")
+        }
     }
     on_link(mut v, .Page { page: profile_page(m.login), prefetch: .Pointed })
     v.describe_click_label(if named { "${m.name}, ${m.login}" } else { m.login })
@@ -1683,13 +1847,16 @@ priv fn draw_repo_meta_item(l: Look, item: RepoMetaItem, col_w: f32, alone: bool
     }
 }
 
+/// How many of a repository's topics show on a list, which GitHub allows 20 of.
+priv const SHOWN_TOPICS: u64 = 7
+
 priv fn own_row(a: App, l: Look, i: u64, r: patch.RepoCard, own: str, col_w: f32, print_key: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let rw = App.row_w_in(col_w)
     v.col_ix(i, ui.Box { w: .Fixed(col_w), gap: 8.0, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
         repo_name(l, r, own, bold(20.0), .None, col_w, mut v)
         if r.is_fork && !r.parent.is_empty() { fork_parent_line(l, r.parent, col_w, mut v) }
         if !r.about.is_empty() && !printed(a, l, mut v, "a", print_key) { prose_in(mut v, "a", r.about, regular(14.0), l.muted, rw) }
-        if r.topics.len() > 0 { topic_chips(l, r.topics, col_w, .None, false, mut v) }
+        if r.topics.len() > 0 { topic_chips(l, [t.clone() for t in r.topics.slice(0, std.num.min(r.topics.len(), SHOWN_TOPICS))], col_w, .None, false, mut v) }
         let items: Vec<RepoMetaItem> = []
         if !r.language.is_empty() { items.push(.Lang { name: r.language.clone(), color: r.language_color }) }
         if r.stars > 0 { items.push(.Stars { count: patch.short_count(r.stars), url: "https://github.com/${r.id.slug()}/stargazers" }) }
@@ -1765,6 +1932,24 @@ pub fn heat_months(weeks: Vec<patch.ContributionWeek>, first: u64) -> Vec<(u64, 
         let name = patch.full_day(day_number(weeks[i].days[0].date) * 86_400)[0..3].clone()
         if name != last { out.push((i, name.clone())); last = name }
     }
+    // A week that is the last of its month says less than the month after it, and there is only room for one of them.
+    if out.len() > 1 && out[1].0 == out[0].0 + 1 { return [m.clone() for m in out.slice(1, out.len())] }
+    out
+}
+
+/// Where the names of the months go over a calendar that is `width` wide, each as wide as `wide` says: not over each
+/// other, and not past its end.
+pub fn month_places(months: Vec<(u64, str)>, wide: Vec<f32>, first: u64, pitch: f32, width: f32) -> Vec<(f32, str)> {
+    let out: Vec<(f32, str)> = []
+    let last_end: f32 = 0.0
+    for m in 0..months.len() {
+        let x = DAY_NAMES + (months[m].0 - first).to_f32() * pitch
+        if x < last_end + 4.0 || x + wide[m] > width { continue }
+        // The end of a month that began before this gives way to the next, which is there from its start.
+        if m == 0 && months.len() > 1 && months[1].0 < months[0].0 + 4 && DAY_NAMES + (months[1].0 - first).to_f32() * pitch < x + wide[0] + 4.0 { continue }
+        out.push((x, months[m].1.clone()))
+        last_end = x + wide[m]
+    }
     out
 }
 
@@ -1821,7 +2006,8 @@ priv fn contributions(a: App, l: Look, p: patch.Profile, latest: patch.Contribut
         v.col("box", ui.Box { gap: 8.0, pad: ui.Insets.all(17.0), style: frame(mut v, l) }) { mut v =>
             if cal is .Some(c) { calendar(a, l, c, shown.0, shown.1, said, mut v) } else { waiting(a, l, mut v, q, 5) }
         }
-        if cal is .Some(c) { activity(l, p.login, c.activity, year, room, mut v) }
+        if !a.day_kept.is_empty() { day_activity(a, l, p.login, room, mut v) }
+        else if cal is .Some(c) { activity(l, p.login, c.activity, year, room, mut v) }
     }
 }
 
@@ -1860,13 +2046,9 @@ priv fn calendar(a: App, l: Look, cal: patch.ContributionCalendar, first: u64, p
         let font = if pitch >= 9.0 { regular(12.0) } else { regular(10.0) }
         let label_h: f32 = if pitch >= 9.0 { 16.0 } else { 13.0 }
         let months = heat_months(weeks, first)
-        let last_end: f32 = 0.0
-        for m in 0..months.len() {
-            let x = DAY_NAMES + (months[m].0 - first).to_f32() * pitch
-            let w = v.measure_text(months[m].1, font)
-            if x < last_end + 4.0 || x + w > width { continue }
-            let _ = v.paint_text(months[m].1, ui.PaintText { at: ui.Rect { x, y: 0.0, w: w + 4.0, h: label_h }, color: l.fg, font })
-            last_end = x + w
+        for p in month_places(months, [v.measure_text(m.1, font) for m in months], first, pitch, width) {
+            let w = v.measure_text(p.1, font)
+            let _ = v.paint_text(p.1, ui.PaintText { at: ui.Rect { x: p.0, y: 0.0, w: w + 4.0, h: label_h }, color: l.fg, font })
         }
         let names: Vec<(u64, str)> = if pitch >= 9.0 { [(1, "Mon"), (3, "Wed"), (5, "Fri")] } else { [(1, "Mon"), (5, "Fri")] }
         for d in names {
@@ -1935,6 +2117,59 @@ priv fn activity(l: Look, login: str, x: patch.ContributionActivity, year: u32, 
                 v.row_ix(i, ui.Box { gap: 8.0, align: .Start }) { mut v =>
                     v.row("sign", ui.Box { w: .Fixed(16.0), h: .Fixed(20.0), align: .Center }) { mut v => icon(mut v, lines[i].0, 16.0, l.muted) }
                     prose(mut v, "t", lines[i].1, regular(14.0), l.fg, room - 34.0 - 24.0)
+                }
+            }
+        }
+    }
+}
+
+/// What someone did on a day in one repository or in others, as a sentence: the words, and the repository they end with.
+pub fn day_lines(x: patch.DayActivity) -> Vec<(Icon, str, str)> {
+    let out: Vec<(Icon, str, str)> = []
+    push_day_lines(mut out, .GitCommit, x.totals.commits, x.commits, "commit", "commits")
+    push_day_lines(mut out, .GitPullRequest, x.totals.pulls, x.pulls, "pull request", "pull requests")
+    push_day_lines(mut out, .IssueOpened, x.totals.issues, x.issues, "issue", "issues")
+    push_day_lines(mut out, .Eye, x.totals.reviews, x.reviews, "review", "reviews")
+    if x.totals.repos > 0 { out.push((.Repo, "Created ${patch.plural(x.totals.repos, "repository", "repositories")}", "")) }
+    // GitHub says no more about these.
+    if x.totals.restricted > 0 { out.push((.Lock, patch.plural(x.totals.restricted, "private contribution", "private contributions"), "")) }
+    out
+}
+
+priv fn push_day_lines(mut out: Vec<(Icon, str, str)>, sign: Icon, all: u64, in_each: Vec<patch.RepoContribution>, one: str, many: str) {
+    let named: u64 = 0
+    for r in in_each { named += r.count; out.push((sign, "${patch.plural(r.count, one, many)} in", r.repo.clone())) }
+    // GitHub doesn't name them all.
+    if all > named { out.push((sign, if named == 0 { patch.plural(all, one, many) } else { "${patch.plural(all - named, "more $one", "more $many")} in other repositories" }, "")) }
+}
+
+/// What someone did on the day that was clicked, in place of the whole period.
+priv fn day_activity(a: App, l: Look, login: str, room: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let q = patch.Query.ProfileDayActivity { login: login.clone(), date: a.day_kept.clone() }
+    let day = patch.long_day(day_number(a.day_kept) * 86_400)
+    v.col("activity", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 16.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.row("head", ui.Box { w: .Fixed(room), h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+            line(mut v, "day", day, regular(16.0), l.fg, .Hug)
+            button(mut v, l, "clear_day", .Some(.X), "Clear", .None, .SmallGhost, .Plain { act: .PickDay { date: a.day_kept.clone() } })
+            v.describe_click_label("Clear $day")
+        }
+        v.col("box", ui.Box { w: .Fixed(room), gap: 12.0, pad: ui.Insets.all(17.0), style: frame(mut v, l) }) { mut v =>
+            let .Some(.ProfileDayActivity { activity: x }) = a.store.look(q) else { waiting(a, l, mut v, q, 3); return }
+            let lines = day_lines(x)
+            if lines.len() == 0 { prose(mut v, "none", "$login has no activity on this day.", regular(14.0), l.muted, room - 34.0) }
+            for i in 0..lines.len() {
+                let (sign, words, repo) = lines[i]
+                v.row_ix(i, ui.Box { gap: 8.0, align: .Start }) { mut v =>
+                    v.row("sign", ui.Box { w: .Fixed(16.0), h: .Fixed(20.0), align: .Center }) { mut v => icon(mut v, sign, 16.0, l.muted) }
+                    let in_ = room - 34.0 - 24.0
+                    if patch.RepoId.parse(repo) is .Some(id) {
+                        let w = std.f32.ceil(wide(mut v, words, regular(14.0))) + 1.0
+                        v.row("t", ui.Box { w: .Fixed(in_), h: .Fixed(20.0), gap: 4.0, align: .Center }) { mut v =>
+                            line(mut v, "what", words, regular(14.0), l.fg, .Fixed(w))
+                            let link_w = std.num.min(std.f32.ceil(wide(mut v, repo, medium(14.0))) + 1.0, std.num.max(in_ - w - 4.0, 40.0))
+                            link(mut v, "repo", repo, medium(14.0), l.accent, l.accent, .Fixed(link_w), .Page { page: .Code { repo: id, rev: "", path: "" } })
+                        }
+                    } else { prose(mut v, "t", words, regular(14.0), l.fg, in_) }
                 }
             }
         }

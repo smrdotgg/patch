@@ -28,13 +28,17 @@ pub enum Query {
         sort: RepoSort = .Pushed
         page: u64 = 1
     }
-    /// What someone starred. GitHub can't search that, nor sort it by stars, so those questions are all the same
-    /// one: for as many as `MAX_STARS_LISTED` of them (see `Query.is_whole_list`).
-    ProfileStars { login: str, search: str = "", language: str = "", sort: StarSort = .RecentlyStarred, page: u64 = 1 }
-    /// Who is in an organization. Nor can GitHub search that: any `search` asks for the same people.
+    /// What someone starred. GitHub's API can't search that, nor sort it by stars, so those questions are all the same
+    /// one: for as many as `MAX_STARS_LISTED` of them (see `Query.is_whole_list`). The latest ones are paged through
+    /// with `after` and `before`, and by activity with `page`.
+    ProfileStars { login: str, search: str = "", language: str = "", sort: StarSort = .Default, page: u64 = 1, repo_type: RepoTypeFilter = .All, after: str = "", before: str = "" }
+    /// Who is in an organization. Nor can GitHub search that: any `search` asks for the same people. Without one, the
+    /// answer is everyone as long as there are no more than `MAX_PEOPLE_LISTED`.
     OrgPeople { login: str, search: str = "", page: u64 = 1 }
     /// What someone did in a year that is over.
     ProfileContributions { login: str, year: u32 }
+    /// What someone did on a day, like `2026-12-31`, and where.
+    ProfileDayActivity { login: str, date: str }
     Repo { repo: RepoId }
     Contributors { repo: RepoId }
     /// The first 100 branches and tags whose name holds `find`.
@@ -96,11 +100,13 @@ pub enum Answer {
     AllRepos { repos: Vec<RepoCard>, is_cut: bool = false }
     Profile { profile: Profile }
     ProfileRepos { repos: Vec<RepoCard>, total: u64, more: bool, limit_reached: bool = false, capped_at: u64 = 0 }
-    /// A page of stars, or the whole list. `is_capped` when someone has more than can be listed.
-    ProfileStars { repos: Vec<RepoCard>, total: u64, more: bool, is_capped: bool = false }
-    /// The same with people. `is_private` when GitHub won't say who they are.
-    OrgPeople { members: Vec<OrgMember>, total: u64, has_more: bool, is_capped: bool, is_private: bool = false }
+    /// A page of stars, or the whole list. `is_capped` when someone has more than can be listed. The cursors are those
+    /// of the first and the last star on a page of the latest ones.
+    ProfileStars { repos: Vec<RepoCard>, total: u64, more: bool, is_capped: bool = false, start_cursor: str = "", end_cursor: str = "", has_previous: bool = false }
+    /// The same with people. `is_private` when GitHub won't say who they are, and `is_complete` when these are all.
+    OrgPeople { members: Vec<OrgMember>, total: u64, has_more: bool, is_capped: bool, is_private: bool = false, is_complete: bool = false }
     ProfileContributions { calendar: ContributionCalendar }
+    ProfileDayActivity { activity: DayActivity }
     Repo { info: RepoInfo }
     People { people: Vec<Actor>, total: u64 }
     Refs { branches: Vec<str>, tags: Vec<str> }
@@ -152,9 +158,13 @@ pub fn Query.key(q: Query) -> str {
                 "profile-repos$page $low t=${repo_type.param()} l=${std.text.ascii_lower_str(language)} s=${sort.param()} $search"
             }
         }
-        .ProfileStars { login, sort, page, .. } => "profile-stars${if q.is_whole_list() { "-all" } else if sort == .RecentlyActive { "-active$page" } else { "$page" }} ${std.text.ascii_lower_str(login)}"
+        .ProfileStars { login, sort, page, after, before, .. } => {
+            let which = if q.is_whole_list() { "-all" } else if sort == .RecentlyActive { "-active$page" } else if !after.is_empty() { "-after=$after" } else if !before.is_empty() { "-before=$before" } else { "1" }
+            "profile-stars$which ${std.text.ascii_lower_str(login)}"
+        }
         .OrgPeople { login, page, .. } => "org-people${if q.is_whole_list() { "-all" } else { "$page" }} ${std.text.ascii_lower_str(login)}"
         .ProfileContributions { login, year } => "profile-contributions$year ${std.text.ascii_lower_str(login)}"
+        .ProfileDayActivity { login, date } => "profile-day$date ${std.text.ascii_lower_str(login)}"
         .Repo { repo } => "repo ${repo.slug()}"
         .Contributors { repo } => "contributors ${repo.slug()}"
         .Refs { repo, find } => "refs ${repo.slug()} $find"
@@ -206,7 +216,7 @@ pub fn Query.key(q: Query) -> str {
 /// Whether the answer is a whole list, which the store then searches, sorts and cuts into pages.
 pub fn Query.is_whole_list(q: Query) -> bool {
     match q {
-        .ProfileStars { search, language, sort, .. } => !search.trim().is_empty() || !language.trim().is_empty() || sort == .MostStars
+        .ProfileStars { search, language, sort, repo_type, .. } => has_star_filter(search, repo_type, language) || sort == .MostStars
         .OrgPeople { search, .. } => !search.trim().is_empty()
         _ => false
     }
@@ -253,8 +263,8 @@ pub const MAX_ALL_REPOS_PAGES: u64 = 20
 pub fn Query.stale_time_ms(q: Query) -> u64 {
     match q {
         .Me | .Repo { .. } | .Notifications { .. } | .NotificationDetails { .. } | .Profile { .. } | .ResolveRef { .. } => APP_STALE_MS
-        // These may take several requests, or are about a year that is over.
-        .ProfileStars { .. } | .OrgPeople { .. } | .ProfileContributions { .. } => ALL_REPOS_STALE_MS
+        // These may take several requests, or are about a time that is over.
+        .ProfileStars { .. } | .OrgPeople { .. } | .ProfileContributions { .. } | .ProfileDayActivity { .. } => ALL_REPOS_STALE_MS
         .AllMyRepos => ALL_REPOS_STALE_MS
         .TicketRefs { .. } => TICKET_REFS_STALE_MS
         _ => 0
@@ -266,9 +276,9 @@ pub fn Query.prefetch_cost(q: Query) -> u64 {
     match q {
         // Up to 5 pages of a run's jobs.
         .RunJobs { .. } => 5
-        .ProfileStars { sort, page, .. } => if q.is_whole_list() { MAX_STARS_LISTED / 100 } else if page > MAX_GQL_DIRECT_PAGE || sort == .RecentlyActive { 2 } else { 1 }
-        // One for every 100 people on the way to a later page, and one for the page.
-        .OrgPeople { page, .. } => if q.is_whole_list() { MAX_PEOPLE_LISTED / 100 } else if page > MAX_GQL_DIRECT_PAGE { ((std.num.min(page, MAX_PEOPLE_PAGE) - 1) * PROFILE_REPOS_PER_PAGE + 99) / 100 + 1 } else { 1 }
+        .ProfileStars { sort, .. } => if q.is_whole_list() { MAX_STARS_LISTED / 100 } else if sort == .RecentlyActive { 2 } else { 1 }
+        // One for every 100 people when they are all asked for, and one more to get to a later page of too many.
+        .OrgPeople { page, .. } => if q.is_whole_list() { MAX_PEOPLE_LISTED / 100 } else { std.num.max(MAX_PEOPLE_LISTED / 100, ((std.num.min(std.num.max(page, 1), MAX_PEOPLE_PAGE) - 1) * PROFILE_REPOS_PER_PAGE + 99) / 100 + 1) }
         .AllMyRepos => 5
         .Notifications { .. } => 4
         .PullCommits { .. } => 3
@@ -520,7 +530,7 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
         .ProfileRepos { login, search, repo_type, language, sort, page } => {
             run_profile_repos(login, search, repo_type, language, sort, page)?
         }
-        .ProfileStars { login, sort, page, .. } => if q.is_whole_list() { list_stars(login)? } else { page_of_stars(login, sort, std.num.max(page, 1))? }
+        .ProfileStars { login, sort, page, after, before, .. } => if q.is_whole_list() { list_stars(login)? } else if sort == .RecentlyActive { page_of_active_stars(login, std.num.max(page, 1))? } else { page_of_stars(login, after, before)? }
         .OrgPeople { login, page, .. } => if q.is_whole_list() { list_people(login)? } else { page_of_people(login, std.num.max(page, 1))? }
         .ProfileContributions { login, year } => {
             let v = ask(.Graph {
@@ -530,6 +540,15 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             let .Some(owner) = at(v, "data.user") else { fail .NotFound }
             let .Some(calendar) = read_contribution_calendar(owner) else { fail .Refused { why: "GitHub returned no contributions for $year." } }
             .ProfileContributions { calendar }
+        }
+        .ProfileDayActivity { login, date } => {
+            if !is_date(date) { fail .Refused { why: "\"$date\" isn't a day." } }
+            let v = ask(.Graph {
+                query: "query($$login:String!){user(login:$$login){contributionsCollection(from:\"${date}T00:00:00Z\",to:\"${date}T23:59:59Z\"){$DAY_ACTIVITY}}}",
+                vars: [("login", login.clone())],
+            })?
+            let .Some(all) = at(v, "data.user.contributionsCollection") else { fail .NotFound }
+            .ProfileDayActivity { activity: read_day_activity(all) }
         }
         .Repo { repo } => {
             let v = ask(graph(repo, REPO))?
@@ -1108,6 +1127,16 @@ priv fn without_state(search: str) -> str {
     out.trim()
 }
 
+/// Whether `s` is like `2026-12-31`, and so can be a part of a question as it is.
+priv fn is_date(s: str) -> bool {
+    if s.len() != 10 { return false }
+    for i in 0..10u64 {
+        let b = s.byte(i)
+        if if i == 4 || i == 7 { b != '-' } else { b < '0' || b > '9' } { return false }
+    }
+    true
+}
+
 /// A search cursor is the base64 of its offset, so any page can be asked for directly.
 priv fn page_cursor(page: u64) -> str { if page <= 1 { "" } else { search_cursor((page - 1) * TICKETS_PER_PAGE) } }
 
@@ -1194,7 +1223,7 @@ priv struct RepoListFilter {
 /// ordering, private/shared repo visibility, and pagination beyond 1,000 results), or whether
 /// Search API is needed (free-text words, language filter, templates, or extra search qualifiers).
 priv fn analyze_repo_filter(search: str, repo_type: RepoTypeFilter, language: str, sort: RepoSort) -> RepoListFilter {
-    let use_search = !language.trim().is_empty() || repo_type == .Templates
+    let use_search = !language.trim().is_empty() || repo_type == .Templates || repo_type == .Mirrors
     let privacy = ""
     let is_fork: Option<bool> = .None
     let is_archived: Option<bool> = .None
@@ -1205,7 +1234,7 @@ priv fn analyze_repo_filter(search: str, repo_type: RepoTypeFilter, language: st
         .Sources => is_fork = .Some(false)
         .Forks => is_fork = .Some(true)
         .Archived => is_archived = .Some(true)
-        .All | .Templates => {}
+        .All | .Mirrors | .Templates => {}
     }
     let tokens = search_tokens(search)
     let i: u64 = 0
@@ -1458,34 +1487,47 @@ priv fn run_profile_repos(
 }
 
 /// What a list of stars shows of each. GitHub leaves out the open issues and pull requests there too, which take
-/// longer to count than all the rest.
-priv const STAR: str = "owner{login} name description primaryLanguage{name color} stargazerCount forkCount isPrivate isFork isArchived isTemplate pushedAt"
+/// longer to count than all the rest. The topics are searched too, and a repository has up to 20.
+priv const STAR: str = "owner{login} name description primaryLanguage{name color} stargazerCount forkCount isPrivate isFork isArchived isTemplate isMirror pushedAt repositoryTopics(first:20){nodes{topic{name}}}"
 
 /// What a page of them has besides.
-priv const STAR_MORE: str = "parent{nameWithOwner} licenseInfo{spdxId name} repositoryTopics(first:7){nodes{topic{name}}}"
+priv const STAR_MORE: str = "parent{nameWithOwner} licenseInfo{spdxId name}"
 
-priv fn stars_query(take: u64, after: str, each_: str) -> str {
-    let start = if after.is_empty() { "" } else { ",after:${quoted(after)}" }
-    "query($$login:String!){user(login:$$login){starredRepositories(first:$take$start,orderBy:{field:STARRED_AT,direction:DESC}){totalCount pageInfo{hasNextPage endCursor} nodes{$each_}}}}"
+/// Stars, the latest first. `range` is which of them, like `first:30`.
+priv fn stars_query(range: str, each_: str) -> str {
+    "query($$login:String!){user(login:$$login){starredRepositories($range,orderBy:{field:STARRED_AT,direction:DESC}){totalCount pageInfo{hasNextPage hasPreviousPage startCursor endCursor} nodes{$each_}}}}"
 }
 
-/// A page in the order of starring, or of activity.
-priv fn page_of_stars(login: str, sort: StarSort, page: u64) -> Answer needs { GitHub } fails { ApiError } {
-    let offset = (page - 1) * PROFILE_REPOS_PER_PAGE
-    if page <= MAX_GQL_DIRECT_PAGE && sort != .RecentlyActive {
-        let v = ask(.Graph { query: stars_query(offset + PROFILE_REPOS_PER_PAGE, "", "$STAR $STAR_MORE"), vars: [("login", login.clone())] })?
-        let .Some(user) = at(v, "data.user") else { fail .NotFound }
-        let all = each(user, "starredRepositories.nodes") { r => read_card(r) }
-        let repos: Vec<RepoCard> = []
-        for i in offset..all.len() { if !all[i].id.name.is_empty() { repos.push(all[i].clone()) } }
-        return .ProfileStars { repos, total: count(user, "starredRepositories.totalCount"), more: flag(user, "starredRepositories.pageInfo.hasNextPage") }
+/// The question for what the Stars tab shows. Only the page that shows needs to be known, so it is the same one
+/// whichever page it is taken for.
+pub fn stars_query_at(login: str, search: str, repo_type: RepoTypeFilter, language: str, star_sort: StarSort, page: u64, after: str, before: str) -> Query {
+    let sort = star_sort.effective(has_star_filter(search, repo_type, language))
+    if has_star_cursors(search, repo_type, language, star_sort) { return .ProfileStars { login: login.clone(), sort, after: after.clone(), before: if after.is_empty() { before.clone() } else { "" } } }
+    .ProfileStars { login: login.clone(), search: search.clone(), language: language.clone(), sort, page: std.num.max(page, 1), repo_type }
+}
+
+/// A page of the latest stars: the first one, or the one after or before a star.
+priv fn page_of_stars(login: str, after: str, before: str) -> Answer needs { GitHub } fails { ApiError } {
+    let range = if !after.is_empty() { "first:$PROFILE_REPOS_PER_PAGE,after:${quoted(after)}" } else if !before.is_empty() { "last:$PROFILE_REPOS_PER_PAGE,before:${quoted(before)}" } else { "first:$PROFILE_REPOS_PER_PAGE" }
+    let v = ask(.Graph { query: stars_query(range, "$STAR $STAR_MORE"), vars: [("login", login.clone())] })?
+    let .Some(user) = at(v, "data.user") else { fail .NotFound }
+    .ProfileStars {
+        repos: read_nonempty_cards(user, "starredRepositories.nodes"),
+        total: count(user, "starredRepositories.totalCount"),
+        more: flag(user, "starredRepositories.pageInfo.hasNextPage"),
+        start_cursor: text(user, "starredRepositories.pageInfo.startCursor"),
+        end_cursor: text(user, "starredRepositories.pageInfo.endCursor"),
+        has_previous: flag(user, "starredRepositories.pageInfo.hasPreviousPage"),
     }
-    // REST goes to any page at once, and knows the order of activity. Only one's own list has private repositories.
+}
+
+/// A page in the order of activity, which only REST knows.
+priv fn page_of_active_stars(login: str, page: u64) -> Answer needs { GitHub } fails { ApiError } {
+    // Only one's own list has private repositories.
     let v = ask(.Graph { query: "query($$login:String!){user(login:$$login){isViewer starredRepositories{totalCount}}}", vars: [("login", login.clone())] })?
     let .Some(user) = at(v, "data.user") else { fail .NotFound }
     let whose = if flag(user, "isViewer") { "user" } else { "users/${encoded(login)}" }
-    let order = if sort == .RecentlyActive { "&sort=updated" } else { "" }
-    let whole = std.text.from_utf8_lossy(GitHub.send(.Rest { path: "$whose/starred?per_page=$PROFILE_REPOS_PER_PAGE&page=$page$order", accept: "", head: true })?)
+    let whole = std.text.from_utf8_lossy(GitHub.send(.Rest { path: "$whose/starred?per_page=$PROFILE_REPOS_PER_PAGE&page=$page&sort=updated", accept: "", head: true })?)
     let (head, body) = if whole.starts_with("HTTP/") { split_head(whole) } else { ("", whole) }
     let rv = std.json.Value.parse(body) catch { _ => fail .Refused { why: "GitHub's answer couldn't be read." } }
     if !rv.is_array() { fail .Refused { why: "GitHub's answer couldn't be read." } }
@@ -1498,7 +1540,7 @@ priv fn list_stars(login: str) -> Answer needs { GitHub } fails { ApiError } {
     let total: u64 = 0
     let after = ""
     for _ in 0..(MAX_STARS_LISTED / 100) {
-        let v = ask(.Graph { query: stars_query(100, after, STAR), vars: [("login", login.clone())] })?
+        let v = ask(.Graph { query: stars_query(if after.is_empty() { "first:100" } else { "first:100,after:${quoted(after)}" }, STAR), vars: [("login", login.clone())] })?
         let .Some(user) = at(v, "data.user") else { fail .NotFound }
         for r in move read_nonempty_cards(user, "starredRepositories.nodes") { repos.push(move r) }
         total = count(user, "starredRepositories.totalCount")
@@ -1534,50 +1576,77 @@ priv fn is_forbidden(e: ApiError) -> bool {
     low.contains("forbidden") || low.contains("http 403") || low.contains("not accessible") || low.contains("access restrictions") || low.contains("saml") || low.contains("permission")
 }
 
-priv const PEOPLE: str = " edges{role node{login name avatarUrl(size:80)}}"
+priv const PEOPLE: str = " edges{role node{login name avatarUrl(size:80) viewerIsFollowing viewerCanFollow}}"
 
 priv fn hidden_people() -> Answer { .OrgPeople { members: [], total: 0, has_more: false, is_capped: false, is_private: true } }
 
+/// A page of an organization's people, or everyone when there aren't too many: GitHub shows them by login, and its
+/// API gives them in no order, so that takes all of them.
 priv fn page_of_people(login: str, page: u64) -> Answer needs { GitHub } fails { ApiError } {
     if page > MAX_PEOPLE_PAGE { return .OrgPeople { members: [], total: 0, has_more: false, is_capped: true } }
-    // The first pages come with what is before them. To get to others, the people on the way aren't asked for.
+    let .Some(first) = ask_people(login, 100, "", PEOPLE)? else { return hidden_people() }
+    let .Some(org) = at(first, "data.organization") else { fail .NotFound }
+    let total = count(org, "membersWithRole.totalCount")
+    let all = read_org_members(org)
+    let after = next_people(org, "")?
+    if total <= MAX_PEOPLE_LISTED || after.is_empty() { return rest_of_people(login, move all, total, after)? }
     let skip = (page - 1) * PROFILE_REPOS_PER_PAGE
     // The last page isn't a whole one.
     let take = std.num.min(PROFILE_REPOS_PER_PAGE, MAX_PEOPLE_LISTED - skip)
-    let after = ""
-    while page > MAX_GQL_DIRECT_PAGE && skip > 0 {
-        let step = std.num.min(skip, 100)
-        let .Some(v) = ask_people(login, step, after, "")? else { return hidden_people() }
-        after = if flag(v, "data.organization.membersWithRole.pageInfo.hasNextPage") { text(v, "data.organization.membersWithRole.pageInfo.endCursor") } else { "" }
-        if after.is_empty() { return .OrgPeople { members: [], total: count(v, "data.organization.membersWithRole.totalCount"), has_more: false, is_capped: false } }
-        skip -= step
-    }
-    let .Some(v) = ask_people(login, skip + take, after, PEOPLE)? else { return hidden_people() }
-    let .Some(org) = at(v, "data.organization") else { fail .NotFound }
-    let all = read_org_members(org)
-    let has_next = flag(org, "membersWithRole.pageInfo.hasNextPage")
     let is_last = page == MAX_PEOPLE_PAGE
-    .OrgPeople {
-        members: if skip < all.len() { [m.clone() for m in all.slice(skip, all.len())] } else { [] },
-        total: count(org, "membersWithRole.totalCount"), has_more: has_next && !is_last, is_capped: has_next && is_last,
+    // The first pages came with that.
+    if skip + take <= 100 {
+        return .OrgPeople { members: if skip < all.len() { [m.clone() for m in all.slice(skip, std.num.min(skip + take, all.len()))] } else { [] }, total, has_more: true, is_capped: false }
     }
+    // The people on the way to others aren't asked for. What is already here can be on the page too.
+    let way: u64 = 100
+    while way < skip {
+        let step = std.num.min(skip - way, 100)
+        let .Some(v) = ask_people(login, step, after, "")? else { return hidden_people() }
+        let .Some(there) = at(v, "data.organization") else { fail .NotFound }
+        after = next_people(there, after)?
+        if after.is_empty() { return .OrgPeople { members: [], total, has_more: false, is_capped: false } }
+        way += step
+    }
+    let members: Vec<OrgMember> = []
+    for i in skip..all.len() { members.push(all[i].clone()) }
+    let .Some(v) = ask_people(login, take - std.num.min(way - skip, take), after, PEOPLE)? else { return hidden_people() }
+    let .Some(there) = at(v, "data.organization") else { fail .NotFound }
+    for m in move read_org_members(there) { members.push(move m) }
+    let has_next = flag(there, "membersWithRole.pageInfo.hasNextPage")
+    .OrgPeople { members, total, has_more: has_next && !is_last, is_capped: has_next && is_last }
+}
+
+/// Where the people after those since `last` are, or nothing after the last ones. When GitHub says that there are more
+/// and not where, or leads back to the same ones, what is here isn't everyone and can't pass for it.
+priv fn next_people(org: std.json.Value, last: str) -> str fails { ApiError } {
+    if !flag(org, "membersWithRole.pageInfo.hasNextPage") { return "" }
+    let next = text(org, "membersWithRole.pageInfo.endCursor")
+    if next.is_empty() || next == last { fail .Refused { why: "GitHub didn't give everyone in this organization." } }
+    next
 }
 
 /// Everyone in an organization, up to `MAX_PEOPLE_LISTED`.
 priv fn list_people(login: str) -> Answer needs { GitHub } fails { ApiError } {
-    let members: Vec<OrgMember> = []
-    let total: u64 = 0
-    let after = ""
-    for _ in 0..(MAX_PEOPLE_LISTED / 100) {
+    let .Some(v) = ask_people(login, 100, "", PEOPLE)? else { return hidden_people() }
+    let .Some(org) = at(v, "data.organization") else { fail .NotFound }
+    rest_of_people(login, read_org_members(org), count(org, "membersWithRole.totalCount"), next_people(org, "")?)?
+}
+
+/// The first hundred people and those after them, by login when that is everyone.
+priv fn rest_of_people(login: str, move first: Vec<OrgMember>, total: u64, next: str) -> Answer needs { GitHub } fails { ApiError } {
+    let members = move first
+    let after = next.clone()
+    for _ in 1..(MAX_PEOPLE_LISTED / 100) {
+        if after.is_empty() { break }
         let .Some(v) = ask_people(login, 100, after, PEOPLE)? else { return hidden_people() }
         let .Some(org) = at(v, "data.organization") else { fail .NotFound }
         for m in move read_org_members(org) { members.push(move m) }
-        total = count(org, "membersWithRole.totalCount")
-        let next = if flag(org, "membersWithRole.pageInfo.hasNextPage") { text(org, "membersWithRole.pageInfo.endCursor") } else { "" }
-        if next.is_empty() || next == after { return .OrgPeople { members, total, has_more: false, is_capped: false } }
-        after = next
+        after = next_people(org, after)?
     }
-    .OrgPeople { members, total, has_more: false, is_capped: true }
+    if !after.is_empty() { return .OrgPeople { members, total, has_more: false, is_capped: true } }
+    members.sort_by { a, b => std.text.ascii_lower_str(a.login).cmp(std.text.ascii_lower_str(b.login)) }
+    .OrgPeople { members, total, has_more: false, is_capped: false, is_complete: true }
 }
 
 /// Builds the GitHub repository search query for a user or organization's Repositories tab. What would
@@ -1595,6 +1664,7 @@ priv fn profile_repos_search(
     let has_sort = false
     let has_archived = false
     let has_template = false
+    let has_mirror = false
     let has_visibility = false
     let has_language = false
     for w in move search_tokens(search) {
@@ -1614,6 +1684,7 @@ priv fn profile_repos_search(
         if tlow.starts_with("fork:") || tlow == "is:fork" { has_fork = true }
         if tlow.starts_with("archived:") || tlow == "is:archived" { has_archived = true }
         if tlow.starts_with("template:") || tlow == "is:template" { has_template = true }
+        if tlow.starts_with("mirror:") { has_mirror = true }
         if tlow == "is:public" || tlow == "is:private" || tlow.starts_with("visibility:") { has_visibility = true }
         if tlow.starts_with("language:") || tlow.starts_with("lang:") { has_language = true }
         words.push(token)
@@ -1625,6 +1696,7 @@ priv fn profile_repos_search(
         .Sources => if !has_fork { out.push(" fork:false"); has_fork = true }
         .Forks => if !has_fork { out.push(" fork:only"); has_fork = true }
         .Archived => if !has_archived { out.push(" archived:true") }
+        .Mirrors => if !has_mirror { out.push(" mirror:true") }
         .Templates => if !has_template { out.push(" template:true") }
         .All => {}
     }
@@ -1761,6 +1833,7 @@ priv const MY_REPOS: str = "{viewer{repositories(first:60,orderBy:{field:PUSHED_
 priv const ALL_MY_REPOS_FIRST: str = "{viewer{repositories(first:100,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){pageInfo{hasNextPage endCursor} nodes{...R}}}}"
 priv const ALL_MY_REPOS_NEXT: str = "query($$cursor:String!){viewer{repositories(first:100,after:$$cursor,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){pageInfo{hasNextPage endCursor} nodes{...R}}}}"
 priv const FIND_REPOS: str = "query($$q:String!){search(query:$$q,type:REPOSITORY,first:30){nodes{...R}}}"
+priv const DAY_ACTIVITY: str = "totalCommitContributions totalIssueContributions totalPullRequestContributions totalPullRequestReviewContributions totalRepositoryContributions restrictedContributionsCount commitContributionsByRepository(maxRepositories:25){repository{nameWithOwner} contributions{totalCount}} issueContributionsByRepository(maxRepositories:25){repository{nameWithOwner} contributions{totalCount}} pullRequestContributionsByRepository(maxRepositories:25){repository{nameWithOwner} contributions{totalCount}} pullRequestReviewContributionsByRepository(maxRepositories:25){repository{nameWithOwner} contributions{totalCount}}"
 priv const CONTRIBUTIONS: str = "contributionYears totalCommitContributions totalIssueContributions totalPullRequestContributions totalPullRequestReviewContributions totalRepositoryContributions totalRepositoriesWithContributedCommits restrictedContributionsCount contributionCalendar{totalContributions weeks{contributionDays{date contributionCount contributionLevel}}}"
 priv const PROFILE: str = "query($$login:String!,$$u:String!,$$o:String!){repositoryOwner(login:$$login){__typename login avatarUrl(size:260) ...on User{id name bio pronouns company location email websiteUrl twitterUsername socialAccounts(first:10){nodes{provider url displayName}} status{emoji emojiHTML message} followers{totalCount} following{totalCount} repositories(ownerAffiliations:OWNER){totalCount} publicRepos:repositories(privacy:PUBLIC,ownerAffiliations:OWNER){totalCount} starredRepositories{totalCount} isDeveloperProgramMember isGitHubStar isCampusExpert hasSponsorsListing sponsorshipsAsSponsor{totalCount} createdAt isViewer viewerCanFollow viewerIsFollowing organizations(first:20){nodes{login avatarUrl(size:80)}} pinnedItems(first:6,types:REPOSITORY){nodes{...R}} popular:repositories(first:6,privacy:PUBLIC,ownerAffiliations:OWNER,orderBy:{field:STARGAZERS,direction:DESC}){nodes{...R}} langSample:repositories(first:100,ownerAffiliations:OWNER,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{isPrivate primaryLanguage{name color}}} contributionsCollection{$CONTRIBUTIONS}} ...on Organization{id name description location email websiteUrl twitterUsername membersWithRole(first:12){totalCount nodes{login avatarUrl(size:80)}} repositories{totalCount} publicRepos:repositories(privacy:PUBLIC){totalCount} hasSponsorsListing sponsorshipsAsSponsor{totalCount} createdAt isVerified viewerIsAMember viewerIsFollowing pinnedItems(first:6,types:REPOSITORY){nodes{...R}} popular:repositories(first:6,privacy:PUBLIC,orderBy:{field:STARGAZERS,direction:DESC}){nodes{...R}} recent:repositories(first:10,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{...R}} langSample:repositories(first:100,orderBy:{field:PUSHED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{isPrivate primaryLanguage{name color} repositoryTopics(first:20){nodes{topic{name}}}}}}} userReadme:search(query:$$u,type:REPOSITORY,first:1){nodes{...on Repository{owner{login} name isPrivate root:object(expression:\"HEAD:\"){...on Tree{entries{name type}}}}}} orgReadme:search(query:$$o,type:REPOSITORY,first:1){nodes{...on Repository{owner{login} name isPrivate profileDir:object(expression:\"HEAD:profile\"){...on Tree{entries{name type}}}}}}}"
 priv const ORG_LANG_SAMPLE_NEXT: str = "query($$login:String!,$$cursor:String!){repositoryOwner(login:$$login){...on Organization{langSample:repositories(first:100,after:$$cursor,orderBy:{field:PUSHED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{isPrivate primaryLanguage{name color} repositoryTopics(first:20){nodes{topic{name}}}}}}}}"

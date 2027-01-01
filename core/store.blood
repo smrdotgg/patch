@@ -134,7 +134,7 @@ priv fn is_notification_details_key(key: str) -> bool {
 
 priv fn stale_time_for_key(key: str) -> u64 {
     if key == "me" || key.starts_with("repo ") || key.starts_with("profile ") || key.starts_with("resolve-ref ") || is_notifications_key(key) || is_notification_details_key(key) { APP_STALE_MS }
-    else if key == "all-my-repos" || key.starts_with("profile-stars") || key.starts_with("org-people") || key.starts_with("profile-contributions") { ALL_REPOS_STALE_MS }
+    else if key == "all-my-repos" || key.starts_with("profile-stars") || key.starts_with("org-people") || key.starts_with("profile-contributions") || key.starts_with("profile-day") { ALL_REPOS_STALE_MS }
     else if key.starts_with("ticket-refs ") { TICKET_REFS_STALE_MS }
     else { 0 }
 }
@@ -1702,11 +1702,46 @@ pub fn Store.invalidate_profile(mut s: Store, login: str) {
     }
 }
 
-/// Immediately updates `viewer_is_following` and `followers` on the cached `Profile` for `login`,
-/// cancels pending disk saves, and invalidates the profile entry so the next `sync` reconciles.
+/// Shows whether someone is followed wherever they are listed as a member of an organization. Those lists may have
+/// taken many requests, so they aren't asked for again, but one that is on its way may be from before this.
+priv fn Store.apply_follow_to_members(mut s: Store, login: str, following: bool) -> bool {
+    let low = std.text.ascii_lower_str(login)
+    let keys: Vec<str> = []
+    s.asked.for_each { key, _ => if key.starts_with("org-people") { keys.push(key.clone()) } }
+    for key in s.prefetch_inflight.items_view() { if key.starts_with("org-people") { let _ = s.prefetch_stale.insert(key.clone()) } }
+    let hit = false
+    for key in keys {
+        if s.asked.lookup(key) is .Some(a) && a.loading { s.asked.insert(key.clone(), Asked { stale: true, invalidated: true, ..a }) }
+        let .Some(ans) = s.answers.remove(key) else { continue }
+        let (next, found): (Answer, bool) = match move ans {
+            .OrgPeople { members, total, has_more, is_capped, is_private, is_complete } => {
+                let found = false
+                for m in mut members { if std.text.ascii_lower_str(m.login) == low { m.viewer_is_following = following; found = true } }
+                (.OrgPeople { members: move members, total, has_more, is_capped, is_private, is_complete }, found)
+            }
+            other => (move other, false)
+        }
+        s.answers.insert(key.clone(), move next)
+        if !found { continue }
+        hit = true
+        // What is on disk says otherwise.
+        s.cancel_disk_save(key)
+        if s.disk.remove(key) is .Some(_) { s.disk_deletes.push(key.clone()) }
+        if s.asked.lookup(key) is .Some(a) && a.on_disk { s.disk_deletes.push(key.clone()); s.asked.insert(key.clone(), Asked { on_disk: false, ..a }) }
+    }
+    hit
+}
+
+/// Immediately updates `viewer_is_following` and `followers` on the cached `Profile` for `login`, and on the lists
+/// of people they are in, cancels pending disk saves, and invalidates the profile entry so the next `sync` reconciles.
 pub fn Store.apply_follow(mut s: Store, login: str, following: bool) -> bool {
+    let listed = s.apply_follow_to_members(login, following)
     let key = Query.Profile { login: login.clone() }.key()
-    let .Some(ans) = s.answers.remove(key) else { return false }
+    let .Some(ans) = s.answers.remove(key) else {
+        // What is on disk or on its way may be from before this.
+        s.invalidate_profile(login)
+        return listed
+    }
     let (next, hit): (Answer, bool) = match move ans {
         .Profile { profile } => {
             if profile.viewer_is_following != following {
@@ -1723,7 +1758,20 @@ pub fn Store.apply_follow(mut s: Store, login: str, following: bool) -> bool {
     }
     s.answers.insert(key, move next)
     if hit { s.invalidate_profile(login) }
-    hit
+    hit || listed
+}
+
+/// Someone on a list of an organization's people, in any case.
+pub fn Store.org_member(s: Store, org: str, login: str) -> Option<OrgMember> {
+    let low = std.text.ascii_lower_str(login)
+    let who = std.text.ascii_lower_str(org)
+    let out: Option<OrgMember> = .None
+    s.answers.for_each { key, a =>
+        if key.starts_with("org-people") && key.ends_with(" $who") && a is .OrgPeople { members, .. } {
+            for m in members { if std.text.ascii_lower_str(m.login) == low { out = .Some(m.clone()) } }
+        }
+    }
+    out
 }
 
 pub fn Store.repo(s: Store, id: RepoId) -> Option<view RepoInfo> {
@@ -1785,6 +1833,10 @@ pub struct Listed<T> {
     pub more: bool
     /// Whether there are others that couldn't be looked through.
     pub is_capped: bool
+    /// Of the first and the last item, where pages go by that.
+    pub start_cursor: str = ""
+    pub end_cursor: str = ""
+    pub has_previous: bool = false
 }
 
 /// Cuts a page out of everything that matched.
@@ -1808,22 +1860,38 @@ priv fn has_words(search: str, texts: Vec<str>) -> bool {
 }
 
 /// What someone starred, searched, filtered and sorted.
-pub fn Store.profile_stars(s: Store, login: str, search: str, language: str, sort: StarSort, page: u64) -> Option<Listed<RepoCard>> {
-    let q = Query.ProfileStars { login: login.clone(), search: search.clone(), language: language.clone(), sort, page }
-    let .Some(.ProfileStars { repos, total, more, is_capped }) = s.look(q) else { return .None }
-    if !q.is_whole_list() { return .Some(Listed { items: repos.clone(), total, more, is_capped }) }
+pub fn Store.profile_stars(s: Store, login: str, search: str, language: str, sort: StarSort, page: u64, repo_type: RepoTypeFilter = .All, after: str = "", before: str = "") -> Option<Listed<RepoCard>> {
+    let q = stars_query_at(login, search, repo_type, language, sort, page, after, before)
+    let .Some(.ProfileStars { repos, total, more, is_capped, start_cursor, end_cursor, has_previous }) = s.look(q) else { return .None }
+    if !q.is_whole_list() { return .Some(Listed { items: repos.clone(), total, more, is_capped, start_cursor: start_cursor.clone(), end_cursor: end_cursor.clone(), has_previous }) }
     let lang = std.text.ascii_lower_str(language.trim())
     let found: Vec<RepoCard> = []
     for r in repos {
         if !lang.is_empty() && !is_language(r.language, lang) { continue }
-        if has_words(search, [r.id.slug(), r.about.clone()]) { found.push(r.clone()) }
+        if !is_of_type(r, repo_type) { continue }
+        let texts: Vec<str> = [r.id.slug(), r.about.clone()]
+        for t in r.topics { texts.push(t.clone()) }
+        if has_words(search, texts) { found.push(r.clone()) }
     }
-    match sort {
-        .RecentlyStarred => {}
+    match sort.effective(has_star_filter(search, repo_type, language)) {
+        .Default | .RecentlyStarred => {}
         .RecentlyActive => found.sort_by { a, b => b.pushed.cmp(a.pushed) }
         .MostStars => found.sort_by { a, b => b.stars.cmp(a.stars) }
     }
     .Some(page_of(move found, page, is_capped))
+}
+
+priv fn is_of_type(r: RepoCard, t: RepoTypeFilter) -> bool {
+    match t {
+        .All => true
+        .Public => !r.is_private
+        .Private => r.is_private
+        .Sources => !r.is_fork
+        .Forks => r.is_fork
+        .Archived => r.is_archived
+        .Mirrors => r.is_mirror
+        .Templates => r.is_template
+    }
 }
 
 /// GitHub's addresses have `jupyter-notebook` for `Jupyter Notebook`.
@@ -1832,11 +1900,33 @@ priv fn is_language(name: str, low: str) -> bool {
     n == low || n.replace(" ", "-") == low
 }
 
+/// The question whose answer has a page of an organization's people: when everyone is here already it is the one that
+/// got them, whatever page that was for. While one that may get everyone is on its way, that is waited for.
+pub fn Store.org_people_query(s: Store, login: str, search: str, page: u64) -> Query {
+    let own = Query.OrgPeople { login: login.clone(), search: search.clone(), page }
+    let others: Vec<Query> = [.OrgPeople { login: login.clone(), search: "a" }]
+    for n in 1..=MAX_PEOPLE_PAGE { others.push(.OrgPeople { login: login.clone(), page: n }) }
+    if s.has_everyone(own) { return own }
+    for q in others { if s.has_everyone(q) { return q.clone() } }
+    // With more people than can be listed, each page is another answer.
+    if s.look(own) is .Some(_) || s.is_out(own) || s.profile(login) is .Some(p) && p.members > MAX_PEOPLE_LISTED { return own }
+    for q in others { if s.is_out(q) { return q.clone() } }
+    own
+}
+
+/// Whether an answer is about all of an organization's people: who they are, or that GitHub won't tell.
+priv fn Store.has_everyone(s: Store, q: Query) -> bool { s.look(q) is .Some(.OrgPeople { is_complete, is_private, .. }) && (is_complete || is_private) }
+
+/// Whether GitHub is being asked this, also ahead of time.
+priv fn Store.is_out(s: Store, q: Query) -> bool {
+    let key = q.key()
+    s.inflight.contains(key) || s.retrying.contains(key) || s.prefetch_inflight.contains(key)
+}
+
 /// Who is in an organization, by name or login. The flag says that GitHub won't tell.
 pub fn Store.org_people(s: Store, login: str, search: str, page: u64) -> Option<(Listed<OrgMember>, bool)> {
-    let q = Query.OrgPeople { login: login.clone(), search: search.clone(), page }
-    let .Some(.OrgPeople { members, total, has_more, is_capped, is_private }) = s.look(q) else { return .None }
-    if !q.is_whole_list() { return .Some((Listed { items: members.clone(), total, more: has_more, is_capped }, is_private)) }
+    let .Some(.OrgPeople { members, total, has_more, is_capped, is_private, is_complete }) = s.look(s.org_people_query(login, search, page)) else { return .None }
+    if !is_complete && search.trim().is_empty() { return .Some((Listed { items: members.clone(), total, more: has_more, is_capped }, is_private)) }
     let words = search.trim()
     let bare = if words.starts_with("@") { words[1..words.len()].clone() } else { words }
     .Some((page_of([m.clone() for m in members if has_words(bare, [m.login.clone(), m.name.clone()])], page, is_capped), is_private))

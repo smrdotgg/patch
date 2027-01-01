@@ -32,7 +32,13 @@ pub enum Page {
         page: u64 = 1
         org_hint: bool = false
         /// The order on the Stars tab, which has other ones than `sort`.
-        star_sort: StarSort = .RecentlyStarred
+        star_sort: StarSort = .Default
+        /// The star that the page comes after or before, as GitHub names it. Nobody counted the pages up to an
+        /// address with one of these, and `page` is 0 there.
+        after: str = ""
+        before: str = ""
+        /// What the address of a Stars tab has in `type=` that can't be told from what GitHub's API says.
+        odd_type: str = ""
     }
     /// A folder. `rev` empty means the default branch.
     Code { repo: RepoId, rev: str, path: str }
@@ -114,7 +120,7 @@ pub fn Page.url(p: Page) -> str {
                 "$site/notifications?query=$q"
             }
         }
-        .Profile { login, tab, search, repo_type, language, sort, page, org_hint, star_sort } => profile_web_url(login, org_hint, tab, search, repo_type, language, sort, page, star_sort)
+        .Profile { org_hint, .. } => p.profile_url(org_hint)
         .Code { repo, rev, path } => {
             if rev.is_empty() && path.is_empty() { return "$site/${repo.slug()}" }
             "$site/${repo.slug()}/tree/${encoded(if rev.is_empty() { "HEAD" } else { rev })}${if path.is_empty() { "" } else { "/${encoded(path)}" }}"
@@ -163,17 +169,37 @@ pub fn profile_web_url(
     language: str,
     sort: RepoSort,
     page: u64,
-    star_sort: StarSort = .RecentlyStarred,
+    star_sort: StarSort = .Default,
+    after: str = "",
+    before: str = "",
+    odd_type: str = "",
 ) -> str {
     let site = "https://github.com"
     match tab {
-        .Overview => "$site/${encoded(login)}"
+        // An organization's has its latest repositories, which can be filtered right there.
+        .Overview => {
+            let parts: Vec<str> = []
+            push_param(mut parts, "q", if sort != .Pushed && has_sort_qualifier(search) { strip_sort_qualifiers(search) } else { search.clone() })
+            push_param(mut parts, "type", repo_type.param())
+            push_param(mut parts, "language", language)
+            push_param(mut parts, "sort", sort.param())
+            if parts.len() == 0 { "$site/${encoded(login)}" } else { "$site/${encoded(login)}?${std.text.join(parts, "&")}" }
+        }
+        // GitHub doesn't number these pages, and shows the first one for `page=2`. What a search or a language finds
+        // goes by offset. Other orders and types have cursors that GitHub's API doesn't give, so those lead to the
+        // first page.
         .Stars => {
-            let parts: Vec<str> = ["tab=stars"]
+            let parts: Vec<str> = []
+            if has_star_offsets(search, language) {
+                if page > 1 && odd_type.is_empty() { push_param(mut parts, "after", offset_cursor((page - 1) * PROFILE_REPOS_PER_PAGE)) }
+            } else if has_star_cursors(search, repo_type, language, star_sort) && odd_type.is_empty() {
+                if !after.is_empty() { push_param(mut parts, "after", after) } else { push_param(mut parts, "before", before) }
+            }
+            parts.push("tab=stars")
             push_param(mut parts, "q", search)
+            push_param(mut parts, "type", if odd_type.is_empty() { repo_type.param() } else { odd_type.clone() })
             push_param(mut parts, "language", language)
             push_param(mut parts, "sort", star_sort.param())
-            if page > 1 { parts.push("page=$page") }
             "$site/${encoded(login)}?${std.text.join(parts, "&")}"
         }
         .People => {
@@ -190,6 +216,7 @@ pub fn profile_web_url(
                 let has_fork = false
                 let has_archived = false
                 let has_template = false
+                let has_mirror = false
                 let has_visibility = false
                 let has_lang = false
                 let has_sort = false
@@ -202,6 +229,7 @@ pub fn profile_web_url(
                     if low.starts_with("fork:") || low == "is:fork" { has_fork = true }
                     if low.starts_with("archived:") || low == "is:archived" { has_archived = true }
                     if low.starts_with("template:") || low == "is:template" { has_template = true }
+                    if low.starts_with("mirror:") { has_mirror = true }
                     if low.starts_with("visibility:") || low == "is:public" || low == "is:private" { has_visibility = true }
                     if low.starts_with("lang:") || low.starts_with("language:") { has_lang = true }
                     q_parts.push(tok)
@@ -212,6 +240,7 @@ pub fn profile_web_url(
                     .Sources => if !has_fork { q_parts.push("fork:false") }
                     .Forks => if !has_fork { q_parts.push("fork:true") }
                     .Archived => if !has_archived { q_parts.push("archived:true") }
+                    .Mirrors => if !has_mirror { q_parts.push("mirror:true") }
                     .Templates => if !has_template { q_parts.push("template:true") }
                     .All => {}
                 }
@@ -259,6 +288,30 @@ pub fn profile_web_url(
     }
 }
 
+/// Whether GitHub's pages of someone's stars go by offset.
+priv fn has_star_offsets(search: str, language: str) -> bool { !search.trim().is_empty() || !language.trim().is_empty() }
+
+/// Whether the pages of someone's stars go by the cursors that the API has too: when they are all there, the latest first.
+pub fn has_star_cursors(search: str, repo_type: RepoTypeFilter, language: str, star_sort: StarSort) -> bool {
+    !has_star_filter(search, repo_type, language) && star_sort.effective(false) == .RecentlyStarred
+}
+
+/// Whether a page after the first has an address that leads to the first one, as GitHub's API doesn't say what comes
+/// after it in such an order or of such a type.
+pub fn stars_open_first(search: str, repo_type: RepoTypeFilter, language: str, star_sort: StarSort, page: u64) -> bool {
+    page > 1 && !has_star_offsets(search, language) && !has_star_cursors(search, repo_type, language, star_sort)
+}
+
+priv fn offset_cursor(offset: u64) -> str { std.enc.base64_str("cursor:$offset", .Standard) }
+
+/// The offset in such a cursor, or 0 when it is of another kind.
+priv fn cursor_offset(cursor: str) -> u64 {
+    let bytes = std.enc.base64_decode_vec(cursor.trim(), .Standard) catch { _ => return 0 }
+    let words = std.text.from_utf8_lossy(bytes)
+    if !words.starts_with("cursor:") { return 0 }
+    std.num.parse_u64(words[7..words.len()].clone()) ?? 0
+}
+
 /// Adds `name=value` to a query, or nothing for an empty value.
 priv fn push_param(mut parts: Vec<str>, name: str, value: str) {
     if value.is_empty() { return }
@@ -270,7 +323,7 @@ priv fn push_param(mut parts: Vec<str>, name: str, value: str) {
 /// Its address on github.com, accounting for whether a loaded Profile page is an organization.
 pub fn Page.profile_url(p: Page, is_org: bool) -> str {
     match p {
-        .Profile { login, tab, search, repo_type, language, sort, page, org_hint, star_sort } => profile_web_url(login, is_org || org_hint, tab, search, repo_type, language, sort, page, star_sort)
+        .Profile { login, tab, search, repo_type, language, sort, page, org_hint, star_sort, after, before, odd_type } => profile_web_url(login, is_org || org_hint, tab, search, repo_type, language, sort, page, star_sort, after, before, odd_type)
         _ => p.url()
     }
 }
@@ -661,8 +714,27 @@ priv struct ProfileParams {
     repo_type: RepoTypeFilter = .All
     language: str = ""
     sort: RepoSort = .Pushed
-    star_sort: StarSort = .RecentlyStarred
+    star_sort: StarSort = .Default
     page: u64 = 1
+    /// What `type=` says.
+    kind: str = ""
+    after: str = ""
+    before: str = ""
+}
+
+/// The Stars tab as GitHub shows it at such an address.
+priv fn read_stars_address(login: str, x: ProfileParams) -> Page {
+    let (repo_type, odd_type) = parse_star_type(x.kind)
+    let first = Page.Profile { login: login.clone(), tab: .Stars, search: x.search.clone(), repo_type, language: x.language.clone(), star_sort: x.star_sort, odd_type: odd_type.clone() }
+    if !odd_type.is_empty() { return first }
+    if has_star_offsets(x.search, x.language) {
+        // Before the 31st is the first page, which ends with the 30th.
+        let back = cursor_offset(x.before)
+        let page = if !x.after.is_empty() { cursor_offset(x.after) / PROFILE_REPOS_PER_PAGE + 1 } else if back > 0 { (back - 1) / PROFILE_REPOS_PER_PAGE } else { 1 }
+        return .Profile { login: login.clone(), tab: .Stars, search: x.search.clone(), repo_type, language: x.language.clone(), star_sort: x.star_sort, page: std.num.clamp(page, 1, MAX_PROFILE_REPOS_PAGE) }
+    }
+    if x.after.is_empty() && x.before.is_empty() || !has_star_cursors(x.search, repo_type, x.language, x.star_sort) { return first }
+    .Profile { login: login.clone(), tab: .Stars, star_sort: x.star_sort, page: 0, after: x.after.clone(), before: if x.after.is_empty() { x.before.clone() } else { "" } }
 }
 
 /// Reads a URL tail's query string (ignoring any `#fragment`).
@@ -684,7 +756,9 @@ priv fn profile_query_params(tail: str) -> ProfileParams {
             "tab" => out.tab = std.text.ascii_lower_str(val)
             // The People page has the longer name.
             "q" | "query" => out.search = val
-            "type" => out.repo_type = RepoTypeFilter.parse(val)
+            "type" => { out.repo_type = RepoTypeFilter.parse(val); out.kind = val }
+            "after" => out.after = val.trim()
+            "before" => out.before = val.trim()
             "language" => out.language = val.trim().clone()
             "sort" => { out.sort = RepoSort.parse(val); out.star_sort = StarSort.parse(val) }
             "page" => {
@@ -706,9 +780,9 @@ priv fn read_address(tail: str) -> Option<Page> {
         if !is_profile_login(p[0]) { return .None }
         let x = profile_query_params(tail)
         return match x.tab {
-            "" | "overview" => .Some(.Profile { login: p[0].clone(), tab: .Overview })
+            "" | "overview" => .Some(.Profile { login: p[0].clone(), tab: .Overview, search: x.search, repo_type: x.repo_type, language: x.language, sort: x.sort })
             "repositories" => .Some(.Profile { login: p[0].clone(), tab: .Repositories, search: x.search, repo_type: x.repo_type, language: x.language, sort: x.sort, page: x.page })
-            "stars" => .Some(.Profile { login: p[0].clone(), tab: .Stars, search: x.search, language: x.language, star_sort: x.star_sort, page: x.page })
+            "stars" => .Some(read_stars_address(p[0], x))
             _ => .None
         }
     }
@@ -840,13 +914,16 @@ priv fn push_wave1_wants(p: Page, s: Store, mut out: Vec<Query>) {
                 out.push(all_notifications_query())
             }
         }
-        .Profile { login, tab, search, repo_type, language, sort, page, star_sort, .. } => {
+        .Profile { login, tab, search, repo_type, language, sort, page, star_sort, after, before, odd_type, .. } => {
             out.push(.Profile { login: login.clone() })
             match tab {
-                .Overview => {}
+                // What a filter finds among an organization's repositories. A person's page doesn't have that.
+                .Overview => if has_repo_filter(search, repo_type, language, sort) && !(s.profile(login) is .Some(prof) && prof.kind == .User) {
+                    out.push(.ProfileRepos { login: login.clone(), search: search.clone(), repo_type, language: language.clone(), sort, page: 1 })
+                }
                 .Repositories => out.push(.ProfileRepos { login: login.clone(), search: search.clone(), repo_type, language: language.clone(), sort, page })
-                .Stars => out.push(.ProfileStars { login: login.clone(), search: search.clone(), language: language.clone(), sort: star_sort, page })
-                .People => out.push(.OrgPeople { login: login.clone(), search: search.clone(), page })
+                .Stars => if odd_type.is_empty() { out.push(stars_query_at(login, search, repo_type, language, star_sort, page, after, before)) }
+                .People => out.push(s.org_people_query(login, search, page))
             }
         }
         .Code { repo, rev, path } => {
