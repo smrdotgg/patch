@@ -10,6 +10,13 @@ const MARK: str = "![Uploading image.png…]()"
 /// A clipboard with this on it.
 layer Holding(move image: patch.ClipboardRead): patch_gui.Clipboard {
     fn image() -> patch.ClipboardRead { image.clone() }
+    fn pick() -> patch.FilePick { .Cancelled }
+}
+
+/// A file dialog that this is picked in.
+layer Picking(move picked: patch.FilePick): patch_gui.Clipboard {
+    fn image() -> patch.ClipboardRead { .Empty }
+    fn pick() -> patch.FilePick { picked.clone() }
 }
 
 /// GitHub, when it takes every picture, or fails with `why`.
@@ -47,7 +54,7 @@ fn seq(a: patch_gui.App, target: patch_gui.PadTarget) -> u64 { a.writing(target)
 fn is_ready(a: patch_gui.App, target: patch_gui.PadTarget) -> bool { match target { .NewIssue => a.draft.is_ready(), .Reply => a.compose.is_ready(), .Edit => a.edit.is_ready(), _ => false } }
 fn error(a: patch_gui.App, target: patch_gui.PadTarget) -> str { match target { .NewIssue => a.draft.error.clone(), .Reply => a.compose.why.clone(), .Edit => a.edit.error.clone(), _ => "" } }
 /// Presses the button that sends a pad's text.
-fn send(mut a: patch_gui.App, target: patch_gui.PadTarget) { a.act(match target { .NewIssue => .Create, .NewPull => .Pull { act: .Create }, .Reply => .Comment, .Edit => .SaveEdit, .Merge => .ConfirmMerge, .Review => .SubmitReview, .TalkReply | .LineNote => .SendNote { target } }) }
+fn send(mut a: patch_gui.App, target: patch_gui.PadTarget) { a.act(match target { .NewIssue => .Create, .NewPull => .Pull { act: .Create }, .Reply => .Comment, .Edit => .SaveEdit, .Merge => .ConfirmMerge, .Review => .SubmitReview, .TalkReply | .LineNote => .SendNote { target }, .Area { .. } => .Create }) }
 fn insert(mut a: patch_gui.App, target: patch_gui.PadTarget, words: str) { a.write(target, .Insert { text: words.clone() }) }
 fn undo(mut a: patch_gui.App, target: patch_gui.PadTarget) { a.write(target, .Edit { key: .Undo }) }
 
@@ -892,23 +899,22 @@ test "a new issue waits for its pictures, at every width" {
             d.a.dark = dark
             d.type_in("Crash")
             d.click("main", ["write", "Description"])
-            let end = d.end()
-            let (.Some(cancel), .Some(create)) = (d.find(end, ["end", "Cancel"]), d.find(end, ["end", "Create"])) else { assert false; return }
+            let (.Some(cancel), .Some(create)) = (d.end(["end", "Cancel"]), d.end(["end", "Create"])) else { assert false; return }
             let one = paste(mut d.a, .NewIssue, some_picture())
             let two = paste(mut d.a, .NewIssue, some_picture())
             d.show()
             assert d.says("Uploading 2 images…")
-            let (.Some(note), .Some(row), .Some(c), .Some(b)) = (d.find(end, ["end", "uploads"]), d.find(end, ["end"]), d.find(end, ["end", "Cancel"]), d.find(end, ["end", "Create"])) else { assert false; return }
+            let (.Some(note), .Some(row), .Some(c), .Some(b)) = (d.end(["end", "uploads"]), d.end(["end"]), d.end(["end", "Cancel"]), d.end(["end", "Create"])) else { assert false; return }
             // Nothing moves sideways, and the pad has room for both.
             assert is_in(note, row) && note.x + note.w <= c.x && c.x == cancel.x && b.x == create.x && b.w == create.w && note.y >= c.y && note.y + note.h <= c.y + c.h
-            d.click(end, ["end", "Create"])
+            d.click_end(["end", "Create"])
             d.key(.Enter, CMD)
             assert !d.a.draft.sending && d.a.errands.len() == 0
             work(mut d.a, one[0])
             work(mut d.a, two[0], .Empty, .Some(.Offline))
             d.show()
-            assert d.body() == TAG && d.says(patch_gui.UPLOAD_FAILED) && !d.says("Couldn't create the issue") && d.find(end, ["end", "uploads"]) is .None
-            d.click(end, ["end", "Create"])
+            assert d.body() == TAG && d.says(patch_gui.UPLOAD_FAILED) && !d.says("Couldn't create the issue") && d.end(["end", "uploads"]) is .None
+            d.click_end(["end", "Create"])
             assert d.a.draft.sending && d.a.draft.error == ""
             d.answer(.Err(.Offline))
             assert d.says("Couldn't create the issue") && !d.says(patch_gui.UPLOAD_FAILED)
@@ -988,3 +994,63 @@ test "an edited comment waits for its pictures, at every width" {
 
 /// The same box further down.
 fn lower(r: ui.Rect, y: f32) -> ui.Rect { ui.Rect { y, ..r } }
+
+/// Has the person pick `what` in the dialog that is open.
+fn pick(mut a: patch_gui.App, what: patch.FilePick) {
+    for e in a.take_errands() {
+        let r = provide { Picking(what.clone()), Host(.None) } { e.run() }
+        a.report(move r)
+    }
+}
+
+test "an image from a file goes where the caret is, in any pad" {
+    for t in PADS {
+        let a = open(t)
+        insert(mut a, t, "ab")
+        a.write(t, .Edit { key: .Move { unit: .Grapheme, right: false, extend: false } })
+        a.act(.Attach { target: t })
+        assert a.picking != 0 && a.errands.len() == 1 && a.errands[0].work is .PickImage { target, .. } && target == t
+        // There is one dialog at a time, and writing goes on meanwhile.
+        a.act(.Attach { target: t })
+        assert a.errands.len() == 1
+        insert(mut a, t, "-")
+        pick(mut a, .Image { image: picture("shot.png") })
+        assert a.picking == 0 && text(a, t) == "a-![Uploading shot.png…]()b" && a.errands.len() == 1
+        for e in a.take_errands() { work(mut a, e) }
+        assert text(a, t) == "a-${TAG}b" && !a.writing(t).is_waiting() && error(a, t) == ""
+    }
+}
+
+test "a file that can't be used says why, and cancelling says nothing" {
+    for t in PADS {
+        for x in [
+            (patch.FilePick.Cancelled, ""),
+            (.NotImage { name: "notes.txt" }, "notes.txt isn't an image"),
+            (.TooLarge { name: "big.png" }, "larger than 10 MB"),
+            (.NoDialog, "paste the image instead"),
+        ] {
+            let a = open(t)
+            insert(mut a, t, "ab")
+            a.act(.Attach { target: t })
+            pick(mut a, x.0)
+            assert text(a, t) == "ab" && a.picking == 0 && a.errands.len() == 0 && !a.writing(t).is_waiting()
+            assert if x.1.is_empty() { error(a, t) == "" } else { error(a, t).contains(x.1) }
+        }
+    }
+}
+
+test "the message of a commit takes no image, nor does anything that was sent" {
+    let a = open(.NewIssue)
+    a.act(.Attach { target: .Merge })
+    assert a.picking == 0 && a.errands.len() == 0 && !a.can_attach(.Merge)
+    a.act(.Attach { target: .NewIssue })
+    // The draft that asked is gone once the image comes.
+    a.act(.Discard)
+    pick(mut a, .Image { image: picture() })
+    assert a.picking == 0 && a.errands.len() == 0
+    let a = open(.NewIssue)
+    send(mut a, .NewIssue)
+    let n = a.errands.len()
+    a.act(.Attach { target: .NewIssue })
+    assert a.errands.len() == n
+}

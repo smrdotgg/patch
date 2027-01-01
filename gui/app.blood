@@ -75,6 +75,10 @@ pub enum Do {
     /// The same with someone to assign.
     Assign { login: str }
     Create
+    /// Something else on the page of a new issue.
+    Issue { act: IssueAct }
+    /// Pick an image from the computer's files for a pad.
+    Attach { target: PadTarget }
     /// Something on the page that compares two branches.
     Pull { act: PullAct }
     /// Leave a new issue and forget what was written.
@@ -285,13 +289,13 @@ pub enum Do {
 }
 
 @derive(Copy, Eq)
-pub enum Menu { None, Refs, Clone, State, App, Theme, Network, Shortcuts, Assignees, Labels, Reviewers, Milestone, Type, Status, StatusDuplicate, Relate { kind: patch.RelationKind }, Lock, MergeMethod, CloseReason, Duplicate, Comment, Hide, React, Review, PullCommits, CommitChecks, CheckCommits, EditBase, PullBaseRepo, PullBase, PullHeadRepo, PullHead, PullKind, NotifRepos, NotifReason, RepoType, RepoLanguage, RepoSort, Year, List { part: ListMenu } }
+pub enum Menu { None, Refs, Clone, State, App, Theme, Network, Shortcuts, Assignees, Labels, Reviewers, Milestone, Type, Status, StatusDuplicate, Relate { kind: patch.RelationKind }, Lock, MergeMethod, CloseReason, Duplicate, Comment, Hide, React, Review, PullCommits, CommitChecks, CheckCommits, EditBase, PullBaseRepo, PullBase, PullHeadRepo, PullHead, PullKind, NotifRepos, NotifReason, RepoType, RepoLanguage, RepoSort, Year, List { part: ListMenu }, Choice { part: u64 } }
 
 /// Whether a menu is a list of the repository's issues to pick one from.
 pub fn Menu.picks_issue(m: Menu) -> bool { m is .Duplicate | .StatusDuplicate | .Relate { .. } }
 
 @derive(Copy, Eq)
-pub enum Field { GoTo, Ref, File, Search, Title, Pick, DiffFilter, ThreadTitle, MergeTitle, PullTitle, LogFind, SubIssueTitle }
+pub enum Field { GoTo, Ref, File, Search, Title, Pick, DiffFilter, ThreadTitle, MergeTitle, PullTitle, LogFind, SubIssueTitle, Answer { i: u64 } }
 
 /// Something only the main loop can do.
 pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, RestoreScroll { offset: f32 }, Reveal { id: ui.Id }, RevealSpan { id: ui.Id, end: ui.Id }, Hold { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, SyncNetworkDebug { cache_disabled: bool, throttle: patch.ThrottleMode }, DropPictures, KeepScale { scale: Scale }, KeepShortcuts { shortcuts: Keymap }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth, AskAgain { url: str } }
@@ -533,6 +537,8 @@ pub struct App {
     pub resolve_origin: Option<patch.Page> = .None
     /// What is selected in a list of issues or pull requests.
     pub bulk: Bulk = Bulk {}
+    /// The errand that has the system's file dialog open, or 0.
+    pub picking: u64 = 0
 }
 
 @derive(Copy, Eq)
@@ -588,6 +594,7 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     // None of the errands that are left is for this account.
     let _ = a.take_errands()
     a.draft = Draft {}
+    a.picking = 0
     a.pull = PullForm {}
     a.pull_notice = .None
     a.compose = Composer {}
@@ -652,7 +659,7 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     // What was typed was to find something among the other account's repositories.
     a.search_words = words_of(a.page)
     a.leave_repos()
-    if a.page is .NewIssue { repo } { let repo = repo.clone(); a.new_draft(repo) }
+    if a.page is .NewIssue { repo, .. } { let repo = repo.clone(); a.new_draft(repo) }
     a.start_pull()
     a.start_thread()
     // The search field on the start page is a new one, too.
@@ -764,12 +771,14 @@ pub fn App.menu_visible(a: App) -> bool {
         .Assignees | .Labels => {
             if a.is_signed_out() { return false }
             if a.page is .NewPull { .. } { return a.pull_menu_visible() }
-            if !(a.page is .NewIssue { .. }) { return a.change_menu_visible() }
-            !a.draft.sending && a.page is .NewIssue { repo } && a.store.issue_meta(repo) is .Some(meta) && meta.can_triage
+            if a.page is .NewIssue { .. } { a.issue_menu_visible() } else { a.change_menu_visible() }
         }
-        .Reviewers | .Milestone | .MergeMethod => !a.is_signed_out() && (a.change_menu_visible() || a.pull_menu_visible())
-        .Type | .Lock | .Status | .StatusDuplicate => !a.is_signed_out() && a.change_menu_visible()
+        .Milestone => !a.is_signed_out() && (a.change_menu_visible() || a.pull_menu_visible() || a.issue_menu_visible())
+        .Reviewers | .MergeMethod => !a.is_signed_out() && (a.change_menu_visible() || a.pull_menu_visible())
+        .Type => !a.is_signed_out() && (a.change_menu_visible() || a.issue_menu_visible())
+        .Lock | .Status | .StatusDuplicate => !a.is_signed_out() && a.change_menu_visible()
         .Relate { .. } => !a.is_signed_out() && a.relate_menu_visible()
+        .Choice { .. } => a.issue_menu_visible()
         .PullBaseRepo | .PullBase | .PullHeadRepo | .PullHead | .PullKind => a.pull_menu_visible()
         .CloseReason | .Duplicate | .Comment | .Hide | .React => !a.is_signed_out() && a.thread_menu_visible()
         .Review | .PullCommits | .CommitChecks => !a.is_signed_out() && a.review_menu_visible()
@@ -1244,7 +1253,7 @@ pub fn App.act(mut a: App, move act: Do) {
         }
         .Browse { url } => a.chores.push(.Browse { url })
         .Pop { menu } => {
-            if a.draft.sending && menu is .Assignees | .Labels { return }
+            if a.draft.sending && a.page is .NewIssue { .. } && menu is .Assignees | .Labels | .Milestone | .Type | .Choice { .. } { return }
             a.set_menu(if a.menu == menu { .None } else { menu })
             a.confirm = false
             if a.menu == .App { a.chores.push(.RefreshAuth) }
@@ -1365,6 +1374,7 @@ pub fn App.act(mut a: App, move act: Do) {
             .ThreadTitle => if a.form.renaming is .Some(_) && !a.is_saving_title() { a.form.renaming = .Some(text) }
             .MergeTitle => if !a.is_locked(.Merge) { a.form.title = text }
             .SubIssueTitle => if a.form.sub_issue is .Some(_) && !(a.open_thread() is .Some(at) && a.changing(at.repo, at.number, .SubIssues) is .Some(_)) { a.form.sub_issue = .Some(text) }
+            .Answer { i } => if !a.draft.sending && i < a.draft.answers.len() { a.draft.answers[i].text = text }
         } }
         .Submit { field } => a.submit(field)
         .Tags { on } => { a.tags = on; a.ref_words = ""; a.ask() }
@@ -1451,6 +1461,8 @@ pub fn App.act(mut a: App, move act: Do) {
         .Label { name } => if !a.draft.sending { toggle(mut a.draft.labels, name) }
         .Assign { login } => if !a.draft.sending && (a.draft.assignees.contains(login) || a.draft.assignees.len() < patch.MAX_ASSIGNEES) { toggle(mut a.draft.assignees, login) }
         .Create => a.create()
+        .Issue { act } => a.issue_act(move act)
+        .Attach { target } => a.attach(target)
         .Pull { act } => a.pull_act(move act)
         .Discard => if !a.draft.sending { a.discard() }
         .PopOn { menu, mark } => {
@@ -1693,7 +1705,7 @@ priv fn App.submit(mut a: App, field: Field) {
         .MergeTitle => a.confirm_merge()
         .SubIssueTitle => a.relate(.CreateNew)
         .Pick => a.take_choice()
-        .Ref | .Title | .PullTitle | .LogFind => {}
+        .Ref | .Title | .PullTitle | .LogFind | .Answer { .. } => {}
     }
 }
 
@@ -1769,6 +1781,7 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
     let was_pinned = a.reveal_pin is .Some(_)
     let (was_head, was_base, was_checks) = (a.head_here(), a.base_here(), a.checks_here())
     a.restock(move l)
+    a.begin_draft()
     a.follow_head(was_head, was_base, was_checks)
     if was_ok && landed_key.starts_with("pull-viewed ") { a.unfold_changed() }
     let _ = a.settle_resolved_ref(landed_key, landed_err)

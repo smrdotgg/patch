@@ -1,29 +1,57 @@
 /// Writing to GitHub: a new issue, and how its Markdown will look.
 namespace patch
 
-/// Makes the issue and returns its number.
+/// Makes the issue and returns its number. Labels and people that the repository doesn't have are left out.
 pub fn create_issue(draft: IssueDraft) -> u64 needs { GitHub } fails { ApiError } {
-    let owner = ""
-    std.url.encode_component(mut owner, draft.repo.owner)
-    let name = ""
-    std.url.encode_component(mut name, draft.repo.name)
-    let path = "repos/$owner/$name/issues"
-    let raw = GitHub.send(.Post { path, body: draft.json(), accept: "" })?
-    let v = std.json.Value.parse(std.text.from_utf8_lossy(raw)) catch {
-        _ => fail .Refused { why: "GitHub didn't say whether the issue was created. Check the list of issues before you try again." }
+    let v = ask(graph(draft.repo, draft.names_query()))?
+    let .Some(r) = at(v, "data.repository") else { fail fail_mutation(v, "GitHub didn't find the repository.") }
+    let repo_id = text(r, "id")
+    if repo_id.is_empty() { fail .NotFound }
+    let labels = [x.clone() for x in [text(r, "l$i.id") for i in 0..draft.labels.len()] if !x.is_empty()]
+    let people: Vec<str> = []
+    for i in 0..draft.assignees.len() {
+        let want = std.text.ascii_lower_str(draft.assignees[i])
+        for who in each(r, "a$i.nodes", { n => (text(n, "login"), text(n, "id")) }) { if std.text.ascii_lower_str(who.0) == want && !people.contains(who.1) { people.push(who.1.clone()) } }
     }
-    let number = count(v, "number")
-    if number == 0 { fail .Refused { why: "GitHub didn't say whether the issue was created. Check the list of issues before you try again." } }
-    number
+    let v = post_issue(draft.input(repo_id, labels, people, draft.template))?
+    // GitHub's API knows only some of the templates that its site has. It made nothing when it refused one.
+    if !draft.template.is_empty() && at(v, "data.createIssue.issue") is .None && at(v, "errors") is .Some(errs) && std.text.ascii_lower_str(text(errs.at_view(0) ?? errs, "message")).contains("template") {
+        v = post_issue(draft.input(repo_id, labels, people, ""))?
+    }
+    let number = count(v, "data.createIssue.issue.number")
+    if number > 0 { return number }
+    if at(v, "errors") is .Some(errs) && errs.is_array() && errs.len() > 0 { fail graphql_error(errs) }
+    fail unclear_issue()
 }
 
-/// The body GitHub wants. Labels and assignees only when there are some: from someone who may not
-/// set them, even an empty list can be refused.
-priv fn IssueDraft.json(d: IssueDraft) -> str {
-    let out = "{\"title\":${quoted(d.title.trim())},\"body\":${quoted(d.body)}"
-    if d.labels.len() > 0 { out.push(",\"labels\":${std.json.encode(d.labels)}") }
-    if d.assignees.len() > 0 { out.push(",\"assignees\":${std.json.encode(d.assignees)}") }
-    out.push("}")
+/// Sends it, and only once: an answer that can't be read may have come after GitHub made the issue.
+priv fn post_issue(input: str) -> std.json.Value needs { GitHub } fails { ApiError } {
+    let raw = GitHub.send(.Post { path: "graphql", body: "{\"query\":${quoted(CREATE_ISSUE)},\"variables\":$input}", accept: "" })?
+    std.json.Value.parse_bytes(raw) catch { _ => fail unclear_issue() }
+}
+
+priv fn unclear_issue() -> ApiError { .Refused { why: "GitHub didn't say whether the issue was created. Check the list of issues before you try again." } }
+
+priv const CREATE_ISSUE: str = "mutation($$input:CreateIssueInput!){createIssue(input:$$input){issue{number}}}"
+
+/// Asks what GitHub calls the repository, its labels and its people by.
+priv fn IssueDraft.names_query(d: IssueDraft) -> str {
+    let out = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){id"
+    for i in 0..d.labels.len() { out.push(" l$i:label(name:${quoted(d.labels[i])}){id}") }
+    for i in 0..d.assignees.len() { out.push(" a$i:assignableUsers(query:${quoted(d.assignees[i])},first:20){nodes{id login}}") }
+    out.push("}}")
+    out
+}
+
+/// What GitHub makes it of. Only what there is: from someone who may not set the rest, even an empty list can be refused.
+priv fn IssueDraft.input(d: IssueDraft, repo_id: str, labels: Vec<str>, people: Vec<str>, template: str) -> str {
+    let out = "{\"input\":{\"repositoryId\":${quoted(repo_id)},\"title\":${quoted(d.title.trim())},\"body\":${quoted(d.body)}"
+    if labels.len() > 0 { out.push(",\"labelIds\":${std.json.encode(labels)}") }
+    if people.len() > 0 { out.push(",\"assigneeIds\":${std.json.encode(people)}") }
+    if !d.milestone.is_empty() { out.push(",\"milestoneId\":${quoted(d.milestone)}") }
+    if !d.issue_type.is_empty() { out.push(",\"issueTypeId\":${quoted(d.issue_type)}") }
+    if !template.is_empty() { out.push(",\"issueTemplate\":${quoted(template)}") }
+    out.push("}}")
     out
 }
 

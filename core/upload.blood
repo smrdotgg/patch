@@ -1,5 +1,6 @@
 /// Uploading pasted images to GitHub user-attachments, sniffing image headers,
-/// formatting GitHub-style `<img>` Markdown, and reading images from the OS clipboard.
+/// formatting GitHub-style `<img>` Markdown, and reading images from the OS clipboard or from a
+/// file that the person picks in the system's own dialog.
 namespace patch
 
 /// Maximum image attachment size accepted by GitHub (10 MiB).
@@ -551,4 +552,81 @@ pub fn read_clipboard_image_with_env(base_env: Vec<(str, str)>) -> ClipboardRead
 /// Enforces `MAX_UPLOAD_IMAGE_BYTES` and validates headers via `sniff_image`.
 pub fn read_clipboard_image() -> ClipboardRead needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     read_clipboard_image_impl(capture_env(), std.sys.temp_dir())
+}
+
+/// What came of asking the person for an image file.
+@derive(Eq, Show)
+pub enum FilePick {
+    Cancelled
+    /// The system has nothing that shows a file dialog.
+    NoDialog
+    /// The file isn't an image that GitHub takes, or couldn't be read.
+    NotImage { name: str }
+    TooLarge { name: str }
+    Image { image: ClipboardImage }
+}
+
+/// How long a dialog may stay open. Nobody waits for it, but it keeps a worker.
+priv const DIALOG_TIMEOUT_NS: u64 = 1_800_000_000_000
+
+/// What a program that shows a file dialog said.
+priv enum DialogAnswer { Path { path: str }, Cancelled, Missing }
+
+/// Shows the dialog of `prog`, which prints the path of the file that was picked.
+priv fn ask_dialog(prog: str, args: Vec<str>, env: Option<Vec<str>>) -> DialogAnswer needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = env.clone()
+    cmd.timeout_ns = DIALOG_TIMEOUT_NS
+    let out = std.sys.run_bytes(cmd, 65_536) catch { _ => return .Missing }
+    if out.timed_out { return .Cancelled }
+    // 126 and 127 are of a program that couldn't be started.
+    if out.status is .Code(126) | .Code(127) { return .Missing }
+    let path = std.text.from_utf8_lossy(out.stdout)
+    while path.ends_with("\n") || path.ends_with("\r") { path = path[0..(path.len() - 1)].clone() }
+    if path.is_empty() || !(out.status is .Code(0)) { .Cancelled } else { .Path { path } }
+}
+
+priv fn ask_dialog_linux(base_env: Vec<(str, str)>) -> DialogAnswer needs { std.sys.Process, std.sys.Fs } {
+    if env_get(base_env, "WAYLAND_DISPLAY", false).is_empty() && env_get(base_env, "DISPLAY", false).is_empty() { return .Missing }
+    let env: Option<Vec<str>> = .Some(env_with_gh_token(base_env, .None, false))
+    let zenity: (str, Vec<str>) = ("zenity", ["--file-selection", "--title=Attach an image", "--file-filter=Images | *.png *.jpg *.jpeg *.gif *.webp *.PNG *.JPG *.JPEG *.GIF *.WEBP"])
+    let kdialog: (str, Vec<str>) = ("kdialog", ["--title", "Attach an image", "--getopenfilename", env_get(base_env, "HOME", false), "image/png image/jpeg image/gif image/webp"])
+    let is_kde = std.text.ascii_lower_str(env_get(base_env, "XDG_CURRENT_DESKTOP", false)).contains("kde")
+    let tools: Vec<(str, Vec<str>)> = if is_kde { [kdialog, zenity] } else { [zenity, kdialog] }
+    for tool in tools {
+        // A bare name is one that isn't on the path. Starting it would look on this program's own.
+        let prog = find_in_env_path(base_env, tool.0)
+        if prog == tool.0 { continue }
+        match ask_dialog(prog, tool.1, env) { .Missing => {}, answer => return move answer }
+    }
+    .Missing
+}
+
+priv const MACOS_PICK: str = "POSIX path of (choose file with prompt \"Attach an image\" of type {\"public.png\", \"public.jpeg\", \"com.compuserve.gif\", \"org.webmproject.webp\"})"
+
+priv const WINDOWS_PICK_PS: str = "Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($$false); $$d = New-Object System.Windows.Forms.OpenFileDialog; $$d.Title = 'Attach an image'; $$d.Filter = 'Images|*.png;*.jpg;*.jpeg;*.gif;*.webp'; $$top = New-Object System.Windows.Forms.Form -Property @{ TopMost = $$true }; if ($$d.ShowDialog($$top) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($$d.FileName) }"
+
+/// Shows the system's file dialog and reads the image that the person picks there. It takes as long as they do, so
+/// this is for a worker. `base_env` is what `capture_env()` had.
+pub fn pick_image_file(base_env: Vec<(str, str)>) -> FilePick needs { std.sys.Process, std.sys.Fs } {
+    let answer: DialogAnswer = match std.os.target() {
+        .Linux => ask_dialog_linux(base_env)
+        .MacOs => ask_dialog("osascript", ["-e", MACOS_PICK], .None)
+        .Windows => ask_dialog("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-STA", "-Command", WINDOWS_PICK_PS], .None)
+        _ => .Missing
+    }
+    match answer { .Cancelled => .Cancelled, .Missing => .NoDialog, .Path { path } => read_picked_image(path) }
+}
+
+/// Reads an image from a file, when it is one that GitHub takes.
+pub fn read_picked_image(path: str) -> FilePick needs { std.sys.Fs } {
+    let name = sanitize_upload_name(path, "png")
+    if (try std.sys.Fs.stat(path)) is .Ok(st) && st.len > MAX_UPLOAD_IMAGE_BYTES { return .TooLarge { name } }
+    let .Ok(buf) = try std.sys.Fs.read_regular_bounded(path, MAX_UPLOAD_IMAGE_BYTES) else { return .NotImage { name } }
+    match validate_clipboard_bytes(name, std.bytes.Bytes.into_vec(move buf)) {
+        .Image { image } => .Image { image }
+        .TooLarge { name, .. } => .TooLarge { name }
+        .Empty => .NotImage { name }
+    }
 }
