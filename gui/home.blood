@@ -1,44 +1,247 @@
 /// Where the app opens: your repositories, and finding others.
 namespace patch_gui
 
+/// No more of your repositories than this are drawn at once. Typing finds the others.
+pub const HOME_ROWS: u64 = 100
+
+/// Whether this is the start page, with your own repositories.
+pub fn App.is_home(a: App) -> bool { a.page is .Home { search } && search.is_empty() }
+
+/// Where the start page is in the window.
+pub fn App.home_id(a: App) -> ui.Id { ui.key("root").child("page${a.visit}").child("in").child("home") }
+
+/// Where repository `i` is in the list. Yours go by their names: one that moves, as others come in before
+/// it, keeps the keyboard, and what the window says of it isn't taken for whichever has its place now.
+pub fn App.repo_row_id(a: App, i: u64) -> ui.Id {
+    let list = a.home_id().child("list")
+    if i < a.repos.len() { list.child(a.repos[i].id.slug()) } else { list.index(i) }
+}
+
+/// The link in it, which is what gets the keyboard.
+pub fn App.repo_link_id(a: App, i: u64) -> ui.Id { a.repo_row_id(i).child("n").child("to") }
+
+/// The search field.
+pub fn App.search_id(a: App) -> ui.Id { a.home_id().child("find").child("q").child("f") }
+
+/// The repository that the arrow keys or Tab went to.
+pub fn App.chosen_repo(a: App) -> Option<patch.RepoId> { if a.repo_at is .Some(i) && i < a.repos.len() { .Some(a.repos[i].id.clone()) } else { .None } }
+
+/// The repository that is to have the keyboard, if one is. None while a menu is open.
+pub fn App.keys_at(a: App) -> Option<ui.Id> {
+    if !a.is_home() || a.is_signed_out() || a.menu_visible() || !a.repo_held { return .None }
+    if a.repo_at is .Some(i) { .Some(a.repo_link_id(i)) } else { .None }
+}
+
+/// Has the main loop give the keyboard to that. The toolkit takes it from everything when it is asked to
+/// give it to what is scrolled out of sight, so this waits until that shows.
+priv fn App.move_keys(mut a: App) { if a.keys_at() is .Some(id) { a.chores.push(.Hold { id }) } }
+
+/// Gives the keyboard to the search field, at once: whatever is typed next is for it. As it may be scrolled
+/// out of sight, the page starts over at its top, as another one.
+pub fn App.to_search(mut a: App) {
+    a.leave_repos()
+    a.visit += 1
+    a.scroll = 0.0
+    a.scrolled = 0.0
+    a.long_top = 0.0
+    a.focus = .HomeSearch
+}
+
+/// No repository is chosen any more.
+pub fn App.leave_repos(mut a: App) { a.repo_at = .None; a.repo_held = false }
+
+/// The same, and the search field gets the keyboard back if one of them had it.
+pub fn App.let_go_of_repos(mut a: App) { if a.repo_held { a.to_search() } else { a.leave_repos() } }
+
+/// After a press in the search field, no repository is chosen, nor is one to get the keyboard. True when
+/// there was such a press.
+pub fn App.heed_press(mut a: App) -> bool {
+    if !a.pressed_search.get() { return false }
+    a.pressed_search.set(false)
+    if !a.is_home() { return false }
+    a.leave_repos()
+    let left = std.mem.take(mut a.chores)
+    for c in move left { if !(c is .Reveal { .. } | .RevealSpan { .. } | .Hold { .. }) { a.chores.push(move c) } }
+    true
+}
+
+/// One of them got the keyboard, however that came about.
+pub fn App.hold_repo(mut a: App, repo: patch.RepoId) {
+    for i in 0..a.repos.len() { if a.repos[i].id == repo { a.unselect(); a.repo_at = .Some(i); a.repo_held = true; return } }
+}
+
+/// Lists what matches the words that are typed. This is kept, as drawing comes by far more often.
+///
+/// The repository that the arrow keys went to stays chosen, wherever a new list has it: Enter opens what
+/// is highlighted, also when others came in before it meanwhile. If it had the keyboard, that goes with
+/// it, or back to the search field when it is gone.
+pub fn App.list_repos(mut a: App) {
+    let prev_at = a.repo_at
+    let was = a.chosen_repo()
+    let held = a.repo_held
+    a.repo_at = .None
+    let found: Vec<patch.RepoCard> = if a.is_home() && a.store.my_repos() is .Some(all) { patch.fuzzy_filter_repos(all, a.search_words) } else { [] }
+    a.repos_found = found.len()
+    let at: Option<u64> = .None
+    if was is .Some(id) { for i in 0..found.len() { if found[i].id == id { at = .Some(i); break } } }
+    if at is .Some(i) && i >= HOME_ROWS {
+        // Too far down to be drawn by itself, so it comes after those that are.
+        let chosen = found[i].clone()
+        found.truncate(HOME_ROWS)
+        found.push(move chosen)
+        at = .Some(HOME_ROWS)
+    } else { found.truncate(HOME_ROWS) }
+    a.repos = move found
+    a.repo_at = at
+    a.repo_held = held && at is .Some(_)
+    if at is .Some(_) && at != prev_at { a.show_chosen() }
+    if held && a.is_home() { if at is .None { a.to_search() } else if at != prev_at { a.move_keys() } }
+}
+
+/// Scrolls to where the arrow keys are.
+priv fn App.show_chosen(mut a: App) {
+    a.chores.push(if a.repo_at is .Some(i) && i > 0 { .Reveal { id: a.repo_row_id(i) } } else { .Top { offset: 0.0 } })
+}
+
+/// After something was typed in the search field.
+pub fn App.typed_repo(mut a: App) {
+    if !a.is_home() { return }
+    a.leave_repos()
+    a.list_repos()
+    // The best match is on top, and any active wheel ease must stop before pulling it away.
+    a.chores.push(.Top { offset: 0.0 })
+}
+
+/// Goes on in the search field with `words`, which were changed while a repository had the keyboard.
+pub fn App.search_on(mut a: App, move words: str) {
+    if !a.is_home() { return }
+    a.search_words = move words
+    a.to_search()
+    a.typed_repo()
+}
+
+/// Up from the first one is back to what is typed, and down from the last one stays there. With `hold`
+/// the keyboard goes along.
+pub fn App.move_repo(mut a: App, down: bool, hold: bool) {
+    if !a.is_home() || a.repos.len() == 0 { return }
+    a.repo_at = match a.repo_at {
+        .None => if down { .Some(0) } else { .None }
+        .Some(i) => if down { .Some(std.num.min(i + 1, a.repos.len() - 1)) } else if i > 0 { .Some(i - 1) } else { .None }
+    }
+    a.repo_held = hold && a.repo_at is .Some(_)
+    if !hold { a.show_chosen(); return }
+    a.unselect()
+    if a.repo_held { a.show_chosen(); a.move_keys() } else { a.to_search() }
+}
+
+/// Opens the start page with nothing typed, or cleans it up when it is open already.
+pub fn App.go_home(mut a: App) {
+    a.go(.Home { search: "" })
+    a.set_menu(.None)
+    a.confirm = false
+    a.mention = MentionState {}
+    a.go_words = ""
+    a.search_words = ""
+    a.to_search()
+    a.ask()
+}
+
+/// The repositories on a page: yours, or what a search on GitHub found. None until they are there.
+pub fn App.listed(a: App, search: str) -> Option<view Vec<patch.RepoCard>> {
+    if search.is_empty() { return if a.store.my_repos() is .Some(_) { .Some(a.repos) } else { .None } }
+    let .Some(x) = a.store.look(.FindRepos { text: search.clone() }) else { return .None }
+    if x is .Repos { repos } { .Some(repos) } else { .None }
+}
+
+/// The room beside one of your repositories, for the border around the one that is chosen.
+priv const ROW_X: f32 = 12.0
+
+/// What to know about the list while something is typed: that it may lack some of your repositories.
+/// An earlier answer that couldn't be refreshed is still listed, and says so too.
+priv fn App.list_note(a: App) -> str {
+    if a.search_words.trim().is_empty() { return "" }
+    let narrow = a.is_narrow()
+    if a.store.refresh_error(.AllMyRepos) is .Some(_) { return if narrow { "Incomplete" } else { "Couldn't load all repositories" } }
+    if !a.store.has_all_my_repos() { return if narrow { "Loading…" } else { "Loading all repositories…" } }
+    if a.store.all_my_repos_cut() && a.store.look(.AllMyRepos) is .Some(.AllRepos { repos, .. }) { return if narrow { "Incomplete" } else { "Showing first ${patch.commas(repos.len())} repositories" } }
+    ""
+}
+
+/// How wide what a repository is about can be.
+pub fn App.about_w(a: App, search: str) -> f32 { std.num.min(a.full(), 900.0) - (if search.is_empty() { ROW_X * 2.0 } else { 0.0 }) }
+
 pub fn home(a: App, l: Look, search: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let mine = search.is_empty()
     v.col("home", ui.Box { max_w: 900.0, gap: 16.0, pad: ui.Insets.xy(0.0, 32.0) }) { mut v =>
-        say(mut v, if search.is_empty() { "Your repositories" } else { "Repositories" }, bold(24.0), l.fg)
+        v.row("title", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            say(mut v, if mine { "Your repositories" } else { "Repositories" }, bold(24.0), l.fg)
+            v.space()
+            // Beside the title, so that the list stays where it is when this goes.
+            let note = if mine { a.list_note() } else { "" }
+            if !note.is_empty() { line(mut v, "rest", note, regular(12.0), l.muted, .Hug) }
+        }
         v.row("find", ui.Box { gap: 8.0 }) { mut v =>
-            search_field(mut v, l, "q", "Search GitHub, or type owner/name", a.search_words, 0.0, .Search)
+            search_field(mut v, l, "q", if mine { "Find a repository, or press Enter to search GitHub" } else { "Search GitHub, or type owner/name" }, a.search_words, 0.0, .Search, if mine { .Some(a) } else { .None })
             button(mut v, l, "Search", .None, "Search", .None, .Plain, .Plain { act: .Submit { field: .Search } })
         }
-        let q = if search.is_empty() { patch.Query.MyRepos } else { patch.Query.FindRepos { text: search.clone() } }
-        let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q, 10); return }
-        let .Repos { repos } = answer else { return }
-        if repos.len() == 0 { blank(mut v, l, "none", .Repo, "No repositories", if search.is_empty() { "Repositories you own or work on show here." } else { "Nothing matches this search." }); return }
+        let .Some(repos) = a.listed(search) else { waiting(a, l, mut v, if mine { .MyRepos } else { .FindRepos { text: search.clone() } }, 10); return }
+        if repos.len() == 0 {
+            if mine && a.store.my_repos() is .Some(all) && all.len() > 0 { line(mut v, "nothing", "No matching repositories — press Enter to search GitHub", regular(14.0), l.muted, .Fill); return }
+            blank(mut v, l, "none", .Repo, "No repositories", if mine { "Repositories you own or work on show here." } else { "Nothing matches this search." })
+            return
+        }
         v.col("list", ui.Box {}) { mut v =>
             for i in 0..repos.len() {
                 rule(mut v, "r$i", l.border)
-                repo_row(a, l, i, repos[i], mut v)
+                repo_row(a, l, i, repos[i], search, mut v)
             }
         }
+        if mine && a.repos_found > repos.len() { line(mut v, "more", "Showing ${repos.len()} of ${patch.commas(a.repos_found)}. Type to find the others.", regular(12.0), l.muted, .Fill) }
     }
 }
 
-priv fn repo_row(a: App, l: Look, i: u64, r: patch.RepoCard, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    v.col_ix(i, ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
-        v.row("n", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            link(mut v, "to", r.id.slug(), bold(20.0), l.accent, l.accent, .Hug, .Page { page: .Code { repo: r.id.clone(), rev: "", path: "" } })
-            outline_pill(mut v, "v", if r.is_private { "Private" } else if r.is_archived { "Public archive" } else { "Public" }, l.muted, l.border)
+priv fn repo_row(a: App, l: Look, i: u64, r: patch.RepoCard, search: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let mine = search.is_empty()
+    let on = mine && a.repo_at == Option.Some(i)
+    // A border takes no room, so nothing moves when it comes and goes.
+    let st = if on { v.style(ui.Style { bg: .Some(l.accent_tint), border: .Some(l.accent), border_w: 2.0, radius: 6.0 }) } else { ui.StyleId.none() }
+    let box = ui.Box { gap: 8.0, pad: ui.Insets.xy(if mine { ROW_X } else { 0.0 }, 16.0), style: st }
+    if mine { v.col(r.id.slug(), box) { mut v => repo_body(a, l, r, search, mut v) } } else { v.col_ix(i, box) { mut v => repo_body(a, l, r, search, mut v) } }
+}
+
+priv fn repo_body(a: App, l: Look, r: patch.RepoCard, search: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let mine = search.is_empty()
+    v.row("n", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        link_face(mut v, "to", r.id.slug(), bold(20.0), l.accent, l.accent, .Hug)
+        if mine { on_repo(mut v, r.id) } else { on_link(mut v, .Page { page: .Code { repo: r.id.clone(), rev: "", path: "" } }) }
+        let vis = if r.is_template {
+            if r.is_archived { if r.is_private { "Private template archive" } else { "Public template archive" } }
+            else if r.is_private { "Private template" } else { "Public template" }
+        } else if r.is_archived {
+            if r.is_private { "Private archive" } else { "Public archive" }
+        } else if r.is_private { "Private" } else { "Public" }
+        outline_pill(mut v, "v", vis, l.muted, l.border)
+    }
+    if !r.about.is_empty() && !printed(a, l, mut v, "a", "repo/${r.id.slug()}") { prose_in(mut v, "a", r.about, regular(14.0), l.muted, a.about_w(search)) }
+    v.row("f", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+        repo_facts(l, r, mut v)
+        say(mut v, "Updated ${patch.when(r.pushed, l.now)}", regular(12.0), l.muted)
+    }
+}
+
+/// What a repository is written in, and its stars and forks.
+pub fn repo_facts(l: Look, r: patch.RepoCard, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    if !r.language.is_empty() {
+        v.row("lang", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(rgb(r.language_color)), radius: 6.0 }) })
+            say(mut v, r.language, regular(12.0), l.muted)
         }
-        if !r.about.is_empty() { prose_in(mut v, "a", r.about, regular(14.0), l.muted, a.full()) }
-        v.row("f", ui.Box { gap: 16.0, align: .Center }) { mut v =>
-            if !r.language.is_empty() {
-                v.row("lang", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                    v.rect("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(rgb(r.language_color)), radius: 6.0 }) })
-                    say(mut v, r.language, regular(12.0), l.muted)
-                }
-            }
-            if r.stars > 0 { small_fact(mut v, l, "s", .Star, patch.commas(r.stars)) }
-            if r.forks > 0 { small_fact(mut v, l, "k", .RepoForked, patch.commas(r.forks)) }
-            say(mut v, "Updated ${patch.when(r.pushed, l.now)}", regular(12.0), l.muted)
-        }
+    }
+    if r.stars > 0 {
+        small_fact_link(mut v, l, "s", .Star, patch.short_count(r.stars), "https://github.com/${r.id.slug()}/stargazers")
+    }
+    if r.forks > 0 {
+        small_fact_link(mut v, l, "k", .RepoForked, patch.short_count(r.forks), "https://github.com/${r.id.slug()}/forks")
     }
 }
 
@@ -47,4 +250,16 @@ pub fn small_fact(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, words: str)
         icon(mut v, sign, 16.0, l.muted)
         say(mut v, words, regular(12.0), l.muted)
     }
+}
+
+pub fn small_fact_to(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, words: str, move to: Link) needs { Pictures, Targets } {
+    v.row(key, ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        icon_in(mut v, sign, 16.0, l.muted, l.accent)
+        words_in(mut v, "t", words, ui.Style { font: regular(12.0), color: .Some(l.muted), hover_color: .Some(l.accent), inherit_hover: true })
+    }
+    on_link(mut v, move to)
+}
+
+pub fn small_fact_link(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, words: str, url: str) needs { Pictures, Targets } {
+    small_fact_to(mut v, l, key, sign, words, .Web { url: url.clone() })
 }

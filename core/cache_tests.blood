@@ -23,6 +23,10 @@ fn run_scripted(q: patch.Query, replies: Vec<patch.RecordedReply>) -> Result<(pa
 
 fn ok_str(s: str) -> patch.RecordedReply { .Ok { bytes: std.bytes.of_str(s) } }
 
+fn blob_json(name: str, text: str, mode: u64 = 33188) -> str {
+    "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":${text.len()},\"isBinary\":false,\"isTruncated\":false,\"text\":${patch.quoted(text)},\"oid\":\"0123456789abcdef0123456789abcdef01234567\"},\"tree\":{\"entries\":[{\"name\":${patch.quoted(name)},\"mode\":$mode}]}}}}"
+}
+
 const ME_JSON: str = "{\"login\":\"mona\",\"avatar_url\":\"https://avatars.githubusercontent.com/u/1\"}"
 const REPO_JSON: str = "{\"data\":{\"repository\":{\"name\":\"b\",\"owner\":{\"login\":\"a\",\"avatarUrl\":\"\"},\"description\":\"Hi\",\"homepageUrl\":\"\",\"isPrivate\":false,\"isArchived\":false,\"isFork\":false,\"isTemplate\":false,\"parent\":null,\"stargazerCount\":5,\"forkCount\":1,\"watchers\":{\"totalCount\":2},\"issues\":{\"totalCount\":3},\"pullRequests\":{\"totalCount\":4},\"licenseInfo\":null,\"defaultBranchRef\":{\"name\":\"main\"},\"repositoryTopics\":{\"nodes\":[]},\"languages\":{\"totalSize\":0,\"edges\":[]},\"releases\":{\"totalCount\":0},\"latestRelease\":null,\"branches\":{\"totalCount\":1},\"tags\":{\"totalCount\":0},\"packages\":{\"totalCount\":0},\"deployments\":{\"totalCount\":0},\"codeOfConduct\":null,\"securityPolicyUrl\":null,\"contributingGuidelines\":null,\"viewerHasStarred\":false,\"viewerSubscription\":\"UNSUBSCRIBED\"}}}"
 const DIR_JSON: str = "{\"data\":{\"repository\":{\"tree\":{\"entries\":[{\"name\":\"src\",\"path\":\"src\",\"type\":\"tree\",\"mode\":16384,\"object\":null},{\"name\":\"lib.rs\",\"path\":\"lib.rs\",\"type\":\"blob\",\"mode\":33188,\"object\":{\"byteSize\":12}}]},\"head\":{\"top\":{\"totalCount\":7,\"nodes\":[{\"oid\":\"deadbeef1234\",\"messageHeadline\":\"Init\",\"messageBody\":\"\",\"committedDate\":\"2026-01-01T00:00:00Z\",\"author\":{\"name\":\"Mona\",\"avatarUrl\":\"\",\"user\":{\"login\":\"mona\",\"avatarUrl\":\"\"}},\"statusCheckRollup\":{\"state\":\"SUCCESS\"}}]}}}}}"
@@ -41,8 +45,8 @@ test "record_run and replay_query round-trip Dir, Blob, Thread, Contributors wit
 
     // Blob
     let q_blob = patch.Query.Blob { repo: r.clone(), rev: "main", path: "lib.rs" }
-    let .Ok((_, rec_blob)) = run_scripted(q_blob.clone(), [ok_str("fn main() {}\n")]) else { assert false; return }
-    assert patch.replay_query(q_blob, rec_blob) is .Some(.Blob { blob }) && !blob.is_binary && blob.lines.len() == 1
+    let .Ok((_, rec_blob)) = run_scripted(q_blob.clone(), [ok_str(blob_json("lib.rs", "fn main() {}\n"))]) else { assert false; return }
+    assert patch.replay_query(q_blob, rec_blob) is .Some(.Blob { blob }) && !blob.is_binary && !blob.is_symlink && blob.lines.len() == 1
 
     // Thread
     let q_thread = patch.Query.Thread { repo: r.clone(), number: 42 }
@@ -76,7 +80,8 @@ test "RecordingGitHub bounds cumulative bytes before cloning and skips oversized
     let q_blob = patch.Query.Blob { repo: r, rev: "main", path: "big.bin" }
     let big: Vec<u8> = []
     for _ in 0..(patch.MAX_ENTRY_BYTES + 16) { big.push(65) }
-    let .Ok((ans, recorded)) = run_scripted(q_blob, [.Ok { bytes: big }]) else { assert false; return }
+    let truncated_meta = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":${big.len()},\"isBinary\":false,\"isTruncated\":true,\"text\":null,\"oid\":\"abcdef0123456789abcdef0123456789abcdef01\"},\"tree\":{\"entries\":[{\"name\":\"big.bin\",\"mode\":33188}]}}}}"
+    let .Ok((ans, recorded)) = run_scripted(q_blob, [ok_str(truncated_meta), .Ok { bytes: big }]) else { assert false; return }
     assert ans is .Blob { blob } && blob.size == patch.MAX_ENTRY_BYTES + 16
     assert recorded.len() == 0
 }
@@ -137,7 +142,7 @@ test "disk persistence survives restart with startup Me revalidation, fresh Repo
         let .Ok((_, rec_me)) = run_scripted(q_me.clone(), [ok_str(ME_JSON)]) else { assert false; return }
         let .Ok((_, rec_repo)) = run_scripted(q_repo.clone(), [ok_str(REPO_JSON)]) else { assert false; return }
         let .Ok((_, rec_dir)) = run_scripted(q_dir.clone(), [ok_str(DIR_JSON)]) else { assert false; return }
-        let .Ok((_, rec_blob)) = run_scripted(q_blob.clone(), [ok_str("hello\n")]) else { assert false; return }
+        let .Ok((_, rec_blob)) = run_scripted(q_blob.clone(), [ok_str(blob_json("lib.rs", "hello\n"))]) else { assert false; return }
 
         let .Some(s_me) = patch.write_cache_entry(dir, q_me.key(), wall_t0, rec_me) else { assert false; return }
         let .Some(s_repo) = patch.write_cache_entry(dir, q_repo.key(), wall_t0, rec_repo) else { assert false; return }
@@ -364,8 +369,8 @@ test "staged unique filenames: rejecting a stale response deletes only its own s
         let q = patch.Query.Blob { repo: repo(), rev: "main", path: "a.txt" }
 
         // Two writes for the exact same key and timestamp get distinct staged filenames.
-        let .Some(s_old) = patch.write_cache_entry(dir, q.key(), wall_now, [ok_str("old\n")]) else { assert false; return }
-        let .Some(s_new) = patch.write_cache_entry(dir, q.key(), wall_now, [ok_str("new\n")]) else { assert false; return }
+        let .Some(s_old) = patch.write_cache_entry(dir, q.key(), wall_now, [ok_str(blob_json("a.txt", "old\n"))]) else { assert false; return }
+        let .Some(s_new) = patch.write_cache_entry(dir, q.key(), wall_now, [ok_str(blob_json("a.txt", "new\n"))]) else { assert false; return }
         assert s_old.file != s_new.file
 
         // Commit s_new as the current valid entry.
@@ -388,7 +393,7 @@ test "staged unique filenames: rejecting a stale response deletes only its own s
         assert d.read_and_replay(q.clone(), wall_now) is .Some(.Blob { blob }) && blob.size == 4
 
         // Replacing s_new with s_newest via commit deletes s_new and keeps s_newest.
-        let .Some(s_newest) = patch.write_cache_entry(dir, q.key(), wall_now + 10, [ok_str("newest\n")]) else { assert false; return }
+        let .Some(s_newest) = patch.write_cache_entry(dir, q.key(), wall_now + 10, [ok_str(blob_json("a.txt", "newest\n"))]) else { assert false; return }
         assert d.commit(q.key(), s_newest.clone()).len() == 0
         assert (try std.sys.Fs.exists(std.path.join(dir, s_new.file))).ok() == .Some(false)
         assert (try std.sys.Fs.exists(std.path.join(dir, s_newest.file))).ok() == .Some(true)
@@ -614,5 +619,116 @@ test "POSIX cache directories use 0o700 and cache files use 0o600 permissions" {
         assert st_dir is .Ok(sd) && (sd.mode & 0o777) == 0o700
         assert st_bin is .Ok(sb) && (sb.mode & 0o777) == 0o600
         assert st_idx is .Ok(si) && (si.mode & 0o777) == 0o600
+    }
+}
+
+test "disk cache round-trips pending reviews/comments and minimized comments and invalidates stale v2 cache" {
+    provide { std.sys.MemFs() } {
+        let dir = "/cache/v3-roundtrip"
+        let r = repo()
+        let wall_t0: u64 = 1_700_000_000_000
+
+        let pr_json = "{\"data\":{\"repository\":{\"issueOrPullRequest\":{\"__typename\":\"PullRequest\",\"id\":\"PR_27\",\"number\":27,\"title\":\"Pending & minimized\",\"state\":\"OPEN\",\"isDraft\":false,\"locked\":false,\"viewerCanClose\":true,\"viewerCanReopen\":false,\"viewerCanUpdate\":true,\"viewerCanReact\":true,\"viewerDidAuthor\":false,\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"authorAssociation\":\"OWNER\",\"createdAt\":\"2026-12-30T10:00:00Z\",\"body\":\"Body\",\"bodyHTML\":\"<p>Body</p>\",\"reactionGroups\":[],\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"milestone\":null,\"participants\":{\"totalCount\":2,\"nodes\":[]},\"comments\":{\"totalCount\":1},\"headRefName\":\"feat\",\"baseRefName\":\"main\",\"headRepositoryOwner\":{\"login\":\"smrdotgg\"},\"additions\":1,\"deletions\":0,\"changedFiles\":1,\"commits\":{\"totalCount\":1},\"mergedAt\":null,\"mergedBy\":null,\"reviewDecision\":null,\"mergeable\":\"MERGEABLE\",\"linked\":{\"nodes\":[]},\"reviewRequests\":{\"nodes\":[]},\"latestReviews\":{\"nodes\":[]},\"last\":{\"nodes\":[]},\"events\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"__typename\":\"IssueComment\",\"id\":\"IC_1\",\"author\":{\"__typename\":\"User\",\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"\"},\"authorAssociation\":\"COLLABORATOR\",\"createdAt\":\"2026-12-31T01:00:00Z\",\"body\":\"Old\",\"bodyHTML\":\"<p>Old</p>\",\"isMinimized\":true,\"minimizedReason\":\"outdated\",\"viewerCanUpdate\":false,\"viewerCanDelete\":false,\"viewerCanReact\":false,\"viewerDidAuthor\":false,\"reactionGroups\":[]},{\"__typename\":\"PullRequestReview\",\"id\":\"PRR_1\",\"databaseId\":701,\"author\":{\"__typename\":\"User\",\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"\"},\"authorAssociation\":\"COLLABORATOR\",\"state\":\"PENDING\",\"createdAt\":\"2026-12-31T02:00:00Z\",\"submittedAt\":null,\"body\":\"Draft\",\"bodyHTML\":\"<p>Draft</p>\",\"isMinimized\":false,\"minimizedReason\":null,\"viewerCanUpdate\":true,\"viewerCanDelete\":true,\"viewerCanReact\":false,\"viewerDidAuthor\":true,\"reactionGroups\":[]}]}}}}}"
+        let rt_json = "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"path\":\"examples/review.txt\",\"line\":1,\"originalLine\":1,\"diffSide\":\"RIGHT\",\"isResolved\":false,\"isOutdated\":false,\"comments\":{\"nodes\":[{\"id\":\"PRRC_1\",\"state\":\"PENDING\",\"diffHunk\":\"@@ -0,0 +1,1 @@\\n+hi\",\"author\":{\"__typename\":\"User\",\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"\"},\"authorAssociation\":\"COLLABORATOR\",\"createdAt\":\"2026-12-31T02:01:00Z\",\"body\":\"Draft inline\",\"bodyHTML\":\"<p>Draft inline</p>\",\"isMinimized\":true,\"minimizedReason\":\"spam\",\"viewerCanUpdate\":true,\"viewerCanDelete\":true,\"viewerCanReact\":false,\"viewerDidAuthor\":true,\"reactionGroups\":[],\"pullRequestReview\":{\"databaseId\":701,\"state\":\"PENDING\"}}]}}]}}}}}"
+
+        let q_thread = patch.Query.Thread { repo: r.clone(), number: 27 }
+        let q_rt = patch.Query.ReviewThreads { repo: r.clone(), number: 27 }
+
+        let .Ok((_, rec_t)) = run_scripted(q_thread.clone(), [ok_str(pr_json)]) else { assert false; return }
+        let .Ok((_, rec_rt)) = run_scripted(q_rt.clone(), [ok_str(rt_json)]) else { assert false; return }
+
+        let disk = patch.DiskCache.open(dir.clone(), wall_t0)
+        let .Some(st) = patch.write_cache_entry(dir.clone(), q_thread.key(), wall_t0, rec_t.clone()) else { assert false; return }
+        let .Some(srt) = patch.write_cache_entry(dir.clone(), q_rt.key(), wall_t0, rec_rt) else { assert false; return }
+        let _ = disk.commit(q_thread.key(), st)
+        let _ = disk.commit(q_rt.key(), srt)
+        disk.flush()
+
+        // Reopen and replay both entries from disk.
+        let disk2 = patch.DiskCache.open(dir.clone(), wall_t0 + 5_000)
+        let .Some(.Thread { thread }) = disk2.read_and_replay(q_thread.clone(), wall_t0 + 5_000) else { assert false; return }
+        assert thread.events.len() == 2
+        assert thread.events[0] is .Comment { comment: c0 } && !c0.is_pending && c0.is_minimized && c0.minimized_reason == "outdated"
+        assert thread.events[1] is .Review { id: 701, state: .Pending, comment: r0 } && r0.is_pending && !r0.is_minimized && r0.at == patch.epoch("2026-12-31T02:00:00Z")
+
+        let .Some(.ReviewThreads { threads, .. }) = disk2.read_and_replay(q_rt, wall_t0 + 5_000) else { assert false; return }
+        assert threads.len() == 1 && threads[0].comments.len() == 1
+        assert threads[0].comments[0].is_pending && threads[0].comments[0].is_minimized && threads[0].comments[0].minimized_reason == "spam"
+
+        // Stale v2..v9 encoded entries are rejected by decode_entry (CACHE_VERSION bumped to 10).
+        assert patch.CACHE_VERSION == 10
+        let .Some(v10_bytes) = patch.encode_entry(q_thread.key(), wall_t0, rec_t) else { assert false; return }
+        assert patch.decode_entry(v10_bytes, q_thread.key()) is .Some(_)
+        for old_v in [2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8] {
+            let old_bytes = v10_bytes.clone()
+            old_bytes[4] = old_v
+            old_bytes[5] = 0
+            old_bytes[6] = 0
+            old_bytes[7] = 0
+            assert patch.decode_entry(old_bytes, q_thread.key()) is .None
+        }
+    }
+}
+
+test "disk cache v10 round-trips Actor.name and TicketRefs with 2m staleTime and rejects stale v7..v9 index" {
+    assert patch.CACHE_VERSION == 10
+    provide { std.sys.MemFs() } {
+        let dir = "/cache/v10-ticket-refs"
+        let r = repo()
+        let wall_t0: u64 = 1_700_000_000_000
+
+        let me_json = "{\"login\":\"smrdotgg\",\"name\":\"Semere Tereffe\",\"avatar_url\":\"https://a/1\"}"
+        let refs_json = "{\"data\":{\"repository\":{\"issues\":{\"nodes\":[{\"number\":56,\"title\":\"Checkboxes are misaligned\",\"state\":\"CLOSED\",\"stateReason\":\"COMPLETED\",\"updatedAt\":\"2026-12-31T17:40:56Z\",\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"name\":\"Semere Tereffe\",\"avatarUrl\":\"https://a/1\"}},{\"number\":60,\"title\":\"Open bug\",\"state\":\"OPEN\",\"stateReason\":null,\"updatedAt\":\"2026-12-31T18:00:00Z\",\"author\":{\"__typename\":\"User\",\"login\":\"alice\",\"name\":null,\"avatarUrl\":\"https://a/2\"}}]},\"pullRequests\":{\"nodes\":[{\"number\":67,\"title\":\"Notifications parity\",\"state\":\"MERGED\",\"isDraft\":false,\"updatedAt\":\"2026-12-31T17:51:28Z\",\"author\":{\"__typename\":\"User\",\"login\":\"bob\",\"name\":\"  Bob Builder  \",\"avatarUrl\":\"https://a/3\"}}]}}}}"
+
+        let q_me = patch.Query.Me
+        let q_refs = patch.Query.TicketRefs { repo: r.clone() }
+        let .Ok((a_me, rec_me)) = run_scripted(q_me.clone(), [ok_str(me_json)]) else { assert false; return }
+        let .Ok((a_refs, rec_refs)) = run_scripted(q_refs.clone(), [ok_str(refs_json)]) else { assert false; return }
+        assert a_me is .Me { me } && me.login == "smrdotgg" && me.name == "Semere Tereffe"
+        assert a_refs is .TicketRefs { items } && items.len() == 3 && items[0].number == 60 && items[0].author.name == "" && items[1].number == 67 && items[1].author.name == "Bob Builder" && items[2].number == 56 && items[2].author.name == "Semere Tereffe"
+
+        let disk = patch.DiskCache.open(dir.clone(), wall_t0)
+        let .Some(s_me) = patch.write_cache_entry(dir.clone(), q_me.key(), wall_t0, rec_me) else { assert false; return }
+        let .Some(s_refs) = patch.write_cache_entry(dir.clone(), q_refs.key(), wall_t0, rec_refs) else { assert false; return }
+        let _ = disk.commit(q_me.key(), s_me)
+        let _ = disk.commit(q_refs.key(), s_refs)
+        let _ = disk.set_account("smrdotgg")
+        disk.flush()
+
+        // Reopen 60s later (< TICKET_REFS_STALE_MS = 120s): TicketRefs hydrates and skips network fetch.
+        let wall_t1 = wall_t0 + 60_000
+        let boot1: u64 = 1_000
+        let disk2 = patch.DiskCache.open(dir.clone(), wall_t1)
+        let .Some(.Me { me: me2 }) = disk2.read_and_replay(q_me.clone(), wall_t1) else { assert false; return }
+        assert me2.login == "smrdotgg" && me2.name == "Semere Tereffe"
+        let .Some(.TicketRefs { items: items2 }) = disk2.read_and_replay(q_refs.clone(), wall_t1) else { assert false; return }
+        assert items2.len() == 3 && items2[1].number == 67 && items2[1].author.name == "Bob Builder" && items2[2].author.name == "Semere Tereffe"
+
+        let s1 = patch.Store.new()
+        s1.seed_disk(disk2.seed_entries(), boot1, wall_t1)
+        s1.sync([q_refs.clone()], 1, boot1)
+        let loads1 = [q.key() for q in s1.take_disk_loads()]
+        let jobs1 = [q.key() for q in s1.take_jobs()]
+        assert loads1 == [q_refs.key()] && jobs1.len() == 0
+
+        // Reopen 130s later (>= TICKET_REFS_STALE_MS): hydrates from disk AND schedules SWR refresh.
+        let wall_t2 = wall_t0 + 130_000
+        let boot2: u64 = 2_000
+        let s2 = patch.Store.new()
+        s2.seed_disk(disk2.seed_entries(), boot2, wall_t2)
+        s2.sync([q_refs.clone()], 1, boot2)
+        let loads2 = [q.key() for q in s2.take_disk_loads()]
+        let jobs2 = [q.key() for q in s2.take_jobs()]
+        assert loads2 == [q_refs.key()] && jobs2 == [q_refs.key()]
+
+        // Stale v7..v9 index.json are wiped on DiskCache.open.
+        for old_ver in [7u64, 8u64, 9u64] {
+            let dir_old = "/cache/stale-v$old_ver"
+            patch.ensure_private_cache_dir(dir_old.clone()) catch { _ => { assert false; return } }
+            let old_idx = "{\"version\":$old_ver,\"account\":\"smrdotgg\",\"entries\":[]}"
+            patch.write_private_atomic(std.path.join(dir_old.clone(), "index.json"), std.bytes.of_str(old_idx)) catch { _ => { assert false; return } }
+            let opened_old = patch.DiskCache.open(dir_old, wall_t0)
+            assert opened_old.len() == 0 && opened_old.account == ""
+        }
     }
 }

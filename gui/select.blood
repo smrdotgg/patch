@@ -1,0 +1,551 @@
+/// Text that can be selected and copied: documents, titles, files, diffs and logs. There is one
+/// selection in the whole window. What the pointer does is noted in `App.act`, and where that is in
+/// the text is worked out in `App.prepare`, as only that can measure words.
+namespace patch_gui
+
+/// A text that a selection can be in. It never goes from one into another.
+@derive(Eq)
+pub enum Area {
+    None
+    /// What is laid out as `App.laid[key]`.
+    Laid { key: str }
+    /// The file on the page.
+    Blob
+    /// Lines `first..last` of the log, which one step wrote.
+    Log { first: u64, last: u64 }
+    /// A file of the diff, or one of its two sides.
+    Diff { path: str, side: Side }
+}
+
+@derive(Copy, Eq)
+pub enum Side { Whole, Old, New }
+
+/// A place in an area: byte `at` of a line. A document is all one line.
+@derive(Copy, Eq, Show)
+pub struct Point { pub line: u64, pub at: u64 }
+
+priv fn Point.is_before(a: Point, b: Point) -> bool { a.line < b.line || a.line == b.line && a.at < b.at }
+
+/// What is done to the selection. Points are in the area, from where its text starts.
+@derive(Eq)
+pub enum Pick {
+    Press { area: Area, x: f32, y: f32, clicks: u32, extend: bool }
+    Drag { x: f32, y: f32 }
+    Release { x: f32, y: f32 }
+    /// The press ended without a release.
+    Stop
+    Clear
+    Copy
+    All
+}
+
+pub struct Selection {
+    pub area: Area = Area.None
+    /// It is between these, and empty when they are equal.
+    pub anchor: Point = Point { line: 0, at: 0 }
+    pub caret: Point = Point { line: 0, at: 0 }
+    /// Whether the button is down, and whether what it does is select, and no longer a click.
+    pub pressed: bool = false
+    pub moved: bool = false
+    priv x: f32 = 0.0
+    priv y: f32 = 0.0
+    /// What was first pressed, and by how many clicks: a drag goes on by words or lines.
+    priv from: Point = Point { line: 0, at: 0 }
+    priv from_end: Point = Point { line: 0, at: 0 }
+    priv clicks: u32 = 1
+    /// What wasn't worked out yet.
+    priv todo: Vec<Pick> = []
+    /// In a document, what to colour, and what it said up to where the selection ends when that was
+    /// worked out.
+    pub boxes: Vec<ui.Rect> = []
+    priv said: str = ""
+}
+
+pub fn Selection.is_on(s: Selection) -> bool { s.anchor != s.caret }
+
+/// Its first and last place.
+pub fn Selection.ends(s: Selection) -> (Point, Point) { if s.caret.is_before(s.anchor) { (s.caret, s.anchor) } else { (s.anchor, s.caret) } }
+
+/// The pointer has to go this far before a press selects something and isn't a click.
+priv const SLACK: f32 = 3.0
+
+priv fn is_far(ax: f32, ay: f32, bx: f32, by: f32) -> bool { std.f32.abs(ax - bx) > SLACK || std.f32.abs(ay - by) > SLACK }
+
+/// Whether the keys that copy and select all are for the selection. They aren't for what is behind a
+/// menu, and whatever is written in has them to itself.
+pub fn App.has_text_keys(a: App) -> bool { a.selection.area != .None && !a.is_floating() && a.focused_pad() is .None }
+
+/// The window takes a press back without a word when what was pressed is gone.
+pub fn App.follow_grip(mut a: App, w: ui.Scene<Do>) { if w.eph.input_grip is .None { a.selection.pressed = false; a.roll.spent = false } }
+
+/// Lets go of what is selected.
+pub fn App.unselect(mut a: App) { a.selection = Selection {} }
+
+/// Notes what was done, for `settle_selection`.
+pub fn App.pick(mut a: App, move p: Pick) {
+    match p {
+        .Press { area, x, y, clicks, extend } => {
+            let same = a.selection.area == area
+            if !same { a.selection = Selection { area: area.clone() } }
+            a.selection.pressed = true
+            a.selection.moved = clicks > 1 || extend && same
+            a.selection.x = x
+            a.selection.y = y
+            a.selection.todo.push(.Press { area: area.clone(), x, y, clicks, extend: extend && same })
+        }
+        .Drag { x, y } => if a.selection.pressed {
+            if is_far(x, y, a.selection.x, a.selection.y) { a.selection.moved = true }
+            if a.selection.moved { a.selection.todo.push(.Drag { x, y }) }
+        }
+        .Release { x, y } => {
+            // Where it was pressed, there is nothing left to do.
+            if is_far(x, y, a.selection.x, a.selection.y) { a.pick(.Drag { x, y }) }
+            a.selection.pressed = false
+        }
+        .Stop => a.selection.pressed = false
+        .Clear => a.unselect()
+        .Copy | .All => if a.selection.area != .None { a.selection.todo.push(move p) }
+    }
+}
+
+/// Works out what was selected, and where that is by now. True when it looks different.
+pub fn App.settle_selection(mut a: App, mut r: Ruler, w: ui.Window, made: bool) -> bool needs { ui.WindowHost } {
+    if a.selection.area is .None { return false }
+    if !a.has_area(a.selection.area) { a.unselect(); return true }
+    if !made && a.selection.todo.len() == 0 { return false }
+    // Laid out again, it may say something else. Then no place in it means what it did, not even one
+    // that nothing is selected from.
+    if a.selection.area is .Laid { key } && a.laid.get_view(key) is .Some(d) && cut(d.text, 0, a.selection.ends().1.at) != a.selection.said { a.unselect(); return true }
+    let s = std.mem.replace(mut a.selection, Selection {})
+    let todo = std.mem.take(mut s.todo)
+    s.anchor = a.kept(s.area, s.anchor)
+    s.caret = a.kept(s.area, s.caret)
+    s.from = a.kept(s.area, s.from)
+    s.from_end = a.kept(s.area, s.from_end)
+    for i in 0..todo.len() {
+        match todo[i] {
+            .Press { x, y, clicks, extend, .. } => {
+                let (at, under) = a.point_at(s.area, x, y, mut r, w)
+                if extend {
+                    s.from = s.anchor
+                    s.from_end = s.anchor
+                    s.clicks = 1
+                    s.caret = at
+                } else {
+                    let (lo, hi) = a.around(s.area, at, under, clicks)
+                    s.from = lo
+                    s.from_end = hi
+                    s.clicks = clicks
+                    s.anchor = lo
+                    s.caret = hi
+                }
+            }
+            .Drag { x, y } => {
+                // Only where it went last matters.
+                if i + 1 < todo.len() && todo[i + 1] is .Drag { .. } { continue }
+                let (at, under) = a.point_at(s.area, x, y, mut r, w)
+                let (lo, hi) = a.around(s.area, at, under, s.clicks)
+                if lo.is_before(s.from) { s.anchor = s.from_end; s.caret = lo } else {
+                    s.anchor = s.from
+                    s.caret = if s.from_end.is_before(hi) { hi } else { s.from_end }
+                }
+            }
+            .All => {
+                let (lo, hi) = a.whole(s.area)
+                s.anchor = lo
+                s.caret = hi
+                s.from = lo
+                s.from_end = lo
+                s.clicks = 1
+            }
+            .Copy => {
+                let text = a.selected_in(s)
+                // Not the app's own `.Copy`, which marks the button that did it.
+                if !text.is_empty() { a.chores.push(.Copy { text }) }
+            }
+            _ => {}
+        }
+    }
+    s.boxes = []
+    s.said = ""
+    if s.area is .Laid { key } && a.laid.get_view(key) is .Some(d) {
+        let (lo, hi) = s.ends()
+        if s.is_on() { s.boxes = d.boxes(lo.at, hi.at, w) }
+        s.said = cut(d.text, 0, hi.at)
+    }
+    a.selection = move s
+    true
+}
+
+/// What is selected, as it is copied.
+pub fn App.selected(a: App) -> str { a.selected_in(a.selection) }
+
+priv fn App.selected_in(a: App, s: Selection) -> str {
+    if !s.is_on() { return "" }
+    let (lo, hi) = s.ends()
+    if s.area is .Laid { key } { return if a.laid.get_view(key) is .Some(d) { cut(d.text, lo.at, hi.at) } else { "" } }
+    let out = ""
+    let any = false
+    a.each_line(s.area, lo.line, hi.line + 1) { i, text, _ =>
+        if any { out.push("\n") }
+        any = true
+        out.push(cut(text, if i == lo.line { lo.at } else { 0 }, if i == hi.line { hi.at } else { text.len() }))
+    }
+    out
+}
+
+/// Bytes `lo..hi` of a text, or as much of that as there is. It may have changed since they were found.
+priv fn cut(s: str, lo: u64, hi: u64) -> str {
+    let (from, to) = (whole_at(s, lo), whole_at(s, hi))
+    if from < to { s[from..to].clone() } else { "" }
+}
+
+/// The last place in a text that is no further than `at` and not inside a character.
+priv fn whole_at(s: str, at: u64) -> u64 {
+    let i = std.num.min(at, s.len())
+    while i > 0 && !s.is_char_boundary(i) { i -= 1 }
+    i
+}
+
+/// A place in an area, or the nearest before it that there is by now.
+priv fn App.kept(a: App, area: Area, p: Point) -> Point {
+    if area is .Laid { key } { return Point { line: 0, at: if a.laid.get_view(key) is .Some(d) { whole_at(d.text, p.at) } else { 0 } } }
+    let .Some(g) = a.grid(area) else { return Point { line: 0, at: 0 } }
+    let (_, first, last) = g
+    if p.line >= last { return a.whole(area).1 }
+    if p.line < first { return Point { line: first, at: 0 } }
+    let out = Point { line: p.line, at: 0 }
+    a.each_line(area, p.line, p.line + 1) { _, s, _ => out.at = whole_at(s, p.at) }
+    out
+}
+
+/// Every line of the file, the diff or the log that the selection is in, also what is folded away.
+/// Nothing for a document, which is compared once it is laid out.
+priv fn App.source(a: App) -> str {
+    let out = ""
+    match a.selection.area {
+        .None | .Laid { .. } => {}
+        .Blob => if a.page is .File { repo, rev, path } && a.store.look(.Blob { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) is .Some(.Blob { blob }) {
+            for x in blob.lines { out.push(x.text); out.push("\n") }
+        }
+        .Log { .. } => if a.page is .Run { repo, job, .. } && a.store.look(.Log { repo: repo.clone(), job }) is .Some(.Log { lines }) {
+            for x in lines { out.push(x.text); out.push("\n") }
+        }
+        .Diff { path, .. } => a.store.each_file(a.page) { file =>
+            // Where a line is depends on what kind it is, too.
+            if file.path == path { for x in file.rows { out.push("${x.kind} ${x.old} ${x.new} "); out.push(x.text); out.push("\n") } }
+        }
+    }
+    out
+}
+
+/// Files an answer in the store. What is selected stays only where it still says the same: lines are
+/// remembered by their numbers, and another text may have other lines there.
+pub fn App.restock(mut a: App, move l: patch.Landed) {
+    let was = a.source()
+    a.store.land(move l, a.now_ms)
+    if a.source() != was { a.unselect() }
+}
+
+priv fn App.has_area(a: App, area: Area) -> bool {
+    match area {
+        .None => false
+        .Laid { key } => a.laid.contains(key)
+        _ => a.grid(area) is .Some(_)
+    }
+}
+
+/// The entry in `App.rows` that has the lines of an area, and which of them those are.
+priv fn App.grid(a: App, area: Area) -> Option<(str, u64, u64)> {
+    let key = match area { .None | .Laid { .. } => return .None, .Blob => "blob", .Log { .. } => "log", .Diff { path, .. } => "d/$path" }
+    let .Some(rows) = a.rows.get_view(key) else { return .None }
+    let n = if rows.tops.len() == 0 { 0 } else { rows.tops.len() - 1 }
+    let (first, last): (u64, u64) = if area is .Log { first, last } { (first, std.num.min(last, n)) } else { (0, n) }
+    if first < last { .Some((key, first, last)) } else { .None }
+}
+
+/// The lines `from..to` of a file, a diff or a log that show and have text, and how far right of the
+/// others each starts.
+priv fn App.each_line(a: App, area: Area, from: u64, to: u64, f: (u64, str, f32) -> () from { f }) {
+    match area {
+        .None | .Laid { .. } => {}
+        .Blob => {
+            let .File { repo, rev, path } = a.page else { return }
+            let .Some(.Blob { blob }) = a.store.look(.Blob { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) else { return }
+            for i in from..std.num.min(to, blob.lines.len()) { f(i, blob.lines[i].text, 0.0) }
+        }
+        .Log { .. } => {
+            let .Run { repo, job, .. } = a.page else { return }
+            let .Some(.Log { lines }) = a.store.look(.Log { repo: repo.clone(), job }) else { return }
+            let .Some(rows) = a.rows.get_view("log") else { return }
+            for i in from..std.num.min(to, std.num.min(lines.len(), rows.tops.len() - 1)) {
+                // Not those in a group that is folded.
+                if rows.tops[i + 1] > rows.tops[i] { f(i, lines[i].text, log_indent(lines[i])) }
+            }
+        }
+        .Diff { path, side } => a.store.each_file(a.page) { file =>
+            if file.path == path {
+                if side == .Whole { for i in from..std.num.min(to, file.rows.len()) { if file.rows[i].is_code() { f(i, file.rows[i].text, 0.0) } } } else {
+                    let pairs = patch.side_by_side(file.rows)
+                    for i in from..std.num.min(to, pairs.len()) {
+                        if pairs[i] is .Both { left, right } && (if side == .Old { left } else { right }) is .Some(k) && file.rows[k].is_code() { f(i, file.rows[k].text, 0.0) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The place in an area nearest to a point, and where the character under it starts.
+priv fn App.point_at(a: App, area: Area, x: f32, y: f32, mut r: Ruler, w: ui.Window) -> (Point, Point) needs { ui.WindowHost } {
+    if area is .Laid { key } {
+        let (at, under): (u64, u64) = if a.laid.get_view(key) is .Some(d) { d.at(x, y, w) } else { (0, 0) }
+        return (Point { line: 0, at }, Point { line: 0, at: under })
+    }
+    let none = (Point { line: 0, at: 0 }, Point { line: 0, at: 0 })
+    let .Some(g) = a.grid(area) else { return none }
+    let (key, first, last) = g
+    let .Some(rows) = a.rows.get_view(key) else { return none }
+    let (top, end) = (rows.tops[first].to_u64(), rows.tops[last].to_u64())
+    if end <= top { return none }
+    let row = std.num.min(top + if y > 0.0 { (y / ROW).to_u64() } else { 0 }, end - 1)
+    let i = std.num.clamp(rows.at(row), first, last - 1)
+    let out = (Point { line: i, at: 0 }, Point { line: i, at: 0 })
+    a.each_line(area, i, i + 1) { _, s, dx =>
+        let (at, under) = patch.code_at(s, rows.cols, row - rows.tops[i].to_u64(), (x - dx) / a.adv)
+        out = (Point { line: i, at }, Point { line: i, at: under })
+    }
+    out
+}
+
+/// What `clicks` clicks at a place select: nothing, a word, or a line.
+priv fn App.around(a: App, area: Area, at: Point, under: Point, clicks: u32) -> (Point, Point) {
+    if clicks < 2 { return (at, at) }
+    if area is .Laid { key } {
+        let .Some(d) = a.laid.get_view(key) else { return (at, at) }
+        let (lo, hi) = line_around(d.text, under.at)
+        if clicks > 2 { return (Point { line: 0, at: lo }, Point { line: 0, at: hi }) }
+        let (from, to) = ui.edit_run(std.bytes.of_str(d.text), lo, hi - lo, under.at - lo)
+        return (Point { line: 0, at: lo + from }, Point { line: 0, at: lo + to })
+    }
+    let out = (at, at)
+    a.each_line(area, under.line, under.line + 1) { i, s, _ =>
+        let (from, to): (u64, u64) = if clicks > 2 { (0, s.len()) } else { ui.edit_run(std.bytes.of_str(s), 0, s.len(), under.at) }
+        out = (Point { line: i, at: from }, Point { line: i, at: to })
+    }
+    out
+}
+
+/// All of an area.
+priv fn App.whole(a: App, area: Area) -> (Point, Point) {
+    let start = Point { line: 0, at: 0 }
+    if area is .Laid { key } { return (start, Point { line: 0, at: if a.laid.get_view(key) is .Some(d) { d.text.len() } else { 0 } }) }
+    let .Some(g) = a.grid(area) else { return (start, start) }
+    let (_, first, last) = g
+    let out = (Point { line: first, at: 0 }, Point { line: first, at: 0 })
+    a.each_line(area, first, last) { i, s, _ => out = (out.0, Point { line: i, at: s.len() }) }
+    out
+}
+
+/// How far from its start a place in a run is.
+pub fn Run.reach(r: Run, text: str, at: u64, w: ui.Window) -> f32 needs { ui.WindowHost } {
+    if at <= r.lo { return 0.0 }
+    if at >= r.hi { return r.w }
+    match r.kind {
+        .Whole => 0.0
+        .Grid { adv } => patch.cells(cut(text, r.lo, at)).to_f32() * adv
+        .Words => std.num.min(w.measure_text(cut(text, r.lo, at), r.font.size_pt, r.font.face, ""), r.w)
+    }
+}
+
+/// How far a number is from a range.
+priv fn off(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo - x } else if x > hi { x - hi } else { 0.0 } }
+
+/// The place in a text nearest to a point, and where the character under it starts.
+priv fn Laid.at(d: Laid, x: f32, y: f32, w: ui.Window) -> (u64, u64) needs { ui.WindowHost } {
+    if d.runs.len() == 0 { return (0, 0) }
+    let best: u64 = 0
+    let (dy, dx) = (off(y, d.runs[0].y, d.runs[0].y + d.runs[0].h), off(x, d.runs[0].x, d.runs[0].x + d.runs[0].w))
+    for i in 1..d.runs.len() {
+        let r = d.runs[i]
+        let (ny, nx) = (off(y, r.y, r.y + r.h), off(x, r.x, r.x + r.w))
+        // The next line starts where this one ends, so a point between them is the next one's.
+        if ny < dy || ny == dy && (nx < dx || nx == dx && r.y > d.runs[best].y) { best = i; dy = ny; dx = nx }
+    }
+    let r = d.runs[best]
+    let x = x - r.x
+    if r.lo == r.hi { return (r.lo, r.lo) }
+    if r.kind == .Whole { return (if x < r.w / 2.0 { r.lo } else { r.hi }, r.lo) }
+    let part = d.text[r.lo..r.hi].clone()
+    if r.kind is .Grid { adv } {
+        let (at, under) = patch.code_at(part, 1_000_000_000, 0, x / adv)
+        return (r.lo + at, r.lo + under)
+    }
+    // Where each character starts, and the end.
+    let stops: Vec<u64> = [0]
+    let i: u64 = 0
+    while i < part.len() { i = std.text.next_grapheme(part, i); stops.push(i) }
+    let lo: u64 = 0
+    let hi = stops.len() - 1
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if r.reach(d.text, r.lo + stops[mid], w) <= x { lo = mid } else { hi = mid }
+    }
+    let (left, right) = (r.reach(d.text, r.lo + stops[lo], w), r.reach(d.text, r.lo + stops[hi], w))
+    (r.lo + (if x < (left + right) / 2.0 { stops[lo] } else { stops[hi] }), r.lo + stops[lo])
+}
+
+/// What to colour for bytes `lo..hi`: one box for what is next to each other on a line.
+priv fn Laid.boxes(d: Laid, lo: u64, hi: u64, w: ui.Window) -> Vec<ui.Rect> needs { ui.WindowHost } {
+    let out: Vec<ui.Rect> = []
+    let line: Option<u32> = .None
+    for r in d.runs {
+        if r.hi < lo || r.lo > hi || (r.lo < r.hi && (r.hi == lo || r.lo == hi)) { continue }
+        let from = r.x + r.reach(d.text, std.num.max(lo, r.lo), w)
+        // An empty line shows that it is selected too.
+        let to = if r.lo == r.hi { if r.lo == hi { continue }; from + 4.0 } else { r.x + r.reach(d.text, std.num.min(hi, r.hi), w) }
+        let n = out.len()
+        if n > 0 && line == Option.Some(r.line) { out[n - 1].w = std.num.max(to, out[n - 1].x + out[n - 1].w) - out[n - 1].x } else { out.push(ui.Rect { x: from, y: r.y, w: to - from, h: r.h }) }
+        line = .Some(r.line)
+    }
+    out
+}
+
+/// Colours what is selected of line `i` of a file, a diff or a log, which starts at `x` and `y`.
+pub fn tint_selection(a: App, l: Look, mut v: ui.View<Do>, area: Area, i: u64, s: str, x: f32, y: f32, cols: u64) {
+    if !a.selection.is_on() || a.selection.area != area { return }
+    let (lo, hi) = a.selection.ends()
+    if i < lo.line || i > hi.line { return }
+    let (from, to) = (if i == lo.line { lo.at } else { 0 }, if i == hi.line { std.num.min(hi.at, s.len()) } else { s.len() })
+    let rows = patch.code_rows(s, cols)
+    for k in 0..rows.len() {
+        let r = rows[k]
+        let (p, q) = (std.num.max(from, r.lo), std.num.min(to, r.hi))
+        if p > q { continue }
+        let left = patch.cells(cut(s, r.lo, p)).to_f32()
+        let right = (if q == r.hi { r.cells } else { patch.cells(cut(s, r.lo, q)) }).to_f32()
+        // A selected line end shows as well.
+        if i < hi.line && k + 1 == rows.len() { right += 0.5 }
+        if right > left { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + left * a.adv, y: y + k.to_f32() * ROW, w: (right - left) * a.adv, h: ROW }, fill: picked(l) }) }
+    }
+}
+
+/// The colour of what is selected, as in a pad.
+pub fn picked(l: Look) -> ui.Color { l.accent.with_alpha(0.3) }
+
+/// What a control in a text knows about the selection. A press on one can become a drag.
+pub struct Hold {
+    area: Area
+    /// Where the control's corner is in the area.
+    dx: f32
+    dy: f32
+    /// What is between the lines of the area and isn't in it: where that is, and how tall.
+    gaps: Vec<(f32, f32)>
+    /// Whether the selection is in this area, and the pointer over it.
+    on: bool
+    over: bool
+    pressed: bool
+    moved: bool
+    x: f32
+    y: f32
+    /// Whether the middle button can have the page scroll by itself, and is down for that.
+    rolls: bool
+    rolling: bool
+}
+
+/// `over` is only asked for in the draws that find what an input does: see `is_over`.
+pub fn App.hold(a: App, move area: Area, dx: f32, dy: f32, over: bool, gaps: Vec<(f32, f32)> = []) -> Hold {
+    let s = a.selection
+    let on = s.area == area
+    Hold { area, dx, dy, gaps: gaps.clone(), on, over, pressed: on && s.pressed, moved: s.moved, x: s.x, y: s.y, rolls: a.can_roll(), rolling: a.roll.held }
+}
+
+/// The same for a control that is further right and down.
+pub fn Hold.inside(h: Hold, dx: f32, dy: f32) -> Hold { Hold { dx: h.dx + dx, dy: h.dy + dy, area: h.area.clone(), gaps: h.gaps.clone(), ..h } }
+
+/// Whether the pointer is on something. Asking makes a window draw again whenever that changes, and
+/// only the draws for an input have to know.
+pub fn is_over(mut v: ui.View<Do>, id: ui.Id) -> bool { v.is_probe && v.hover_within(id) }
+
+/// Right of any line.
+priv const FAR: f32 = 1_000_000.0
+
+priv fn Hold.point(h: Hold, e: ui.InputEvent) -> (f32, f32) {
+    let (x, y) = (e.x + h.dx, e.y + h.dy)
+    let skipped: f32 = 0.0
+    for g in h.gaps {
+        if y < g.0 + skipped { break }
+        // In a gap it is at the end of the line above, or at the start of the one below when it comes
+        // from there: never in the middle of a line that it isn't on.
+        if y < g.0 + skipped + g.1 { return if h.y < g.0 { (FAR, g.0 - 1.0) } else { (0.0, g.0) } }
+        skipped += g.1
+    }
+    (x, y - skipped)
+}
+
+/// What an input does. `act` is what a click does, where the text is a control as well, and `url`
+/// what the middle button opens.
+pub fn Hold.answer(h: Hold, e: ui.InputEvent, act: Option<Do>, url: str) -> ui.Reply<Do> {
+    let (x, y) = h.point(e)
+    let on_it = e.x >= 0.0 && e.y >= 0.0 && e.x < e.rect.w && e.y < e.rect.h
+    match e.kind {
+        .Down { button: .Left, clicks } => .Send(.Select { pick: .Press { area: h.area.clone(), x, y, clicks, extend: e.mods.shift } })
+        // Taking the press is what brings the release here.
+        .Down { button: .Middle, .. } => if !url.is_empty() { .Take } else if h.rolls && act is .None { .Send(.StartRoll { x: e.rect.x + e.x, y: e.rect.y + e.y }) } else { .Pass }
+        .Up { button: .Middle } => if h.rolling { .Send(.EndRoll { x: e.rect.x + e.x, y: e.rect.y + e.y }) } else if url.is_empty() || !on_it { .Take } else { .Send(.Browse { url: url.clone() }) }
+        .Move => if h.pressed { .Send(.Select { pick: .Drag { x, y } }) } else { .Pass }
+        .Up { button: .Left } => {
+            if !h.pressed { return .Take }
+            if act is .Some(to) && on_it && !h.moved && !is_far(x, y, h.x, h.y) { return .Send(to.clone()) }
+            .Send(.Select { pick: .Release { x, y } })
+        }
+        .Cancel => if h.rolling { .Send(.StopRoll) } else if h.pressed { .Send(.Select { pick: .Stop }) } else { .Pass }
+        // The keyboard goes to what was pressed instead. That may be more of the same text.
+        .Blur => if h.on && !h.over { .Send(.Select { pick: .Clear }) } else { .Pass }
+        _ => .Pass
+    }
+}
+
+/// What a control in a text listens for. The pointer's moves are only asked for while it is pressed,
+/// as each has the window draw again.
+priv fn Hold.mask(h: Hold, base: ui.InputMask) -> ui.InputMask { if h.pressed { base.with(.Move) } else { base } }
+
+/// Text by itself.
+pub fn text_mask() -> ui.InputMask { ui.InputMask.of(.Down).with(.Up).with(.Cancel).with(.Blur) }
+/// A link in it, and a button. They only listen for more to be told apart.
+pub fn text_link_mask() -> ui.InputMask { text_mask().with(.KeyUp) }
+pub fn text_button_mask() -> ui.InputMask { text_mask().with(.Mods) }
+
+/// Makes the last thing drawn text that can be selected.
+pub fn on_text(mut v: ui.View<Do>, h: Hold) { v.on_input_masked(roll_mask(h.mask(text_mask()), h.rolling)) { move e => h.answer(e, .None, "") } }
+
+/// Has the last field drawn do `act`, which ends the selection, when it gets the keyboard, also by a key.
+pub fn on_focus(mut v: ui.View<Do>, move act: Do) { v.on_input_masked(ui.InputMask.of(.Focus)) { move e => if e.kind is .Focus { .Send(act.clone()) } else { .Pass } } }
+
+/// Tracks when a text input field gains or loses keyboard focus (also clearing any page selection on focus).
+/// Listening for a press keeps the middle button from the page.
+pub fn on_field_focus(mut v: ui.View<Do>, field: Field) {
+    v.on_input_masked(ui.InputMask.of(.Focus).with(.Blur).with(.Down)) { move e =>
+        match e.kind {
+            .Focus => .Send(.FieldFocus { field, on: true })
+            .Blur => .Send(.FieldFocus { field, on: false })
+            _ => .Pass
+        }
+    }
+}
+
+/// Makes the last thing drawn a link that text can be selected in, or a button when it has no address.
+pub fn on_text_link(mut v: ui.View<Do>, h: Hold, move act: Do, url: str) {
+    // For the keyboard and a screen reader. The pointer never gets this far.
+    v.on_click(act.clone())
+    v.on_input_masked(h.mask(if url.is_empty() { text_button_mask() } else { text_link_mask() })) { move e => h.answer(e, .Some(act.clone()), url) }
+}
+
+/// Makes the last thing drawn two texts beside each other, the second from `at` on. A drag stays in
+/// the one where it started.
+pub fn on_text_halves(mut v: ui.View<Do>, left: Hold, right: Hold, at: f32) {
+    v.on_input_masked(roll_mask(if left.pressed { left.mask(text_mask()) } else { right.mask(text_mask()) }, left.rolling)) { move e =>
+        let is_left = if e.kind is .Down { .. } { e.x < at } else { left.on }
+        if is_left { left.answer(e, .None, "") } else { right.answer(e, .None, "") }
+    }
+}

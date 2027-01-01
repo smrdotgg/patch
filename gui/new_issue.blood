@@ -13,6 +13,8 @@ pub struct Draft {
     pub sending: bool = false
     /// Why it wasn't created the last time.
     pub error: str = ""
+    /// Whether that is about a picture instead.
+    pub is_upload_error: bool = false
     /// The errand whose answer it waits for. Others are late, and for an older draft.
     pub create_id: u64 = 0
 }
@@ -30,6 +32,10 @@ pub struct Writing {
     pub drawn_refined: bool = false
     /// The errand that has GitHub draw `drawn_of`. 0 when none is on its way.
     pub draw_id: u64 = 0
+    /// The pictures in it that GitHub doesn't have yet.
+    pub uploads: Vec<Upload> = []
+    /// Who still looks for one on the clipboard, in the order that they were asked.
+    pub readings: Vec<Reading> = []
 }
 
 /// Something written, as it will look.
@@ -48,6 +54,20 @@ pub enum Work {
     Edit { at: Place, target: patch.CommentTarget, id: str, body: str }
     Delete { at: Place, target: patch.CommentTarget, id: str }
     React { at: Place, subject: str, kind: patch.ReactionKind, add: bool }
+    MarkNotificationRead { id: str }
+    MarkNotificationDone { id: str }
+    /// Those that GitHub updated after `last_read_at` stay unread. Empty means all there are.
+    MarkAllNotificationsRead { last_read_at: str }
+    /// Marks only notifications in `repo` updated at or before `last_read_at` as read.
+    MarkRepoNotificationsRead { repo: patch.RepoId, last_read_at: str }
+    UnsubscribeNotification { id: str }
+    ResubscribeNotification { id: str }
+    /// Looks for a picture on the clipboard, for the pad that `seq` says. It asks GitHub nothing.
+    ReadClipboardImage { target: PadTarget, seq: u64 }
+    UploadImage { target: PadTarget, seq: u64, repo: patch.RepoId, name: str, bytes: Vec<u8> }
+    Follow { login: str, org_id: str = "", on: bool }
+    /// Looks for the issues and pull requests that a `#` may mean.
+    FindTicketRefs { repo: patch.RepoId, query: str }
 }
 
 /// What came of an errand, for the account that asked for it.
@@ -62,35 +82,67 @@ pub enum Outcome {
     Edited { at: Place, id: str, result: Result<patch.Comment, patch.ApiError> }
     Deleted { at: Place, id: str, result: Result<(), patch.ApiError> }
     Reacted { at: Place, subject: str, kind: patch.ReactionKind, add: bool, result: Result<Vec<patch.Reaction>, patch.ApiError> }
+    NotificationRead { id: str, result: Result<(), patch.ApiError> }
+    NotificationDone { id: str, result: Result<(), patch.ApiError> }
+    AllNotificationsRead { result: Result<(), patch.ApiError> }
+    RepoNotificationsRead { repo: str, result: Result<(), patch.ApiError> }
+    /// `is_ignored` is whether GitHub took the unsubscribing. Where it did, only clearing it from the inbox failed.
+    NotificationUnsubscribed { id: str, is_ignored: bool, result: Result<(), patch.ApiError> }
+    NotificationResubscribed { id: str, result: Result<(), patch.ApiError> }
+    ClipboardImage { target: PadTarget, seq: u64, image: patch.ClipboardRead }
+    /// The picture's address, and how large it is.
+    ImageUploaded { target: PadTarget, seq: u64, result: Result<(str, patch.ImageInfo), patch.ApiError> }
+    Followed { login: str, on: bool, result: Result<(), patch.ApiError> }
+    FoundTicketRefs { repo: patch.RepoId, query: str, result: Result<Vec<patch.TicketRef>, patch.ApiError> }
 }
 
 /// Why it failed, if it did.
 pub fn Outcome.error(o: Outcome) -> Option<patch.ApiError> {
     match o {
         .Created { result: .Err(e), .. } | .Drawn { result: .Err(e), .. } | .Commented { result: .Err(e), .. } | .Turned { result: .Err(e), .. }
-            | .Edited { result: .Err(e), .. } | .Deleted { result: .Err(e), .. } | .Reacted { result: .Err(e), .. } => .Some(e.clone())
+            | .Edited { result: .Err(e), .. } | .Deleted { result: .Err(e), .. } | .Reacted { result: .Err(e), .. } | .Followed { result: .Err(e), .. }
+            | .NotificationRead { result: .Err(e), .. } | .NotificationDone { result: .Err(e), .. }
+            | .AllNotificationsRead { result: .Err(e) } | .RepoNotificationsRead { result: .Err(e), .. }
+            | .NotificationUnsubscribed { result: .Err(e), .. } | .NotificationResubscribed { result: .Err(e), .. }
+            | .ImageUploaded { result: .Err(e), .. } | .FoundTicketRefs { result: .Err(e), .. } => .Some(e.clone())
         _ => .None
     }
 }
 
+priv fn Work.uses_github(w: Work) -> bool {
+    !(w is .ReadClipboardImage { .. })
+}
+
 /// One worker: runs errands with `gh` until `errands` closes. An errand of an account that is gone is never
 /// sent. One that has begun keeps its account to the end, as it can take more than one request.
-pub fn run_errands(gh: str, env: Vec<(str, str)>, auth: patch.AuthOverride, errands: std.sync.Channel<Errand>, out: std.sync.Channel<Report>) needs { std.sys.Process } {
+pub fn run_errands(gh: str, env: Vec<(str, str)>, auth: patch.AuthOverride, errands: std.sync.Channel<Errand>, out: std.sync.Channel<Report>) needs { std.sys.Process, std.sys.Fs } {
     while (try errands.recv()).ok() is .Some(e) {
         // Read before the check, so that it is this account's when the check passes.
         let token = auth.get()
         if !auth.is_current(e.gen) { let _ = out.send(e.too_late()); continue }
+        // In default CLI mode, snapshot the active CLI token once so multi-step errands
+        // (such as image upload repo lookup + binary upload) stay pinned to the originating
+        // account even if `gh auth switch` runs externally mid-operation.
+        if token is .None && e.work.uses_github() {
+            if (try patch.resolve_default_token_with_env(gh, env)) is .Ok(tok) {
+                token = .Some(tok)
+            }
+            if !auth.is_current(e.gen) { let _ = out.send(e.too_late()); continue }
+        }
         let own = patch.AuthOverride.new()
         own.set_for(token, e.gen)
-        provide { patch.GitHub.CliWithOverride(gh.clone(), own, env.clone()) } { let _ = out.send(e.run()) }
+        provide { patch.GitHub.CliWithOverride(gh.clone(), own, env.clone()), Clipboard.Tools(env.clone()) } { let _ = out.send(e.run()) }
         patch.AuthOverride.release(move own)
     }
 }
 
 /// The report of an errand that nobody did. Only that it is over counts, as its account is gone.
-priv fn Errand.too_late(e: Errand) -> Report { Report { id: e.id, gen: e.gen, outcome: .Drawn { target: .NewIssue, result: .Err(.SignedOut) } } }
+priv fn Errand.too_late(e: Errand) -> Report {
+    let outcome: Outcome = if e.work is .ReadClipboardImage { target, seq } { .ClipboardImage { target, seq, image: .Empty } } else { .Drawn { target: .NewIssue, result: .Err(.SignedOut) } }
+    Report { id: e.id, gen: e.gen, outcome }
+}
 
-pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub } {
+pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub, Clipboard } {
     let outcome: Outcome = match e.work {
         .Create { issue } => .Created { repo: issue.repo.clone(), result: try patch.create_issue(issue) }
         .Draw { target, repo, text } => .Drawn { target, result: try patch.render_markdown(repo, text) }
@@ -99,12 +151,26 @@ pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub } {
         .Edit { at, target, id, body } => .Edited { at: at.clone(), id: id.clone(), result: try patch.edit_comment(target, id, body) }
         .Delete { at, target, id } => .Deleted { at: at.clone(), id: id.clone(), result: try patch.delete_comment(target, id) }
         .React { at, subject, kind, add } => .Reacted { at: at.clone(), subject: subject.clone(), kind, add, result: try patch.toggle_reaction(subject, kind, add) }
+        .MarkNotificationRead { id } => .NotificationRead { id: id.clone(), result: try patch.mark_notification_read(id) }
+        .MarkNotificationDone { id } => .NotificationDone { id: id.clone(), result: try patch.mark_notification_done(id) }
+        .MarkAllNotificationsRead { last_read_at } => .AllNotificationsRead { result: try patch.mark_all_notifications_read(last_read_at) }
+        .MarkRepoNotificationsRead { repo, last_read_at } => .RepoNotificationsRead { repo: repo.slug(), result: try patch.mark_repo_notifications_read(repo, last_read_at) }
+        .UnsubscribeNotification { id } => run_unsubscribe(id)
+        .ResubscribeNotification { id } => .NotificationResubscribed { id: id.clone(), result: try patch.resubscribe_notification(id) }
+        .ReadClipboardImage { target, seq } => .ClipboardImage { target, seq, image: Clipboard.image() }
+        .UploadImage { target, seq, repo, name, bytes } => .ImageUploaded { target, seq, result: try patch.upload_image(repo, name, bytes) }
+        .Follow { login, org_id, on } => .Followed {
+            login: login.clone(),
+            on,
+            result: if org_id.is_empty() { try patch.set_following(login, on) } else { try patch.set_org_following(org_id, on) },
+        }
+        .FindTicketRefs { repo, query } => .FoundTicketRefs { repo: repo.clone(), query: query.clone(), result: patch.find_ticket_refs(repo, query) }
     }
     Report { id: e.id, gen: e.gen, outcome }
 }
 
-/// Whether there is enough to create it, and nobody is doing that already.
-pub fn Draft.is_ready(d: Draft) -> bool { !d.sending && !d.title.trim().is_empty() }
+/// Whether there is enough to create it, all of it is there, and nobody is doing that already.
+pub fn Draft.is_ready(d: Draft) -> bool { !d.sending && !d.text.is_waiting() && !d.title.trim().is_empty() }
 
 pub fn toggle(mut list: Vec<str>, move x: str) {
     let n = list.len()
@@ -164,6 +230,7 @@ pub fn App.create(mut a: App) {
     }
     a.draft.sending = true
     a.draft.error = ""
+    a.draft.is_upload_error = false
     a.set_menu(.None)
     let id = a.run(.Create { issue })
     a.draft.create_id = id
@@ -197,6 +264,16 @@ pub fn App.report(mut a: App, move r: Report) {
                 }
             }
         }
+        .NotificationRead { id: item, result } => a.report_notification(.Read, item, move result)
+        .NotificationDone { id: item, result } => a.report_notification(.Done, item, move result)
+        .NotificationUnsubscribed { id: item, is_ignored, result } => a.report_notification(.Unsubscribe, item, move result, is_ignored)
+        .NotificationResubscribed { id: item, result } => a.report_notification(.Resubscribe, item, move result)
+        .AllNotificationsRead { result } => a.report_all_read(move result)
+        .RepoNotificationsRead { repo, result } => a.report_repo_read(repo, move result)
+        .ClipboardImage { target, seq, image } => a.take_image(target, seq, id, move image)
+        .ImageUploaded { target, seq, result } => a.end_upload(target, seq, id, move result)
+        .Followed { login, on, result } => a.report_follow(id, login, on, move result)
+        .FoundTicketRefs { repo, query, result } => a.show_found_tickets(id, repo, query, move result)
         other => a.report_thread(id, move other)
     }
 }
@@ -207,7 +284,10 @@ pub fn App.discard(mut a: App) {
     let repo = repo.clone()
     a.draft = Draft {}
     a.close_form(repo)
-    if (try a.back.pop()).ok() is .Some(list) { a.page = list }
+    if (try a.back.pop()).ok() is .Some(list) {
+        a.page = list
+        let _ = try a.back_scroll.pop()
+    }
     a.arrive()
 }
 
@@ -215,12 +295,31 @@ pub fn App.discard(mut a: App) {
 /// is shown, the list of issues comes before it.
 priv fn App.close_form(mut a: App, repo: patch.RepoId) {
     let form = patch.Page.NewIssue { repo: repo.clone() }
-    a.back.retain { p => p != form }
-    a.forward.retain { p => p != form }
+    let next_back: Vec<patch.Page> = []
+    let next_back_scroll: Vec<f32> = []
+    for i in 0..a.back.len() {
+        if a.back[i] != form {
+            next_back.push(a.back[i].clone())
+            next_back_scroll.push(if i < a.back_scroll.len() { a.back_scroll[i] } else { 0.0 })
+        }
+    }
+    a.back = next_back
+    a.back_scroll = next_back_scroll
+    let next_fwd: Vec<patch.Page> = []
+    let next_fwd_scroll: Vec<f32> = []
+    for i in 0..a.forward.len() {
+        if a.forward[i] != form {
+            next_fwd.push(a.forward[i].clone())
+            next_fwd_scroll.push(if i < a.forward_scroll.len() { a.forward_scroll[i] } else { 0.0 })
+        }
+    }
+    a.forward = next_fwd
+    a.forward_scroll = next_fwd_scroll
     if a.page != form { return }
     let n = a.back.len()
     if n > 0 && a.back[n - 1] is .Tickets { repo: r, pulls: false, .. } && r == repo { return }
     a.back.push(.Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 })
+    a.back_scroll.push(0.0)
 }
 
 /// Whether a repository takes issues.
@@ -274,18 +373,20 @@ priv fn shut(mut v: ui.View<Do>, l: Look, title: str, about: str, way_out: str, 
 priv fn words(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let d = a.draft
     say(mut v, "Title", bold(14.0), l.fg)
+    // Inset as in `search_field`, so that a line has as much room in both.
     let box = v.style(ui.Style {
         font: whole_font(d.title, regular(14.0)), color: .Some(if d.title.is_empty() { l.muted } else { l.fg }), bg: .Some(l.canvas), border: .Some(l.border), pressed_border: .Some(l.accent),
-        border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(12.0, 8.0),
+        border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(12.0, 4.0),
     })
     v.field("Title", "Title", d.title, ui.FieldSpec { h: .Fixed(36.0), style: box }) { move text => .Type { field: .Title, text } }
+    on_field_focus(mut v, .Title)
     v.spacer("s", .Fixed(1.0), .Fixed(4.0))
     say(mut v, "Description", bold(14.0), l.fg)
     write_box(a, l, .NewIssue, mut v)
 }
 
-/// Something that went wrong, in red.
-pub fn banner(mut v: ui.View<Do>, l: Look, title: str, why: str) needs { Pictures, Targets } {
+/// Something that went wrong, in red. With `close` it has a button that takes it away.
+pub fn banner(mut v: ui.View<Do>, l: Look, title: str, why: str, move close: Option<Do> = .None) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(l.danger_tint), border: .Some(l.danger), border_w: 1.0, radius: 6.0 })
     v.row("banner", ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.all(12.0), style: st }) { mut v =>
         v.row("sign", ui.Box { w: .Fixed(16.0), h: .Fixed(20.0), align: .Center }) { mut v => icon(mut v, .Alert, 16.0, l.danger) }
@@ -293,6 +394,7 @@ pub fn banner(mut v: ui.View<Do>, l: Look, title: str, why: str) needs { Picture
             say(mut v, title, bold(14.0), l.fg)
             prose(mut v, "why", why, regular(14.0), l.fg)
         }
+        if move close is .Some(act) { button(mut v, l, "Dismiss", .Some(.X), "", .None, .Ghost, .Plain { act }) }
     }
 }
 
@@ -312,8 +414,9 @@ priv fn App.discard_target(a: App, repo: patch.RepoId) -> patch.Page {
 /// What went wrong the last time, and the buttons.
 priv fn ending(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let d = a.draft
-    if !d.error.is_empty() { banner(mut v, l, "Couldn't create the issue", d.error) }
-    v.row("end", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+    if !d.error.is_empty() { banner(mut v, l, if d.is_upload_error { UPLOAD_FAILED } else { "Couldn't create the issue" }, d.error) }
+    v.row("end", ui.Box { gap: 8.0, justify: .End, align: .Center, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        if d.text.is_uploading() { line(mut v, "uploads", d.text.upload_note(), regular(12.0), l.muted, .Hug) }
         if d.sending { button_face(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, false) } else { button(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, .Plain { act: .Discard, prefetch: .Page { page: a.discard_target(repo) } }) }
         let name = if d.sending { "Creating…" } else { "Create" }
         let ready = d.is_ready() && a.form_state(repo) == .Open

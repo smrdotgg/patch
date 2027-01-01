@@ -20,6 +20,14 @@ pub enum Request {
     Rest { path: str, accept: str, head: bool }
     /// Sends `body`, which is JSON. `accept` as in `Rest`.
     Post { path: str, body: str, accept: str }
+    /// Sends a `PATCH` request; `body` is JSON (or empty for a bodiless PATCH).
+    Patch { path: str, body: str, accept: str }
+    /// Sends a `PUT` request; `body` is JSON (or empty for a bodiless PUT).
+    Put { path: str, body: str, accept: str }
+    /// Sends a `DELETE` request.
+    Delete { path: str, accept: str }
+    /// Sends raw binary bytes as `POST` via a private temporary file (`--input <file>`).
+    Upload { url: str, content_type: str, bytes: Vec<u8> }
 }
 
 @derive(Eq, Show)
@@ -137,10 +145,38 @@ pub fn scrub_secret(text: str, secret: Option<str>) -> str {
     }
 }
 
+/// Replaces every occurrence of each non-empty secret in `secrets` with `"[redacted]"`.
+/// Redacts longer secrets first so a shorter token cannot break redaction of a longer one.
+pub fn scrub_secrets(text: str, secrets: Vec<str>) -> str {
+    let list: Vec<str> = []
+    for s in secrets {
+        if !s.is_empty() { list.push(s.clone()) }
+    }
+    if list.is_empty() { return text.clone() }
+    list.sort_by { a, b => b.len().cmp(a.len()) }
+    let out = text.clone()
+    for s in list {
+        out = out.replace(s, "[redacted]")
+    }
+    out
+}
+
+priv fn collect_gh_secrets(secret: Option<str>, base_env: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    if secret is .Some(s) && !s.is_empty() { out.push(s.clone()) }
+    for entry in base_env {
+        let upper = std.text.ascii_upper_str(entry.0)
+        if (upper == "GH_TOKEN" || upper == "GITHUB_TOKEN") && !entry.1.is_empty() {
+            out.push(entry.1.clone())
+        }
+    }
+    out
+}
+
 /// Signed by the GitHub CLI: every request is one `gh api` run. `program` is its path.
-pub layer GitHub.Cli(move program: str): GitHub needs { std.sys.Process } {
+pub layer GitHub.Cli(move program: str): GitHub needs { std.sys.Process, std.sys.Fs } {
     fn send(r: Request) -> Vec<u8> fails { ApiError } {
-        send_gh(program, r, .None, .None)?
+        send_gh(program, r, .None, .None, [])?
     }
 }
 
@@ -150,26 +186,38 @@ pub layer GitHub.Cli(move program: str): GitHub needs { std.sys.Process } {
 /// When `override.get()` is `.None`, inherits process env identically to `GitHub.Cli`.
 /// When `.Some(tok)`, injects `GH_TOKEN=<tok>` and `GH_HOST=github.com` ONLY into child `gh api`
 /// processes, never mutating parent env or `hosts.yml`, and redacts `tok` from any `stderr` error.
-pub layer GitHub.CliWithOverride(move program: str, override: AuthOverride, move base_env: Vec<(str, str)>): GitHub needs { std.sys.Process } {
+pub layer GitHub.CliWithOverride(move program: str, override: AuthOverride, move base_env: Vec<(str, str)>): GitHub needs { std.sys.Process, std.sys.Fs } {
     fn send(r: Request) -> Vec<u8> fails { ApiError } {
         let tok = override.get()
         let env: Option<Vec<str>> = match tok {
             .Some(t) => .Some(env_with_gh_token(base_env, .Some(t.clone()), true))
             .None => .None
         }
-        send_gh(program, r, move env, tok)?
+        send_gh(program, r, move env, tok, base_env)?
     }
 }
 
-priv fn send_gh(program: str, r: Request, move env: Option<Vec<str>>, secret: Option<str>) -> Vec<u8> needs { std.sys.Process } fails { ApiError } {
-    if r is .Post { body, .. } { return post_gh(program, r, body, move env, secret)? }
+priv fn send_gh(
+    program: str,
+    r: Request,
+    move env: Option<Vec<str>>,
+    secret: Option<str>,
+    base_env: Vec<(str, str)>,
+) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } fails { ApiError } {
+    let secrets = collect_gh_secrets(secret, base_env)
+    match r {
+        .Post { body, .. } | .Patch { body, .. } | .Put { body, .. } => return post_gh(program, r, body, move env, secrets)?
+        .Delete { .. } => return post_gh(program, r, "", move env, secrets)?
+        .Upload { url, content_type, bytes } => return upload_gh(program, url, content_type, bytes, move env, secrets, temp_dir_from_env(base_env))?
+        _ => {}
+    }
     let out = run_gh(program, r, true, env.clone())?
     // Versions of `gh` from before the flag don't need it.
     if !(out.status is .Code(0)) && std.text.from_utf8_lossy(out.stderr).contains("unknown flag") { out = run_gh(program, r, false, move env)? }
     if out.status is .Code(0) { return out.stdout }
     // A query can answer in part and fail in part, such as when one organization needs SSO.
     if r is .Graph { .. } && has_data(out.stdout) { return out.stdout }
-    fail read_error(scrub_secret(std.text.from_utf8_lossy(out.stderr), secret))
+    fail read_error(scrub_secrets(std.text.from_utf8_lossy(out.stderr), secrets))
 }
 
 /// `gh` refuses to print terminal escape sequences, which files and logs can hold, unless told that
@@ -186,23 +234,25 @@ priv fn run_gh(program: str, r: Request, allow_escapes: bool, move env: Option<V
 /// Sends what the person wrote through `gh`'s standard input: other programs can read a command's
 /// arguments, and those have a length limit. It is sent once, whatever happens, so that nothing is
 /// posted twice.
-priv fn post_gh(program: str, r: Request, body: str, move env: Option<Vec<str>>, secret: Option<str>) -> Vec<u8> needs { std.sys.Process } fails { ApiError } {
+priv fn post_gh(program: str, r: Request, body: str, move env: Option<Vec<str>>, secrets: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { ApiError } {
     let cmd = std.sys.command(program)
     for a in gh_args(r) { std.sys.arg(mut cmd, a) }
     cmd.env = move env
     cmd.timeout_ns = 60_000_000_000
     let gh = std.sys.spawn_stdin(cmd) catch { e => fail not_run(e) }
-    let wrote = try gh.write_all(std.bytes.of_str(body))
-    if wrote is .Err(e) && !(e.kind is .BrokenPipe) {
-        gh.abort()
-        fail not_run(e)
+    if !body.is_empty() {
+        let wrote = try gh.write_all(std.bytes.of_str(body))
+        if wrote is .Err(e) && !(e.kind is .BrokenPipe) {
+            gh.abort()
+            fail not_run(e)
+        }
     }
     // When `gh` stopped reading, its complaint says why.
     gh.close_stdin()
     let out = gh.close() catch { e => fail if e.kind is .TimedOut { unsure() } else { not_run(e) } }
     if out.timed_out { fail unsure() }
     if !(out.status is .Code(0)) {
-        let stderr = scrub_secret(out.stderr, secret)
+        let stderr = scrub_secrets(out.stderr, secrets)
         let low = std.text.ascii_lower_str(stderr)
         let pre = low.contains("dial tcp") || low.contains("no such host") || low.contains("error connecting")
         if !pre && (low.contains("timeout") || low.contains("timed out") || low.contains("deadline exceeded")) { fail unsure() }
@@ -218,6 +268,185 @@ priv fn post_gh(program: str, r: Request, body: str, move env: Option<Vec<str>>,
 
 /// Everything was sent, and no answer came: trying again could post it twice.
 priv fn unsure() -> ApiError { .Refused { why: "GitHub didn't answer in time. It may have gone through, so check before you try again." } }
+
+fn lookup_env_val(base_env: Vec<(str, str)>, key: str, fold_ascii: bool) -> Option<str> {
+    let want = if fold_ascii { std.text.ascii_upper_str(key) } else { key.clone() }
+    for entry in base_env {
+        let k = if fold_ascii { std.text.ascii_upper_str(entry.0) } else { entry.0.clone() }
+        if k == want && !entry.1.is_empty() { return .Some(entry.1.clone()) }
+    }
+    .None
+}
+
+/// Resolves a writable temporary directory using `base_env` when available, falling back to
+/// `std.os.temp_dir_base_in` (and `/tmp` on POSIX) so shareable layers do not require `std.sys.Env`.
+fn temp_dir_from_env(base_env: Vec<(str, str)>) -> str {
+    if std.os.windows() {
+        let temp = lookup_env_val(base_env, "TEMP", true) ?? ""
+        let tmp = lookup_env_val(base_env, "TMP", true) ?? ""
+        let base = std.os.temp_dir_base_in(.Windows, "", temp, tmp)
+        if base.is_empty() || base == "." { "C:\\Windows\\Temp" } else { base }
+    } else {
+        let tmpdir = lookup_env_val(base_env, "TMPDIR", false) ?? ""
+        let base = std.os.temp_dir_base_in(.Posix, tmpdir, "", "")
+        if base.is_empty() || base == "." { "/tmp" } else { base }
+    }
+}
+
+priv fn is_safe_upload_header(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '\r' || b == '\n' || b == 0u8 { return false }
+    }
+    true
+}
+
+priv fn write_private_temp_file(dir: str, prefix: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(prefix)
+    let tid = std.perf.thread_id()
+    let ns = std.perf.now_ns()
+    let attempt: u64 = 0
+    while attempt < 64 {
+        let name = "$prefix-$pid-$tid-${seed + attempt}-$ns.tmp"
+        let path = std.path.join(dir, name)
+        let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)
+        match move opened {
+            .Ok(fd) => {
+                let wrote: Result<(), std.sys.IoError> = try {
+                    if bytes.len() > 0 { std.sys.Fs.write_all(fd, bytes)? }
+                    .Ok(())
+                } catch { e => .Err(e) }
+                let closed = try std.sys.Fs.close(move fd)
+                match move wrote {
+                    .Ok(()) => {
+                        if closed is .Err(ce) {
+                            let _ = try std.sys.Fs.remove(path)
+                            fail ce
+                        }
+                        return path
+                    }
+                    .Err(we) => {
+                        let _ = try std.sys.Fs.remove(path)
+                        fail we
+                    }
+                }
+            }
+            .Err(e) => {
+                if e.kind is .Exists {
+                    attempt += 1
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+    fail std.sys.io(.Exists, dir)
+}
+
+priv fn cleanup_temp_file(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() { let _ = try std.sys.Fs.remove(path) }
+}
+
+/// Private subdirectory inside `base_temp_dir` used to stage temporary binary upload files.
+pub fn upload_temp_dir(base_temp_dir: str) -> str {
+    std.path.join(base_temp_dir, "patch-uploads")
+}
+
+priv fn ensure_private_upload_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() { fail std.sys.io(.NotFound, dir) }
+    try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch {
+        e => if !(e.kind is .Exists) { fail e }
+    }
+    if !std.os.windows() {
+        if (try std.sys.Fs.open(dir, .ReadNonBlock)) is .Ok(fd) {
+            let _ = try std.sys.set_file_mode(fd, 0o700)
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+}
+
+priv fn is_upload_temp_name(name: str) -> bool {
+    if !name.starts_with("patch-upload-") || !name.ends_with(".tmp") { return false }
+    if name.len() <= 17 || name.contains("..") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Safely removes abandoned `patch-upload-*.tmp` regular files inside `dir`.
+/// Leaves unrelated files, subdirectories, and symlinks untouched, and ignores missing directories.
+pub fn sweep_upload_temps_in(dir: str) needs { std.sys.Fs } {
+    if dir.is_empty() { return }
+    if (try std.sys.Fs.list(dir)) is .Ok(list) {
+        for item in list {
+            if item.kind == .File && is_upload_temp_name(item.name) {
+                let _ = try std.sys.Fs.remove(std.path.join(dir, item.name))
+            }
+        }
+    }
+}
+
+/// Cleans up leftover temporary upload files abandoned in `<temp_dir>/patch-uploads/` after an abrupt exit.
+pub fn sweep_upload_temps() needs { std.sys.Env, std.sys.Fs } {
+    sweep_upload_temps_in(upload_temp_dir(std.sys.temp_dir()))
+}
+
+/// Arguments for `gh` to upload a binary file via `--input <input_path>`.
+pub fn upload_gh_args(url: str, content_type: str, input_path: str) -> Vec<str> {
+    let args: Vec<str> = ["api", "--method", "POST"]
+    if !content_type.is_empty() {
+        args.push("-H")
+        args.push("Content-Type: $content_type")
+    }
+    args.push("-H")
+    args.push("Accept: application/json")
+    args.push("--input")
+    args.push(input_path.clone())
+    args.push(url.clone())
+    args
+}
+
+/// Uploads binary `bytes` via a unique private temporary file (`--input <tmp_path>`) inside
+/// `<temp_dir>/patch-uploads/`, because GitHub's uploads server rejects chunked stdin with
+/// `HTTP 400 Bad Content-Length`.
+priv fn upload_gh(
+    program: str,
+    url: str,
+    content_type: str,
+    bytes: Vec<u8>,
+    move env: Option<Vec<str>>,
+    secrets: Vec<str>,
+    temp_dir: str,
+) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } fails { ApiError } {
+    if !is_safe_upload_header(content_type) {
+        fail .Refused { why: "Invalid upload content type." }
+    }
+    let upload_dir = upload_temp_dir(temp_dir)
+    ensure_private_upload_dir(upload_dir) catch {
+        e => fail .Refused { why: "Could not prepare upload directory (${e.kind})." }
+    }
+    let tmp_path = write_private_temp_file(upload_dir, "patch-upload", bytes) catch {
+        e => fail .Refused { why: "Could not prepare upload file (${e.kind})." }
+    }
+    defer cleanup_temp_file(tmp_path)
+    let cmd = std.sys.command(program)
+    for a in upload_gh_args(url, content_type, tmp_path) { std.sys.arg(mut cmd, a) }
+    cmd.env = move env
+    cmd.timeout_ns = 60_000_000_000
+    let out = std.sys.run_bytes(cmd, 0) catch { e => fail if e.kind is .TimedOut { unsure() } else { not_run(e) } }
+    if out.timed_out { fail unsure() }
+    if !(out.status is .Code(0)) {
+        let stderr = scrub_secrets(std.text.from_utf8_lossy(out.stderr), secrets)
+        let low = std.text.ascii_lower_str(stderr)
+        let pre = low.contains("dial tcp") || low.contains("no such host") || low.contains("error connecting")
+        if !pre && (low.contains("timeout") || low.contains("timed out") || low.contains("deadline exceeded")) { fail unsure() }
+        fail read_error(stderr)
+    }
+    out.stdout
+}
 
 /// Why `gh` didn't get to answer.
 fn not_run(e: std.sys.IoError) -> ApiError {
@@ -257,6 +486,52 @@ pub fn gh_args(r: Request) -> Vec<str> {
             }
             args.push("--input")
             args.push("-")
+        }
+        .Patch { path, body, accept } => {
+            args.push("--method")
+            args.push("PATCH")
+            args.push(path.clone())
+            if !accept.is_empty() {
+                args.push("-H")
+                args.push("Accept: $accept")
+            }
+            if !body.is_empty() {
+                args.push("--input")
+                args.push("-")
+            }
+        }
+        .Put { path, body, accept } => {
+            args.push("--method")
+            args.push("PUT")
+            args.push(path.clone())
+            if !accept.is_empty() {
+                args.push("-H")
+                args.push("Accept: $accept")
+            }
+            if !body.is_empty() {
+                args.push("--input")
+                args.push("-")
+            }
+        }
+        .Delete { path, accept } => {
+            args.push("--method")
+            args.push("DELETE")
+            args.push(path.clone())
+            if !accept.is_empty() {
+                args.push("-H")
+                args.push("Accept: $accept")
+            }
+        }
+        .Upload { url, content_type, .. } => {
+            args.push("--method")
+            args.push("POST")
+            if !content_type.is_empty() {
+                args.push("-H")
+                args.push("Content-Type: $content_type")
+            }
+            args.push("-H")
+            args.push("Accept: application/json")
+            args.push(url.clone())
         }
     }
     args
@@ -350,10 +625,75 @@ pub fn find_gh() -> str needs { std.sys.Env, std.sys.Fs } {
 
 /// Opens an address in the person's browser. Only web addresses: a document can hold anything.
 pub fn browse(url: str) needs { std.sys.Process } {
-    if !url.starts_with("https://") && !url.starts_with("http://") && !url.starts_with("mailto:") { return }
-    let cmd = if std.os.macos() { std.sys.command("open") } else if std.os.windows() { std.sys.command("rundll32") } else { std.sys.command("xdg-open") }
-    if std.os.windows() { std.sys.arg(mut cmd, "url.dll,FileProtocolHandler") }
-    std.sys.arg(mut cmd, url)
+    let words = browse_words(std.os.target(), url)
+    if words.len() > 0 { let _ = hand_off(words) }
+}
+
+/// Validates a web or mailto URL, normalizes its scheme to lowercase, rejects control characters
+/// and empty hosts, and percent-encodes raw spaces or quotes before handing off to the OS launcher.
+priv fn clean_browse_url(url: str) -> Option<str> {
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b < 0x20 || b == 0x7f { return .None }
+    }
+    let low = std.text.ascii_lower_str(url)
+    let (scheme, rest): (str, str) = if low.starts_with("https://") { ("https://", url[8..url.len()].clone()) }
+        else if low.starts_with("http://") { ("http://", url[7..url.len()].clone()) }
+        else if low.starts_with("mailto:") { ("mailto:", url[7..url.len()].clone()) }
+        else { return .None }
+    if rest.is_empty() { return .None }
+    if scheme != "mailto:" {
+        let b0 = rest.byte(0)
+        if b0 == '/' || b0 == '?' || b0 == '#' || b0 == ' ' { return .None }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.bytes.of_str(scheme))
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == ' ' { out.push_bytes(b"%20") }
+        else if b == '"' { out.push_bytes(b"%22") }
+        else { out.push_byte(b) }
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// The program that opens an address in the browser, and its arguments. Nothing for what isn't a web address.
+pub fn browse_words(os: std.os.Os, url: str) -> Vec<str> {
+    let .Some(clean) = clean_browse_url(url) else { return [] }
+    match os {
+        .MacOs => ["open", clean]
+        .Windows => ["rundll32", "url.dll,FileProtocolHandler", clean]
+        _ => ["xdg-open", clean]
+    }
+}
+
+/// Starts a program that opens something for the person, and lets go of it. False when that surely failed.
+///
+/// What it starts in turn is often the browser itself, and that has to outlive it. A command with a time
+/// limit doesn't allow that: Windows ends whatever `rundll32` started as soon as `rundll32` is done, and
+/// elsewhere a browser that wasn't running yet is waited for, and ended when the time is up.
+pub fn hand_off(words: Vec<str>) -> bool needs { std.sys.Process } {
+    if std.os.windows() { return start_apart(words) }
+    // A shell leaves it to the system, so that nothing here has to wait for it to end.
+    let cmd = std.sys.command("/bin/sh")
+    for x in ["-c", "\"$@\" </dev/null >/dev/null 2>&1 &", "sh"] { std.sys.arg(mut cmd, x) }
+    for x in words { std.sys.arg(mut cmd, x) }
     cmd.timeout_ns = 5_000_000_000
-    let _ = try std.sys.run_bytes(cmd, 0)
+    (try std.sys.run_bytes(cmd, 0)) is .Ok(out) && out.status is .Code(0)
+}
+
+/// Starts a program of its own, which goes on when this one ends. False when it didn't start.
+pub fn start_apart(words: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) }
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, how) catch { _ => return false }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => true
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            std.sys.IoChild.abort(move child)
+            false
+        }
+    }
 }

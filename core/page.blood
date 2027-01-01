@@ -4,9 +4,33 @@ namespace patch
 @derive(Copy, Eq, Hash, Show)
 pub enum ThreadTab { Talk, Commits, Checks, Files }
 
+@derive(Copy, Eq, Hash, Show)
+pub enum ProfileTab { Overview, Repositories }
+
 @derive(Eq, Hash)
 pub enum Page {
     Home { search: str }
+    /// GitHub notifications inbox with composable folders, read/reason/repo/search filters, grouping, and sorting.
+    Notifications {
+        folder: NotificationFolder = .Inbox,
+        read: NotificationReadFilter = .All,
+        reason: NotificationReasonFilter = .All,
+        repo: str = "",
+        search: str = "",
+        group: NotificationGroupBy = .Date,
+        sort: NotificationSort = .Newest,
+        page: u64 = 1,
+    }
+    Profile {
+        login: str
+        tab: ProfileTab
+        search: str = ""
+        repo_type: RepoTypeFilter = .All
+        language: str = ""
+        sort: RepoSort = .Pushed
+        page: u64 = 1
+        org_hint: bool = false
+    }
     /// A folder. `rev` empty means the default branch.
     Code { repo: RepoId, rev: str, path: str }
     File { repo: RepoId, rev: str, path: str }
@@ -16,17 +40,40 @@ pub enum Page {
     Tickets { repo: RepoId, pulls: bool, search: str, page: u64 }
     /// Writing an issue.
     NewIssue { repo: RepoId }
-    Thread { repo: RepoId, number: u64, tab: ThreadTab }
+    Thread { repo: RepoId, number: u64, tab: ThreadTab, target: NotificationTarget = .None }
     Actions { repo: RepoId, workflow: u64, page: u64 }
     /// A run; `job` 0 is its summary.
     Run { repo: RepoId, id: u64, job: u64 }
+    /// A broken GitHub destination that cannot load (such as a relative path on a non-file page).
+    Broken { repo: Option<RepoId>, url: str }
 }
 
 pub fn Page.repo(p: Page) -> Option<RepoId> {
     match p {
-        .Home { .. } => .None
+        .Home { .. } | .Notifications { .. } | .Profile { .. } => .None
+        .Broken { repo, .. } => repo.clone()
         .Code { repo, .. } | .File { repo, .. } | .Commits { repo, .. } | .Commit { repo, .. } | .Releases { repo, .. } | .Tickets { repo, .. }
             | .NewIssue { repo } | .Thread { repo, .. } | .Actions { repo, .. } | .Run { repo, .. } => .Some(repo.clone())
+    }
+}
+
+/// Short human-readable title for the page.
+pub fn Page.title(p: Page) -> str {
+    match p {
+        .Home { search } => if search.is_empty() { "Home" } else { "Search: $search" }
+        .Notifications { .. } => "Notifications"
+        .Profile { login, .. } => login.clone()
+        .Code { repo, .. } => repo.slug()
+        .File { repo, path, .. } => if path.is_empty() { repo.slug() } else { "${base_name(path)} · ${repo.slug()}" }
+        .Commits { repo, .. } => "Commits · ${repo.slug()}"
+        .Commit { repo, sha } => "Commit ${short_sha(sha)} · ${repo.slug()}"
+        .Releases { repo, .. } => "Releases · ${repo.slug()}"
+        .Tickets { repo, pulls, .. } => "${if pulls { "Pull requests" } else { "Issues" }} · ${repo.slug()}"
+        .NewIssue { repo } => "New issue · ${repo.slug()}"
+        .Thread { repo, number, .. } => "#$number · ${repo.slug()}"
+        .Actions { repo, .. } => "Actions · ${repo.slug()}"
+        .Run { repo, id, .. } => "Run #$id · ${repo.slug()}"
+        .Broken { .. } => "Unable to load page"
     }
 }
 
@@ -39,6 +86,31 @@ pub fn Page.url(p: Page) -> str {
             std.url.encode_component(mut q, search)
             "$site/search?type=repositories&q=$q"
         }
+        .Notifications { folder, read, reason, repo, search, .. } => {
+            let parsed = parse_notification_query(search)
+            let eff_folder = parsed.folder ?? folder
+            let eff_read = parsed.read ?? read
+            let eff_reason = parsed.reason ?? reason
+            let eff_repo = parsed.repo ?? repo.trim()
+            let tokens: Vec<str> = []
+            let ft = eff_folder.query_token()
+            if !ft.is_empty() { tokens.push(ft) }
+            // Done threads are archived/read, so suppress ignored read filters in exported GitHub URLs.
+            if eff_folder != .Done {
+                let rt = eff_read.query_token()
+                if !rt.is_empty() { tokens.push(rt) }
+            }
+            let rsn = eff_reason.query_token()
+            if !rsn.is_empty() { tokens.push(rsn) }
+            if !eff_repo.is_empty() { tokens.push("repo:$eff_repo") }
+            for t in parsed.terms { tokens.push(t.clone()) }
+            if tokens.len() == 0 { "$site/notifications" } else {
+                let q = ""
+                std.url.encode_component(mut q, std.text.join(tokens, " "))
+                "$site/notifications?query=$q"
+            }
+        }
+        .Profile { login, tab, search, repo_type, language, sort, page, org_hint } => profile_web_url(login, org_hint, tab, search, repo_type, language, sort, page)
         .Code { repo, rev, path } => {
             if rev.is_empty() && path.is_empty() { return "$site/${repo.slug()}" }
             "$site/${repo.slug()}/tree/${encoded(if rev.is_empty() { "HEAD" } else { rev })}${if path.is_empty() { "" } else { "/${encoded(path)}" }}"
@@ -53,17 +125,125 @@ pub fn Page.url(p: Page) -> str {
             "$site/${repo.slug()}/${if pulls { "pulls" } else { "issues" }}?q=$q&page=$page"
         }
         .NewIssue { repo } => "$site/${repo.slug()}/issues/new"
-        .Thread { repo, number, tab } => {
+        .Thread { repo, number, tab, target } => {
+            let anchor = match target {
+                .IssueComment { id } => "#issuecomment-$id"
+                .PullReview { id } => "#pullrequestreview-$id"
+                .PullReviewComment { id } => "#discussion_r$id"
+                .CommitComment { id } => "#commitcomment-$id"
+                .None => ""
+            }
             let sub = match tab {
-                .Talk => return "$site/${repo.slug()}/issues/$number"
+                .Talk => return "$site/${repo.slug()}/issues/$number$anchor"
                 .Commits => "commits"
                 .Checks => "checks"
                 .Files => "files"
             }
-            "$site/${repo.slug()}/pull/$number/$sub"
+            "$site/${repo.slug()}/pull/$number/$sub$anchor"
         }
         .Actions { repo, .. } => "$site/${repo.slug()}/actions"
         .Run { repo, id, job } => if job == 0 { "$site/${repo.slug()}/actions/runs/$id" } else { "$site/${repo.slug()}/actions/runs/$id/job/$job" }
+        .Broken { url, .. } => url.clone()
+    }
+}
+
+/// Builds the github.com URL for a user or organization profile page.
+/// Organizations use `/orgs/<login>/repositories` with GitHub's native `q=` filter syntax because
+/// GitHub redirects `/<org>?tab=repositories` back to Overview and ignores `?type=` / `?sort=name`.
+pub fn profile_web_url(
+    login: str,
+    is_org: bool,
+    tab: ProfileTab,
+    search: str,
+    repo_type: RepoTypeFilter,
+    language: str,
+    sort: RepoSort,
+    page: u64,
+) -> str {
+    let site = "https://github.com"
+    match tab {
+        .Overview => "$site/${encoded(login)}"
+        .Repositories => {
+            let parts: Vec<str> = []
+            if is_org {
+                let q_parts: Vec<str> = []
+                let has_fork = false
+                let has_archived = false
+                let has_template = false
+                let has_visibility = false
+                let has_lang = false
+                let has_sort = false
+                for tok in move search_tokens(search) {
+                    let low = std.text.ascii_lower_str(tok)
+                    if low.starts_with("sort:") {
+                        if sort != .Pushed { continue }
+                        has_sort = true
+                    }
+                    if low.starts_with("fork:") || low == "is:fork" { has_fork = true }
+                    if low.starts_with("archived:") || low == "is:archived" { has_archived = true }
+                    if low.starts_with("template:") || low == "is:template" { has_template = true }
+                    if low.starts_with("visibility:") || low == "is:public" || low == "is:private" { has_visibility = true }
+                    if low.starts_with("lang:") || low.starts_with("language:") { has_lang = true }
+                    q_parts.push(tok)
+                }
+                match repo_type {
+                    .Public => if !has_visibility { q_parts.push("visibility:public") }
+                    .Private => if !has_visibility { q_parts.push("visibility:private") }
+                    .Sources => if !has_fork { q_parts.push("fork:false") }
+                    .Forks => if !has_fork { q_parts.push("fork:true") }
+                    .Archived => if !has_archived { q_parts.push("archived:true") }
+                    .Templates => if !has_template { q_parts.push("template:true") }
+                    .All => {}
+                }
+                let lang = language.trim()
+                if !lang.is_empty() && !has_lang {
+                    if lang.contains(" ") { q_parts.push("lang:\"${lang.replace("\"", "")}\"") }
+                    else { q_parts.push("lang:$lang") }
+                }
+                if !has_sort {
+                    match sort {
+                        .Pushed => {}
+                        .Stars => q_parts.push("sort:stars")
+                        .Name => q_parts.push("sort:name-asc")
+                    }
+                }
+                if q_parts.len() > 0 {
+                    let q = ""
+                    std.url.encode_component(mut q, std.text.join(q_parts, " "))
+                    parts.push("q=$q")
+                }
+                if page > 1 { parts.push("page=$page") }
+                let base = "$site/orgs/${encoded(login)}/repositories"
+                if parts.len() == 0 { base } else { "$base?${std.text.join(parts, "&")}" }
+            } else {
+                parts.push("tab=repositories")
+                let clean_q = if sort != .Pushed && has_sort_qualifier(search) { strip_sort_qualifiers(search) } else { search.clone() }
+                if !clean_q.is_empty() {
+                    let q = ""
+                    std.url.encode_component(mut q, clean_q)
+                    parts.push("q=$q")
+                }
+                let tp = repo_type.param()
+                if !tp.is_empty() { parts.push("type=$tp") }
+                if !language.is_empty() {
+                    let l = ""
+                    std.url.encode_component(mut l, language)
+                    parts.push("language=$l")
+                }
+                let sp = sort.param()
+                if !sp.is_empty() { parts.push("sort=$sp") }
+                if page > 1 { parts.push("page=$page") }
+                "$site/${encoded(login)}?${std.text.join(parts, "&")}"
+            }
+        }
+    }
+}
+
+/// Its address on github.com, accounting for whether a loaded Profile page is an organization.
+pub fn Page.profile_url(p: Page, is_org: bool) -> str {
+    match p {
+        .Profile { login, tab, search, repo_type, language, sort, page, org_hint } => profile_web_url(login, is_org || org_hint, tab, search, repo_type, language, sort, page)
+        _ => p.url()
     }
 }
 
@@ -71,39 +251,152 @@ pub fn Page.url(p: Page) -> str {
 /// are neither, so ask `is_section` first.
 pub fn Page.follow(from: Page, href: str) -> Option<Page> {
     if href.starts_with("#") {
+        if from is .Thread { repo, number, tab, .. } {
+            let target = parse_thread_anchor(href)
+            if target != .None {
+                let next_tab: ThreadTab = if target is .PullReviewComment { .. } && tab == .Files { .Files } else { .Talk }
+                return .Some(.Thread { repo: repo.clone(), number, tab: next_tab, target })
+            }
+        }
         let .Some(repo) = from.repo() else { return .None }
         return .Some(.Thread { repo, number: std.num.parse_u64(href[1..href.len()].clone()) catch { _ => return .None }, tab: .Talk })
     }
-    if href.starts_with("https://github.com/") { return read_address(href[19..href.len()].clone()) }
-    if href.starts_with("http://github.com/") { return read_address(href[18..href.len()].clone()) }
-    if href.contains("://") || href.starts_with("mailto:") || href.is_empty() { return .None }
+    // The address of a site, without the scheme.
+    if href.starts_with("//") { return from.follow("https:$href") }
+    if github_tail(href) is .Some(tail) { return read_address(tail) }
+    if has_scheme(href) || href.is_empty() { return .None }
     // A link inside the repository, from a document in it.
     match from {
         .Code { repo, rev, path } => in_repo(repo, rev, path, href)
         .File { repo, rev, path } => in_repo(repo, rev, dir_name(path), href)
         _ => {
             // Elsewhere GitHub writes whole addresses, sometimes without the site.
-            if href.starts_with("/") { read_address(href[1..href.len()].clone()) } else { .None }
+            if href.starts_with("/") { return read_address(href[1..href.len()].clone()) }
+            if href.starts_with("?") { return .None }
+            let full = resolve_relative(from.url(), href)
+            if github_tail(full) is .Some(tail) && read_address(tail) is .Some(page) { return .Some(page) }
+            .Some(.Broken { repo: from.repo(), url: full })
         }
     }
 }
 
-/// The whole address of a link on page `from`, for the browser. Empty when it has none: a path in a
-/// comment, which isn't in any folder, or an address scheme the browser shouldn't open.
+/// The whole address of a link on page `from`, for the browser. Empty when it has none: an empty
+/// address, a bare issue number outside a repository, or an address scheme the browser shouldn't open.
 pub fn Page.resolve_url(from: Page, href: str) -> str {
     if href.is_empty() { return "" }
-    if href.starts_with("https://") || href.starts_with("http://") || href.starts_with("mailto:") { return href.clone() }
+    let low = std.text.ascii_lower_str(href)
+    if low.starts_with("https://") { return "https://${href[8..href.len()]}" }
+    if low.starts_with("http://") { return "http://${href[7..href.len()]}" }
+    if low.starts_with("mailto:") { return "mailto:${href[7..href.len()]}" }
     if href.starts_with("//") { return "https:$href" }
     if has_scheme(href) { return "" }
-    if is_section(href) || href.starts_with("?") { return "${from.url()}$href" }
+    if is_section(href) { return "${without_fragment(from.url())}$href" }
+    // A query takes the place of the one that the page's address has.
+    if href.starts_with("?") { return "${bare_address(from)}$href" }
+    // On non-Code/File pages, root-relative and relative links preserve their exact resolved address.
+    if !(from is .Code { .. } | .File { .. }) {
+        if href.starts_with("/") { return "https://github.com$href" }
+        if !href.starts_with("#") { return resolve_relative(from.url(), href) }
+    }
     if from.follow(href) is .Some(page) {
-        // A page's own address drops query and section, so put them back on.
+        if page is .Broken { url, .. } { return url.clone() }
+        // A profile's page has no place for everything such an address can say: `type=fork`, or `/orgs/x/repositories`.
+        if page is .Profile { .. } && href.starts_with("/") { return "https://github.com$href" }
+        // A page's own address drops the section and writes a query of its own, so put the link's back on.
         let at: u64 = 0
         while at < href.len() && href.byte(at) != '?' && href.byte(at) != '#' { at += 1 }
-        return if at == 0 { page.url() } else { "${page.url()}${href[at..href.len()]}" }
+        if at == 0 { return page.url() }
+        let tail = href[at..href.len()].clone()
+        return if tail.starts_with("?") { "${bare_address(page)}$tail" } else { "${without_fragment(page.url())}$tail" }
     }
-    if href.starts_with("/") { "https://github.com$href" } else { "" }
+    ""
 }
+
+priv fn without_fragment(url: str) -> str {
+    let hash = url.find("#") catch { _ => return url.clone() }
+    url[0..hash].clone()
+}
+
+/// Resolves a relative reference `href` against an absolute `base_url` per RFC 3986 §5.2.
+pub fn resolve_relative(base_url: str, href: str) -> str {
+    if href.starts_with("//") {
+        let colon = base_url.find(":") catch { _ => return "https:$href" }
+        return "${base_url[0..colon]}:$href"
+    }
+    let base = without_query(base_url)
+    let origin = ""
+    let base_path = ""
+    let scheme_end = base.find("://") catch { _ => base.len() }
+    if scheme_end < base.len() {
+        let after = scheme_end + 3
+        let slash = after
+        while slash < base.len() && base.byte(slash) != '/' { slash += 1 }
+        origin = base[0..slash].clone()
+        base_path = base[slash..base.len()].clone()
+    } else {
+        base_path = base
+    }
+    let at: u64 = 0
+    while at < href.len() && href.byte(at) != '?' && href.byte(at) != '#' { at += 1 }
+    let ref_path = href[0..at].clone()
+    let ref_tail = href[at..href.len()].clone()
+    if ref_path.is_empty() {
+        if ref_tail.starts_with("?") { return "$origin${remove_dot_segments(base_path)}$ref_tail" }
+        let hash = base_url.find("#") catch { _ => base_url.len() }
+        return "${base_url[0..hash]}$ref_tail"
+    }
+    let merged = if ref_path.starts_with("/") {
+        ref_path
+    } else if base_path.is_empty() {
+        "/$ref_path"
+    } else {
+        let cut = base_path.len()
+        while cut > 0 && base_path.byte(cut - 1) != '/' { cut -= 1 }
+        "${base_path[0..cut]}$ref_path"
+    }
+    "$origin${remove_dot_segments(merged)}$ref_tail"
+}
+
+/// RFC 3986 §5.2.4 dot-segment removal.
+priv fn remove_dot_segments(path: str) -> str {
+    let buf = path.clone()
+    let out: Vec<str> = []
+    while !buf.is_empty() {
+        if buf.starts_with("../") {
+            buf = buf[3..buf.len()].clone()
+        } else if buf.starts_with("./") {
+            buf = buf[2..buf.len()].clone()
+        } else if buf.starts_with("/./") {
+            buf = buf[2..buf.len()].clone()
+        } else if buf == "/." {
+            buf = "/"
+        } else if buf.starts_with("/../") {
+            buf = buf[3..buf.len()].clone()
+            if out.len() > 0 { out.truncate(out.len() - 1) }
+        } else if buf == "/.." {
+            buf = "/"
+            if out.len() > 0 { out.truncate(out.len() - 1) }
+        } else if buf == "." || buf == ".." {
+            buf = ""
+        } else {
+            let i: u64 = if buf.byte(0) == '/' { 1 } else { 0 }
+            while i < buf.len() && buf.byte(i) != '/' { i += 1 }
+            out.push(buf[0..i].clone())
+            buf = buf[i..buf.len()].clone()
+        }
+    }
+    std.text.join(out, "")
+}
+
+priv fn github_tail(url: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(url)
+    if low.starts_with("https://github.com/") { return .Some(url[19..url.len()].clone()) }
+    if low.starts_with("http://github.com/") { return .Some(url[18..url.len()].clone()) }
+    .None
+}
+
+/// A page's address without its query.
+priv fn bare_address(p: Page) -> str { without_query(p.url()) }
 
 fn has_scheme(href: str) -> bool {
     for i in 0..href.len() {
@@ -189,63 +482,286 @@ pub fn decoded(s: str) -> str {
     out
 }
 
+priv fn query_of(s: str) -> str {
+    let q = s.find("?") catch { _ => return "" }
+    let rest = s[(q + 1)..s.len()].clone()
+    let hash = rest.find("#") catch { _ => return rest }
+    rest[0..hash].clone()
+}
+
+priv fn fragment_of(s: str) -> str {
+    let hash = s.find("#") catch { _ => return "" }
+    s[(hash + 1)..s.len()].clone()
+}
+
+/// Parses a GitHub thread fragment (`#issuecomment-123`, `#pullrequestreview-45`, `#discussion_r67`,
+/// `#commitcomment-89`, with or without the leading `#`) into a `NotificationTarget`.
+pub fn parse_thread_anchor(fragment: str) -> NotificationTarget {
+    let raw = fragment.trim()
+    let f = if raw.starts_with("#") { raw[1..raw.len()].clone() } else { raw }
+    if f.starts_with("issuecomment-") {
+        let id = std.num.parse_u64(f[13..f.len()].clone()) ?? 0
+        if id > 0 { return .IssueComment { id } }
+    } else if f.starts_with("pullrequestreview-") {
+        let id = std.num.parse_u64(f[18..f.len()].clone()) ?? 0
+        if id > 0 { return .PullReview { id } }
+    } else if f.starts_with("discussion_r") {
+        let id = std.num.parse_u64(f[12..f.len()].clone()) ?? 0
+        if id > 0 { return .PullReviewComment { id } }
+    } else if f.starts_with("commitcomment-") {
+        let id = std.num.parse_u64(f[14..f.len()].clone()) ?? 0
+        if id > 0 { return .CommitComment { id } }
+    }
+    .None
+}
+
+/// Canonical github.com permalink for an issue/PR opening body, comment, review, or inline review comment.
+/// Returns `""` when a reply lacks a numeric `database_id`.
+pub fn comment_permalink(repo: RepoId, number: u64, is_pull: bool, target: CommentTarget, database_id: u64) -> str {
+    let kind = if is_pull { "pull" } else { "issues" }
+    let base = "https://github.com/${repo.slug()}/$kind/$number"
+    match target {
+        .Issue | .Pull => base
+        .IssueComment => if database_id > 0 { "$base#issuecomment-$database_id" } else { "" }
+        .Review => if database_id > 0 { "$base#pullrequestreview-$database_id" } else { "" }
+        .ReviewComment => if database_id > 0 { "$base#discussion_r$database_id" } else { "" }
+    }
+}
+
+priv fn read_notifications_address(p: Vec<str>, query: str) -> Option<Page> {
+    let folder: NotificationFolder = .Inbox
+    let read: NotificationReadFilter = .All
+    let reason: NotificationReasonFilter = .All
+    if p.len() == 2 {
+        if p[1] == "participating" { reason = .Participating } else { return .None }
+    } else if p.len() != 1 {
+        return .None
+    }
+    let repo = ""
+    let search = ""
+    let page: u64 = 1
+    if !query.is_empty() {
+        for pair in query.split("&") {
+            if pair.is_empty() { continue }
+            let eq = pair.find("=") catch { _ => pair.len() }
+            let k = decoded(pair[0..eq].clone())
+            let raw_v = if eq < pair.len() { pair[(eq + 1)..pair.len()].clone() } else { "" }
+            let v = decoded(raw_v.replace("+", " "))
+            match k {
+                "all" => if v == "1" || v == "true" { read = .All }
+                "participating" => if v == "1" || v == "true" { reason = .Participating }
+                "repo" => if RepoId.parse(v) is .Some(r) { repo = r.slug() }
+                "page" => {
+                    let n = std.num.parse_u64(v) ?? 0
+                    if n >= 1 { page = n }
+                }
+                "query" => {
+                    let parsed = parse_notification_query(v)
+                    if parsed.folder is .Some(f) { folder = f }
+                    if parsed.read is .Some(r) { read = r }
+                    if parsed.reason is .Some(rsn) { reason = rsn }
+                    if parsed.repo is .Some(rp) { repo = rp }
+                    if parsed.terms.len() > 0 { search = std.text.join(parsed.terms, " ") }
+                }
+                _ => {}
+            }
+        }
+    }
+    if folder == .Done { read = .All }
+    .Some(.Notifications { folder, read, reason, repo, search, page })
+}
+
+/// Parses a GitHub web address (such as `https://github.com/notifications` or `https://github.com/a/b/issues/1`) into a `Page`.
+pub fn Page.parse(url: str) -> Option<Page> {
+    let s = url.trim()
+    if s.starts_with("https://github.com/") { return read_address(s[19..s.len()].clone()) }
+    if s.starts_with("http://github.com/") { return read_address(s[18..s.len()].clone()) }
+    if s.starts_with("github.com/") { return read_address(s[11..s.len()].clone()) }
+    if s.starts_with("/") { return read_address(s[1..s.len()].clone()) }
+    .None
+}
+
+/// Whether `s` matches GitHub's public username / organization name rules:
+/// 1..=39 ASCII alphanumerics or `-`, not starting or ending with `-`, and no `--`.
+priv fn is_valid_profile_login(s: str) -> bool {
+    if s.len() == 0 || s.len() > 39 { return false }
+    if s.byte(0) == '-' || s.byte(s.len() - 1) == '-' { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+        if b == '-' && i > 0 && s.byte(i - 1) == '-' { return false }
+    }
+    true
+}
+
+/// Pages of github.com that have others below them, as `/orgs/x` and `/advisories/x`. So nobody's
+/// repository is at such an address.
+priv fn is_never_owner(s: str) -> bool {
+    match std.text.ascii_lower_str(s) {
+        "settings" | "notifications" | "orgs" | "organizations" | "marketplace" | "apps" | "features"
+            | "topics" | "sponsors" | "users" | "search" | "login" | "logout" | "join" | "signup"
+            | "about" | "explore" | "trending" | "collections" | "issues" | "pulls" | "codespaces"
+            | "copilot" | "pricing" | "enterprise" | "security" | "contact" | "site"
+            | "customer-stories" | "readme" | "new" | "stars" | "account" | "sessions"
+            | "password_reset" | "user-attachments" | "solutions" | "resources" | "advisories" => true
+        _ => false
+    }
+}
+
+/// Pages of github.com that are at the address where a profile would be. Some have the name of an
+/// organization, whose repositories are below it all the same: `integrations/terraform-provider-github`.
+pub fn is_reserved_route(s: str) -> bool {
+    if is_never_owner(s) { return true }
+    match std.text.ascii_lower_str(s) {
+        "events" | "team" | "watching" | "discussions" | "blog" | "status" | "dashboard" | "feed"
+            | "integrations" | "why-github" | "open-source" | "edu" | "education" | "models" | "spark"
+            | "mcp" | "mobile" | "newsroom" | "premium-support" | "git-guides" | "trust-center" | "repos" => true
+        _ => false
+    }
+}
+
+/// Whether `s` is a valid GitHub profile login (valid syntax and not a reserved top-level route).
+pub fn is_profile_login(s: str) -> bool { is_valid_profile_login(s) && !is_reserved_route(s) }
+
+priv fn decoded_query(s: str) -> str { decoded(s.replace("+", "%20")) }
+
+/// Extracts `(tab, q, type, language, sort, page)` from a URL tail's query string (ignoring any `#fragment`).
+priv fn profile_query_params(tail: str) -> (str, str, RepoTypeFilter, str, RepoSort, u64) {
+    let hash_at: u64 = 0
+    while hash_at < tail.len() && tail.byte(hash_at) != '#' { hash_at += 1 }
+    let q_at: u64 = 0
+    while q_at < hash_at && tail.byte(q_at) != '?' { q_at += 1 }
+    if q_at >= hash_at { return ("", "", .All, "", .Pushed, 1) }
+    let qs = tail[(q_at + 1)..hash_at].clone()
+    let tab = ""
+    let search = ""
+    let repo_type: RepoTypeFilter = .All
+    let language = ""
+    let sort: RepoSort = .Pushed
+    let page: u64 = 1
+    for part in qs.split("&") {
+        if part.is_empty() { continue }
+        let eq: u64 = 0
+        while eq < part.len() && part.byte(eq) != '=' { eq += 1 }
+        let key = std.text.ascii_lower_str(decoded_query(part[0..eq].clone()))
+        let val = if eq < part.len() { decoded_query(part[(eq + 1)..part.len()].clone()) } else { "" }
+        match key {
+            "tab" => tab = std.text.ascii_lower_str(val)
+            "q" => search = val
+            "type" => repo_type = RepoTypeFilter.parse(val)
+            "language" => language = val.trim().clone()
+            "sort" => sort = RepoSort.parse(val)
+            "page" => {
+                let n = std.num.parse_u64(val) ?? 1
+                page = std.num.clamp(n, 1, MAX_PROFILE_REPOS_PAGE)
+            }
+            _ => {}
+        }
+    }
+    (tab, search, repo_type, language, sort, page)
+}
+
 /// Reads an address after `https://github.com/`.
 priv fn read_address(tail: str) -> Option<Page> {
     let p = [decoded(x) for x in without_query(tail).split("/") if !x.is_empty()]
-    if p.len() < 2 { return .None }
-    match p[0] {
-        "orgs" | "settings" | "marketplace" | "apps" | "features" | "topics" | "sponsors" | "users" | "search" | "login" | "about" | "notifications" => return .None
-        _ => {}
+    if p.len() == 0 { return .None }
+    if p[0] == "notifications" { return read_notifications_address(p, query_of(tail)) }
+    if p.len() == 1 {
+        if !is_profile_login(p[0]) { return .None }
+        let (tab, search, repo_type, language, sort, page) = profile_query_params(tail)
+        return match tab {
+            "" | "overview" => .Some(.Profile { login: p[0].clone(), tab: .Overview })
+            "repositories" => .Some(.Profile { login: p[0].clone(), tab: .Repositories, search, repo_type, language, sort, page })
+            _ => .None
+        }
     }
+    if p.len() == 3 && std.text.ascii_lower_str(p[0]) == "orgs" && p[2] == "repositories" {
+        if !is_valid_profile_login(p[1]) || is_never_owner(p[1]) { return .None }
+        let (_, search, repo_type, language, sort, page) = profile_query_params(tail)
+        return .Some(.Profile { login: p[1].clone(), tab: .Repositories, search, repo_type, language, sort, page, org_hint: true })
+    }
+    if is_never_owner(p[0]) { return .None }
     let repo = RepoId { owner: p[0].clone(), name: p[1].clone() }
     if p.len() == 2 { return .Some(.Code { repo, rev: "", path: "" }) }
     let rev = if p.len() > 3 { if p[3] == "HEAD" { "" } else { p[3].clone() } } else { "" }
     let path = if p.len() > 4 { std.text.join(p.slice(4, p.len()), "/") } else { "" }
     let number = if p.len() > 3 { std.num.parse_u64(p[3]) ?? 0 } else { 0 }
+    let target = parse_thread_anchor(fragment_of(tail))
     match p[2] {
         "tree" => .Some(.Code { repo, rev, path })
         "blob" => if path.is_empty() { .None } else { Option.Some(Page.File { repo, rev, path }) }
         "commits" => .Some(.Commits { repo, rev, path, page: 1 })
-        "commit" => if p.len() == 4 { Option.Some(Page.Commit { repo, sha: rev }) } else { .None }
+        "commit" => if p.len() == 4 && is_commit_sha(rev) { Option.Some(Page.Commit { repo, sha: rev }) } else { .None }
         "releases" => if p.len() == 3 { Option.Some(Page.Releases { repo, page: 1 }) } else { .None }
         "issues" => {
             if p.len() == 3 { return .Some(.Tickets { repo, pulls: false, search: OPEN, page: 1 }) }
             // GitHub asks for a template at `new/choose`; Patch has one form for both.
             if p[3] == "new" && (p.len() == 4 || p.len() == 5 && p[4] == "choose") { return .Some(.NewIssue { repo }) }
-            if number == 0 { .None } else { Option.Some(Page.Thread { repo, number, tab: .Talk }) }
+            if p.len() == 4 && number > 0 { Option.Some(Page.Thread { repo, number, tab: .Talk, target }) } else { .None }
         }
         "pulls" => if p.len() == 3 { Option.Some(Page.Tickets { repo, pulls: true, search: OPEN, page: 1 }) } else { .None }
         "pull" => {
             if number == 0 { return .None }
-            let tab: ThreadTab = if p.len() < 5 { .Talk } else {
+            let tab: ThreadTab = if p.len() == 4 { .Talk } else if p.len() == 5 {
                 match p[4] {
                     "files" | "changes" => .Files
                     "commits" => .Commits
                     "checks" => .Checks
-                    _ => .Talk
+                    _ => return .None
                 }
-            }
-            .Some(.Thread { repo, number, tab })
+            } else if p.len() == 6 && is_commit_sha(p[5]) {
+                match p[4] {
+                    "commits" => .Commits
+                    "files" | "changes" => .Files
+                    _ => return .None
+                }
+            } else { return .None }
+            .Some(.Thread { repo, number, tab, target })
         }
         "actions" => {
             if p.len() == 3 { return .Some(.Actions { repo, workflow: 0, page: 1 }) }
             if p[3] != "runs" || p.len() < 5 { return .None }
             let id = std.num.parse_u64(p[4]) catch { _ => return .None }
-            let job = if p.len() > 6 && p[5] == "job" { std.num.parse_u64(p[6]) ?? 0 } else { 0 }
-            .Some(.Run { repo, id, job })
+            if p.len() == 5 { return .Some(.Run { repo, id, job: 0 }) }
+            if p.len() == 7 && p[5] == "job" {
+                let job = std.num.parse_u64(p[6]) catch { _ => return .None }
+                if job > 0 { return .Some(.Run { repo, id, job }) }
+            }
+            .None
         }
         _ => .None
     }
 }
 
+priv fn is_commit_sha(s: str) -> bool {
+    if s.len() < 4 || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let hex = c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+        if !hex { return false }
+    }
+    true
+}
+
 pub const OPEN: str = "is:open"
 
-/// What to type to go somewhere: `owner/name`, `owner/name#12`, or an address, whole or from
+/// What to type to go somewhere: `owner/name`, `owner/name#12`, `@login`, or an address, whole or from
 /// `owner` on.
 pub fn Page.typed(words: str) -> Option<Page> {
     let s = words.trim()
     if s.starts_with("https://github.com/") || s.starts_with("http://github.com/") { return Page.Home { search: "" }.follow(s) }
     if s.starts_with("github.com/") { return read_address(s[11..s.len()].clone()) }
+    if s.starts_with("/") {
+        if s.contains(" ") { return .None }
+        return read_address(s[1..s.len()].clone())
+    }
+    if s == "notifications" || s == "notifications/participating" || s.starts_with("notifications?") { return read_address(s.clone()) }
+    if s.starts_with("@") {
+        if s.contains("/") || s.contains(" ") { return .None }
+        let login = s[1..s.len()].clone()
+        return if is_profile_login(login) { .Some(.Profile { login, tab: .Overview }) } else { .None }
+    }
     if s.split("/").len() > 2 && !s.contains(" ") { return read_address(s.clone()) }
     let parts = s.split("#")
     let .Some(repo) = RepoId.parse(parts[0]) else { return .None }
@@ -255,11 +771,42 @@ pub fn Page.typed(words: str) -> Option<Page> {
     .Some(.Code { repo, rev: "", path: "" })
 }
 
+/// Whether the store already knows `path` at `rev` is a symbolic link (from its loaded `Blob`
+/// or its parent `Dir` listing).
+priv fn is_known_symlink(s: Store, repo: RepoId, rev: str, path: str) -> bool {
+    if s.look(.Blob { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) is .Some(.Blob { blob }) {
+        return blob.is_symlink
+    }
+    if s.dir(repo, rev, dir_name(path)) is .Some(entries) {
+        let name = base_name(path)
+        for e in entries {
+            if e.name == name { return e.kind == .Link }
+        }
+    }
+    false
+}
+
 /// The Wave-1 questions a page can ask immediately, shared by `Page.wants` and `Page.prefetch_wants`.
 priv fn push_wave1_wants(p: Page, s: Store, mut out: Vec<Query>) {
     if p.repo() is .Some(repo) { out.push(.Repo { repo }) }
     match p {
         .Home { search } => out.push(if search.is_empty() { Query.MyRepos } else { .FindRepos { text: search.clone() } })
+        .Notifications { folder, read, search, .. } => {
+            let parsed = parse_notification_query(search)
+            let eff_folder = parsed.folder ?? folder
+            let eff_read = if eff_folder == .Done { NotificationReadFilter.All } else { parsed.read ?? read }
+            if eff_folder == .Inbox && eff_read == .Unread {
+                out.push(unread_notifications_query())
+            } else {
+                out.push(all_notifications_query())
+            }
+        }
+        .Profile { login, tab, search, repo_type, language, sort, page, .. } => {
+            out.push(.Profile { login: login.clone() })
+            if tab == .Repositories {
+                out.push(.ProfileRepos { login: login.clone(), search: search.clone(), repo_type, language: language.clone(), sort, page })
+            }
+        }
         .Code { repo, rev, path } => {
             out.push(.Dir { repo: repo.clone(), rev: rev.clone(), path: path.clone() })
             if path.is_empty() {
@@ -271,7 +818,7 @@ priv fn push_wave1_wants(p: Page, s: Store, mut out: Vec<Query>) {
         }
         .File { repo, rev, path } => {
             out.push(.Blob { repo: repo.clone(), rev: rev.clone(), path: path.clone() })
-            if is_markdown(path) { out.push(.Page { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) }
+            if is_markdown(path) && !is_known_symlink(s, repo, rev, path) { out.push(.Page { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) }
             out.push(.Latest { repo: repo.clone(), rev: rev.clone(), path: path.clone(), names: [], part: 0 })
             out.push(.Paths { repo: repo.clone(), rev: rev.clone() })
         }
@@ -280,7 +827,7 @@ priv fn push_wave1_wants(p: Page, s: Store, mut out: Vec<Query>) {
         .Releases { repo, page } => out.push(.Releases { repo: repo.clone(), page })
         .Tickets { repo, pulls, search, page } => out.push(.Tickets { repo: repo.clone(), pulls, search: search.clone(), page })
         .NewIssue { repo } => out.push(.IssueMeta { repo: repo.clone() })
-        .Thread { repo, number, tab } => {
+        .Thread { repo, number, tab, .. } => {
             out.push(.Thread { repo: repo.clone(), number })
             match tab {
                 .Talk => {
@@ -317,6 +864,40 @@ priv fn push_wave1_wants(p: Page, s: Store, mut out: Vec<Query>) {
                 if !skip_log { out.push(.Log { repo: repo.clone(), job }) }
             }
         }
+        .Broken { .. } => {}
+    }
+}
+
+/// The ref-disambiguation query for `/blob/`, `/tree/`, and `/commits/` pages whose `rev` might
+/// be only the first segment of a branch or tag containing `/`.
+pub fn Page.resolve_ref_query(p: Page) -> Option<Query> {
+    match p {
+        .File { repo, rev, path } => {
+            if rev.is_empty() || (rev.len() == 40 && is_hex_sha(rev)) { return .None }
+            if path.is_empty() || !path.contains("/") { return .None }
+            .Some(.ResolveRef { repo: repo.clone(), kind: .Blob, rev: rev.clone(), path: path.clone() })
+        }
+        .Code { repo, rev, path } => {
+            if rev.is_empty() || (rev.len() == 40 && is_hex_sha(rev)) { return .None }
+            if path.is_empty() { return .None }
+            .Some(.ResolveRef { repo: repo.clone(), kind: .Tree, rev: rev.clone(), path: path.clone() })
+        }
+        .Commits { repo, rev, path, .. } => {
+            if rev.is_empty() || (rev.len() == 40 && is_hex_sha(rev)) { return .None }
+            if path.is_empty() { return .None }
+            .Some(.ResolveRef { repo: repo.clone(), kind: .Commits, rev: rev.clone(), path: path.clone() })
+        }
+        _ => .None
+    }
+}
+
+/// The primary ref-scoped query whose `.NotFound` triggers `Query.ResolveRef` disambiguation.
+pub fn Page.primary_ref_query(p: Page) -> Option<Query> {
+    match p {
+        .File { repo, rev, path } => .Some(.Blob { repo: repo.clone(), rev: rev.clone(), path: path.clone() })
+        .Code { repo, rev, path } => .Some(.Dir { repo: repo.clone(), rev: rev.clone(), path: path.clone() })
+        .Commits { repo, rev, path, page } => .Some(.Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page })
+        _ => .None
     }
 }
 
@@ -326,6 +907,28 @@ pub fn Page.wants(p: Page, s: Store) -> Vec<Query> {
     let out: Vec<Query> = [.Me]
     push_wave1_wants(p, s, mut out)
     match p {
+        .Home { search } => {
+            if search.is_empty() { out.push(.AllMyRepos) }
+        }
+        .Notifications { folder, read, repo, search, .. } => {
+            let parsed = parse_notification_query(search)
+            let eff_folder = parsed.folder ?? folder
+            let eff_read = if eff_folder == .Done { NotificationReadFilter.All } else { parsed.read ?? read }
+            let eff_repo = parsed.repo ?? repo.trim()
+            if !eff_repo.is_empty() && RepoId.parse(eff_repo) is .Some(r) {
+                let want_all = eff_folder != .Inbox || eff_read != .Unread
+                if s.notifications_has_more(want_all, false, "") {
+                    out.push(.Notifications { all: want_all, participating: false, repo: r.slug() })
+                }
+            }
+        }
+        .Profile { login, tab, .. } => {
+            if tab == .Overview && s.profile(login) is .Some(prof) {
+                if prof.readme_repo is .Some(repo) && !prof.readme_path.is_empty() {
+                    out.push(.Page { repo: repo.clone(), rev: "", path: prof.readme_path.clone() })
+                }
+            }
+        }
         .Code { repo, rev, path } => {
             if s.dir(repo, rev, path) is .Some(entries) {
                 if !path.is_empty() && readme_of(entries) is .Some(_) {
@@ -334,7 +937,7 @@ pub fn Page.wants(p: Page, s: Store) -> Vec<Query> {
                 for part in 0..latest_parts(entries.len()) { out.push(latest_query(repo, rev, path, entries, part)) }
             }
         }
-        .Thread { repo, number, tab } => {
+        .Thread { repo, number, tab, .. } => {
             let .Some(t) = s.thread(repo, number) else { return out }
             let after = t.more.clone()
             let seen: Set<str> = Set.new()
@@ -361,6 +964,11 @@ pub fn Page.wants(p: Page, s: Store) -> Vec<Query> {
             }
         }
         _ => {}
+    }
+    if p.resolve_ref_query() is .Some(rq) && p.primary_ref_query() is .Some(primary) {
+        if s.error(primary) is .Some(.NotFound) {
+            out.push(rq)
+        }
     }
     out
 }

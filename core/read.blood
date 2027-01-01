@@ -3,7 +3,12 @@ namespace patch
 
 priv fn read_actor(v: std.json.Value, path: str) -> Actor {
     let .Some(a) = at(v, path) else { return Actor.nobody() }
-    Actor { login: text(a, "login"), avatar: either(text(a, "avatarUrl"), text(a, "avatar_url")) }
+    // GraphQL says which kind it is in `__typename`, and REST in `type`. The lists that say neither only have people in them.
+    let login = text(a, "login")
+    let is_bot = text(a, "__typename") == "Bot" || text(a, "type") == "Bot" || login.ends_with("[bot]")
+    let raw_name = either(either(either(text(a, "userName"), text(a, "orgName")), text(a, "teamName")), text(a, "name"))
+    let name = raw_name.trim()
+    Actor { login, avatar: either(text(a, "avatarUrl"), text(a, "avatar_url")), name, kind: if is_bot { .Bot } else { .Account } }
 }
 
 priv fn either(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
@@ -24,7 +29,75 @@ priv fn read_issue_meta(v: std.json.Value) -> IssueMeta {
     }
 }
 
+priv fn read_license_label(spdx: str, name: str) -> str {
+    if spdx == "NOASSERTION" { return if name.is_empty() { "Other" } else { name.clone() } }
+    if !name.is_empty() { return name.clone() }
+    spdx.clone()
+}
+
+/// Linguist hex colors for common GitHub languages when REST responses omit `primaryLanguage.color`.
+priv fn language_color(lang: str) -> u32 {
+    match lang {
+        "Rust" => 0xDEA584
+        "TypeScript" => 0x3178C6
+        "JavaScript" => 0xF1E05A
+        "Python" => 0x3572A5
+        "Go" => 0x00ADD8
+        "C" => 0x555555
+        "C++" => 0xF34B7D
+        "C#" => 0x178600
+        "Java" => 0xB07219
+        "Ruby" => 0x701516
+        "Swift" => 0xF05138
+        "Kotlin" => 0xA97BFF
+        "Shell" => 0x89E051
+        "HTML" => 0xE34C26
+        "CSS" => 0x663399
+        "SCSS" => 0xC6538C
+        "PHP" => 0x4F5D95
+        "Dart" => 0x00B4AB
+        "Zig" => 0xEC915C
+        "Elixir" => 0x6E4A7E
+        "Haskell" => 0x5E5086
+        "Lua" => 0x000080
+        "Scala" => 0xC22D40
+        "R" => 0x198CE7
+        "Perl" => 0x0298C3
+        "Vue" => 0x41B883
+        "Svelte" => 0xFF3E00
+        "Jupyter Notebook" => 0xDA5B0B
+        "Nix" => 0x7E7EFF
+        "PowerShell" => 0x012456
+        "Dockerfile" => 0x384D54
+        "Makefile" => 0x427819
+        "HCL" => 0x844FBA
+        "Astro" => 0xFF5A03
+        "OCaml" => 0xEF7A08
+        "Clojure" => 0xDB5855
+        "F#" => 0xB845FC
+        "Erlang" => 0xB83998
+        "Julia" => 0xA270BA
+        "Objective-C" => 0x438EFF
+        "Assembly" => 0x6E4C13
+        "TeX" => 0x3D6117
+        "Markdown" => 0x083FA1
+        "MDX" => 0xFCB32C
+        "Bicep" => 0x519ABA
+        "Groovy" => 0x4298B8
+        "Vim Script" => 0x199F4B
+        "Emacs Lisp" => 0xC065DB
+        "CMake" => 0xDA3434
+        "Batchfile" => 0xC1F12E
+        "Solidity" => 0xAA6746
+        _ => 0x8B949E
+    }
+}
+
 priv fn read_card(v: std.json.Value) -> RepoCard {
+    let topics: Vec<str> = []
+    for t in move each(v, "repositoryTopics.nodes", { n => text(n, "topic.name") }) {
+        if !t.is_empty() && topics.len() < 7 { topics.push(t) }
+    }
     RepoCard {
         id: RepoId { owner: text(v, "owner.login"), name: text(v, "name") },
         about: text(v, "description"),
@@ -32,10 +105,70 @@ priv fn read_card(v: std.json.Value) -> RepoCard {
         stars: count(v, "stargazerCount"), forks: count(v, "forkCount"),
         is_private: flag(v, "isPrivate"), is_fork: flag(v, "isFork"), is_archived: flag(v, "isArchived"),
         pushed: epoch(text(v, "pushedAt")),
+        is_template: flag(v, "isTemplate"),
+        parent: text(v, "parent.nameWithOwner"),
+        license: read_license_label(text(v, "licenseInfo.spdxId"), text(v, "licenseInfo.name")),
+        topics,
+        open_issues: count(v, "issues.totalCount"),
+        open_pulls: count(v, "pullRequests.totalCount"),
     }
 }
 
-priv fn read_repo(v: std.json.Value) -> RepoInfo {
+priv fn read_rest_card(v: std.json.Value) -> RepoCard {
+    let lang = text(v, "language")
+    let topics: Vec<str> = []
+    if at(v, "topics") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            if topics.len() >= 7 { break }
+            if arr.at_view(i) is .Some(item) && item.as_str() is .Some(s) && !s.is_empty() { topics.push(s.clone()) }
+        }
+    }
+    RepoCard {
+        id: RepoId { owner: text(v, "owner.login"), name: text(v, "name") },
+        about: text(v, "description"),
+        language: lang.clone(), language_color: if lang.is_empty() { 0 } else { language_color(lang) },
+        stars: count(v, "stargazers_count"), forks: count(v, "forks_count"),
+        is_private: flag(v, "private"), is_fork: flag(v, "fork"), is_archived: flag(v, "archived"),
+        pushed: epoch(text(v, "pushed_at")),
+        is_template: flag(v, "is_template"),
+        parent: text(v, "parent.full_name"),
+        license: read_license_label(text(v, "license.spdx_id"), text(v, "license.name")),
+        topics,
+    }
+}
+
+priv fn read_rest_cards(v: std.json.Value) -> Vec<RepoCard> {
+    let out: Vec<RepoCard> = []
+    for c in move each(v, "", { r => read_rest_card(r) }) {
+        if !c.id.name.is_empty() && !c.id.owner.is_empty() { out.push(move c) }
+    }
+    out
+}
+
+/// Whether the signed-in viewer can see draft releases on a repository.
+priv fn can_view_draft_releases(v: std.json.Value) -> bool {
+    match text(v, "viewerPermission") {
+        "WRITE" | "MAINTAIN" | "ADMIN" => true
+        _ => false
+    }
+}
+
+priv fn count_draft_releases(v: std.json.Value) -> u64 {
+    let drafts: u64 = 0
+    for is_draft in each(v, "releases.nodes", { r => flag(r, "isDraft") }) {
+        if is_draft { drafts += 1 }
+    }
+    drafts
+}
+
+/// Counts published releases, excluding any unpublished drafts visible to maintainers/owners.
+priv fn read_published_releases(v: std.json.Value, extra_drafts: u64 = 0) -> u64 {
+    let total = count(v, "releases.totalCount")
+    let drafts = count_draft_releases(v) + extra_drafts
+    if total > drafts { total - drafts } else { 0 }
+}
+
+priv fn read_repo(v: std.json.Value, extra_drafts: u64 = 0) -> RepoInfo {
     let latest: Option<ReleaseBrief> = if has(v, "latestRelease") {
         .Some(ReleaseBrief {
             name: either(text(v, "latestRelease.name"), text(v, "latestRelease.tagName")), tag: text(v, "latestRelease.tagName"),
@@ -47,13 +180,13 @@ priv fn read_repo(v: std.json.Value) -> RepoInfo {
     RepoInfo {
         id: RepoId { owner: text(v, "owner.login"), name: text(v, "name") },
         owner_avatar: text(v, "owner.avatarUrl"), about: text(v, "description"), homepage: text(v, "homepageUrl"),
-        is_private: flag(v, "isPrivate"), is_archived: flag(v, "isArchived"), is_fork: flag(v, "isFork"), is_template: flag(v, "isTemplate"),
+        is_private: flag(v, "isPrivate"), is_archived: flag(v, "isArchived"), has_issues: !has(v, "hasIssuesEnabled") || flag(v, "hasIssuesEnabled"), is_fork: flag(v, "isFork"), is_template: flag(v, "isTemplate"),
         parent: text(v, "parent.nameWithOwner"), stars: count(v, "stargazerCount"), forks: count(v, "forkCount"),
         watchers: count(v, "watchers.totalCount"), issues: count(v, "issues.totalCount"), pulls: count(v, "pullRequests.totalCount"),
         license, branch: text(v, "defaultBranchRef.name"),
         topics: each(v, "repositoryTopics.nodes") { t => text(t, "topic.name") },
         languages: each(v, "languages.edges") { l => Language { name: text(l, "node.name"), color: color_of(text(l, "node.color")), size: count(l, "size") } },
-        releases: count(v, "releases.totalCount"), latest,
+        releases: read_published_releases(v, extra_drafts), latest,
         branches: count(v, "branches.totalCount"), tags: count(v, "tags.totalCount"),
         packages: count(v, "packages.totalCount"), deployments: count(v, "deployments.totalCount"),
         conduct: text(v, "codeOfConduct.name"), security: text(v, "securityPolicyUrl"), contributing: text(v, "contributingGuidelines.url"),
@@ -80,11 +213,118 @@ priv fn sort_entries(mut entries: Vec<TreeEntry>) {
     }
 }
 
+priv struct AuthorEntry {
+    actor: Actor
+    has_user: bool
+    email: str
+}
+
+/// Deduplicated commit authors:
+/// - GitHub-linked users deduplicate by ASCII-lowercased login (and track any associated emails).
+/// - Unlinked git-only authors deduplicate by ASCII-lowercased email when available, falling back
+///   to ASCII-lowercased display name only when email is empty.
+/// - Upgrades an empty avatar on an existing entry if a duplicate carries one.
+priv struct AuthorList {
+    actors: Vec<Actor>
+    entries: Vec<AuthorEntry>
+    by_key: Map<str, u64>
+}
+
+priv fn AuthorList.new() -> AuthorList {
+    AuthorList { actors: [], entries: [], by_key: Map.new() }
+}
+
+priv fn AuthorList.push(mut list: AuthorList, entry: AuthorEntry) {
+    let login = entry.actor.login.trim()
+    if login.is_empty() { return }
+    let low_login = std.text.ascii_lower_str(login)
+    let email = std.text.ascii_lower_str(entry.email.trim())
+    let key = if entry.has_user {
+        "u:$low_login"
+    } else if !email.is_empty() {
+        "e:$email"
+    } else {
+        "n:$low_login"
+    }
+    let existing: Option<u64> = match list.by_key.lookup(key) {
+        .Some(idx) => .Some(idx)
+        .None => if !email.is_empty() { list.by_key.lookup("e:$email") } else { .None }
+    }
+    if existing is .Some(idx) {
+        if list.actors[idx].avatar.is_empty() && !entry.actor.avatar.is_empty() {
+            list.actors[idx].avatar = entry.actor.avatar.clone()
+            list.entries[idx].actor.avatar = entry.actor.avatar.clone()
+        }
+        if !list.entries[idx].has_user && entry.has_user {
+            let kind = if entry.actor.kind == .Name { ActorKind.Account } else { entry.actor.kind }
+            list.actors[idx].login = login.clone()
+            list.actors[idx].kind = kind
+            list.entries[idx].actor.login = login.clone()
+            list.entries[idx].actor.kind = kind
+            list.entries[idx].has_user = true
+        }
+        if !list.by_key.contains(key) { list.by_key.insert(key, idx) }
+        if !email.is_empty() {
+            let ekey = "e:$email"
+            if !list.by_key.contains(ekey) { list.by_key.insert(ekey, idx) }
+        }
+        return
+    }
+    let idx = list.actors.len()
+    let kind: ActorKind = if entry.has_user {
+        if entry.actor.kind == .Name { .Account } else { entry.actor.kind }
+    } else {
+        .Name
+    }
+    let actor = Actor { login, avatar: entry.actor.avatar.clone(), kind }
+    list.actors.push(actor.clone())
+    list.entries.push(AuthorEntry { actor, has_user: entry.has_user, email: email.clone() })
+    list.by_key.insert(key, idx)
+    if !email.is_empty() {
+        let ekey = "e:$email"
+        if !list.by_key.contains(ekey) { list.by_key.insert(ekey, idx) }
+    }
+}
+
+priv fn read_git_actor_entry(v: std.json.Value) -> AuthorEntry {
+    let email = text(v, "email")
+    if has(v, "user.login") {
+        let login = text(v, "user.login")
+        let kind: ActorKind = if login.ends_with("[bot]") { .Bot } else { .Account }
+        return AuthorEntry {
+            actor: Actor { login, avatar: either(text(v, "user.avatarUrl"), text(v, "avatarUrl")), kind },
+            has_user: true,
+            email,
+        }
+    }
+    AuthorEntry {
+        actor: Actor { login: text(v, "name"), avatar: text(v, "avatarUrl"), kind: .Name },
+        has_user: false,
+        email,
+    }
+}
+
+priv fn read_commit_author_list(v: std.json.Value) -> AuthorList {
+    let list = AuthorList.new()
+    if at(v, "author") is .Some(a) {
+        list.push(read_git_actor_entry(a))
+    }
+    for n in move each(v, "authors.nodes", { n => read_git_actor_entry(n) }) {
+        list.push(n)
+    }
+    list
+}
+
 /// A commit from GraphQL.
 priv fn read_commit(v: std.json.Value) -> Commit {
+    let list = read_commit_author_list(v)
+    let authors = list.actors
+    let author = if authors.len() > 0 { authors[0].clone() } else { read_author(v) }
     Commit {
-        sha: text(v, "oid"), title: text(v, "messageHeadline"), body: text(v, "messageBody"), author: read_author(v),
-        at: epoch(text(v, "committedDate")), check: Check.read(text(v, "statusCheckRollup.state"), ""), parents: [],
+        sha: text(v, "oid"), title: text(v, "messageHeadline"), body: text(v, "messageBody"),
+        author, authors,
+        at: epoch(text(v, "committedDate")), check: Check.read(text(v, "statusCheckRollup.state"), ""),
+        parents: each(v, "parents.nodes") { p => text(p, "oid") },
     }
 }
 
@@ -94,36 +334,184 @@ priv fn read_commit_in(v: std.json.Value) -> Commit {
 }
 
 priv fn read_author(v: std.json.Value) -> Actor {
-    if has(v, "author.user.login") { return Actor { login: text(v, "author.user.login"), avatar: text(v, "author.user.avatarUrl") } }
-    Actor { login: text(v, "author.name"), avatar: text(v, "author.avatarUrl") }
+    if has(v, "author.user.login") { return Actor { login: text(v, "author.user.login"), avatar: either(text(v, "author.user.avatarUrl"), text(v, "author.avatarUrl")) } }
+    Actor { login: text(v, "author.name"), avatar: text(v, "author.avatarUrl"), kind: .Name }
+}
+
+/// Whether a line is formatted as a git trailer (`Token: value`) or a cherry-pick note.
+priv fn is_trailer_line(line: str) -> bool {
+    let t = line.trim()
+    if t.is_empty() { return false }
+    if t.starts_with("(cherry picked from commit ") && t.ends_with(")") { return true }
+    let .Some(colon) = (try t.find(":")).ok() else { return false }
+    if colon == 0 { return false }
+    for i in 0..colon {
+        let b = t.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    if colon + 1 >= t.len() { return false }
+    let after = t.byte(colon + 1)
+    if after != ' ' && after != '\t' { return false }
+    !t[(colon + 1)..t.len()].trim().is_empty()
+}
+
+/// Extracts the trailing git trailer block from the last non-empty paragraph of a commit message
+/// after a blank line, preserving original line order.
+priv fn trailing_trailer_lines(message: str) -> Vec<str> {
+    let lines = message.split("\n")
+    let end = lines.len()
+    while end > 0 && lines[end - 1].trim().is_empty() { end -= 1 }
+    if end == 0 { return [] }
+    let para_start = end
+    while para_start > 0 && !lines[para_start - 1].trim().is_empty() { para_start -= 1 }
+    let has_subject = false
+    for i in 0..para_start {
+        if !lines[i].trim().is_empty() { has_subject = true; break }
+    }
+    if !has_subject { return [] }
+    let block_start = end
+    while block_start > para_start && is_trailer_line(lines[block_start - 1]) {
+        block_start -= 1
+    }
+    let out: Vec<str> = []
+    for i in block_start..end {
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+/// Whether a trimmed line starts with `Co-authored-by:` (case-insensitive). Any other line may have a
+/// letter of several bytes across that length.
+priv fn is_coauthor_line(t: str) -> bool {
+    t.len() >= 15 && std.text.is_char_boundary(t, 15) && std.text.ascii_lower_str(t[0..15].clone()) == "co-authored-by:"
+}
+
+/// Whether a commit message's trailing trailer block contains a `Co-authored-by:` line (case-insensitive).
+priv fn has_coauthor_trailer(message: str) -> bool {
+    for line in trailing_trailer_lines(message) {
+        if is_coauthor_line(line.trim()) { return true }
+    }
+    false
+}
+
+/// Parses a single `Co-authored-by: Name <email>` line into an `AuthorEntry`.
+/// Resolves `@users.noreply.github.com` addresses to their GitHub login when available.
+priv fn parse_coauthor_line(line: str) -> Option<AuthorEntry> {
+    let t = line.trim()
+    if !is_coauthor_line(t) { return .None }
+    let rest = t[15..t.len()].clone().trim()
+    if rest.is_empty() { return .None }
+    let name = rest.clone()
+    let email = ""
+    if (try rest.find("<")).ok() is .Some(lt) {
+        if (try rest.find_from(">", lt + 1)).ok() is .Some(gt) {
+            name = rest[0..lt].clone().trim()
+            email = rest[(lt + 1)..gt].clone().trim()
+        }
+    }
+    let email_low = std.text.ascii_lower_str(email)
+    let has_user = false
+    let login = ""
+    let noreply = "@users.noreply.github.com"
+    if email_low.ends_with(noreply) && email.len() > noreply.len() {
+        let cut = email.len() - noreply.len()
+        if std.text.is_char_boundary(email, cut) {
+            let local = email[0..cut].clone()
+            if (try local.find("+")).ok() is .Some(plus) {
+                login = local[(plus + 1)..local.len()].clone().trim()
+            } else {
+                login = local.trim()
+            }
+            if !login.is_empty() { has_user = true }
+        }
+    }
+    if login.is_empty() {
+        login = if !name.is_empty() { name } else { email.clone() }
+    }
+    if login.is_empty() { return .None }
+    let kind: ActorKind = if has_user {
+        if login.ends_with("[bot]") { .Bot } else { .Account }
+    } else {
+        .Name
+    }
+    .Some(AuthorEntry { actor: Actor { login, avatar: "", kind }, has_user, email: email_low })
+}
+
+priv fn read_rest_commit_authors(v: std.json.Value, message: str) -> AuthorList {
+    let list = AuthorList.new()
+    let primary_email = text(v, "commit.author.email")
+    let primary = if has(v, "author.login") {
+        AuthorEntry { actor: read_actor(v, "author"), has_user: true, email: primary_email }
+    } else {
+        AuthorEntry { actor: Actor { login: text(v, "commit.author.name"), avatar: "", kind: .Name }, has_user: false, email: primary_email }
+    }
+    list.push(primary)
+    for line in trailing_trailer_lines(message) {
+        if parse_coauthor_line(line) is .Some(entry) {
+            list.push(entry)
+        }
+    }
+    list
+}
+
+/// Merges GraphQL-resolved authors with REST-parsed authors so partial GraphQL responses
+/// never drop valid REST co-authors.
+priv fn merge_commit_authors(move resolved: AuthorList, rest_authors: AuthorList) -> Vec<Actor> {
+    if resolved.actors.len() >= rest_authors.actors.len() {
+        return resolved.actors
+    }
+    let merged = move resolved
+    for entry in rest_authors.entries {
+        merged.push(entry)
+    }
+    merged.actors
 }
 
 /// A commit from REST, whose message is in one piece.
-priv fn read_rest_commit(v: std.json.Value) -> Commit {
-    let message = text(v, "commit.message")
-    let title = first_line(message)
-    let body = if message.len() > title.len() { message[title.len()..message.len()].clone().trim() } else { "" }
-    let author = if has(v, "author.login") { read_actor(v, "author") } else { Actor { login: text(v, "commit.author.name"), avatar: "" } }
-    Commit { sha: text(v, "sha"), title, body, author, at: epoch(text(v, "commit.committer.date")), check: .None, parents: each(v, "parents") { p => text(p, "sha") } }
+priv fn read_rest_commit_with_authors(v: std.json.Value, message: str, move authors: Vec<Actor>) -> Commit {
+    let (title, body) = match (try message.find("\n")).ok() {
+        .Some(nl) => (message[0..nl].trim().clone(), message[(nl + 1)..message.len()].trim().clone())
+        .None => (message.trim().clone(), "")
+    }
+    let fallback = if has(v, "author.login") { read_actor(v, "author") } else { Actor { login: text(v, "commit.author.name"), avatar: "", kind: .Name } }
+    let author = if authors.len() > 0 { authors[0].clone() } else { fallback }
+    Commit { sha: text(v, "sha"), title, body, author, authors, at: epoch(text(v, "commit.committer.date")), check: .None, parents: each(v, "parents") { p => text(p, "sha") } }
 }
+
+/// Canonical Git object IDs for an empty 0-byte blob (SHA-1 and SHA-256).
+priv const EMPTY_BLOB_SHA1: str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+priv const EMPTY_BLOB_SHA256: str = "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"
 
 priv fn read_file(v: std.json.Value) -> FileDiff {
     let path = text(v, "filename")
     let old_path = text(v, "previous_filename")
+    let sha = text(v, "sha")
+    let blob_url = text(v, "blob_url")
     let status: FileStatus = match text(v, "status") {
-        "added" | "copied" => .Added
+        "added" => .Added
+        "copied" => .Copied
         "removed" => .Removed
         "renamed" => .Renamed
         _ => .Modified
     }
     let patch = text(v, "patch")
     let changes = count(v, "changes")
+    let is_empty_blob = sha == EMPTY_BLOB_SHA1 || sha == EMPTY_BLOB_SHA256
+    let is_large = patch.is_empty() && changes > 0
     let note = if !patch.is_empty() { "" }
-        else if changes > 0 { "This diff is too large to show here." }
+        else if is_large { "This diff is too large to show here." }
         else if status == .Renamed { "File renamed without changes." }
-        else if status == .Added && count(v, "additions") == 0 { "Empty or binary file." }
+        else if status == .Copied { "File copied without changes." }
+        else if is_empty_blob {
+            match status {
+                .Added => "Empty file added."
+                .Removed => "Empty file deleted."
+                _ => "Empty file."
+            }
+        }
         else { "Binary file not shown." }
-    FileDiff { rows: read_patch(patch, path), path, old_path, status, additions: count(v, "additions"), deletions: count(v, "deletions"), note }
+    FileDiff { rows: read_patch(patch, path), path, old_path, status, additions: count(v, "additions"), deletions: count(v, "deletions"), note, blob_url, is_large }
 }
 
 priv fn read_release(v: std.json.Value) -> Release {
@@ -139,9 +527,14 @@ priv fn read_release(v: std.json.Value) -> Release {
 }
 
 priv fn try_read_ticket_state(v: std.json.Value) -> Option<TicketState> {
-    match text(v, "state") {
+    let state = either(either(text(v, "issueState"), text(v, "prState")), text(v, "state"))
+    match state {
         "MERGED" => .Some(.Merged)
-        "CLOSED" => .Some(if text(v, "stateReason") == "NOT_PLANNED" || text(v, "stateReason") == "DUPLICATE" { .NotPlanned } else { .Closed })
+        "CLOSED" => .Some(match text(v, "stateReason") {
+            "NOT_PLANNED" => .NotPlanned
+            "DUPLICATE" => .Duplicate
+            _ => .Closed
+        })
         "OPEN" => .Some(if flag(v, "isDraft") { .Draft } else { .Open })
         _ => .None
     }
@@ -163,13 +556,67 @@ priv fn read_ticket(v: std.json.Value) -> Ticket {
     let check: Check = .None
     for c in each(v, "commits.nodes", { n => Check.read(text(n, "commit.statusCheckRollup.state"), "") }) { check = c }
     let is_pull = text(v, "__typename") == "PullRequest"
+    let comments = if is_pull && has(v, "totalCommentsCount") { count(v, "totalCommentsCount") } else { count(v, "comments.totalCount") }
     Ticket {
         number: count(v, "number"), title: text(v, "title"), is_pull, state: read_ticket_state(v), author: read_actor(v, "author"),
         created: epoch(text(v, "createdAt")), closed: epoch(either(text(v, "mergedAt"), text(v, "closedAt"))),
         labels: each(v, "labels.nodes") { l => read_label(l) }, assignees: each(v, "assignees.nodes") { a => read_actor(a, "") },
-        comments: count(v, "comments.totalCount"), milestone: text(v, "milestone.title"), check, review: text(v, "reviewDecision"),
+        comments, milestone: text(v, "milestone.title"), check, review: text(v, "reviewDecision"),
         linked: count(v, "closedByPullRequestsReferences.totalCount") + count(v, "closingIssuesReferences.totalCount"),
     }
+}
+
+priv fn read_ticket_ref(v: std.json.Value, is_pull: bool) -> Option<TicketRef> {
+    if !v.is_object() { return .None }
+    let number = count(v, "number")
+    if number == 0 { return .None }
+    .Some(TicketRef {
+        number,
+        title: text(v, "title"),
+        is_pull,
+        state: read_ticket_state(v),
+        updated: epoch(text(v, "updatedAt")),
+        author: read_actor(v, "author"),
+    })
+}
+
+priv fn read_ticket_ref_node(v: std.json.Value) -> Option<TicketRef> {
+    if !v.is_object() { return .None }
+    match text(v, "__typename") {
+        "Issue" => read_ticket_ref(v, false)
+        "PullRequest" => read_ticket_ref(v, true)
+        _ => .None
+    }
+}
+
+/// Reads recent issues and pull requests from a repository GraphQL node, deduplicated by number
+/// and sorted by `updated` descending (tie-break by `number` descending).
+priv fn read_ticket_refs_repo(v: std.json.Value) -> Vec<TicketRef> {
+    let by_num: Map<u64, TicketRef> = Map.new()
+    for item in move each(v, "issues.nodes", { n => read_ticket_ref(n, false) }) {
+        if move item is .Some(tr) {
+            let keep = match by_num.lookup(tr.number) {
+                .Some(prev) => tr.updated > prev.updated
+                .None => true
+            }
+            if keep { by_num.insert(tr.number, move tr) }
+        }
+    }
+    for item in move each(v, "pullRequests.nodes", { n => read_ticket_ref(n, true) }) {
+        if move item is .Some(tr) {
+            let keep = match by_num.lookup(tr.number) {
+                .Some(prev) => tr.updated > prev.updated
+                .None => true
+            }
+            if keep { by_num.insert(tr.number, move tr) }
+        }
+    }
+    let out: Vec<TicketRef> = []
+    by_num.for_each { _, tr => out.push(tr.clone()) }
+    out.sort_by { (a: TicketRef, b: TicketRef) -> Ordering =>
+        if a.updated != b.updated { b.updated.cmp(a.updated) } else { b.number.cmp(a.number) }
+    }
+    out
 }
 
 priv fn role_of(association: str) -> str {
@@ -211,6 +658,7 @@ priv fn read_reactions(v: std.json.Value) -> Vec<Reaction> {
 }
 
 priv fn read_comment(v: std.json.Value) -> Comment {
+    let is_minimized = flag(v, "isMinimized")
     Comment {
         by: read_actor(v, "author"),
         role: role_of(text(v, "authorAssociation")),
@@ -218,11 +666,17 @@ priv fn read_comment(v: std.json.Value) -> Comment {
         body: Doc.from_html(text(v, "bodyHTML")),
         reactions: read_reactions(v),
         id: text(v, "id"),
+        database_id: count(v, "databaseId"),
         raw: text(v, "body"),
         can_edit: flag(v, "viewerCanUpdate"),
         can_delete: flag(v, "viewerCanDelete"),
         can_react: flag(v, "viewerCanReact"),
         is_mine: flag(v, "viewerDidAuthor"),
+        is_pending: text(v, "state") == "PENDING" || text(v, "pullRequestReview.state") == "PENDING",
+        is_minimized,
+        minimized_reason: if is_minimized { text(v, "minimizedReason") } else { "" },
+        edited_at: epoch(text(v, "lastEditedAt")),
+        editor: if has(v, "editor.login") { .Some(read_actor(v, "editor")) } else { .None },
     }
 }
 
@@ -236,21 +690,52 @@ priv fn read_review_state(s: str) -> ReviewState {
     }
 }
 
-priv fn read_thread(v: std.json.Value) -> Thread {
+priv fn read_linked_issue(v: std.json.Value, is_pull: bool) -> Option<Linked> {
+    let n = count(v, "number")
+    if n == 0 { return .None }
+    .Some(Linked { number: n, title: text(v, "title"), state: read_ticket_state(v), is_pull, repo: text(v, "repository.nameWithOwner") })
+}
+
+priv fn read_linked_list(v: std.json.Value, path: str, is_pull: bool) -> Vec<Linked> {
+    let out: Vec<Linked> = []
+    for item in move each(v, path, { x => read_linked_issue(x, is_pull) }) {
+        if move item is .Some(l) { out.push(move l) }
+    }
+    out
+}
+
+priv fn read_thread(v: std.json.Value, repo: RepoId) -> Thread {
     let is_pull = text(v, "__typename") == "PullRequest"
+    let number = count(v, "number")
+    let comments = if is_pull && has(v, "totalCommentsCount") { count(v, "totalCommentsCount") } else { count(v, "comments.totalCount") }
+    let sub_issues = if is_pull { [] } else { read_linked_list(v, "subIssues.nodes", false) }
+    let sub_total = if is_pull { 0u64 } else { count(v, "subIssuesSummary.total") }
+    let sub_completed = if is_pull { 0u64 } else { count(v, "subIssuesSummary.completed") }
     Thread {
-        number: count(v, "number"), title: text(v, "title"), state: read_ticket_state(v), opening: read_comment(v),
+        number, title: text(v, "title"), state: read_ticket_state(v), opening: read_comment(v),
         labels: each(v, "labels.nodes") { l => read_label(l) }, assignees: each(v, "assignees.nodes") { a => read_actor(a, "") },
         milestone: text(v, "milestone.title"), milestone_done: whole(v, "milestone.progressPercentage"),
         participants: each(v, "participants.nodes") { a => read_actor(a, "") }, participant_count: count(v, "participants.totalCount"),
-        comments: count(v, "comments.totalCount"),
+        comments,
         linked: each(v, "linked.nodes") { l => Linked { number: count(l, "number"), title: text(l, "title"), state: read_ticket_state(l), is_pull: !is_pull, repo: text(l, "repository.nameWithOwner") } },
         pull: if is_pull { Option.Some(read_pull(v)) } else { .None },
-        events: read_events(v), more: next_events(v),
+        events: read_events(v, repo, number, is_pull), more: next_events(v),
         id: text(v, "id"),
         locked: flag(v, "locked"),
+        lock_reason: text(v, "activeLockReason"),
         can_close: flag(v, "viewerCanClose"),
         can_reopen: flag(v, "viewerCanReopen"),
+        issue_type: if is_pull { "" } else { text(v, "issueType.name") },
+        issue_type_color: if is_pull { "" } else { text(v, "issueType.color") },
+        duplicate_of: if !is_pull && at(v, "duplicateOf") is .Some(d) { read_linked_issue(d, false) } else { .None },
+        milestone_due: epoch(text(v, "milestone.dueOn")),
+        milestone_closed: text(v, "milestone.state") == "CLOSED",
+        parent: if !is_pull && at(v, "parent") is .Some(p) { read_linked_issue(p, false) } else { .None },
+        sub_issues_total: if sub_total > 0 { sub_total } else { sub_issues.len() },
+        sub_issues_completed: sub_completed,
+        sub_issues,
+        blocked_by: if is_pull { [] } else { read_linked_list(v, "blockedBy.nodes", false) },
+        blocking: if is_pull { [] } else { read_linked_list(v, "blocking.nodes", false) },
     }
 }
 
@@ -261,22 +746,142 @@ priv fn whole(v: std.json.Value, path: str) -> u64 {
     if n > 0.0 { n.to_u64() } else { 0 }
 }
 
+priv fn push_required_context(mut out: Vec<str>, mut seen: Set<str>, name: str) {
+    if name.is_empty() { return }
+    let key = std.text.ascii_lower_str(name)
+    if seen.insert(key) { out.push(name.clone()) }
+}
+
+/// Required status check context names on a pull request's base branch, combining classic branch
+/// protection rules (`branchProtectionRule` for admins, `refUpdateRule` for non-admin or
+/// admin-enforced viewers) and active repository rulesets (`rules`). Deduplicated
+/// case-insensitively while preserving order and original casing.
+priv fn read_required_checks(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if at(v, "baseRef.branchProtectionRule") is .Some(bpr) {
+        if !has(bpr, "requiresStatusChecks") || flag(bpr, "requiresStatusChecks") {
+            for s in each(bpr, "requiredStatusCheckContexts", { x => x.as_str() ?? "" }) {
+                push_required_context(mut out, mut seen, s)
+            }
+        }
+    }
+    for s in each(v, "baseRef.refUpdateRule.requiredStatusCheckContexts", { x => x.as_str() ?? "" }) {
+        push_required_context(mut out, mut seen, s)
+    }
+    if at(v, "baseRef.rules.nodes") is .Some(rules) && rules.is_array() {
+        for i in 0..rules.len() {
+            let .Some(r) = rules.at_view(i) else { continue }
+            if text(r, "type") != "REQUIRED_STATUS_CHECKS" { continue }
+            let enf = text(r, "repositoryRuleset.enforcement")
+            if !enf.is_empty() && enf != "ACTIVE" { continue }
+            for s in each(r, "parameters.requiredStatusChecks", { x => text(x, "context") }) {
+                push_required_context(mut out, mut seen, s)
+            }
+        }
+    }
+    out
+}
+
+/// Whether classic branch protection or active rulesets require all conversations to be resolved.
+priv fn read_requires_conversation_resolution(v: std.json.Value) -> bool {
+    if flag(v, "baseRef.branchProtectionRule.requiresConversationResolution") { return true }
+    if flag(v, "baseRef.refUpdateRule.requiresConversationResolution") { return true }
+    if at(v, "baseRef.rules.nodes") is .Some(rules) && rules.is_array() {
+        for i in 0..rules.len() {
+            let .Some(r) = rules.at_view(i) else { continue }
+            if text(r, "type") != "PULL_REQUEST" { continue }
+            let enf = text(r, "repositoryRuleset.enforcement")
+            if !enf.is_empty() && enf != "ACTIVE" { continue }
+            if flag(r, "parameters.requiredReviewThreadResolution") { return true }
+        }
+    }
+    false
+}
+
+/// Minimum required approving reviews from branch protection rules or active rulesets.
+priv fn read_required_approving_reviews(v: std.json.Value) -> u64 {
+    let best: u64 = 0
+    if at(v, "baseRef.branchProtectionRule") is .Some(bpr) {
+        if flag(bpr, "requiresApprovingReviews") {
+            let n = count(bpr, "requiredApprovingReviewCount")
+            best = std.num.max(best, if n > 0 { n } else { 1 })
+        }
+    }
+    best = std.num.max(best, count(v, "baseRef.refUpdateRule.requiredApprovingReviewCount"))
+    if at(v, "baseRef.rules.nodes") is .Some(rules) && rules.is_array() {
+        for i in 0..rules.len() {
+            let .Some(r) = rules.at_view(i) else { continue }
+            if text(r, "type") != "PULL_REQUEST" { continue }
+            let enf = text(r, "repositoryRuleset.enforcement")
+            if !enf.is_empty() && enf != "ACTIVE" { continue }
+            best = std.num.max(best, count(r, "parameters.requiredApprovingReviewCount"))
+        }
+    }
+    best
+}
+
+/// What merged a pull request. Where the answer doesn't say, it is only a name: a bot taken for an account
+/// would lead to whoever has that name.
+priv fn read_merger_kind(v: std.json.Value) -> ActorKind {
+    if text(v, "mergedBy.login").ends_with("[bot]") { return .Bot }
+    match text(v, "mergedBy.__typename") {
+        "Bot" => .Bot
+        "" => .Name
+        _ => .Account
+    }
+}
+
 priv fn read_pull(v: std.json.Value) -> Pull {
     let check: Check = .None
-    for c in each(v, "last.nodes", { n => Check.read(text(n, "commit.statusCheckRollup.state"), "") }) { check = c }
+    let check_runs: u64 = 0
+    for c in each(v, "last.nodes", { n =>
+        (Check.read(text(n, "commit.statusCheckRollup.state"), ""), count(n, "commit.statusCheckRollup.contexts.checkRunCount"))
+    }) { check = c.0; check_runs = c.1 }
     let reviewers: Vec<Reviewer> = each(v, "latestReviews.nodes") { r =>
         Reviewer { who: read_actor(r, "author"), state: .Some(read_review_state(text(r, "state"))) }
     }
     let asked = each(v, "reviewRequests.nodes") { r =>
-        Reviewer { who: Actor { login: either(text(r, "requestedReviewer.login"), text(r, "requestedReviewer.name")), avatar: text(r, "requestedReviewer.avatarUrl") }, state: .None }
+        let login = text(r, "requestedReviewer.login")
+        let user_name = either(text(r, "requestedReviewer.userName"), text(r, "requestedReviewer.name")).trim()
+        let team_name = either(text(r, "requestedReviewer.teamName"), text(r, "requestedReviewer.name")).trim()
+        let avatar = either(either(text(r, "requestedReviewer.userAvatarUrl"), text(r, "requestedReviewer.teamAvatarUrl")), text(r, "requestedReviewer.avatarUrl"))
+        Reviewer {
+            who: Actor {
+                login: either(login, team_name),
+                avatar,
+                name: if login.is_empty() { "" } else { user_name },
+                kind: if login.is_empty() { .Name } else { .Account },
+            },
+            state: .None,
+        }
     }
     // GitHub leaves out the names of teams this account can't see.
     for r in move asked { if !r.who.login.is_empty() { reviewers.push(move r) } }
+    let head_exists = match v.get_view("headRef") {
+        .Some(hr) => !hr.is_null()
+        .None => true
+    }
+    let unresolved_threads: u64 = 0
+    for resolved in each(v, "reviewThreads.nodes", { rt => flag(rt, "isResolved") }) {
+        if !resolved { unresolved_threads += 1 }
+    }
     Pull {
         head: text(v, "headRefName"), base: text(v, "baseRefName"), head_owner: text(v, "headRepositoryOwner.login"),
         additions: count(v, "additions"), deletions: count(v, "deletions"), files: count(v, "changedFiles"), commits: count(v, "commits.totalCount"),
-        check, merged_by: text(v, "mergedBy.login"), merged_at: epoch(text(v, "mergedAt")), decision: text(v, "reviewDecision"),
+        check, merged_by: text(v, "mergedBy.login"), merged_by_kind: read_merger_kind(v), merged_at: epoch(text(v, "mergedAt")), decision: text(v, "reviewDecision"),
         mergeable: text(v, "mergeable"), reviewers,
+        merge_state: text(v, "mergeStateStatus"),
+        required_checks: read_required_checks(v),
+        head_repo: text(v, "headRepository.nameWithOwner"),
+        head_exists,
+        head_oid: text(v, "headRefOid"),
+        base_oid: text(v, "baseRefOid"),
+        check_runs,
+        requires_conversation_resolution: read_requires_conversation_resolution(v),
+        required_approving_reviews: read_required_approving_reviews(v),
+        review_thread_count: count(v, "reviewThreads.totalCount"),
+        unresolved_threads,
     }
 }
 
@@ -284,10 +889,28 @@ priv fn next_events(v: std.json.Value) -> str {
     if flag(v, "events.pageInfo.hasNextPage") { text(v, "events.pageInfo.endCursor") } else { "" }
 }
 
-priv fn read_events(v: std.json.Value) -> Vec<Event> {
+priv fn is_anon_team_review_request(e: Event) -> bool {
+    e is .Note { sign: .Eye, text, .. } && plain(text) == "requested review from a team"
+}
+
+priv fn read_events(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull: bool) -> Vec<Event> {
     let out: Vec<Event> = []
-    for e in move each(v, "events.nodes", { e => read_event(e) }) {
-        if move e is .Some(x) { out.push(move x) }
+    let saw_merged = false
+    for e in move each(v, "events.nodes", { e => read_event(e, repo, thread_number, is_pull) }) {
+        if move e is .Some(x) {
+            if is_pull && x is .Note { sign: .Merged, .. } { saw_merged = true }
+            if is_pull && saw_merged && x is .Note { sign: .Closed | .PullClosed, .. } { continue }
+            if is_pull && is_anon_team_review_request(x) && out.len() > 0 {
+                let prev = out[out.len() - 1]
+                if is_anon_team_review_request(prev) && prev is .Note { by: prev_by, at: prev_at, .. } && x is .Note { by: cur_by, at: cur_at, .. } {
+                    let dt = if cur_at >= prev_at { cur_at - prev_at } else { prev_at - cur_at }
+                    if std.text.ascii_lower_str(prev_by.login) == std.text.ascii_lower_str(cur_by.login) && dt <= 10 {
+                        continue
+                    }
+                }
+            }
+            out.push(move x)
+        }
     }
     out
 }
@@ -299,8 +922,48 @@ priv fn Say.plain(mut s: Say, t: str) { s.text.push(.Text { text: t.clone(), mar
 priv fn Say.bold(mut s: Say, t: str) { s.text.push(.Text { text: t.clone(), marks: BOLD, link: "" }) }
 priv fn Say.link(mut s: Say, t: str, to: str) { s.text.push(.Text { text: t.clone(), marks: BOLD, link: to.clone() }) }
 priv fn Say.code(mut s: Say, t: str) { s.text.push(.Text { text: t.clone(), marks: CODE, link: "" }) }
+priv fn Say.code_link(mut s: Say, t: str, to: str) { s.text.push(.Text { text: t.clone(), marks: CODE, link: to.clone() }) }
+priv fn Say.actor_link(mut s: Say, a: Actor) {
+    let link = if a.login == "ghost" { "" } else { a.url() }
+    s.text.push(.Text { text: a.login.clone(), marks: BOLD, link })
+}
 
-priv fn read_event(v: std.json.Value) -> Option<Event> {
+priv fn commit_link_url(repo: RepoId, oid: str) -> str {
+    if oid.is_empty() || repo.owner.is_empty() || repo.name.is_empty() { "" } else { "https://github.com/${repo.slug()}/commit/$oid" }
+}
+
+priv fn same_repo_slug(a: str, b: str) -> bool {
+    a.is_empty() || b.is_empty() || std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+}
+
+priv fn Say.issue_ref(mut s: Say, v: std.json.Value, cur_slug: str, is_pull_default: bool = false, show_title: bool = true) -> bool {
+    let n = count(v, "number")
+    if n == 0 { return false }
+    let kind_name = text(v, "__typename")
+    let is_pull = if kind_name.is_empty() { is_pull_default } else { kind_name == "PullRequest" }
+    let slug = either(text(v, "repository.nameWithOwner"), cur_slug)
+    let title = text(v, "title")
+    let url = if !slug.is_empty() { "https://github.com/$slug/${if is_pull { "pull" } else { "issues" }}/$n" } else { "#$n" }
+    if has(v, "state") {
+        s.text.push(.State { state: read_ticket_state(v), is_pull })
+    }
+    let ref_label = if same_repo_slug(slug, cur_slug) { "#$n" } else { "$slug#$n" }
+    if show_title && !title.is_empty() {
+        s.link("$title $ref_label", url)
+    } else {
+        s.link(ref_label, url)
+    }
+    true
+}
+
+priv fn read_named_actor(v: std.json.Value, field: str) -> Actor {
+    let login = text(v, "$field.login")
+    let kind: ActorKind = if text(v, "$field.__typename") == "Bot" || login.ends_with("[bot]") { .Bot } else { .Account }
+    Actor { login, avatar: "", kind }
+}
+
+priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull: bool) -> Option<Event> {
+    let cur_slug = repo.slug()
     let s = Say {}
     let sign: Sign = .Dot
     match text(v, "__typename") {
@@ -310,16 +973,67 @@ priv fn read_event(v: std.json.Value) -> Option<Event> {
         }
         "PullRequestCommit" => return .Some(.Commit { commit: read_commit_in(v) })
         "ClosedEvent" => {
-            sign = if text(v, "stateReason") == "NOT_PLANNED" { .NotPlanned } else { .Closed }
-            s.plain("closed this")
-            match text(v, "stateReason") {
-                "NOT_PLANNED" => s.plain(" as not planned")
-                "DUPLICATE" => s.plain(" as a duplicate")
-                "COMPLETED" => { if !has(v, "closer.__typename") { s.plain(" as completed") } }
-                _ => {}
+            if is_pull {
+                sign = .PullClosed
+                s.plain("closed this")
+            } else {
+                let reason = text(v, "stateReason")
+                sign = if reason == "NOT_PLANNED" || reason == "DUPLICATE" { .NotPlanned } else { .Closed }
+                s.plain("closed this")
+                match reason {
+                    "NOT_PLANNED" => s.plain(" as not planned")
+                    "DUPLICATE" => {
+                        if at(v, "duplicateOf") is .Some(dup) && count(dup, "number") > 0 {
+                            s.plain(" as a duplicate of ")
+                            let _ = s.issue_ref(dup, cur_slug)
+                        } else {
+                            s.plain(" as a duplicate")
+                        }
+                    }
+                    "COMPLETED" => s.plain(" as completed")
+                    _ => {}
+                }
+                if text(v, "closer.__typename") == "PullRequest" {
+                    s.plain(" in ")
+                    if at(v, "closer") is .Some(cl) { let _ = s.issue_ref(cl, cur_slug, true, false) }
+                }
+                if text(v, "closer.__typename") == "Commit" {
+                    let oid = text(v, "closer.oid")
+                    let abbr = either(text(v, "closer.abbreviatedOid"), short_sha(oid))
+                    let cslug = either(text(v, "closer.repository.nameWithOwner"), cur_slug)
+                    let url = if !cslug.is_empty() && !oid.is_empty() { "https://github.com/$cslug/commit/$oid" } else { "" }
+                    s.plain(" in ")
+                    if url.is_empty() { s.code(abbr) } else { s.code_link(abbr, url) }
+                }
             }
-            if text(v, "closer.__typename") == "PullRequest" { s.plain(" in "); s.link("#${count(v, "closer.number")}", "#${count(v, "closer.number")}") }
-            if text(v, "closer.__typename") == "Commit" { s.plain(" in "); s.code(text(v, "closer.abbreviatedOid")) }
+        }
+        "MarkedAsDuplicateEvent" => {
+            sign = .Link
+            let is_this_canonical = at(v, "canonical") is .Some(can) && count(can, "number") == thread_number && same_repo_slug(text(can, "repository.nameWithOwner"), cur_slug)
+            if is_this_canonical && at(v, "duplicate") is .Some(dup) && count(dup, "number") > 0 {
+                s.plain("marked ")
+                let _ = s.issue_ref(dup, cur_slug)
+                s.plain(" as a duplicate of this issue")
+            } else if at(v, "canonical") is .Some(can) && count(can, "number") > 0 {
+                s.plain("marked this as a duplicate of ")
+                let _ = s.issue_ref(can, cur_slug)
+            } else {
+                return .None
+            }
+        }
+        "UnmarkedAsDuplicateEvent" => {
+            sign = .Link
+            let is_this_canonical = at(v, "canonical") is .Some(can) && count(can, "number") == thread_number && same_repo_slug(text(can, "repository.nameWithOwner"), cur_slug)
+            if is_this_canonical && at(v, "duplicate") is .Some(dup) && count(dup, "number") > 0 {
+                s.plain("unmarked ")
+                let _ = s.issue_ref(dup, cur_slug)
+                s.plain(" as a duplicate of this issue")
+            } else if at(v, "canonical") is .Some(can) && count(can, "number") > 0 {
+                s.plain("unmarked this as a duplicate of ")
+                let _ = s.issue_ref(can, cur_slug)
+            } else {
+                return .None
+            }
         }
         "ReopenedEvent" => { sign = .Reopened; s.plain("reopened this") }
         "LabeledEvent" => {
@@ -336,29 +1050,32 @@ priv fn read_event(v: std.json.Value) -> Option<Event> {
         }
         "AssignedEvent" => {
             sign = .Person
-            if text(v, "assignee.login") == text(v, "actor.login") { s.plain("self-assigned this") }
-            else { s.plain("assigned "); s.bold(text(v, "assignee.login")) }
+            let who = read_named_actor(v, "assignee")
+            if who.login == text(v, "actor.login") { s.plain("self-assigned this") }
+            else { s.plain("assigned "); s.actor_link(who) }
         }
         "UnassignedEvent" => {
             sign = .Person
-            if text(v, "assignee.login") == text(v, "actor.login") { s.plain("removed their assignment") }
-            else { s.plain("unassigned "); s.bold(text(v, "assignee.login")) }
+            let who = read_named_actor(v, "assignee")
+            if who.login == text(v, "actor.login") { s.plain("removed their assignment") }
+            else { s.plain("unassigned "); s.actor_link(who) }
         }
         "CrossReferencedEvent" => {
             sign = .Link
-            let slug = text(v, "source.repository.nameWithOwner")
-            let n = count(v, "source.number")
-            // Private repositories the account can't see come back empty.
-            if n == 0 { return .None }
-            s.plain(if text(v, "source.__typename") == "PullRequest" { "mentioned this in pull request " } else { "mentioned this in issue " })
-            s.link(text(v, "source.title"), "https://github.com/$slug/issues/$n")
-            s.plain(" $slug#$n")
+            let .Some(src) = at(v, "source") else { return .None }
+            if count(src, "number") == 0 { return .None }
+            s.plain(if text(src, "__typename") == "PullRequest" { "mentioned this in pull request " } else { "mentioned this in issue " })
+            let _ = s.issue_ref(src, cur_slug)
         }
         "ReferencedEvent" => {
             sign = .Link
             if !has(v, "commit.oid") { return .None }
+            let oid = text(v, "commit.oid")
+            let abbr = either(text(v, "commit.abbreviatedOid"), short_sha(oid))
+            let url = "https://github.com/${text(v, "commitRepository.nameWithOwner")}/commit/$oid"
             s.plain("added a commit that references this: ")
-            s.link(text(v, "commit.messageHeadline"), "https://github.com/${text(v, "commitRepository.nameWithOwner")}/commit/${text(v, "commit.oid")}")
+            s.link(text(v, "commit.messageHeadline"), url)
+            if !abbr.is_empty() { s.plain(" "); s.code_link(abbr, url) }
         }
         "RenamedTitleEvent" => {
             sign = .Pencil
@@ -369,27 +1086,110 @@ priv fn read_event(v: std.json.Value) -> Option<Event> {
         }
         "MilestonedEvent" => { sign = .Milestone; s.plain("added this to the "); s.bold(text(v, "milestoneTitle")); s.plain(" milestone") }
         "DemilestonedEvent" => { sign = .Milestone; s.plain("removed this from the "); s.bold(text(v, "milestoneTitle")); s.plain(" milestone") }
-        "LockedEvent" => { sign = .Lock; s.plain("locked the conversation") }
+        "LockedEvent" => {
+            sign = .Lock
+            let why = lock_reason_words(text(v, "lockReason"))
+            if why.is_empty() { s.plain("locked and limited conversation to collaborators") }
+            else { s.plain("locked as $why and limited conversation to collaborators") }
+        }
+        "UnlockedEvent" => { sign = .Unlock; s.plain("unlocked this conversation") }
         "PinnedEvent" => { sign = .Pin; s.plain("pinned this issue") }
+        "UnpinnedEvent" => { sign = .Pin; s.plain("unpinned this issue") }
         "ConnectedEvent" => {
             sign = .Link
-            if count(v, "subject.number") == 0 { return .None }
-            s.plain("linked ")
-            s.link(text(v, "subject.title"), "#${count(v, "subject.number")}")
+            let .Some(subj) = at(v, "subject") else { return .None }
+            if count(subj, "number") == 0 { return .None }
+            if text(subj, "__typename") == "PullRequest" { s.plain("linked a pull request that will close this issue: ") }
+            else { s.plain("linked an issue that may be closed by this pull request: ") }
+            let _ = s.issue_ref(subj, cur_slug)
+        }
+        "DisconnectedEvent" => {
+            sign = .Link
+            let .Some(subj) = at(v, "subject") else { return .None }
+            if count(subj, "number") == 0 { return .None }
+            if text(subj, "__typename") == "PullRequest" { s.plain("unlinked a pull request: ") }
+            else { s.plain("unlinked an issue: ") }
+            let _ = s.issue_ref(subj, cur_slug)
+        }
+        "TransferredEvent" => {
+            sign = .Transfer
+            let from_repo = text(v, "fromRepository.nameWithOwner")
+            if from_repo.is_empty() { s.plain("transferred this issue") }
+            else { s.plain("transferred this issue from "); s.link(from_repo, "https://github.com/$from_repo") }
+        }
+        "SubIssueAddedEvent" => {
+            sign = .Link
+            let .Some(sub) = at(v, "subIssue") else { return .None }
+            if count(sub, "number") == 0 { return .None }
+            s.plain("added ")
+            let _ = s.issue_ref(sub, cur_slug)
+            s.plain(" as a sub-issue")
+        }
+        "SubIssueRemovedEvent" => {
+            sign = .Link
+            let .Some(sub) = at(v, "subIssue") else { return .None }
+            if count(sub, "number") == 0 { return .None }
+            s.plain("removed sub-issue ")
+            let _ = s.issue_ref(sub, cur_slug)
+        }
+        "ParentIssueAddedEvent" => {
+            sign = .Link
+            let .Some(par) = at(v, "parent") else { return .None }
+            if count(par, "number") == 0 { return .None }
+            s.plain("added ")
+            let _ = s.issue_ref(par, cur_slug)
+            s.plain(" as a parent issue")
+        }
+        "ParentIssueRemovedEvent" => {
+            sign = .Link
+            let .Some(par) = at(v, "parent") else { return .None }
+            if count(par, "number") == 0 { return .None }
+            s.plain("removed parent issue ")
+            let _ = s.issue_ref(par, cur_slug)
+        }
+        "BlockedByAddedEvent" => {
+            sign = .Link
+            let .Some(blk) = at(v, "blockingIssue") else { return .None }
+            if count(blk, "number") == 0 { return .None }
+            s.plain("marked this issue as blocked by ")
+            let _ = s.issue_ref(blk, cur_slug)
+        }
+        "BlockedByRemovedEvent" => {
+            sign = .Link
+            let .Some(blk) = at(v, "blockingIssue") else { return .None }
+            if count(blk, "number") == 0 { return .None }
+            s.plain("removed ")
+            let _ = s.issue_ref(blk, cur_slug)
+            s.plain(" as blocking this issue")
+        }
+        "BlockingAddedEvent" => {
+            sign = .Link
+            let .Some(blk) = at(v, "blockedIssue") else { return .None }
+            if count(blk, "number") == 0 { return .None }
+            s.plain("marked this issue as blocking ")
+            let _ = s.issue_ref(blk, cur_slug)
+        }
+        "BlockingRemovedEvent" => {
+            sign = .Link
+            let .Some(blk) = at(v, "blockedIssue") else { return .None }
+            if count(blk, "number") == 0 { return .None }
+            s.plain("removed ")
+            let _ = s.issue_ref(blk, cur_slug)
+            s.plain(" as blocked by this issue")
         }
         "MergedEvent" => {
             sign = .Merged
             s.plain("merged commit ")
-            s.code(text(v, "commit.abbreviatedOid"))
+            s.code_link(text(v, "commit.abbreviatedOid"), commit_link_url(repo, text(v, "commit.oid")))
             s.plain(" into ")
             s.code(text(v, "mergeRefName"))
         }
         "HeadRefForcePushedEvent" => {
             sign = .Push
             s.plain("force-pushed the branch from ")
-            s.code(text(v, "beforeCommit.abbreviatedOid"))
+            s.code_link(text(v, "beforeCommit.abbreviatedOid"), commit_link_url(repo, text(v, "beforeCommit.oid")))
             s.plain(" to ")
-            s.code(text(v, "afterCommit.abbreviatedOid"))
+            s.code_link(text(v, "afterCommit.abbreviatedOid"), commit_link_url(repo, text(v, "afterCommit.oid")))
         }
         "HeadRefDeletedEvent" => { sign = .Branch; s.plain("deleted the "); s.code(text(v, "headRefName")); s.plain(" branch") }
         "HeadRefRestoredEvent" => { sign = .Branch; s.plain("restored the branch") }
@@ -402,11 +1202,45 @@ priv fn read_event(v: std.json.Value) -> Option<Event> {
         }
         "ReviewRequestedEvent" => {
             sign = .Eye
-            let who = either(text(v, "requestedReviewer.login"), text(v, "requestedReviewer.name"))
-            if who.is_empty() { return .None }
-            if who == text(v, "actor.login") { s.plain("self-requested a review") } else { s.plain("requested a review from "); s.bold(who) }
+            let login = text(v, "requestedReviewer.login")
+            let who = either(login, text(v, "requestedReviewer.name"))
+            if who.is_empty() { s.plain("requested review from a team") }
+            else if who == text(v, "actor.login") { s.plain("self-requested a review") }
+            else if !login.is_empty() {
+                s.plain("requested a review from ")
+                s.actor_link(read_named_actor(v, "requestedReviewer"))
+            } else { s.plain("requested a review from "); s.bold(who) }
         }
-        "ReviewDismissedEvent" => { sign = .Eye; s.plain("dismissed a review") }
+        "ReviewDismissedEvent" => {
+            sign = .Eye
+            let reviewer = text(v, "review.author.login")
+            let actor = text(v, "actor.login")
+            let what = match text(v, "previousReviewState") {
+                "APPROVED" => "approval"
+                "CHANGES_REQUESTED" => "requested changes"
+                _ => "stale review"
+            }
+            if !reviewer.is_empty() && reviewer == actor {
+                s.plain("dismissed their $what")
+            } else if !reviewer.is_empty() {
+                s.plain("dismissed ")
+                s.bold(reviewer)
+                s.plain("’s $what")
+            } else if has(v, "previousReviewState") {
+                s.plain("dismissed a $what")
+            } else {
+                s.plain("dismissed a review")
+            }
+            let via_short = text(v, "pullRequestCommit.commit.abbreviatedOid")
+            if !via_short.is_empty() {
+                s.plain(" via ")
+                s.code_link(via_short, commit_link_url(repo, text(v, "pullRequestCommit.commit.oid")))
+            }
+            let msg = text(v, "dismissalMessage").trim()
+            if !msg.is_empty() {
+                s.plain(" — “$msg”")
+            }
+        }
         "ReadyForReviewEvent" => { sign = .Eye; s.plain("marked this pull request as ready for review") }
         "ConvertToDraftEvent" => { sign = .Draft; s.plain("marked this pull request as draft") }
         "AutoMergeEnabledEvent" => { sign = .Merged; s.plain("enabled auto-merge") }
@@ -429,18 +1263,30 @@ priv fn read_review_thread(v: std.json.Value) -> ReviewThread {
         if i >= skip && r.kind != .Hunk { hunk.push(move r) }
         i += 1
     }
+    let line = if has(v, "line") { count(v, "line") } else { count(v, "originalLine") }
+    let raw_start = if has(v, "startLine") { count(v, "startLine") } else { count(v, "originalStartLine") }
+    let start_line: u64 = if raw_start > 0 && raw_start != line { raw_start } else { 0 }
+    let is_old = text(v, "diffSide") == "LEFT"
+    let start_is_old = if has(v, "startDiffSide") { text(v, "startDiffSide") == "LEFT" } else { is_old }
+    let original_line = count(v, "originalLine")
+    let raw_orig_start = count(v, "originalStartLine")
+    let original_start_line: u64 = if raw_orig_start > 0 && raw_orig_start != original_line { raw_orig_start } else { 0 }
     ReviewThread {
         review: if reviews.len() > 0 { reviews[0] } else { 0 }, path,
-        line: if has(v, "line") { count(v, "line") } else { count(v, "originalLine") }, is_old: text(v, "diffSide") == "LEFT",
+        line, is_old,
         is_resolved: flag(v, "isResolved"), is_outdated: flag(v, "isOutdated"), hunk, comments,
+        start_line, start_is_old, original_line, original_start_line,
+        has_more_comments: flag(v, "comments.pageInfo.hasNextPage"),
     }
 }
 
 priv fn read_check(v: std.json.Value) -> CheckRun {
+    let required_known = has(v, "isRequired")
+    let required = flag(v, "isRequired")
     if text(v, "__typename") == "StatusContext" {
         return CheckRun {
             name: text(v, "context"), group: "", check: Check.read(text(v, "state"), ""), about: text(v, "description"),
-            started: 0, ended: 0, run: 0, job: 0, url: text(v, "targetUrl"),
+            started: 0, ended: 0, run: 0, job: 0, url: text(v, "targetUrl"), required, required_known, is_status: true, event: "",
         }
     }
     let run = count(v, "checkSuite.workflowRun.databaseId")
@@ -448,7 +1294,8 @@ priv fn read_check(v: std.json.Value) -> CheckRun {
         name: text(v, "name"), group: either(text(v, "checkSuite.workflowRun.workflow.name"), text(v, "checkSuite.app.name")),
         check: Check.read(text(v, "status"), text(v, "conclusion")), about: text(v, "title"),
         started: epoch(text(v, "startedAt")), ended: epoch(text(v, "completedAt")), run, job: if run == 0 { 0 } else { count(v, "databaseId") },
-        url: text(v, "detailsUrl"),
+        url: text(v, "detailsUrl"), required, required_known, is_status: false,
+        event: text(v, "checkSuite.workflowRun.event"),
     }
 }
 
@@ -492,11 +1339,391 @@ priv fn read_job(v: std.json.Value) -> Job {
 priv const MAX_LINES: u64 = 20_000
 
 priv fn read_blob(body: [u8], path: str) -> Blob {
-    let size = body.len()
-    let look = if size > 8000 { 8000 } else { size }
+    read_blob_with_size(body, path, .None)
+}
+
+priv fn read_blob_with_size(body: [u8], path: str, reported_size: Option<u64>) -> Blob {
+    let size = reported_size ?? body.len()
+    let look = if body.len() > 8000 { 8000 } else { body.len() }
     for i in 0..look { if body[i] == 0 { return Blob { size, lines: [], is_binary: true } } }
     let lines = highlight(std.text.from_utf8_lossy(body), path)
     let is_cut = lines.len() > MAX_LINES
     if is_cut { lines.truncate(MAX_LINES) }
     Blob { size, lines, is_binary: false, hash: std.enc.hex_32(std.crypto.sha256(body)), is_cut }
+}
+
+priv fn read_symlink_blob(body: [u8], reported_size: Option<u64>) -> Blob {
+    let size = reported_size ?? body.len()
+    let target = std.text.from_utf8_lossy(body)
+    let lines = plain_lines(target)
+    let is_cut = lines.len() > MAX_LINES
+    if is_cut { lines.truncate(MAX_LINES) }
+    Blob {
+        size,
+        lines,
+        is_binary: false,
+        hash: std.enc.hex_32(std.crypto.sha256(body)),
+        is_cut,
+        is_symlink: true,
+        target,
+    }
+}
+
+priv fn tree_entry_is_symlink(v: std.json.Value, name: str) -> Option<bool> {
+    let .Some(list) = at(v, "data.repository.tree.entries") else { return .None }
+    if !list.is_array() { return .None }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(e) && text(e, "name") == name {
+            // 0o120000 is a symbolic link.
+            return .Some(count(e, "mode") == 40960)
+        }
+    }
+    .None
+}
+
+priv fn is_hex_sha(s: str) -> bool {
+    if s.len() < 4 || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn url_last_two_segments(url: str) -> (str, str) {
+    let end: u64 = 0
+    while end < url.len() && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    let bare = url[0..end].clone()
+    let segs = [s.clone() for s in bare.split("/") if !s.is_empty()]
+    if segs.len() < 2 { return ("", "") }
+    (segs[segs.len() - 2].clone(), segs[segs.len() - 1].clone())
+}
+
+priv fn read_notification_repo(v: std.json.Value) -> RepoId {
+    let owner = text(v, "repository.owner.login")
+    let name = text(v, "repository.name")
+    if !owner.is_empty() && !name.is_empty() { return RepoId { owner, name } }
+    RepoId.parse(text(v, "repository.full_name")) ?? RepoId { owner, name }
+}
+
+/// Parses one notification thread object from GitHub REST `GET /notifications`.
+pub fn read_notification(v: std.json.Value) -> Notification {
+    let kind = NotificationSubjectKind.parse(text(v, "subject.type"))
+    let subject_url = text(v, "subject.url")
+    let (prev_seg, last_seg) = url_last_two_segments(subject_url)
+    let subject_number: u64 = match kind {
+        .Issue => if prev_seg == "issues" { std.num.parse_u64(last_seg) ?? 0 } else { 0 }
+        .PullRequest => if prev_seg == "pulls" || prev_seg == "pull" { std.num.parse_u64(last_seg) ?? 0 } else { 0 }
+        .Discussion => if prev_seg == "discussions" { std.num.parse_u64(last_seg) ?? 0 } else { 0 }
+        _ => 0
+    }
+    let subject_sha: str = match kind {
+        .Commit => if prev_seg == "commits" && is_hex_sha(last_seg) { last_seg } else { "" }
+        _ => ""
+    }
+    Notification {
+        id: text(v, "id"),
+        repo: read_notification_repo(v),
+        title: text(v, "subject.title"),
+        subject_kind: kind,
+        subject_number,
+        subject_sha,
+        subject_url,
+        latest_comment_url: text(v, "subject.latest_comment_url"),
+        reason: text(v, "reason"),
+        unread: flag(v, "unread"),
+        updated_at: epoch(text(v, "updated_at")),
+    }
+}
+
+/// Reads repository cards from `path`, skipping null/empty nodes.
+priv fn read_nonempty_cards(v: std.json.Value, path: str) -> Vec<RepoCard> {
+    let out: Vec<RepoCard> = []
+    for c in move each(v, path, { r => read_card(r) }) {
+        if !c.id.name.is_empty() && !c.id.owner.is_empty() { out.push(move c) }
+    }
+    out
+}
+
+priv fn read_contribution_level(s: str) -> u8 {
+    match s {
+        "FIRST_QUARTILE" => 1
+        "SECOND_QUARTILE" => 2
+        "THIRD_QUARTILE" => 3
+        "FOURTH_QUARTILE" => 4
+        _ => 0
+    }
+}
+
+priv fn read_contribution_calendar(owner: std.json.Value) -> Option<ContributionCalendar> {
+    let .Some(cal) = at(owner, "contributionsCollection.contributionCalendar") else { return .None }
+    let weeks = each(cal, "weeks") { w =>
+        ContributionWeek {
+            days: each(w, "contributionDays") { d =>
+                ContributionDay {
+                    date: text(d, "date"),
+                    count: count(d, "contributionCount"),
+                    level: read_contribution_level(text(d, "contributionLevel")),
+                }
+            },
+        }
+    }
+    .Some(ContributionCalendar { total: count(cal, "totalContributions"), weeks })
+}
+
+/// Extracts the rendered Unicode emoji from `status.emojiHTML` (stripping wrapper tags like `<div>🤓</div>`),
+/// falling back to `status.emoji` when no plain text is present.
+priv fn read_status_emoji(owner: std.json.Value) -> str {
+    let html = text(owner, "status.emojiHTML")
+    if !html.is_empty() {
+        let plain = strip_html_tags(html).trim()
+        if !plain.is_empty() { return plain }
+    }
+    text(owner, "status.emoji")
+}
+
+priv fn strip_html_tags(s: str) -> str {
+    let out = ""
+    let in_tag = false
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '<' {
+            if !in_tag && i > start { out.push(s[start..i]) }
+            in_tag = true
+        } else if b == '>' {
+            in_tag = false
+            start = i + 1
+        }
+    }
+    if !in_tag && start < s.len() { out.push(s[start..s.len()]) }
+    out
+}
+
+/// Picks a profile README filename from a GraphQL `Tree.entries` array, preferring `README.md`
+/// (case-insensitively) and falling back to other `readme.<markdown>` files.
+priv fn pick_profile_readme(entries: std.json.Value) -> str {
+    if !entries.is_array() { return "" }
+    let fallback = ""
+    for i in 0..entries.len() {
+        let .Some(e) = entries.at_view(i) else { continue }
+        if text(e, "type") != "blob" { continue }
+        let name = text(e, "name")
+        let low = std.text.ascii_lower_str(name)
+        if low == "readme.md" { return name }
+        if fallback.is_empty() && low.starts_with("readme.") && is_markdown(name) { fallback = name }
+    }
+    fallback
+}
+
+/// Detects a public profile README repository and file path from the GraphQL profile payload:
+/// `<login>/<login>` root README for Users, or `<org>/.github` `profile/README.md` for Organizations.
+priv fn find_profile_readme(v: std.json.Value, login: str, is_org: bool) -> (Option<RepoId>, str) {
+    let want_owner = std.text.ascii_lower_str(login)
+    let want_repo = if is_org { ".github" } else { want_owner.clone() }
+    let list_path = if is_org { "data.orgReadme.nodes" } else { "data.userReadme.nodes" }
+    let entries_path = if is_org { "profileDir.entries" } else { "root.entries" }
+    let .Some(nodes) = at(v, list_path) else { return (.None, "") }
+    if !nodes.is_array() { return (.None, "") }
+    for i in 0..nodes.len() {
+        let .Some(n) = nodes.at_view(i) else { continue }
+        if flag(n, "isPrivate") { continue }
+        let repo_owner = text(n, "owner.login")
+        let repo_name = text(n, "name")
+        if std.text.ascii_lower_str(repo_owner) != want_owner { continue }
+        if std.text.ascii_lower_str(repo_name) != want_repo { continue }
+        let .Some(entries) = at(n, entries_path) else { continue }
+        let file = pick_profile_readme(entries)
+        if !file.is_empty() {
+            let full_path = if is_org { "profile/$file" } else { file }
+            return (.Some(RepoId { owner: repo_owner, name: repo_name }), full_path)
+        }
+    }
+    (.None, "")
+}
+
+/// Reads REST `/users/{login}/social_accounts` array into `SocialLink`s.
+priv fn read_rest_social_accounts(v: std.json.Value) -> Vec<SocialLink> {
+    let out: Vec<SocialLink> = []
+    for item in move each(v, "", { s =>
+        let url = text(s, "url").trim()
+        let provider = std.text.ascii_upper_str(text(s, "provider").trim())
+        let display = rest_social_display(url)
+        SocialLink { provider, url, display }
+    }) {
+        if !item.url.is_empty() { out.push(move item) }
+    }
+    out
+}
+
+priv fn rest_social_display(url: str) -> str {
+    let s = url.trim()
+    for prefix in ["https://www.", "http://www.", "https://", "http://"] {
+        if std.text.ascii_lower_str(s).starts_with(prefix) {
+            s = s[prefix.len()..s.len()].clone()
+            break
+        }
+    }
+    while s.ends_with("/") { s = s[0..(s.len() - 1)].clone() }
+    s
+}
+
+/// Maximum topics displayed in an organization overview's "Most used topics" card (matches GitHub.com).
+pub const MAX_ORG_TOP_TOPICS: u64 = 5
+
+/// Accumulator for aggregating primary languages (by repo count) and organization topics (by frequency)
+/// across one or more `langSample.nodes` pages.
+struct ProfileLangSample {
+    lang_counts: Map<str, u64> = Map.new()
+    lang_colors: Map<str, u32> = Map.new()
+    lang_names: Vec<str> = []
+    topic_counts: Map<str, u64> = Map.new()
+    topic_names: Vec<str> = []
+}
+
+fn ProfileLangSample.ingest(mut s: ProfileLangSample, nodes: std.json.Value, is_org: bool, allow_private: bool) {
+    if !nodes.is_array() { return }
+    for i in 0..nodes.len() {
+        let .Some(n) = nodes.at_view(i) else { continue }
+        if !allow_private && flag(n, "isPrivate") { continue }
+        let lang = text(n, "primaryLanguage.name")
+        if !lang.is_empty() {
+            let count = (s.lang_counts.lookup(lang) ?? 0) + 1
+            if count == 1 {
+                s.lang_names.push(lang.clone())
+                let raw_color = text(n, "primaryLanguage.color")
+                let col = if raw_color.is_empty() { language_color(lang) } else { color_of(raw_color) }
+                s.lang_colors.insert(lang.clone(), col)
+            }
+            s.lang_counts.insert(lang.clone(), count)
+        }
+        if is_org {
+            for t in each(n, "repositoryTopics.nodes", { x => text(x, "topic.name") }) {
+                if t.is_empty() { continue }
+                let tc = (s.topic_counts.lookup(t) ?? 0) + 1
+                if tc == 1 { s.topic_names.push(t.clone()) }
+                s.topic_counts.insert(t.clone(), tc)
+            }
+        }
+    }
+}
+
+fn ProfileLangSample.build(mut s: ProfileLangSample) -> (Vec<Language>, Vec<str>) {
+    let lang_names = std.mem.take(mut s.lang_names)
+    lang_names.sort_by { a, b =>
+        let ca = s.lang_counts.lookup(a) ?? 0
+        let cb = s.lang_counts.lookup(b) ?? 0
+        if ca != cb { cb.cmp(ca) } else { std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) }
+    }
+    let top_languages: Vec<Language> = []
+    for lang in lang_names {
+        top_languages.push(Language {
+            name: lang.clone(),
+            color: s.lang_colors.lookup(lang) ?? 0x8B949E,
+            size: s.lang_counts.lookup(lang) ?? 0,
+        })
+    }
+    let topic_names = std.mem.take(mut s.topic_names)
+    topic_names.sort_by { a, b =>
+        let ca = s.topic_counts.lookup(a) ?? 0
+        let cb = s.topic_counts.lookup(b) ?? 0
+        if ca != cb { cb.cmp(ca) } else { std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) }
+    }
+    if topic_names.len() > MAX_ORG_TOP_TOPICS { topic_names.truncate(MAX_ORG_TOP_TOPICS) }
+    (top_languages, topic_names)
+}
+
+/// Aggregates primary languages (descending by repo count) and organization topics (descending by
+/// frequency, capped at `MAX_ORG_TOP_TOPICS`) from the GraphQL `langSample.nodes` payload.
+priv fn read_profile_lang_sample(owner: std.json.Value, is_org: bool, allow_private: bool) -> (Vec<Language>, Vec<str>) {
+    let .Some(nodes) = at(owner, "langSample.nodes") else { return ([], []) }
+    let sample = ProfileLangSample {}
+    sample.ingest(nodes, is_org, allow_private)
+    sample.build()
+}
+
+/// Parses a `Query.Profile` GraphQL response into a `Profile`, or `.None` when `repositoryOwner` is null.
+priv fn read_profile(v: std.json.Value) -> Option<Profile> {
+    let .Some(owner) = at(v, "data.repositoryOwner") else { return .None }
+    let typename = text(owner, "__typename")
+    let is_org = typename == "Organization"
+    if !is_org && typename != "User" { return .None }
+    let kind: ProfileKind = if is_org { .Organization } else { .User }
+    let login = text(owner, "login")
+    let id = text(owner, "id")
+    let pinned_raw = read_nonempty_cards(owner, "pinnedItems.nodes")
+    let has_pinned = pinned_raw.len() > 0
+    // Defense in depth: popular repositories on Overview must never include private projects.
+    let popular_public: Vec<RepoCard> = []
+    for c in move read_nonempty_cards(owner, "popular.nodes") {
+        if !c.is_private { popular_public.push(move c) }
+    }
+    let pinned = if has_pinned { move pinned_raw } else { move popular_public }
+    let recent_repos = if is_org { read_nonempty_cards(owner, "recent.nodes") } else { [] }
+    let orgs: Vec<Actor> = []
+    let member_list: Vec<Actor> = []
+    if !is_org {
+        for o in move each(owner, "organizations.nodes", { n => Actor { login: text(n, "login"), avatar: text(n, "avatarUrl") } }) {
+            if !o.login.is_empty() { orgs.push(move o) }
+        }
+    } else {
+        for m in move each(owner, "membersWithRole.nodes", { n => Actor { login: text(n, "login"), avatar: text(n, "avatarUrl") } }) {
+            if !m.login.is_empty() && member_list.len() < 12 { member_list.push(move m) }
+        }
+    }
+    let is_viewer = if is_org { false } else { flag(owner, "isViewer") }
+    let viewer_is_member = if is_org { flag(owner, "viewerIsAMember") } else { false }
+    let (top_languages, top_topics) = read_profile_lang_sample(owner, is_org, if is_org { viewer_is_member } else { is_viewer })
+    let contributions: Option<ContributionCalendar> = if is_org { .None } else { read_contribution_calendar(owner) }
+    let (readme_repo, readme_path) = find_profile_readme(v, login, is_org)
+    let socials = if is_org {
+        []
+    } else {
+        each(owner, "socialAccounts.nodes") { s =>
+            SocialLink { provider: text(s, "provider"), url: text(s, "url"), display: text(s, "displayName") }
+        }
+    }
+    let total_repos = count(owner, "repositories.totalCount")
+    let public_repos = if has(owner, "publicRepos.totalCount") { count(owner, "publicRepos.totalCount") } else { total_repos }
+    .Some(Profile {
+        id: id.clone(),
+        kind,
+        login,
+        name: text(owner, "name"),
+        avatar: text(owner, "avatarUrl"),
+        bio: if is_org { text(owner, "description") } else { text(owner, "bio") },
+        pronouns: if is_org { "" } else { text(owner, "pronouns") },
+        company: if is_org { "" } else { text(owner, "company") },
+        location: text(owner, "location"),
+        email: text(owner, "email"),
+        website: text(owner, "websiteUrl"),
+        twitter: text(owner, "twitterUsername"),
+        socials,
+        status_emoji: if is_org { "" } else { read_status_emoji(owner) },
+        status_message: if is_org { "" } else { text(owner, "status.message") },
+        followers: if is_org { 0 } else { count(owner, "followers.totalCount") },
+        following: if is_org { 0 } else { count(owner, "following.totalCount") },
+        repos: total_repos,
+        public_repos,
+        members: if is_org { count(owner, "membersWithRole.totalCount") } else { 0 },
+        starred: if is_org { 0 } else { count(owner, "starredRepositories.totalCount") },
+        created: epoch(text(owner, "createdAt")),
+        is_verified: if is_org { flag(owner, "isVerified") } else { false },
+        is_viewer,
+        viewer_is_member,
+        viewer_can_follow: if is_org { !id.is_empty() } else { flag(owner, "viewerCanFollow") },
+        viewer_is_following: flag(owner, "viewerIsFollowing"),
+        has_pinned,
+        pinned,
+        recent_repos,
+        orgs,
+        member_list,
+        top_languages,
+        top_topics,
+        contributions,
+        readme_repo,
+        readme_path,
+    })
 }

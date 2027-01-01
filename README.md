@@ -3,7 +3,7 @@
 # Patch
 
 A desktop GitHub client, written in [Blood](https://blood-lang.org) with nothing but its own
-packages. It shows code, issues, pull requests with their diffs, and Actions runs.
+packages. It shows code, issues, pull requests with their diffs, Actions runs, and your notifications.
 
 Install it from [patch.smr.gg](https://patch.smr.gg). It signs in through the [GitHub CLI](https://cli.github.com), so
 run `gh auth login` once.
@@ -29,7 +29,7 @@ one more layer for its `GitHub` service.
 ## Building
 
 ```sh
-scripts/setup.sh                                   # Blood 0.0.26, and on Linux what its ui package links with
+scripts/setup.sh                                   # Blood 0.0.28, and on Linux what its ui package links with
 blood test
 (cd gui && blood build --dev -o /tmp/patch-gui) && /tmp/patch-gui cli/cli
 scripts/build.sh 0.1.0 out                         # release builds, packed for the installers
@@ -41,13 +41,34 @@ The desktop app follows the system's theme until another is chosen from the top 
 pick one for a single launch.
 
 Everything in the window can be drawn larger or smaller, from 75% to 160%, while the window keeps its size. The account's
-menu has the buttons under Zoom, Patch remembers the choice, and `--zoom 125` picks one for a single launch. The keys:
+menu has the buttons under Zoom, Patch remembers the choice, and `--zoom 125` picks one for a single launch. The keys,
+unless others are chosen:
 
 | | macOS | Windows and Linux |
 | --- | --- | --- |
 | Zoom in | `⌘ +` or `⌃ +` (also without Shift, as `=`) | `Ctrl +` (also without Shift, as `=`) |
 | Zoom out | `⌘ -` or `⌃ -` | `Ctrl -` |
 | Back to 100% | `⌘ 0` or `⌃ 0` | `Ctrl 0` |
+
+Patch opens ready to type. On the start page every key press filters your repositories, `↓` and `↑` choose one, and `Enter`
+opens it. With none chosen, `Enter` searches GitHub, or opens what is typed as `owner/name`. The list comes from the disk
+cache at once, and is refreshed in the background.
+
+`⌘ /` on macOS, and `Ctrl /` on Windows and Linux, lists the keyboard shortcuts, as does Keyboard shortcuts in the account's
+menu. Click the keys of an action and press others, or turn them off. These are the ones to start with, with Ctrl for ⌘ on
+Windows and Linux:
+
+| | |
+| --- | --- |
+| Go Home | `⌘ ⇧ H` |
+| Back, Forward | `⌘ [` or `⌥ ←`, `⌘ ]` or `⌥ →` |
+| Refresh | `⌘ R` |
+| Zoom in, Zoom out, Reset zoom | as above |
+| Submit issue or comment | `⌘ ↩` |
+| Keyboard shortcuts | `⌘ /` |
+
+Patch remembers them in `patch/shortcuts` in the config folder, a line for each, like `go_home=cmd+shift+h`, `back=alt+b` or
+`refresh=none`. Until that file is there, Go Home has the keys in `patch/home_shortcut`, where older versions kept them.
 
 When the GitHub CLI has more than one account, or `GH_TOKEN` or `GITHUB_TOKEN` is set, the account's menu lists them under
 Account. The choice is Patch's own: it never runs `gh auth switch` or writes to `gh`'s files, so terminals keep the account
@@ -72,13 +93,15 @@ used up. The last two choices make at most 30 requests a visit.
 
 ## Releases and updates
 
-[apps.yml](.github/workflows/apps.yml) checks and tests every push that touches the app. On `main` it also builds
-it for macOS, Windows and Linux, tries the installers on each, creates a GitHub release (`v0.1.<run number>`),
-publishes the builds to [release.smr.gg](https://release.smr.gg) on the `stable` channel
-(`https://patch.smr.gg/release/desktop/stable.json`), and updates the website.
+[apps.yml](.github/workflows/apps.yml) checks, tests, and builds every pushed branch for macOS, Windows and Linux,
+tries the installers on each, publishes the builds to [release.smr.gg](https://release.smr.gg), and updates the
+website (external fork pull requests that touch the app run checks and tests only).
 
-A branch named `preview/…` builds version `0.0.0-preview.<run number>` and publishes it to `release.smr.gg` on
-channel `preview-<slug>` (which expires automatically after 30 days), without creating a GitHub prerelease.
+- `main` builds `0.1.<run number>`, publishes on `stable` (`https://patch.smr.gg/release/desktop/stable.json`), and
+  creates a GitHub release (`v0.1.<run number>`).
+- `preview` builds `0.1.0-preview.<run number>`, publishes on `beta`, and creates a GitHub prerelease.
+- Every other branch builds `0.0.0-preview.<run number>` and publishes on `preview-<slug>` (which expires
+  automatically after 30 days), without creating a GitHub release.
 
 Installed copies poll `https://patch.smr.gg/release/desktop/<channel>.json` with `ETag` (`If-None-Match`) when they
 start and every six hours, respect `rollout_percent` and `required` flags, and install any differing version

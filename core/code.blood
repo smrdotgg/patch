@@ -79,6 +79,20 @@ pub fn highlight_lines(move lines: Vec<CodeLine>, lang: str) -> Vec<CodeLine> {
     out
 }
 
+/// Splits text into unhighlighted lines.
+pub fn plain_lines(src: str) -> Vec<CodeLine> {
+    let out: Vec<CodeLine> = []
+    let from: u64 = 0
+    for i in 0..=src.len() {
+        if i < src.len() && src.byte(i) != '\n' { continue }
+        if i == src.len() && from == i { break }
+        let to = if i > from && src.byte(i - 1) == '\r' { i - 1 } else { i }
+        out.push(CodeLine { text: untab(src[from..to].clone(), 0), tones: [] })
+        from = i + 1
+    }
+    out
+}
+
 /// Splits a file into highlighted lines.
 pub fn highlight(src: str, path: str) -> Vec<CodeLine> {
     let lexer = syntax.start(language_of(path))
@@ -97,16 +111,20 @@ pub fn highlight(src: str, path: str) -> Vec<CodeLine> {
     out
 }
 
-/// How many lines a line of code takes at `cols` columns.
+/// How many rows a line of code takes at `cols` columns.
 pub fn rows_for(s: str, cols: u64) -> u64 {
-    let n = cells(s)
-    if n <= cols { 1 } else { (n + cols - 1) / cols }
+    let n: u64 = 0
+    each_row(s, cols) { _ => n += 1 }
+    n
 }
 
 /// The columns text takes. Wide characters take two.
 pub fn cells(s: str) -> u64 {
     if is_ascii(s) { return s.len() }
-    s.str_width()
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() { let (next, k) = code_step(s, i); n += k; i = next }
+    n
 }
 
 pub fn is_ascii(s: str) -> bool {
@@ -114,37 +132,112 @@ pub fn is_ascii(s: str) -> bool {
     true
 }
 
-/// Cuts a line of code into runs of one tone that stay on one row of `cols` columns.
-pub fn each_run(s: str, tones: Vec<syntax.Span>, cols: u64, f: (u64, u64, str, syntax.Tone) -> () from { f }) {
-    let at: u64 = 0
-    let col: u64 = 0
-    for t in tones {
-        if t.start > at { col = run_part(s, at, t.start, col, cols, .Plain, f) }
-        col = run_part(s, t.start, t.end, col, cols, t.tone, f)
-        at = t.end
-    }
-    if at < s.len() { let _ = run_part(s, at, s.len(), col, cols, .Plain, f) }
+/// How far the character at a byte reaches, and how many columns it takes. A letter with its marks,
+/// or an emoji of several, is one character.
+priv fn code_step(s: str, at: u64) -> (u64, u64) {
+    if s.byte(at) < 128 && (at + 1 >= s.len() || s.byte(at + 1) < 128) { return (at + 1, 1) }
+    let next = std.text.next_grapheme(s, at)
+    (next, std.text.str_width_range(s, at, next))
 }
 
-priv fn run_part(s: str, from: u64, to: u64, col0: u64, cols: u64, tone: syntax.Tone, f: (u64, u64, str, syntax.Tone) -> () from { f }) -> u64 {
-    let col = col0
-    let at = from
-    while at < to {
-        let room = cols - col % cols
-        let end = at
-        let used: u64 = 0
-        while end < to && used < room {
-            // Everything past ASCII is counted a character at a time.
-            let next = end + 1
-            while next < to && s.byte(next) >= 128 && s.byte(next) < 192 { next += 1 }
-            let wide = if s.byte(end) < 128 { 1 } else { s[end..next].clone().str_width() }
-            if used > 0 && used + wide > room { break }
-            used += wide
-            end = next
-        }
-        if tone != .Space { f(col % cols, col / cols, s[at..end].clone(), tone) }
-        col += used
-        at = end
+/// A row of a line of code that is wrapped: bytes `lo..hi`, which take `cells` columns.
+@derive(Copy, Eq, Show)
+pub struct CodeRow { pub lo: u64, pub hi: u64, pub cells: u64 }
+
+/// Wraps a line of code at `cols` columns. Whatever measures, draws or points at one goes by these
+/// rows. There is always one, and none ends inside a character: one that doesn't fit goes on the next.
+priv fn each_row(s: str, cols: u64, f: CodeRow -> () from { f }) {
+    let lo: u64 = 0
+    if is_ascii(s) {
+        while lo + cols < s.len() { f(CodeRow { lo, hi: lo + cols, cells: cols }); lo += cols }
+        f(CodeRow { lo, hi: s.len(), cells: s.len() - lo })
+        return
     }
-    col
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let (next, n) = code_step(s, i)
+        if used > 0 && used + n > cols { f(CodeRow { lo, hi: i, cells: used }); lo = i; used = 0 }
+        used += n
+        i = next
+    }
+    f(CodeRow { lo, hi: s.len(), cells: used })
+}
+
+/// The rows of a line of code at `cols` columns.
+pub fn code_rows(s: str, cols: u64) -> Vec<CodeRow> {
+    let out: Vec<CodeRow> = []
+    each_row(s, cols) { r => out.push(r) }
+    out
+}
+
+/// Cuts a line of code into runs of one tone that stay on one row of `cols` columns. A character has
+/// the tone it starts with.
+pub fn each_run(s: str, tones: Vec<syntax.Span>, cols: u64, f: (u64, u64, str, syntax.Tone) -> () from { f }) {
+    let k: u64 = 0
+    let row: u64 = 0
+    each_row(s, cols) { r =>
+        let at = r.lo
+        let col: u64 = 0
+        while at < r.hi {
+            while k < tones.len() && tones[k].end <= at { k += 1 }
+            let tone = syntax.Tone.Plain
+            let stop = r.hi
+            if k < tones.len() {
+                if tones[k].start <= at { tone = tones[k].tone; stop = tones[k].end } else { stop = tones[k].start }
+            }
+            let end = at
+            let used: u64 = 0
+            while end < r.hi && end < stop { let (next, n) = code_step(s, end); used += n; end = next }
+            if tone != .Space { f(col, row, s[at..end].clone(), tone) }
+            col += used
+            at = end
+        }
+        row += 1
+    }
+}
+
+/// Where the bytes `from..to` of a line of code are when it is wrapped at `cols`: a column, a row and
+/// how many columns, for each row they are on. A character they only have a part of is in it whole.
+pub fn code_spans(s: str, from: u64, to: u64, cols: u64) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    if to <= from { return out }
+    let row: u64 = 0
+    each_row(s, cols) { r =>
+        if r.hi > from && r.lo < to {
+            let (at, col, left, right): (u64, u64, u64, u64) = (r.lo, 0, 0, 0)
+            while at < r.hi && at < to {
+                let (next, n) = code_step(s, at)
+                if next <= from { left += n }
+                col += n
+                right = col
+                at = next
+            }
+            if right > left { out.push((left, row, right - left)) }
+        }
+        row += 1
+    }
+    out
+}
+
+/// The place in a line of code that is nearest to column `x` of row `row`, and where the character
+/// under that column starts. Both are between whole characters.
+pub fn code_at(s: str, cols: u64, row: u64, x: f32) -> (u64, u64) {
+    let rows = code_rows(s, cols)
+    let is_past = row >= rows.len()
+    let r = rows[if is_past { rows.len() - 1 } else { row }]
+    let col: f32 = 0.0
+    let at = r.lo
+    let under = r.lo
+    while at < r.hi {
+        let (next, n) = code_step(s, at)
+        under = at
+        if !is_past {
+            if x < col + n.to_f32() / 2.0 { return (at, under) }
+            if x < col + n.to_f32() { return (next, under) }
+        }
+        col += n.to_f32()
+        at = next
+    }
+    (r.hi, under)
 }

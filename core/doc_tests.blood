@@ -39,6 +39,16 @@ fn shape(blocks: Vec<patch.Block>) -> str {
             .Rule => out.push("rule")
             .Details { summary, blocks: inner, open } => out.push(if open { "details*(${inline(summary)}: ${shape(inner)})" } else { "details(${inline(summary)}: ${shape(inner)})" })
             .Video { url, title, .. } => out.push("video($title<$url>)")
+            .Suggestion { lines } => {
+                out.push("suggestion(")
+                for i in 0..lines.len() {
+                    if i > 0 { out.push("|") }
+                    let l = lines[i]
+                    let sign = match l.kind { .Del => "-", .Add => "+", .Same => " " }
+                    out.push("$sign${l.old_line}:${l.new_line}:${l.text}")
+                }
+                out.push(")")
+            }
         }
     }
     out
@@ -56,6 +66,7 @@ fn inline(text: Vec<patch.Inline>) -> str {
             }
             .Image { url, .. } => out.push("!$url")
             .Chip { name, .. } => out.push("[$name]")
+            .State { state, .. } => out.push("{${state.word()}}")
             .Break => out.push("\\")
         }
     }
@@ -104,7 +115,7 @@ test "centred images and their links" {
 }
 
 test "broken HTML ends" {
-    for bad in ["<", "<p", "<p>x", "</p>", "<ul><li>", "<table><tr><td>x", "<details>", "<a href=\"", "<!-- x", "<h1></div>x", "<b></i></b>", "<video", "<video src=\"https://example.com/a.mp4\"", "<video><source src=\"https://example.com/a.mp4\">"] {
+    for bad in ["<", "<p", "<p>x", "</p>", "<ul><li>", "<table><tr><td>x", "<details>", "<a href=\"", "<!-- x", "<h1></div>x", "<b></i></b>", "<video", "<video src=\"https://example.com/a.mp4\"", "<video><source src=\"https://example.com/a.mp4\">", "<div class=\"js-suggested-changes-blob\"><table><tr><td class=\"blob-code-inner\">x", "<div class=\"js-suggested-changes-blob\"><table><tr><td class=\"blob-num\""] {
         let _ = read(bad)
     }
 }
@@ -336,4 +347,74 @@ test "details open attribute and video title fallbacks" {
     assert read("<p>Before <span><video src=\"https://example.com/a.mp4\"></video></span> after</p>") == "p(Before) video(a.mp4<https://example.com/a.mp4>) p(after)"
     assert read("<video src=\"https://example.com/self.mp4\"/>") == "video(self.mp4<https://example.com/self.mp4>)"
     assert read("<table><tr><td><video src=\"https://example.com/cell.mp4\"></video></td></tr></table>") == "table(cell.mp4<https://example.com/cell.mp4>,/)"
+}
+
+test "GitHub suggested change from PR #21 preserves markers, line numbers, indentation, tones and intraline diff" {
+    let html = "<p dir=\"auto\">Should we handle an empty name?</p>\n  <div class=\"my-2 border rounded-2 js-suggested-changes-blob diff-view js-check-hidden-unicode\" id=\"\">\n    <div class=\"f6 p-2 lh-condensed border-bottom d-flex\">\n      <div class=\"flex-auto flex-items-center color-fg-muted\">\n        Suggested change\n      </div>\n    </div>\n    <div itemprop=\"text\" class=\"blob-wrapper data file rounded-0\" style=\"margin: 0; border: none; overflow-y: visible; overflow-x: auto;\">\n      <table class=\"d-table tab-size mb-0 width-full\" data-paste-markdown-skip=\"\">\n          <tbody><tr class=\"border-0\">\n            <td class=\"blob-num blob-num-deletion text-right border-0 px-2 py-1 lh-default\" data-line-number=\"2\"></td>\n            <td class=\"border-0 px-2 py-1 blob-code-inner blob-code-deletion js-blob-code-deletion blob-code-marker-deletion\">    <span class=\"pl-s1\">label</span> <span class=\"pl-c1\">=</span> <span class=\"pl-s1\">name</span>.<span class=\"pl-c1\">strip</span>()</td>\n          </tr>\n          <tr class=\"border-0\">\n            <td class=\"blob-num blob-num-addition text-right border-0 px-2 py-1 lh-default\" data-line-number=\"2\"></td>\n            <td class=\"border-0 px-2 py-1 blob-code-inner blob-code-addition js-blob-code-addition blob-code-marker-addition\">    <span class=\"pl-s1\">label</span> <span class=\"pl-c1\">=</span> <span class=\"pl-s1\">name</span>.<span class=\"pl-c1\">strip</span>()<span class=\"x x-first\"> </span><span class=\"pl-c1 x\">or</span><span class=\"x\"> </span><span class=\"pl-s x x-last\">\"friend\"</span></td>\n          </tr>\n      </tbody></table>\n    </div>\n    <div class=\"js-apply-changes\"></div>\n  </div>\n"
+    let d = patch.Doc.from_html(html)
+    assert d.blocks.len() == 2
+    assert shape(d.blocks) == "p(Should we handle an empty name?) suggestion(-2:0:    label = name.strip()|+0:2:    label = name.strip() or \"friend\")"
+
+    let .Suggestion { lines } = d.blocks[1] else { assert false; return }
+    assert lines.len() == 2
+
+    let del = lines[0]
+    assert del.kind == .Del && del.old_line == 2 && del.new_line == 0
+    assert del.text == "    label = name.strip()"
+    assert del.from == 0 && del.to == 0
+
+    let add = lines[1]
+    assert add.kind == .Add && add.old_line == 0 && add.new_line == 2
+    assert add.text == "    label = name.strip() or \"friend\""
+    assert add.from == 24 && add.to == 36
+    assert add.text[add.from..add.to] == " or \"friend\""
+
+    // Multi-class spans like `pl-c1 x` and `pl-s x x-last` keep their syntax tones.
+    let saw_or_const = false
+    let saw_friend_str = false
+    for s in add.tones {
+        if add.text[s.start..s.end] == "or" && s.tone == .Constant { saw_or_const = true }
+        if add.text[s.start..s.end] == "\"friend\"" && s.tone == .StringLit { saw_friend_str = true }
+    }
+    assert saw_or_const && saw_friend_str
+}
+
+test "multi-line, deletion-only, addition-only, context and multiple suggestions" {
+    // Multi-line replacement with an empty line (`<br>`).
+    let multi = "<div class=\"js-suggested-changes-blob\"><div class=\"blob-wrapper\"><table><tbody><tr><td class=\"blob-num blob-num-deletion\" data-line-number=\"10\"></td><td class=\"blob-code-inner blob-code-deletion\">  old_a()</td></tr><tr><td class=\"blob-num blob-num-deletion\" data-line-number=\"11\"></td><td class=\"blob-code-inner blob-code-deletion\">  old_b()</td></tr><tr><td class=\"blob-num blob-num-addition\" data-line-number=\"10\"></td><td class=\"blob-code-inner blob-code-addition\">  new_a()</td></tr><tr><td class=\"blob-num blob-num-addition\" data-line-number=\"11\"></td><td class=\"blob-code-inner blob-code-addition\"><br></td></tr><tr><td class=\"blob-num blob-num-addition\" data-line-number=\"12\"></td><td class=\"blob-code-inner blob-code-addition\">  new_c()</td></tr></tbody></table></div></div>"
+    assert read(multi) == "suggestion(-10:0:  old_a()|-11:0:  old_b()|+0:10:  new_a()|+0:11:|+0:12:  new_c())"
+
+    // Deletion-only suggestion (empty suggestion block removing lines).
+    let del_only = "<div class=\"js-suggested-changes-blob\"><table><tbody><tr><td class=\"blob-num blob-num-deletion\" data-line-number=\"5\"></td><td class=\"blob-code-inner blob-code-deletion\">    # dead code</td></tr><tr><td class=\"blob-num blob-num-deletion\" data-line-number=\"6\"></td><td class=\"blob-code-inner blob-code-deletion\">    pass</td></tr></tbody></table></div>"
+    assert read(del_only) == "suggestion(-5:0:    # dead code|-6:0:    pass)"
+
+    // Addition-only and dual-column context rows, plus cell-text fallback line numbers.
+    let add_ctx = "<div class=\"suggested-change\"><table><tbody><tr><td class=\"blob-num blob-num-context\" data-line-number=\"8\"></td><td class=\"blob-num blob-num-context\" data-line-number=\"9\"></td><td class=\"blob-code-inner blob-code-context\">fn main() {</td></tr><tr><td class=\"blob-num blob-num-addition\"></td><td class=\"blob-num blob-num-addition\">10</td><td class=\"blob-code-inner blob-code-addition\">    work()</td></tr></tbody></table></div>"
+    assert read(add_ctx) == "suggestion( 8:9:fn main() {|+0:10:    work())"
+
+    // Multiple suggestions in one comment separated by prose.
+    let two = "<p>First:</p><div class=\"js-suggested-changes-blob\"><table><tr><td class=\"blob-num blob-num-deletion\" data-line-number=\"1\"></td><td class=\"blob-code-inner blob-code-deletion\">a</td></tr><tr><td class=\"blob-num blob-num-addition\" data-line-number=\"1\"></td><td class=\"blob-code-inner blob-code-addition\">b</td></tr></table></div><p>Second:</p><div class=\"js-suggested-changes-blob\"><table><tr><td class=\"blob-num blob-num-deletion\" data-line-number=\"4\"></td><td class=\"blob-code-inner blob-code-deletion\">x</td></tr><tr><td class=\"blob-num blob-num-addition\" data-line-number=\"4\"></td><td class=\"blob-code-inner blob-code-addition\">y</td></tr></table></div>"
+    assert read(two) == "p(First:) suggestion(-1:0:a|+0:1:b) p(Second:) suggestion(-4:0:x|+0:4:y)"
+}
+
+test "suggestions preserve Python spaces, Go tabs+spaces, HTML entities and wrapper variants" {
+    let html = "<div class=\"js-suggested-changes-blob\"><table><tbody><tr><td class=\"blob-num blob-num-deletion\" data-line-number=\"3\"></td><td class=\"blob-code-inner blob-code-deletion\">\t<span class=\"pl-k\">if</span> a &lt; b &amp;&amp; c &gt; 0 {</td></tr><tr><td class=\"blob-num blob-num-addition\" data-line-number=\"3\"></td><td class=\"blob-code-inner blob-code-addition\">\t  <span class=\"pl-k\">if</span> name == &quot;a&quot; || ch == &#39;z&#39; {</td></tr><tr><td class=\"blob-num blob-num-deletion\" data-line-number=\"4\"></td><td class=\"blob-code blob-code-deletion\">\n  <span class=\"blob-code-inner\" data-code-marker=\"-\">        return -1</span>\n</td></tr></tbody></table></div>"
+    let d = patch.Doc.from_html(html)
+    assert d.blocks.len() == 1
+    let .Suggestion { lines } = d.blocks[0] else { assert false; return }
+    assert lines.len() == 3
+    assert lines[0].kind == .Del && lines[0].old_line == 3 && lines[0].text == "    if a < b && c > 0 {"
+    assert lines[1].kind == .Add && lines[1].new_line == 3 && lines[1].text == "      if name == \"a\" || ch == 'z' {"
+    assert lines[2].kind == .Del && lines[2].old_line == 4 && lines[2].text == "        return -1"
+}
+
+test "suggestions nested inside quotes, details and lists, and empty fallback" {
+    let inner = "<div class=\"js-suggested-changes-blob\"><div><div>Suggested change</div></div><table><tr><td class=\"blob-num blob-num-deletion\" data-line-number=\"7\"></td><td class=\"blob-code-inner blob-code-deletion\">  - old</td></tr><tr><td class=\"blob-num blob-num-addition\" data-line-number=\"7\"></td><td class=\"blob-code-inner blob-code-addition\">  + new</td></tr></table></div>"
+    assert read("<blockquote>$inner</blockquote>") == "quote(suggestion(-7:0:  - old|+0:7:  + new))"
+    assert read("<details><summary>Idea</summary>$inner</details>") == "details(Idea: suggestion(-7:0:  - old|+0:7:  + new))"
+    assert read("<ul><li>$inner</li></ul>") == "ul[suggestion(-7:0:  - old|+0:7:  + new);]"
+    // Unrecognized/empty suggestion wrapper falls back to normal block reading without dropping content.
+    assert read("<div class=\"js-suggested-changes-blob\"><p>Plain text</p></div>") == "p(Plain text)"
+    // Doc.images safely ignores Suggestion blocks.
+    assert patch.Doc.from_html(inner).images().len() == 0
 }

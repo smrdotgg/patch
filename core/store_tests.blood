@@ -20,10 +20,12 @@ fn tickets_answer(total: u64) -> patch.Answer { .Tickets { tickets: [], total, o
 
 fn keys(qs: Vec<patch.Query>) -> Vec<str> { [q.key() for q in qs] }
 
-test "staleTime is 60s for Me and Repo, and 0ms for all other queries" {
+test "staleTime is 60s for Me and Repo, 5m for AllMyRepos, and 0ms for all other queries" {
     let r = repo()
     assert patch.Query.Me.stale_time_ms() == 60_000
     assert patch.Query.Repo { repo: r.clone() }.stale_time_ms() == 60_000
+    assert patch.Query.AllMyRepos.stale_time_ms() == patch.ALL_REPOS_STALE_MS
+    assert patch.ALL_REPOS_STALE_MS == 300_000
     assert patch.Query.MyRepos.stale_time_ms() == 0
     assert patch.Query.Dir { repo: r.clone(), rev: "", path: "" }.stale_time_ms() == 0
     assert patch.Query.Tickets { repo: r.clone(), pulls: false, search: patch.OPEN, page: 1 }.stale_time_ms() == 0
@@ -1155,4 +1157,72 @@ test "MAX_PREFETCH_INFLIGHT dispatches a full multi-query Wave-1 batch concurren
     s.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Ok(repos_answer()) }, 1_050)
     let dispatched = keys(s.take_prefetch_jobs(1_050))
     assert dispatched == keys(qs) && s.prefetch_flying == 5
+}
+
+test "Store.ticket_refs and Store.known_ticket_refs merge TicketRefs, Tickets, Thread, and Thread.linked without duplicates or repo collisions" {
+    let s = patch.Store.new()
+    let r = repo("b")
+    let r2 = repo("b2")
+    let q_refs = patch.Query.TicketRefs { repo: r.clone() }
+    assert q_refs.key() == "ticket-refs a/b"
+    assert q_refs.stale_time_ms() == patch.TICKET_REFS_STALE_MS
+    assert s.ticket_refs(r.clone()) is .None
+    assert s.known_ticket_refs(r.clone()).len() == 0
+
+    let alice = patch.Actor { login: "alice", avatar: "https://a/1", name: "Alice Smith" }
+    let alice_bare = patch.Actor { login: "alice", avatar: "", name: "" }
+
+    // Other repo ("a/b2") must never leak into "a/b".
+    let other_ref = patch.TicketRef { number: 99, title: "Other repo", is_pull: false, state: .Open, updated: 9_999, author: alice.clone() }
+    s.land(patch.Landed { key: patch.Query.TicketRefs { repo: r2.clone() }.key(), result: .Ok(.TicketRefs { items: [other_ref] }) }, 10)
+    assert s.known_ticket_refs(r.clone()).len() == 0
+    assert s.known_ticket_refs(r2.clone()).len() == 1
+
+    // 1. Seed TicketRefs on a/b: #10 (Closed, updated 500, full author) and #11 (Open, updated 300, Bot author).
+    let bot_author = patch.Actor { login: "dependabot", avatar: "https://a/bot", name: "", kind: .Bot }
+    let ref10 = patch.TicketRef { number: 10, title: "Bug ten", is_pull: false, state: .Closed, updated: 500, author: alice.clone() }
+    let ref11 = patch.TicketRef { number: 11, title: "Feature eleven", is_pull: true, state: .Open, updated: 300, author: bot_author }
+    s.land(patch.Landed { key: q_refs.key(), result: .Ok(.TicketRefs { items: [ref10, ref11] }) }, 100)
+    assert s.ticket_refs(r.clone()) is .Some(tr_list) && tr_list.len() == 2
+
+    // 2. Seed Tickets on a/b: #10 (stale Open, lower rank than TicketRefs) and #12 (new PR, closed at 700).
+    let t10 = patch.Ticket { number: 10, title: "Bug ten old", is_pull: false, state: .Open, author: alice_bare.clone(), created: 100, closed: 0, labels: [], assignees: [], comments: 0, milestone: "", check: .None, review: "", linked: 0 }
+    let t12 = patch.Ticket { number: 12, title: "PR twelve", is_pull: true, state: .Merged, author: alice.clone(), created: 200, closed: 700, labels: [], assignees: [], comments: 0, milestone: "", check: .None, review: "", linked: 0 }
+    s.land(patch.Landed { key: patch.Query.Tickets { repo: r.clone(), pulls: true, search: patch.OPEN, page: 1 }.key(), result: .Ok(.Tickets { tickets: [t10, t12], total: 2, open: 1, closed: 1 }) }, 120)
+
+    // 3. Seed Thread #10 (reopened to Open, bare author, opening.at = 400) with linked #11 (should NOT clobber TicketRefs #11!),
+    //    linked #13 (same-repo), and linked #14 (cross-repo -> ignored).
+    let th10 = patch.Thread {
+        number: 10, title: "Bug ten reopened", state: .Open, labels: [], assignees: [], milestone: "", milestone_done: 0,
+        participants: [], participant_count: 0, comments: 0,
+        opening: patch.Comment { by: alice_bare, role: "", at: 400, body: patch.Doc.empty(), reactions: [] },
+        linked: [
+            patch.Linked { number: 11, title: "Linked eleven", state: .Closed, is_pull: true, repo: "a/b" },
+            patch.Linked { number: 13, title: "Linked thirteen", state: .Draft, is_pull: true, repo: "" },
+            patch.Linked { number: 14, title: "Cross-repo", state: .Open, is_pull: false, repo: "other/repo" },
+        ],
+        events: [], more: "", pull: .None,
+    }
+    s.land(patch.Landed { key: patch.Query.Thread { repo: r.clone(), number: 10 }.key(), result: .Ok(.Thread { thread: th10 }) }, 150)
+
+    let known = s.known_ticket_refs(r.clone())
+    // Sorted by updated desc: #12 (700), #10 (500 from TicketRefs preserved), #11 (300), #13 (0 from linked). #14 excluded!
+    assert [x.number for x in known] == [12, 10, 11, 13]
+    // #10 took Thread's authoritative reopened state & title, while preserving TicketRefs's updated (500) and author name/avatar!
+    assert known[1].state == .Open && known[1].title == "Bug ten reopened" && known[1].updated == 500 && known[1].author.name == "Alice Smith" && known[1].author.avatar == "https://a/1" && known[1].author.kind == .Account
+    // #11 kept TicketRefs's Open state, title, updated (300), and Bot kind rather than being overwritten by Thread.linked.
+    assert known[2].state == .Open && known[2].title == "Feature eleven" && known[2].updated == 300 && known[2].author.kind == .Bot
+    // #13 came from same-repo Thread.linked.
+    assert known[3].is_pull && known[3].state == .Draft && known[3].title == "Linked thirteen"
+
+    // 4. TicketRefs respects 2m staleTime when active, and drop_issues invalidates it while keeping active answer visible.
+    s.sync([q_refs.clone()], 1, 100)
+    assert s.take_jobs().len() == 0
+    s.sync([q_refs.clone()], 2, 100 + 60_000)
+    assert s.take_jobs().len() == 0
+    s.drop_issues(r.clone())
+    // Active TicketRefs stays visible until refresh lands, and next sync re-fetches it.
+    assert s.ticket_refs(r.clone()) is .Some(_)
+    s.sync([q_refs.clone()], 2, 100 + 60_001)
+    assert keys(s.take_jobs()) == [q_refs.key()]
 }

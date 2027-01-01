@@ -3,8 +3,9 @@
 #
 #   scripts/build.sh 0.1.7 out [channel]
 #
-# Linux gives patch-linux-x64.tar.gz, Windows patch-windows-x64.zip, and a Mac with Apple silicon
-# gives patch-macos-arm64.tar.gz and patch-macos-x64.tar.gz.
+# Linux gives patch-linux-x64.tar.gz or patch-linux-arm64.tar.gz, whichever it runs on, Windows
+# patch-windows-x64.zip, and a Mac with Apple silicon gives patch-macos-arm64.tar.gz and
+# patch-macos-x64.tar.gz.
 set -euo pipefail
 
 version=${1:?which version?}
@@ -72,11 +73,16 @@ PLIST
 
 case "$(uname -s)" in
   Linux)
+    case "$(uname -m)" in
+      x86_64) arch=x64 ;;
+      aarch64) arch=arm64 ;;
+      *) echo "build.sh: Linux on $(uname -m) isn't supported" >&2; exit 2 ;;
+    esac
     build "" "$work/linux"
     strip "$work/linux/patch-gui"
     cp assets/icon.svg "$work/linux/patch.svg"
     cp THIRD-PARTY-NOTICES.md "$work/linux"
-    tar -czf "$out/patch-linux-x64.tar.gz" -C "$work/linux" .
+    tar -czf "$out/patch-linux-$arch.tar.gz" -C "$work/linux" .
     ;;
   Darwin)
     export MACOSX_DEPLOYMENT_TARGET=15.0

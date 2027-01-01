@@ -13,6 +13,31 @@ pub enum Link {
     Both { act: Do, url: str, prefetch: PrefetchRule = .Follow }
 }
 
+/// The page of a person or an organization.
+pub fn profile_page(login: str) -> patch.Page { .Profile { login: login.clone(), tab: .Overview, search: "", page: 1 } }
+
+/// Where a name leads: to the profile of whoever has one, and to the browser for a bot or a name that
+/// can't be an account's. A name that belongs to no account at all leads nowhere.
+pub fn person_link(who: patch.Actor) -> Link {
+    if who.kind == .Account && who.login != "ghost" && patch.is_profile_login(who.login) { return .Page { page: profile_page(who.login), prefetch: .Pointed } }
+    .Web { url: who.url() }
+}
+
+/// Someone's name, which is a link where it leads anywhere.
+pub fn name_link(mut v: ui.View<Do>, key: str, who: patch.Actor, font: ui.Font, color: ui.Color, hover: ui.Color, w: ui.Sizing) needs { Pictures, Targets } {
+    let to = person_link(who)
+    if to is .Web { url: "" } { line(mut v, key, who.login, font, color, w) } else { link(mut v, key, who.login, font, color, hover, w, move to) }
+}
+
+/// Someone's picture as a link, for where their name isn't beside it.
+pub fn avatar_link(mut v: ui.View<Do>, l: Look, key: str, who: patch.Actor, size: f32) needs { Pictures, Targets } {
+    avatar(mut v, l, key, who, size)
+    let to = person_link(who)
+    if to is .Web { url: "" } { return }
+    on_link(mut v, move to)
+    v.describe_click_label(who.login)
+}
+
 /// What a button loads ahead of time before it is clicked.
 pub enum Prefetch {
     None
@@ -98,7 +123,8 @@ pub fn is_file_or_folder_page(page: patch.Page) -> bool {
 
 /// Makes the last thing drawn a link. Without an address it isn't one: it is a button if it does
 /// something else, and nothing at all if it doesn't.
-pub fn on_link(mut v: ui.View<Do>, move to: Link) needs { Targets } {
+/// In a text that can be selected, `hold` keeps a drag from being a click.
+pub fn on_link(mut v: ui.View<Do>, move to: Link, hold: Option<Hold> = .None) needs { Targets } {
     // The toolkit draws again to find a click's handler, and only a part of the window.
     let rule: PrefetchRule = match to {
         .Page { prefetch, .. } | .Both { prefetch, .. } => prefetch
@@ -109,7 +135,9 @@ pub fn on_link(mut v: ui.View<Do>, move to: Link) needs { Targets } {
         match to {
             .Page { page, .. } => .Some(page.clone())
             .Both { act: .Go { page }, .. } => .Some(page.clone())
+            .Both { act: .GoHome, .. } => .Some(.Home { search: "" })
             .Both { act: .Follow { href }, .. } => Targets.follow(href)
+            .Both { act: .OpenNotification { item }, .. } => item.target_page()
             _ => .None
         }
     }
@@ -117,11 +145,13 @@ pub fn on_link(mut v: ui.View<Do>, move to: Link) needs { Targets } {
     match move to {
         .Page { page, .. } => on_link_fn(mut v, .Go { page: page.clone() }) { page.url() }
         .Web { url } => if !url.is_empty() { on_link_fn(mut v, .Browse { url: url.clone() }) { url.clone() } }
-        .Both { act, url, .. } => if url.is_empty() { on_act(mut v, move act) } else { on_link_fn(mut v, move act) { url.clone() } }
+        .Both { act, url, .. } => if hold is .Some(h) { on_text_link(mut v, h, move act, url) } else if url.is_empty() { on_act(mut v, move act) } else { on_link_fn(mut v, move act) { url.clone() } }
     }
     if page is .Some(p) && node_of(v, before) is .Some(id) {
         let effective_rule = if is_follow_href && rule == .Follow && is_file_or_folder_page(p) {
             PrefetchRule.Force { mode: .None }
+        } else if is_follow_href && rule == .Follow && p is .Profile { .. } {
+            PrefetchRule.Pointed
         } else {
             rule
         }
@@ -143,31 +173,89 @@ priv fn node_of(v: ui.View<Do>, msg: u64) -> Option<ui.Id> {
 @inline
 pub fn on_link_fn(mut v: ui.View<Do>, move act: Do, url: () -> str) {
     v.on_click(move act)
-    v.on_input_masked(link_mask()) { move e =>
+    v.on_input_masked(link_mask()) { move e => middle_press(e, url) }
+}
+
+/// What the middle button does on a link.
+@inline
+priv fn middle_press(e: ui.InputEvent, url: () -> str) -> ui.Reply<Do> {
+    match e.kind {
+        // Taking the press is what brings the release here.
+        .Down { button: .Middle, .. } => .Take
+        .Up { button: .Middle } => {
+            let on_it = e.x >= 0.0 && e.y >= 0.0 && e.x < e.rect.w && e.y < e.rect.h
+            let to = if on_it { url() } else { "" }
+            if to.is_empty() { .Take } else { .Send(.Browse { url: to }) }
+        }
+        _ => .Pass
+    }
+}
+
+/// Has the search field on the start page say when it gets the keyboard. A press in it moves the caret or
+/// selects, so it is passed on; what is passed on can't send anything, so it is noted in `pressed_search`.
+pub fn on_search(a: App, mut v: ui.View<Do>) {
+    v.on_input_masked(ui.InputMask.of(.Focus).with(.Down)) { move e =>
         match e.kind {
-            // Taking the press is what brings the release here.
-            .Down { button: .Middle, .. } => .Take
-            .Up { button: .Middle } => {
-                let on_it = e.x >= 0.0 && e.y >= 0.0 && e.x < e.rect.w && e.y < e.rect.h
-                let to = if on_it { url() } else { "" }
-                if to.is_empty() { .Take } else { .Send(.Browse { url: to }) }
-            }
+            .Focus => .Send(.FindRepo)
+            .Down { .. } => { a.pressed_search.set(true); .Pass }
             _ => .Pass
         }
+    }
+}
+
+/// Makes the last thing drawn the link to one of your repositories on the start page. It says when it
+/// has the keyboard, and takes the keys that go to the others: the toolkit's own Tab never gets those.
+pub fn on_repo(mut v: ui.View<Do>, repo: patch.RepoId) needs { Targets } {
+    let page = patch.Page.Code { repo: repo.clone(), rev: "", path: "" }
+    let before = v.msgs.len()
+    v.on_click(.Go { page: page.clone() })
+    v.on_input_masked(repo_mask()) { move e =>
+        match e.kind {
+            .Focus => .Send(.HoldRepo { repo: repo.clone() })
+            .Blur => .Send(.LeaveRepo { repo: repo.clone() })
+            .Key { key, .. } => if repo_key(key, e.mods, repo) is .Some(act) { .Send(move act) } else { .Pass }
+            // With Alt, it may be the shortcut that goes home.
+            .Text { text } => if e.mods.cmd || e.mods.ctrl || e.mods.opt { .Pass } else if text == " " { .Send(.TakeRepo { on: .Some(repo.clone()) }) } else { .Send(.TypeRepo { text: text.clone() }) }
+            _ => middle_press(e) { page.url() }
+        }
+    }
+    if !v.is_probe && node_of(v, before) is .Some(id) { Targets.found(id, .Page { page: page.clone() }, .Follow) }
+}
+
+/// What a key does on one of them, or `.None` for one that does what it does everywhere.
+priv fn repo_key(key: ui.KeyIn, mods: ui.Mods, repo: patch.RepoId) -> Option<Do> {
+    if mods.cmd || mods.ctrl || mods.opt { return .None }
+    if key is .Tab { return .Some(.TabRepo { down: !mods.shift }) }
+    match key {
+        .Up | .Down => if mods.shift { .None } else { .Some(.MoveRepo { down: key is .Down }) }
+        // What is highlighted, also in the moment before the keyboard gets there.
+        .Enter | .Space => .Some(.TakeRepo { on: .Some(repo.clone()) })
+        .Backspace => .Some(.TrimRepo)
+        _ => .None
     }
 }
 
 /// What a link listens for. A button never waits for the release, so this also tells them apart.
 pub fn link_mask() -> ui.InputMask { ui.InputMask.of(.Down).with(.Up) }
 
+/// The same for one of your repositories on the start page.
+pub fn repo_mask() -> ui.InputMask { link_mask().with(.Key).with(.Text).with(.Focus).with(.Blur) }
+
+/// Whether what listens for this is a link, by itself, in a text that can be selected, or in the list of
+/// your repositories.
+pub fn is_link_mask(bits: u16) -> bool { bits == link_mask().bits() || bits == text_link_mask().bits() || bits == repo_mask().bits() }
+
 /// The pointer's shape for what is under it. It is read from the window's own record of what was
 /// drawn, which the extra draws that find a click's handler leave alone.
 pub fn cursor_on(w: ui.Scene<Do>) -> ui.PointerCursor {
     let .Some(node) = w.slab.v.decl.find(w.hovered()) else { return .Default }
-    let want = link_mask().bits()
     for m in w.slab.v.decl.marks {
-        if m.node == node && m.input_mask == want { return .Pointer }
-        if m.node == node && m.input_mask == pad_mask().bits() { return .Text }
+        if m.node != node { continue }
+        let .Some(mask) = ui.InputMask.from_bits(m.input_mask) else { continue }
+        // Text also listens for this while it is pressed.
+        let bits = mask.without(.Move).bits()
+        if is_link_mask(bits) { return .Pointer }
+        if bits == text_mask().bits() || bits == pad_mask().without(.Move).bits() { return .Text }
     }
     .Default
 }

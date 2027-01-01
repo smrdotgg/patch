@@ -4,7 +4,8 @@
 /// `take_jobs` until the app hands them to its workers, and `land` files each answer.
 ///
 /// Caching follows TanStack Query semantics:
-/// - `staleTime`: `.Me` and `.Repo` stay fresh for 60s; all other queries are immediately stale.
+/// - `staleTime`: `.Me` and `.Repo` stay fresh for 60s; `.AllMyRepos` stays fresh for 5 minutes;
+///   all other queries are immediately stale.
 /// - `gcTime`: unused entries remain cached for 24 hours after leaving the active view (and across
 ///   restarts on disk), then are evicted by `sweep` (alongside the `ROOM` memory cap).
 /// - Stale-while-revalidate: revisiting a view (or refocusing the window) serves cached data
@@ -93,7 +94,7 @@ priv struct DiskMeta {
 /// - `used`: logical access counter for LRU eviction under `ROOM`.
 /// - `stale`: invalidated by `drop_issues` while in-flight, so the answer on its way is discarded.
 /// - `fetched_at_ms`: monotonic ms when the current cached answer landed.
-/// - `fresh_until_ms`: monotonic deadline until which `.Me`/`.Repo` stay fresh (`0` for stale queries).
+/// - `fresh_until_ms`: monotonic deadline until which queries with `staleTime > 0` stay fresh (`0` for stale queries).
 /// - `validated_epoch`: the visit epoch during which this key was last checked, fetched, or fresh.
 /// - `unused_since`: monotonic ms when this key stopped being in `active`, or `.None` while active.
 /// - `retries`: number of retries already scheduled in the current failure streak (`0..=MAX_RETRIES`).
@@ -123,7 +124,20 @@ pub struct Landed { pub key: str, pub result: Result<Answer, ApiError>, pub disk
 /// More than this and the least recently wanted inactive answers go.
 priv const ROOM: u64 = 240
 
-priv fn is_app_stale_key(key: str) -> bool { key == "me" || key.starts_with("repo ") }
+priv fn is_notifications_key(key: str) -> bool {
+    key.starts_with("notifications ")
+}
+
+priv fn is_notification_details_key(key: str) -> bool {
+    key.starts_with("notif-details ")
+}
+
+priv fn stale_time_for_key(key: str) -> u64 {
+    if key == "me" || key.starts_with("repo ") || key.starts_with("profile ") || key.starts_with("resolve-ref ") || is_notifications_key(key) || is_notification_details_key(key) { APP_STALE_MS }
+    else if key == "all-my-repos" { ALL_REPOS_STALE_MS }
+    else if key.starts_with("ticket-refs ") { TICKET_REFS_STALE_MS }
+    else { 0 }
+}
 
 pub fn Store.new() -> Store {
     Store {
@@ -147,7 +161,8 @@ pub fn Store.seed_disk(mut s: Store, entries: Vec<(str, u64)>, now_ms: u64, wall
         let age_ms: u64 = if wall_now_ms > wall_ms { wall_now_ms - wall_ms } else { 0 }
         if age_ms >= GC_TIME_MS { continue }
         let expires_at_ms = now_ms + (GC_TIME_MS - age_ms)
-        let fresh_until_ms: u64 = if key != "me" && age_ms < APP_STALE_MS { now_ms + (APP_STALE_MS - age_ms) } else { 0 }
+        let stale_ms = if key == "me" { 0 } else { stale_time_for_key(key) }
+        let fresh_until_ms: u64 = if stale_ms > 0 && age_ms < stale_ms { now_ms + (stale_ms - age_ms) } else { 0 }
         s.disk.insert(key.clone(), DiskMeta { expires_at_ms, fresh_until_ms })
     }
 }
@@ -522,7 +537,8 @@ priv fn Store.land_prefetch(mut s: Store, move l: Landed, now_ms: u64) {
                 s.cancel_disk_save(key)
                 s.disk_deletes.push(key.clone())
             }
-            let fresh_until_ms: u64 = if is_app_stale_key(key) { now_ms + APP_STALE_MS } else { 0 }
+            let stale_ms = stale_time_for_key(key)
+            let fresh_until_ms: u64 = if stale_ms > 0 { now_ms + stale_ms } else { 0 }
             s.reconcile_pending(key, answer)
             s.asked.insert(key.clone(), Asked { loading: false, used: s.turn, fetched_at_ms: now_ms, fresh_until_ms, unused_since: .Some(now_ms), on_disk })
             s.answers.insert(key, move answer)
@@ -604,7 +620,8 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
                 s.cancel_disk_save(key)
                 s.disk_deletes.push(key.clone())
             }
-            let fresh_until_ms: u64 = if is_app_stale_key(key) { now_ms + APP_STALE_MS } else { 0 }
+            let stale_ms = stale_time_for_key(key)
+            let fresh_until_ms: u64 = if stale_ms > 0 { now_ms + stale_ms } else { 0 }
             s.reconcile_pending(key, answer)
             s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: now_ms, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk })
             s.answers.insert(key, move answer)
@@ -806,9 +823,9 @@ pub fn Store.apply_reaction(mut s: Store, repo: RepoId, number: u64, subject_id:
                 let (evs, eh) = patch_event_reactions(move events, subject_id, reactions)
                 (.Events { events: move evs, more }, eh)
             }
-            .ReviewThreads { threads } => {
+            .ReviewThreads { threads, is_cut, total } => {
                 let (ts, th) = patch_review_thread_reactions(move threads, subject_id, reactions)
-                (.ReviewThreads { threads: move ts }, th)
+                (.ReviewThreads { threads: move ts, is_cut, total }, th)
             }
             other => (move other, false)
         }
@@ -833,7 +850,7 @@ pub fn Store.apply_reaction(mut s: Store, repo: RepoId, number: u64, subject_id:
 
 /// Immediately updates `raw` and rendered `body` on the matching opening/comment/review/review-comment
 /// in memory, cancels pending disk saves, and invalidates the thread for background reconciliation.
-pub fn Store.apply_comment_edit(mut s: Store, repo: RepoId, number: u64, comment_id: str, raw: str, move body: Doc) -> bool {
+pub fn Store.apply_comment_edit(mut s: Store, repo: RepoId, number: u64, comment_id: str, raw: str, move body: Doc, edited_at: i64 = 0, editor: Option<Actor> = .None) -> bool {
     if comment_id.is_empty() { return false }
     let slug = repo.slug()
     let keys: Vec<str> = []
@@ -849,19 +866,21 @@ pub fn Store.apply_comment_edit(mut s: Store, repo: RepoId, number: u64, comment
                 if thread.opening.id == comment_id {
                     thread.opening.raw = raw.clone()
                     thread.opening.body = body.clone()
+                    if edited_at > 0 { thread.opening.edited_at = edited_at }
+                    if editor is .Some(_) { thread.opening.editor = editor.clone() }
                     h = true
                 }
-                let (evs, eh) = patch_event_edit(move thread.events, comment_id, raw, body)
+                let (evs, eh) = patch_event_edit(move thread.events, comment_id, raw, body, edited_at, editor)
                 thread.events = move evs
                 (.Thread { thread: move thread }, h || eh)
             }
             .Events { events, more } => {
-                let (evs, eh) = patch_event_edit(move events, comment_id, raw, body)
+                let (evs, eh) = patch_event_edit(move events, comment_id, raw, body, edited_at, editor)
                 (.Events { events: move evs, more }, eh)
             }
-            .ReviewThreads { threads } => {
-                let (ts, th) = patch_review_thread_edit(move threads, comment_id, raw, body)
-                (.ReviewThreads { threads: move ts }, th)
+            .ReviewThreads { threads, is_cut, total } => {
+                let (ts, th) = patch_review_thread_edit(move threads, comment_id, raw, body, edited_at, editor)
+                (.ReviewThreads { threads: move ts, is_cut, total }, th)
             }
             other => (move other, false)
         }
@@ -875,6 +894,8 @@ pub fn Store.apply_comment_edit(mut s: Store, repo: RepoId, number: u64, comment
             if c.id == comment_id {
                 c.raw = raw.clone()
                 c.body = body.clone()
+                if edited_at > 0 { c.edited_at = edited_at }
+                if editor is .Some(_) { c.editor = editor.clone() }
                 updated = true
             }
             next_list.push(move c)
@@ -897,27 +918,29 @@ pub fn Store.apply_comment_delete(mut s: Store, repo: RepoId, number: u64, comme
     }
     let updated = false
     let removed_issue_comment = false
+    let removed_review_comment = false
     for key in move keys {
         let .Some(ans) = s.answers.remove(key) else { continue }
-        let (next, hit, removed_n): (Answer, bool, u64) = match move ans {
+        let (next, hit, removed_n, removed_rc): (Answer, bool, u64, bool) = match move ans {
             .Thread { thread } => {
                 let (evs, n) = remove_event_comment(move thread.events, comment_id)
                 thread.events = move evs
-                (.Thread { thread: move thread }, n > 0, n)
+                (.Thread { thread: move thread }, n > 0, n, false)
             }
             .Events { events, more } => {
                 let (evs, n) = remove_event_comment(move events, comment_id)
-                (.Events { events: move evs, more }, n > 0, n)
+                (.Events { events: move evs, more }, n > 0, n, false)
             }
-            .ReviewThreads { threads } => {
+            .ReviewThreads { threads, is_cut, total } => {
                 let (ts, h) = remove_review_thread_comment(move threads, comment_id)
-                (.ReviewThreads { threads: move ts }, h, 0)
+                (.ReviewThreads { threads: move ts, is_cut, total }, h, 0, h)
             }
-            other => (move other, false, 0)
+            other => (move other, false, 0, false)
         }
         s.answers.insert(move key, move next)
         if hit { updated = true }
         if removed_n > 0 { removed_issue_comment = true }
+        if removed_rc { removed_review_comment = true }
     }
     let pkey = thread_pending_key(repo, number)
     if s.pending_comments.remove(pkey) is .Some(list) {
@@ -932,12 +955,13 @@ pub fn Store.apply_comment_delete(mut s: Store, repo: RepoId, number: u64, comme
         }
         if next_list.len() > 0 { s.pending_comments.insert(pkey, move next_list) }
     }
-    if removed_issue_comment {
+    if removed_issue_comment || removed_review_comment {
         let tkey = Query.Thread { repo: repo.clone(), number }.key()
         if s.answers.remove(tkey) is .Some(ans) {
             let next: Answer = match move ans {
                 .Thread { thread } => {
-                    if thread.comments > 0 { thread.comments -= 1 }
+                    let counts = removed_issue_comment || (removed_review_comment && thread.pull is .Some(_))
+                    if counts && thread.comments > 0 { thread.comments -= 1 }
                     .Thread { thread: move thread }
                 }
                 other => move other
@@ -1037,7 +1061,7 @@ pub fn Store.apply_thread_state(
         .Thread { thread } => {
             thread.state = state
             let (fallback_close, fallback_reopen): (bool, bool) = match state {
-                .Closed | .NotPlanned => if thread.can_close { (false, true) } else { (thread.can_close, thread.can_reopen) }
+                .Closed | .NotPlanned | .Duplicate => if thread.can_close { (false, true) } else { (thread.can_close, thread.can_reopen) }
                 .Open | .Draft => if thread.can_reopen { (true, false) } else { (thread.can_close, thread.can_reopen) }
                 .Merged => (false, false)
             }
@@ -1050,6 +1074,179 @@ pub fn Store.apply_thread_state(
     s.answers.insert(tkey, move next)
     if hit { s.invalidate_thread(repo, number, true) }
     hit
+}
+
+/// Invalidates all cached `Notifications` queries (disk, prefetch, in-flight, and in-memory
+/// freshness) while keeping existing in-memory answers visible until the next background refresh.
+pub fn Store.invalidate_notifications(mut s: Store) {
+    s.cancel_disk_saves_if { key => is_notifications_key(key) }
+    let old: Vec<(str, Asked)> = []
+    s.asked.for_each { key, a =>
+        if is_notifications_key(key) { old.push((key.clone(), a)) }
+    }
+    let old_disk: Vec<str> = []
+    s.disk.for_each { key, _ =>
+        if is_notifications_key(key) { old_disk.push(key.clone()) }
+    }
+    for key in old_disk {
+        let _ = s.disk.remove(key)
+        s.disk_deletes.push(key.clone())
+    }
+    s.disk_loads = [q.clone() for q in s.disk_loads if !is_notifications_key(q.key())]
+    s.prefetch_queue = [q.clone() for q in s.prefetch_queue if !is_notifications_key(q.key())]
+    for key in s.prefetch_inflight.items_view() {
+        if is_notifications_key(key) { let _ = s.prefetch_stale.insert(key.clone()) }
+    }
+    for o in old {
+        let _ = s.retrying.remove(o.0)
+        if o.1.on_disk { s.disk_deletes.push(o.0.clone()) }
+        if o.1.loading {
+            s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..o.1 })
+        } else if s.answers.contains(o.0) {
+            let unused_since: Option<u64> = if s.active.contains(o.0) { .None } else { o.1.unused_since }
+            s.asked.insert(o.0.clone(), Asked { loading: false, used: o.1.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since, retries: 0, on_disk: false })
+        } else {
+            let _ = s.errors.remove(o.0)
+            let _ = s.asked.remove(o.0)
+            let _ = s.hydrated.remove(o.0)
+        }
+    }
+}
+
+/// Marks the notification `id` as read (`unread = false`) across all cached
+/// `Notifications` answers and invalidates notification caches for background reconciliation.
+pub fn Store.mark_notification_read(mut s: Store, id: str) -> bool {
+    if id.is_empty() { return false }
+    let keys: Vec<str> = []
+    s.answers.for_each { key, _ =>
+        if is_notifications_key(key) { keys.push(key.clone()) }
+    }
+    let updated = false
+    for key in move keys {
+        let .Some(ans) = s.answers.remove(key) else { continue }
+        let (next, hit): (Answer, bool) = match move ans {
+            .Notifications { items, has_more } => {
+                let h = false
+                let out: Vec<Notification> = []
+                for n in move items {
+                    if n.id == id && n.unread {
+                        n.unread = false
+                        h = true
+                    }
+                    out.push(move n)
+                }
+                (.Notifications { items: move out, has_more }, h)
+            }
+            other => (move other, false)
+        }
+        s.answers.insert(move key, move next)
+        if hit { updated = true }
+    }
+    s.invalidate_notifications()
+    updated
+}
+
+/// Removes notification `id` from all cached `Notifications` answers (for Done or
+/// Unsubscribe actions) and invalidates notification caches for background reconciliation.
+pub fn Store.remove_notification(mut s: Store, id: str) -> bool {
+    if id.is_empty() { return false }
+    let keys: Vec<str> = []
+    s.answers.for_each { key, _ =>
+        if is_notifications_key(key) { keys.push(key.clone()) }
+    }
+    let removed = false
+    for key in move keys {
+        let .Some(ans) = s.answers.remove(key) else { continue }
+        let (next, hit): (Answer, bool) = match move ans {
+            .Notifications { items, has_more } => {
+                let h = false
+                let out: Vec<Notification> = []
+                for n in move items {
+                    if n.id == id {
+                        h = true
+                    } else {
+                        out.push(move n)
+                    }
+                }
+                (.Notifications { items: move out, has_more }, h)
+            }
+            other => (move other, false)
+        }
+        s.answers.insert(move key, move next)
+        if hit { removed = true }
+    }
+    s.invalidate_notifications()
+    removed
+}
+
+/// Marks every cached notification for a single repository (`repo_slug`, case-insensitive) that was
+/// updated at `until` or before as read (`unread = false`) across all cached `Notifications` answers
+/// without touching notifications from other repositories, and invalidates notification caches.
+pub fn Store.mark_repo_notifications_read(mut s: Store, repo_slug: str, until: i64 = 0) -> u64 {
+    let want = std.text.ascii_lower_str(repo_slug.trim())
+    if want.is_empty() { return 0 }
+    let keys: Vec<str> = []
+    s.answers.for_each { key, _ =>
+        if is_notifications_key(key) { keys.push(key.clone()) }
+    }
+    let flipped: u64 = 0
+    for key in move keys {
+        let .Some(ans) = s.answers.remove(key) else { continue }
+        let (next, count): (Answer, u64) = match move ans {
+            .Notifications { items, has_more } => {
+                let c: u64 = 0
+                let out: Vec<Notification> = []
+                for n in move items {
+                    if n.unread && std.text.ascii_lower_str(n.repo.slug()) == want && (until == 0 || n.updated_at <= until) {
+                        n.unread = false
+                        c += 1
+                    }
+                    out.push(move n)
+                }
+                (.Notifications { items: move out, has_more }, c)
+            }
+            other => (move other, 0)
+        }
+        s.answers.insert(move key, move next)
+        flipped += count
+    }
+    s.invalidate_notifications()
+    flipped
+}
+
+/// Marks every cached notification that was updated at `until` or before as read (`unread = false`)
+/// across all cached `Notifications` answers, or all of them when `until` is 0, and invalidates
+/// notification caches for background reconciliation.
+/// Returns the number of cached notification entries flipped from unread to read.
+pub fn Store.mark_all_notifications_read(mut s: Store, until: i64 = 0) -> u64 {
+    let keys: Vec<str> = []
+    s.answers.for_each { key, _ =>
+        if is_notifications_key(key) { keys.push(key.clone()) }
+    }
+    let flipped: u64 = 0
+    for key in move keys {
+        let .Some(ans) = s.answers.remove(key) else { continue }
+        let is_unread_only = key.starts_with("notifications false ")
+        let (next, count): (Answer, u64) = match move ans {
+            .Notifications { items, has_more } => {
+                let c: u64 = 0
+                let out: Vec<Notification> = []
+                for n in move items {
+                    if n.unread && (until == 0 || n.updated_at <= until) {
+                        n.unread = false
+                        c += 1
+                    }
+                    out.push(move n)
+                }
+                (.Notifications { items: move out, has_more: if is_unread_only { false } else { has_more } }, c)
+            }
+            other => (move other, 0)
+        }
+        s.answers.insert(move key, move next)
+        flipped += count
+    }
+    s.invalidate_notifications()
+    flipped
 }
 
 priv fn patch_event_reactions(move events: Vec<Event>, subject_id: str, reactions: Vec<Reaction>) -> (Vec<Event>, bool) {
@@ -1095,7 +1292,7 @@ priv fn patch_review_thread_reactions(move threads: Vec<ReviewThread>, subject_i
     (move out, hit)
 }
 
-priv fn patch_event_edit(move events: Vec<Event>, comment_id: str, raw: str, body: Doc) -> (Vec<Event>, bool) {
+priv fn patch_event_edit(move events: Vec<Event>, comment_id: str, raw: str, body: Doc, edited_at: i64, editor: Option<Actor>) -> (Vec<Event>, bool) {
     let out: Vec<Event> = []
     let hit = false
     for e in move events {
@@ -1104,6 +1301,8 @@ priv fn patch_event_edit(move events: Vec<Event>, comment_id: str, raw: str, bod
                 if comment.id == comment_id {
                     comment.raw = raw.clone()
                     comment.body = body.clone()
+                    if edited_at > 0 { comment.edited_at = edited_at }
+                    if editor is .Some(_) { comment.editor = editor.clone() }
                     hit = true
                 }
                 out.push(.Comment { comment: move comment })
@@ -1112,6 +1311,8 @@ priv fn patch_event_edit(move events: Vec<Event>, comment_id: str, raw: str, bod
                 if comment.id == comment_id {
                     comment.raw = raw.clone()
                     comment.body = body.clone()
+                    if edited_at > 0 { comment.edited_at = edited_at }
+                    if editor is .Some(_) { comment.editor = editor.clone() }
                     hit = true
                 }
                 out.push(.Review { id, state, comment: move comment })
@@ -1122,7 +1323,7 @@ priv fn patch_event_edit(move events: Vec<Event>, comment_id: str, raw: str, bod
     (move out, hit)
 }
 
-priv fn patch_review_thread_edit(move threads: Vec<ReviewThread>, comment_id: str, raw: str, body: Doc) -> (Vec<ReviewThread>, bool) {
+priv fn patch_review_thread_edit(move threads: Vec<ReviewThread>, comment_id: str, raw: str, body: Doc, edited_at: i64, editor: Option<Actor>) -> (Vec<ReviewThread>, bool) {
     let out: Vec<ReviewThread> = []
     let hit = false
     for rt in move threads {
@@ -1131,6 +1332,8 @@ priv fn patch_review_thread_edit(move threads: Vec<ReviewThread>, comment_id: st
             if c.id == comment_id {
                 c.raw = raw.clone()
                 c.body = body.clone()
+                if edited_at > 0 { c.edited_at = edited_at }
+                if editor is .Some(_) { c.editor = editor.clone() }
                 hit = true
             }
             cs.push(move c)
@@ -1183,28 +1386,29 @@ priv fn Store.cancel_disk_saves_if(mut s: Store, pred: str -> bool from { pred }
 priv fn Store.drop_tickets(mut s: Store, repo: RepoId, pulls_too: bool, drop_repo: bool) {
     let slug = repo.slug()
     let about = Query.Repo { repo: repo.clone() }.key()
-    s.cancel_disk_saves_if { key => is_ticket_list(key, slug, pulls_too) || (drop_repo && key == about) }
+    let refs_key = Query.TicketRefs { repo: repo.clone() }.key()
+    s.cancel_disk_saves_if { key => is_ticket_list(key, slug, pulls_too) || key == refs_key || (drop_repo && key == about) }
     let old: Vec<(str, Asked)> = []
     s.asked.for_each { key, a =>
-        if is_ticket_list(key, slug, pulls_too) || (drop_repo && key == about) { old.push((key.clone(), a)) }
+        if is_ticket_list(key, slug, pulls_too) || key == refs_key || (drop_repo && key == about) { old.push((key.clone(), a)) }
     }
     let old_disk: Vec<str> = []
     s.disk.for_each { key, _ =>
-        if is_ticket_list(key, slug, pulls_too) || (drop_repo && key == about) { old_disk.push(key.clone()) }
+        if is_ticket_list(key, slug, pulls_too) || key == refs_key || (drop_repo && key == about) { old_disk.push(key.clone()) }
     }
     for key in old_disk {
         let _ = s.disk.remove(key)
         s.disk_deletes.push(key.clone())
     }
-    s.disk_loads = [q.clone() for q in s.disk_loads if !is_ticket_list(q.key(), slug, pulls_too) && !(drop_repo && q.key() == about)]
-    s.prefetch_queue = [q.clone() for q in s.prefetch_queue if !is_ticket_list(q.key(), slug, pulls_too) && !(drop_repo && q.key() == about)]
+    s.disk_loads = [q.clone() for q in s.disk_loads if !is_ticket_list(q.key(), slug, pulls_too) && q.key() != refs_key && !(drop_repo && q.key() == about)]
+    s.prefetch_queue = [q.clone() for q in s.prefetch_queue if !is_ticket_list(q.key(), slug, pulls_too) && q.key() != refs_key && !(drop_repo && q.key() == about)]
     for key in s.prefetch_inflight.items_view() {
-        if is_ticket_list(key, slug, pulls_too) || (drop_repo && key == about) { let _ = s.prefetch_stale.insert(key.clone()) }
+        if is_ticket_list(key, slug, pulls_too) || key == refs_key || (drop_repo && key == about) { let _ = s.prefetch_stale.insert(key.clone()) }
     }
     for o in old {
         let _ = s.retrying.remove(o.0)
         if o.1.on_disk { s.disk_deletes.push(o.0.clone()) }
-        if drop_repo && o.0 == about {
+        if (drop_repo && o.0 == about) || o.0 == refs_key {
             if o.1.loading {
                 s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..o.1 })
             } else if s.active.contains(o.0) && s.answers.contains(o.0) {
@@ -1337,9 +1541,120 @@ pub fn Store.error(s: Store, q: Query) -> Option<view ApiError> {
     s.errors.get_view(key)
 }
 
+/// Why a question's latest fetch failed, even while a cached answer is still held.
+pub fn Store.refresh_error(s: Store, q: Query) -> Option<view ApiError> { s.errors.get_view(q.key()) }
+
+/// Invalidates a cached `Profile` entry for `login` (case-insensitively). Active answers remain
+/// visible on screen while marked invalidated until the next `sync` reconciles with GitHub.
+pub fn Store.invalidate_profile(mut s: Store, login: str) {
+    let key = Query.Profile { login: login.clone() }.key()
+    s.cancel_disk_save(key)
+    if s.disk.remove(key) is .Some(_) { s.disk_deletes.push(key.clone()) }
+    s.disk_loads = [q.clone() for q in s.disk_loads if q.key() != key]
+    s.prefetch_queue = [q.clone() for q in s.prefetch_queue if q.key() != key]
+    if s.prefetch_inflight.contains(key) { let _ = s.prefetch_stale.insert(key.clone()) }
+    if s.asked.lookup(key) is .Some(a) {
+        let _ = s.retrying.remove(key)
+        if a.on_disk { s.disk_deletes.push(key.clone()) }
+        if a.loading {
+            s.asked.insert(key, Asked { stale: true, invalidated: true, on_disk: false, ..a })
+        } else if s.active.contains(key) && s.answers.contains(key) {
+            s.asked.insert(key, Asked { loading: false, used: a.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since: .None, retries: 0, on_disk: false })
+        } else {
+            let _ = s.answers.remove(key)
+            let _ = s.errors.remove(key)
+            let _ = s.asked.remove(key)
+            let _ = s.hydrated.remove(key)
+        }
+    }
+}
+
+/// Immediately updates `viewer_is_following` and `followers` on the cached `Profile` for `login`,
+/// cancels pending disk saves, and invalidates the profile entry so the next `sync` reconciles.
+pub fn Store.apply_follow(mut s: Store, login: str, following: bool) -> bool {
+    let key = Query.Profile { login: login.clone() }.key()
+    let .Some(ans) = s.answers.remove(key) else { return false }
+    let (next, hit): (Answer, bool) = match move ans {
+        .Profile { profile } => {
+            if profile.viewer_is_following != following {
+                profile.viewer_is_following = following
+                if following {
+                    profile.followers += 1
+                } else if profile.followers > 0 {
+                    profile.followers -= 1
+                }
+            }
+            (.Profile { profile: move profile }, true)
+        }
+        other => (move other, false)
+    }
+    s.answers.insert(key, move next)
+    if hit { s.invalidate_profile(login) }
+    hit
+}
+
 pub fn Store.repo(s: Store, id: RepoId) -> Option<view RepoInfo> {
     let .Some(a) = s.look(.Repo { repo: id.clone() }) else { return .None }
     if a is .Repo { info } { .Some(info) } else { .None }
+}
+
+priv fn merge_repo_lists(first: Vec<RepoCard>, rest: Vec<RepoCard>) -> Vec<RepoCard> {
+    let out: Vec<RepoCard> = []
+    let seen: Set<str> = Set.new()
+    for r in first {
+        if seen.insert(r.id.slug()) { out.push(r.clone()) }
+    }
+    for r in rest {
+        if seen.insert(r.id.slug()) { out.push(r.clone()) }
+    }
+    out
+}
+
+/// All of the signed-in account's repositories once `Query.AllMyRepos` has loaded, merged with
+/// `Query.MyRepos` (preferring whichever was fetched more recently) so newer repositories are
+/// never hidden by a stale or failed full refresh.
+pub fn Store.my_repos(s: Store) -> Option<Vec<RepoCard>> {
+    match (s.look(.AllMyRepos), s.look(.MyRepos)) {
+        (.Some(.AllRepos { repos: all, .. }), .Some(.Repos { repos: fast })) | (.Some(.Repos { repos: all }), .Some(.Repos { repos: fast })) => {
+            let all_at = if s.asked.lookup(Query.AllMyRepos.key()) is .Some(a) { a.fetched_at_ms } else { 0 }
+            let fast_at = if s.asked.lookup(Query.MyRepos.key()) is .Some(a) { a.fetched_at_ms } else { 0 }
+            if fast_at > all_at { .Some(merge_repo_lists(fast, all)) } else { .Some(merge_repo_lists(all, fast)) }
+        }
+        (.Some(.AllRepos { repos: all, .. }), _) | (.Some(.Repos { repos: all }), _) => .Some(all.clone())
+        (_, .Some(.Repos { repos: fast })) => .Some(fast.clone())
+        _ => .None
+    }
+}
+
+/// Whether the full paginated repository list (`Query.AllMyRepos`) is loaded in the store.
+pub fn Store.has_all_my_repos(s: Store) -> bool {
+    match s.look(.AllMyRepos) {
+        .Some(.AllRepos { .. }) | .Some(.Repos { .. }) => true
+        _ => false
+    }
+}
+
+/// Whether `Query.AllMyRepos` hit `MAX_ALL_REPOS_PAGES` before reaching the end of the account's repos.
+pub fn Store.all_my_repos_cut(s: Store) -> bool {
+    if s.look(.AllMyRepos) is .Some(.AllRepos { is_cut, .. }) { is_cut } else { false }
+}
+
+pub fn Store.profile(s: Store, login: str) -> Option<view Profile> {
+    let .Some(a) = s.look(.Profile { login: login.clone() }) else { return .None }
+    if a is .Profile { profile } { .Some(profile) } else { .None }
+}
+
+pub fn Store.profile_repos(
+    s: Store,
+    login: str,
+    search: str,
+    page: u64,
+    repo_type: RepoTypeFilter = .All,
+    language: str = "",
+    sort: RepoSort = .Pushed,
+) -> Option<(Vec<RepoCard>, u64, bool)> {
+    let .Some(a) = s.look(.ProfileRepos { login: login.clone(), search: search.clone(), repo_type, language: language.clone(), sort, page }) else { return .None }
+    if a is .ProfileRepos { repos, total, more, .. } { .Some((repos.clone(), total, more)) } else { .None }
 }
 
 pub fn Store.dir(s: Store, repo: RepoId, rev: str, path: str) -> Option<view Vec<TreeEntry>> {
@@ -1350,6 +1665,11 @@ pub fn Store.dir(s: Store, repo: RepoId, rev: str, path: str) -> Option<view Vec
 pub fn Store.issue_meta(s: Store, repo: RepoId) -> Option<view IssueMeta> {
     let .Some(a) = s.look(.IssueMeta { repo: repo.clone() }) else { return .None }
     if a is .IssueMeta { meta } { .Some(meta) } else { .None }
+}
+
+pub fn Store.ticket_refs(s: Store, repo: RepoId) -> Option<view Vec<TicketRef>> {
+    let .Some(a) = s.look(.TicketRefs { repo: repo.clone() }) else { return .None }
+    if a is .TicketRefs { items } { .Some(items) } else { .None }
 }
 
 pub fn Store.thread(s: Store, repo: RepoId, number: u64) -> Option<view Thread> {
@@ -1372,10 +1692,192 @@ pub fn Store.run_artifacts(s: Store, repo: RepoId, id: u64) -> Option<view Vec<A
     if a is .RunArtifacts { artifacts } { .Some(artifacts) } else { .None }
 }
 
+pub fn Store.notifications(s: Store, all: bool, participating: bool = false, repo: str = "", pages: u64 = MAX_NOTIFICATION_PAGES) -> Option<view Vec<Notification>> {
+    let .Some(a) = s.look(.Notifications { all, participating, repo: repo.clone(), pages }) else { return .None }
+    if a is .Notifications { items, .. } { .Some(items) } else { .None }
+}
+
+pub fn Store.notifications_has_more(s: Store, all: bool, participating: bool = false, repo: str = "", pages: u64 = MAX_NOTIFICATION_PAGES) -> bool {
+    let .Some(a) = s.look(.Notifications { all, participating, repo: repo.clone(), pages }) else { return false }
+    if a is .Notifications { has_more, .. } { has_more } else { false }
+}
+
+/// Looks up cached subject enrichment (`NotificationDetail`) for notification thread `id`, checking
+/// `preferred` first and falling back to any cached `NotificationDetails` answer so reordering or
+/// filtering keeps already-enriched icons, avatars, and comment counts visible without flicker.
+pub fn Store.notification_detail(s: Store, id: str, preferred: Option<Query> = .None) -> Option<NotificationDetail> {
+    if id.is_empty() { return .None }
+    if preferred is .Some(q) && s.look(q) is .Some(.NotificationDetails { details }) {
+        for d in details { if d.id == id { return .Some(d.clone()) } }
+    }
+    let found: Option<NotificationDetail> = .None
+    s.answers.for_each { key, ans =>
+        if found is .Some(_) || !is_notification_details_key(key) { return }
+        if ans is .NotificationDetails { details } {
+            for d in details {
+                if d.id == id { found = .Some(d.clone()); return }
+            }
+        }
+    }
+    found
+}
+
+/// Number of unread notifications currently known from the cached unread inbox.
+pub fn Store.unread_notification_count(s: Store) -> u64 {
+    let .Some(items) = s.notifications(false, false, "") else { return 0 }
+    let n: u64 = 0
+    for item in items {
+        if item.unread { n += 1 }
+    }
+    n
+}
+
+/// Whether the cached unread inbox hit the page cap (`MAX_NOTIFICATION_PAGES`).
+pub fn Store.has_more_unread_notifications(s: Store) -> bool {
+    s.notifications_has_more(false, false, "")
+}
+
 /// Whether `key` belongs to the repository `slug` (matching the full `owner/name` token).
 priv fn key_repo_is(key: str, slug: str) -> bool {
     let p = key.split(" ")
     p.len() > 1 && p[1] == slug
+}
+
+priv struct KnownTicketRefEntry {
+    item: TicketRef
+    rank: u8
+    fetched_at: u64
+}
+
+priv fn merge_actor_info(primary: Actor, fallback: Actor) -> Actor {
+    if primary.login.is_empty() { return fallback.clone() }
+    let same = std.text.ascii_lower_str(primary.login) == std.text.ascii_lower_str(fallback.login)
+    let avatar = if primary.avatar.is_empty() && same { fallback.avatar.clone() } else { primary.avatar.clone() }
+    let name = if primary.name.is_empty() && same { fallback.name.clone() } else { primary.name.clone() }
+    let kind: ActorKind = if !same {
+        primary.kind
+    } else if primary.kind == .Name {
+        fallback.kind
+    } else if primary.kind == .Account && fallback.kind == .Bot {
+        .Bot
+    } else {
+        primary.kind
+    }
+    Actor { login: primary.login.clone(), avatar, name, kind }
+}
+
+priv fn upsert_known_ticket_ref(mut by_num: Map<u64, KnownTicketRefEntry>, incoming: TicketRef, rank: u8, fetched_at: u64) {
+    if incoming.number == 0 { return }
+    match by_num.lookup(incoming.number) {
+        .None => {
+            by_num.insert(incoming.number, KnownTicketRefEntry { item: incoming.clone(), rank, fetched_at })
+        }
+        .Some(prev) => {
+            let take_new = rank > prev.rank
+                || (rank == prev.rank && (fetched_at > prev.fetched_at || (fetched_at == prev.fetched_at && incoming.updated > prev.item.updated)))
+            let best_updated = if incoming.updated > prev.item.updated { incoming.updated } else { prev.item.updated }
+            if take_new {
+                let merged = TicketRef {
+                    number: incoming.number,
+                    title: if incoming.title.is_empty() { prev.item.title.clone() } else { incoming.title.clone() },
+                    is_pull: incoming.is_pull,
+                    state: incoming.state,
+                    updated: best_updated,
+                    author: merge_actor_info(incoming.author, prev.item.author),
+                }
+                by_num.insert(incoming.number, KnownTicketRefEntry { item: merged, rank, fetched_at })
+            } else {
+                let merged = TicketRef {
+                    number: prev.item.number,
+                    title: if prev.item.title.is_empty() { incoming.title.clone() } else { prev.item.title.clone() },
+                    is_pull: prev.item.is_pull,
+                    state: prev.item.state,
+                    updated: best_updated,
+                    author: merge_actor_info(prev.item.author, incoming.author),
+                }
+                by_num.insert(incoming.number, KnownTicketRefEntry { item: merged, rank: prev.rank, fetched_at: prev.fetched_at })
+            }
+        }
+    }
+}
+
+priv fn thread_latest_at(t: Thread) -> i64 {
+    let best = t.opening.at
+    if t.pull is .Some(p) && p.merged_at > best { best = p.merged_at }
+    for e in t.events {
+        let at = match e {
+            .Comment { comment } => comment.at
+            .Review { comment, .. } => comment.at
+            .Commit { commit } => commit.at
+            .Note { at, .. } => at
+        }
+        if at > best { best = at }
+    }
+    best
+}
+
+/// Zero-I/O helper that collects and deduplicates `TicketRef`s for `repo` across all cached
+/// `Store` answers (`TicketRefs`, `Tickets`, `Thread`, and same-repo `Thread.linked`), ordered by
+/// `updated` descending (tie-break by `number` descending).
+pub fn Store.known_ticket_refs(s: Store, repo: RepoId) -> Vec<TicketRef> {
+    let slug = repo.slug()
+    let by_num: Map<u64, KnownTicketRefEntry> = Map.new()
+    s.answers.for_each { key, ans =>
+        if !key_repo_is(key, slug) { return }
+        let fetched_at = if s.asked.lookup(key) is .Some(a) { a.fetched_at_ms } else { 0 }
+        match ans {
+            .TicketRefs { items } => {
+                for it in items {
+                    upsert_known_ticket_ref(mut by_num, it, 2, fetched_at)
+                }
+            }
+            .Tickets { tickets, .. } => {
+                for t in tickets {
+                    let updated = if t.closed > t.created { t.closed } else { t.created }
+                    let tr = TicketRef {
+                        number: t.number,
+                        title: t.title.clone(),
+                        is_pull: t.is_pull,
+                        state: t.state,
+                        updated,
+                        author: t.author.clone(),
+                    }
+                    upsert_known_ticket_ref(mut by_num, tr, 1, fetched_at)
+                }
+            }
+            .Thread { thread } => {
+                let tr = TicketRef {
+                    number: thread.number,
+                    title: thread.title.clone(),
+                    is_pull: thread.pull is .Some(_),
+                    state: thread.state,
+                    updated: thread_latest_at(thread),
+                    author: thread.opening.by.clone(),
+                }
+                upsert_known_ticket_ref(mut by_num, tr, 3, fetched_at)
+                for l in thread.linked {
+                    if l.number > 0 && (l.repo.is_empty() || l.repo == slug) {
+                        let ltr = TicketRef {
+                            number: l.number,
+                            title: l.title.clone(),
+                            is_pull: l.is_pull,
+                            state: l.state,
+                            updated: 0,
+                            author: Actor { login: "", avatar: "" },
+                        }
+                        upsert_known_ticket_ref(mut by_num, ltr, 0, fetched_at)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let out: Vec<TicketRef> = []
+    by_num.for_each { _, entry => out.push(entry.item.clone()) }
+    out.sort_by { (a: TicketRef, b: TicketRef) -> Ordering =>
+        if a.updated != b.updated { b.updated.cmp(a.updated) } else { b.number.cmp(a.number) }
+    }
+    out
 }
 
 /// If cached answers for `repo` already establish that `#number` is a pull request, returns its
@@ -1576,7 +2078,7 @@ pub fn Store.is_live(s: Store, p: Page) -> bool {
                 for r in runs { if r.check.is_live() { any = true; break } }
                 any
             }
-            .Checks { checks } => {
+            .Checks { checks, .. } => {
                 let any = false
                 for c in checks { if c.check.is_live() { any = true; break } }
                 any

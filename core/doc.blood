@@ -15,6 +15,8 @@ pub enum Inline {
     Image { url: str, alt: str, link: str, width: u32, height: u32 }
     /// A label, as in "added the bug label". `color` is 0xRRGGBB.
     Chip { name: str, color: u32 }
+    /// A referenced issue or pull request state icon inline in a timeline sentence.
+    State { state: TicketState, is_pull: bool }
     Break
 }
 
@@ -23,6 +25,22 @@ pub enum Side { Left, Center, Right }
 
 @derive(Copy, Eq, Show)
 pub enum AlertKind { Note, Tip, Important, Warning, Caution }
+
+@derive(Copy, Eq, Show)
+pub enum SuggestionKind { Del, Add, Same }
+
+/// One line of a GitHub suggested code change.
+pub struct SuggestionLine {
+    pub kind: SuggestionKind
+    /// Line numbers from 1; 0 when absent for this row.
+    pub old_line: u64 = 0
+    pub new_line: u64 = 0
+    pub text: str
+    pub tones: Vec<syntax.Span> = []
+    /// Byte range of intraline changed text (GitHub `class="x"` spans); `from == to` when none.
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
 
 pub struct Item {
     /// A task's box: ticked, unticked, or none.
@@ -47,6 +65,7 @@ pub enum Block {
     Rule
     Details { summary: Vec<Inline>, blocks: Vec<Block>, open: bool = false }
     Video { url: str, poster: str, title: str, side: Side, width: u32, height: u32 }
+    Suggestion { lines: Vec<SuggestionLine> }
 }
 
 pub struct Doc { pub blocks: Vec<Block> }
@@ -157,6 +176,7 @@ pub fn plain(text: Vec<Inline>) -> str {
             .Text { text, .. } => out.push(text)
             .Image { alt, .. } => out.push(alt)
             .Chip { name, .. } => out.push(name)
+            .State { .. } => {}
             .Break => out.push(" ")
         }
     }
@@ -184,7 +204,7 @@ priv fn images_in(blocks: Vec<Block>, mut out: Vec<str>) {
             .Video { poster, .. } => {
                 if !poster.is_empty() && !out.contains(poster) { out.push(poster.clone()) }
             }
-            .Code { .. } | .Rule => {}
+            .Code { .. } | .Suggestion { .. } | .Rule => {}
         }
     }
 }
@@ -306,8 +326,20 @@ priv fn side_of(attrs: str, outer: Side) -> Side {
 }
 
 priv fn has_class(attrs: str, name: str) -> bool {
-    let c = attr(attrs, "class") ?? ""
-    for part in c.split(" ") { if part == name { return true } }
+    has_token(attr(attrs, "class") ?? "", name)
+}
+
+priv fn has_token(list: str, name: str) -> bool {
+    let i: u64 = 0
+    let n = list.len()
+    let m = name.len()
+    if m == 0 { return false }
+    while i < n {
+        while i < n && is_attr_space(list.byte(i)) { i += 1 }
+        let start = i
+        while i < n && !is_attr_space(list.byte(i)) { i += 1 }
+        if i - start == m && list[start..i] == name { return true }
+    }
     false
 }
 
@@ -385,6 +417,15 @@ priv fn read_block(mut p: Reader, name: str, attrs: str, alone: bool, side: Side
                 out.push(.Alert { kind, blocks: read_blocks(mut p, name, side, depth + 1) })
                 return
             }
+            if is_suggestion_div(attrs) {
+                let body_start = p.at
+                let lines = read_suggestion(mut p, name)
+                if lines.len() > 0 {
+                    out.push(.Suggestion { lines })
+                    return
+                }
+                p.at = body_start
+            }
             for b in move read_blocks(mut p, name, side_of(attrs, side), depth + 1) { out.push(move b) }
         }
         _ => {
@@ -402,6 +443,339 @@ priv fn alert_of(attrs: str) -> Option<AlertKind> {
     if has_class(attrs, "markdown-alert-warning") { return .Some(.Warning) }
     if has_class(attrs, "markdown-alert-caution") { return .Some(.Caution) }
     .Some(.Note)
+}
+
+priv fn is_suggestion_div(attrs: str) -> bool {
+    has_class(attrs, "js-suggested-changes-blob") || has_class(attrs, "suggested-change")
+}
+
+/// Reads a GitHub suggested-change wrapper (`js-suggested-changes-blob` / `suggested-change`)
+/// through its closing `tag`, collecting diff rows from its embedded `<table>`.
+priv fn read_suggestion(mut p: Reader, tag: str) -> Vec<SuggestionLine> {
+    let lines: Vec<SuggestionLine> = []
+    let depth: u64 = 1
+    while depth > 0 {
+        match next(mut p) {
+            .End => break
+            .Close { name } => { if name == tag { depth -= 1 } }
+            .Words { .. } => {}
+            .Open { name, alone, .. } => {
+                if name == "table" && !alone {
+                    read_suggestion_table(mut p, mut lines)
+                } else if name == "svg" || name == "style" || name == "script" || name == "template" {
+                    if !alone { skip(mut p, name) }
+                } else if name == tag && !alone {
+                    depth += 1
+                }
+            }
+        }
+    }
+    lines
+}
+
+priv fn read_suggestion_table(mut p: Reader, mut lines: Vec<SuggestionLine>) {
+    let depth: u64 = 1
+    while depth > 0 {
+        match next(mut p) {
+            .End => return
+            .Close { name } => { if name == "table" { depth -= 1 } }
+            .Words { .. } => {}
+            .Open { name, alone, .. } => {
+                if name == "table" && !alone {
+                    depth += 1
+                } else if name == "tr" && !alone && depth == 1 {
+                    if read_suggestion_row(mut p) is .Some(line) {
+                        lines.push(move line)
+                    }
+                } else if name == "svg" || name == "style" || name == "script" || name == "template" {
+                    if !alone { skip(mut p, name) }
+                }
+            }
+        }
+    }
+}
+
+priv fn read_suggestion_row(mut p: Reader) -> Option<SuggestionLine> {
+    let del_line: u64 = 0
+    let add_line: u64 = 0
+    let first_num: u64 = 0
+    let second_num: u64 = 0
+    let num_cells: u64 = 0
+    let num_kind: Option<SuggestionKind> = .None
+    let has_code = false
+    let code_kind: Option<SuggestionKind> = .None
+    let text = ""
+    let tones: Vec<syntax.Span> = []
+    let from: u64 = 0
+    let to: u64 = 0
+
+    loop {
+        let back = p.at
+        match next(mut p) {
+            .End => break
+            .Close { name } => {
+                if name == "tr" { break }
+                if name == "table" { p.at = back; break }
+            }
+            .Words { .. } => {}
+            .Open { name, attrs, alone } => {
+                if name == "tr" { p.at = back; break }
+                if name == "td" || name == "th" {
+                    if is_suggestion_code_cell(attrs) {
+                        has_code = true
+                        let k = suggestion_code_kind(attrs)
+                        let td_is_inner = has_class(attrs, "blob-code-inner")
+                        if !alone {
+                            let (cell_text, cell_tones, cell_from, cell_to, inner_kind) = read_suggestion_code_cell(mut p, name, td_is_inner)
+                            text = move cell_text
+                            tones = move cell_tones
+                            from = cell_from
+                            to = cell_to
+                            code_kind = if k is .Some(_) { k } else { inner_kind }
+                        } else {
+                            text = ""
+                            tones = []
+                            from = 0
+                            to = 0
+                            code_kind = k
+                        }
+                    } else if is_suggestion_num_cell(attrs) {
+                        let raw_attr = attr(attrs, "data-line-number") ?? ""
+                        let cell_txt = if alone { "" } else { read_cell_plain(mut p, name) }
+                        let n = parse_line_num(raw_attr)
+                        if n == 0 { n = parse_line_num(cell_txt) }
+                        if has_class(attrs, "blob-num-deletion") {
+                            if n > 0 { del_line = n }
+                            if num_kind is .None { num_kind = .Some(.Del) }
+                        } else if has_class(attrs, "blob-num-addition") {
+                            if n > 0 { add_line = n }
+                            if num_kind is .None { num_kind = .Some(.Add) }
+                        } else if has_class(attrs, "blob-num-context") && num_kind is .None {
+                            num_kind = .Some(.Same)
+                        }
+                        if num_cells == 0 { first_num = n } else if num_cells == 1 { second_num = n }
+                        num_cells += 1
+                    } else if !alone {
+                        skip(mut p, name)
+                    }
+                } else if !alone {
+                    skip(mut p, name)
+                }
+            }
+        }
+    }
+
+    if !has_code { return .None }
+    let kind: SuggestionKind = match code_kind {
+        .Some(k) => k
+        .None => match num_kind {
+            .Some(k) => k
+            .None => .Same
+        }
+    }
+    let old_line = del_line
+    let new_line = add_line
+    match kind {
+        .Del => { if old_line == 0 { old_line = first_num } }
+        .Add => { if new_line == 0 { new_line = if num_cells >= 2 { second_num } else { first_num } } }
+        .Same => {
+            if num_cells >= 2 {
+                if old_line == 0 { old_line = first_num }
+                if new_line == 0 { new_line = second_num }
+            } else if num_cells == 1 {
+                if old_line == 0 { old_line = first_num }
+                if new_line == 0 { new_line = first_num }
+            }
+        }
+    }
+    .Some(SuggestionLine { kind, old_line, new_line, text, tones, from, to })
+}
+
+priv fn is_suggestion_code_cell(attrs: str) -> bool {
+    has_class(attrs, "blob-code-inner")
+        || has_class(attrs, "blob-code")
+        || has_class(attrs, "blob-code-deletion")
+        || has_class(attrs, "blob-code-addition")
+        || has_class(attrs, "blob-code-context")
+        || has_class(attrs, "js-blob-code-deletion")
+        || has_class(attrs, "js-blob-code-addition")
+        || has_class(attrs, "blob-code-marker-deletion")
+        || has_class(attrs, "blob-code-marker-addition")
+}
+
+priv fn is_suggestion_num_cell(attrs: str) -> bool {
+    has_class(attrs, "blob-num")
+        || has_class(attrs, "blob-num-deletion")
+        || has_class(attrs, "blob-num-addition")
+        || has_class(attrs, "blob-num-context")
+        || has_class(attrs, "blob-num-empty")
+        || attr(attrs, "data-line-number") is .Some(_)
+}
+
+priv fn suggestion_code_kind(attrs: str) -> Option<SuggestionKind> {
+    if has_class(attrs, "blob-code-deletion") || has_class(attrs, "js-blob-code-deletion") || has_class(attrs, "blob-code-marker-deletion") {
+        return .Some(.Del)
+    }
+    if has_class(attrs, "blob-code-addition") || has_class(attrs, "js-blob-code-addition") || has_class(attrs, "blob-code-marker-addition") {
+        return .Some(.Add)
+    }
+    if has_class(attrs, "blob-code-context") || has_class(attrs, "blob-code-marker-context") {
+        return .Some(.Same)
+    }
+    match attr(attrs, "data-code-marker") ?? "" {
+        "-" => .Some(.Del)
+        "+" => .Some(.Add)
+        " " => .Some(.Same)
+        _ => .None
+    }
+}
+
+priv fn parse_line_num(raw: str) -> u64 {
+    let t = raw.trim()
+    if t.is_empty() { return 0 }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { return 0 }
+    }
+    std.num.parse_u64(t) ?? 0
+}
+
+priv fn read_cell_plain(mut p: Reader, cell_tag: str) -> str {
+    let out = ""
+    let depth: u64 = 1
+    loop {
+        let back = p.at
+        match next(mut p) {
+            .End => break
+            .Close { name } => {
+                if name == cell_tag {
+                    depth -= 1
+                    if depth == 0 { break }
+                } else if name == "tr" || name == "table" {
+                    p.at = back
+                    break
+                }
+            }
+            .Open { name, alone, .. } => {
+                if name == cell_tag && !alone { depth += 1 }
+                else if (name == "td" || name == "th" || name == "tr") && depth == 1 {
+                    p.at = back
+                    break
+                } else if name == "svg" || name == "style" || name == "script" || name == "template" {
+                    if !alone { skip(mut p, name) }
+                }
+            }
+            .Words { text } => out.push(text)
+        }
+    }
+    out
+}
+
+/// Reads the code content of one suggested-change `<td>`, preserving leading indentation and
+/// internal whitespace (expanding tabs to 4-column stops like `read_pre`), syntax tones, and
+/// intraline `class="x"` highlight bounds.
+priv fn read_suggestion_code_cell(mut p: Reader, cell_tag: str, td_is_inner: bool) -> (str, Vec<syntax.Span>, u64, u64, Option<SuggestionKind>) {
+    let text = ""
+    let col: u64 = 0
+    let tones: Vec<syntax.Span> = []
+    let tone_stack: Vec<syntax.Tone> = [.Plain]
+    let x_stack: Vec<bool> = [false]
+    let has_x = false
+    let x_from: u64 = 0
+    let x_to: u64 = 0
+    let inner_kind: Option<SuggestionKind> = .None
+    let saw_inner = td_is_inner
+    let cell_depth: u64 = 1
+
+    loop {
+        let back = p.at
+        match next(mut p) {
+            .End => break
+            .Close { name } => {
+                if name == cell_tag {
+                    cell_depth -= 1
+                    if cell_depth == 0 { break }
+                } else if name == "tr" || name == "table" {
+                    p.at = back
+                    break
+                } else if name == "span" && tone_stack.len() > 1 {
+                    let _ = try tone_stack.pop()
+                    let _ = try x_stack.pop()
+                }
+            }
+            .Open { name, attrs, alone } => {
+                if name == cell_tag && !alone {
+                    cell_depth += 1
+                } else if (name == "td" || name == "th" || name == "tr") && cell_depth == 1 {
+                    p.at = back
+                    break
+                } else if name == "svg" || name == "style" || name == "script" || name == "template" || name == "button" {
+                    if !alone { skip(mut p, name) }
+                } else if name == "span" {
+                    if inner_kind is .None {
+                        if suggestion_code_kind(attrs) is .Some(k) { inner_kind = .Some(k) }
+                    }
+                    if !saw_inner && has_class(attrs, "blob-code-inner") {
+                        saw_inner = true
+                        if text.trim().is_empty() {
+                            text = ""
+                            col = 0
+                            tones.clear()
+                            has_x = false
+                            x_from = 0
+                            x_to = 0
+                        }
+                    }
+                    if !alone {
+                        let cls = attr(attrs, "class") ?? ""
+                        let cur_tone = tone_stack[tone_stack.len() - 1]
+                        let cur_x = x_stack[x_stack.len() - 1]
+                        tone_stack.push(tone_of(cls, cur_tone))
+                        x_stack.push(cur_x || has_token(cls, "x"))
+                    }
+                }
+            }
+            .Words { text: raw } => {
+                let tone = tone_stack[tone_stack.len() - 1]
+                let in_x = x_stack[x_stack.len() - 1]
+                let clean = strip_line_breaks(raw)
+                if clean.is_empty() { continue }
+                let expanded = untab(clean, col)
+                let start = text.len()
+                text.push(expanded)
+                let end = text.len()
+                col += cells(expanded)
+                if end > start {
+                    let n = tones.len()
+                    if n > 0 && tones[n - 1].tone == tone && tones[n - 1].end == start {
+                        tones[n - 1] = syntax.Span { start: tones[n - 1].start, end, tone }
+                    } else {
+                        tones.push(syntax.Span { start, end, tone })
+                    }
+                    if in_x {
+                        if !has_x {
+                            has_x = true
+                            x_from = start
+                            x_to = end
+                        } else {
+                            x_to = end
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (text, tones, x_from, x_to, inner_kind)
+}
+
+priv fn strip_line_breaks(s: str) -> str {
+    if !s.contains("\n") && !s.contains("\r") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != '\n' && c != '\r' { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
 }
 
 priv fn read_list(mut p: Reader, name: str, attrs: str, side: Side, depth: u64) -> Block {
@@ -739,19 +1113,17 @@ priv fn code_lang_attr(attrs: str) -> str {
 }
 
 priv fn tone_of(class: str, outer: syntax.Tone) -> syntax.Tone {
-    match class {
-        "pl-c" | "pl-c pl-c1" => .Comment
-        "pl-c1" => .Constant
-        "pl-en" | "pl-e" => .Function
-        "pl-ent" => .Property
-        "pl-k" => .Keyword
-        "pl-s" | "pl-pds" | "pl-s1 pl-pds" => .StringLit
-        "pl-v" => .Type
-        "pl-mi1" => .Addition
-        "pl-md" => .Deletion
-        "pl-s1" | "pl-smi" => .Plain
-        _ => outer
-    }
+    if has_token(class, "pl-c") { return .Comment }
+    if has_token(class, "pl-s") || has_token(class, "pl-pds") { return .StringLit }
+    if has_token(class, "pl-k") { return .Keyword }
+    if has_token(class, "pl-en") || has_token(class, "pl-e") { return .Function }
+    if has_token(class, "pl-ent") { return .Property }
+    if has_token(class, "pl-c1") { return .Constant }
+    if has_token(class, "pl-v") { return .Type }
+    if has_token(class, "pl-mi1") { return .Addition }
+    if has_token(class, "pl-md") { return .Deletion }
+    if has_token(class, "pl-s1") || has_token(class, "pl-smi") { return .Plain }
+    outer
 }
 
 /// Inline content being gathered. White space runs collapse to one space, as in a browser.
@@ -794,7 +1166,7 @@ priv fn Flow.trim(mut f: Flow) {
         let blank = match f.text[n - 1] {
             .Text { text, .. } => text.trim().is_empty()
             .Break => true
-            .Image { .. } | .Chip { .. } => false
+            .Image { .. } | .Chip { .. } | .State { .. } => false
         }
         if !blank { break }
         f.text.truncate(n - 1)

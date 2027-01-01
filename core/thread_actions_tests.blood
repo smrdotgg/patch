@@ -9,6 +9,10 @@ layer RecordingSend(sent: std.sync.Channel<str>, move answer: Result<str, patch.
             .Graph { query, .. } => "GRAPH $query"
             .Rest { path, .. } => "GET $path"
             .Post { path, body, accept } => "POST $path $body$accept"
+            .Patch { path, body, accept } => "PATCH $path $body$accept"
+            .Put { path, body, accept } => "PUT $path $body$accept"
+            .Delete { path, accept } => "DELETE $path $accept"
+            .Upload { url, content_type, .. } => "UPLOAD $url $content_type"
         }
         let _ = sent.try_send(words)
         match answer {
@@ -49,7 +53,7 @@ test "ReactionKind helpers cover all 8 GitHub reactions in order" {
     assert patch.ReactionKind.Rocket.emoji() == "🚀" && patch.ReactionKind.Rocket.api() == "ROCKET" && patch.ReactionKind.Rocket.label() == "Rocket"
     assert patch.ReactionKind.Eyes.emoji() == "👀" && patch.ReactionKind.Eyes.api() == "EYES" && patch.ReactionKind.Eyes.label() == "Eyes"
     assert patch.ReactionKind.parse("UNKNOWN") is .None
-    assert patch.CACHE_VERSION == 2
+    assert patch.CACHE_VERSION == 10
 }
 
 test "Thread, Events, and ReviewThreads parse ids, raw bodies, viewer permissions, lock state, and reactionGroups" {
@@ -93,7 +97,7 @@ test "Thread, Events, and ReviewThreads parse ids, raw bodies, viewer permission
     }
     let rt_queries = std.sync.Channel.into_vec(move sent_rt)
     assert rt_queries[0].contains("viewerCanDelete") && rt_queries[0].contains("viewerHasReacted")
-    let .Ok(.ReviewThreads { threads }) = got_rt else { assert false; return }
+    let .Ok(.ReviewThreads { threads, .. }) = got_rt else { assert false; return }
     assert threads.len() == 1 && threads[0].comments.len() == 1
     let rc = threads[0].comments[0]
     assert rc.id == "PRRC_1" && rc.raw == "Nit: rename" && rc.can_edit && rc.can_delete && rc.can_react && rc.is_mine
@@ -452,14 +456,14 @@ test "Store.apply_reaction, apply_comment_edit, apply_comment_delete, apply_comm
     assert s.apply_reaction(r, 7, "PRRC_1", rx.clone())
     assert s.thread(r, 7) is .Some(t) && t.opening.reactions == rx && t.events[0] is .Comment { comment: c0 } && c0.reactions == rx && t.events[1] is .Review { comment: r0, .. } && r0.reactions == rx
     assert s.look(q_events.clone()) is .Some(.Events { events: pe, .. }) && pe[0] is .Comment { comment: pc } && pc.reactions == rx
-    assert s.look(q_rt.clone()) is .Some(.ReviewThreads { threads: rts }) && rts[0].comments[0].reactions == rx
+    assert s.look(q_rt.clone()) is .Some(.ReviewThreads { threads: rts, .. }) && rts[0].comments[0].reactions == rx
 
     // 2. apply_comment_edit on opening, review, and review comment.
     assert s.apply_comment_edit(r, 7, "I_7", "Edited opening", patch.Doc.from_html("<p>Edited opening</p>"))
     assert s.apply_comment_edit(r, 7, "PRR_1", "Edited review", patch.Doc.from_html("<p>Edited review</p>"))
     assert s.apply_comment_edit(r, 7, "PRRC_2", "Edited inline", patch.Doc.from_html("<p>Edited inline</p>"))
     assert s.thread(r, 7) is .Some(t) && t.opening.raw == "Edited opening" && t.events[1] is .Review { comment: r0, .. } && r0.raw == "Edited review"
-    assert s.look(q_rt.clone()) is .Some(.ReviewThreads { threads: rts }) && rts[0].comments[1].raw == "Edited inline"
+    assert s.look(q_rt.clone()) is .Some(.ReviewThreads { threads: rts, .. }) && rts[0].comments[1].raw == "Edited inline"
 
     // 3. apply_comment_add appends to the loaded tail Events page and increments comments count.
     assert s.apply_comment_add(r, 7, make_comment("IC_3", "third"))
@@ -469,10 +473,10 @@ test "Store.apply_reaction, apply_comment_edit, apply_comment_delete, apply_comm
     // 4. apply_comment_delete removes from Thread.events, paginated Events, and ReviewThreads, decrementing Thread.comments only for IssueComments.
     assert s.apply_comment_delete(r, 7, "PRRC_1")
     assert s.thread(r, 7) is .Some(t) && t.comments == 3
-    assert s.look(q_rt.clone()) is .Some(.ReviewThreads { threads: rts }) && rts.len() == 1 && rts[0].comments.len() == 1 && rts[0].comments[0].id == "PRRC_2"
+    assert s.look(q_rt.clone()) is .Some(.ReviewThreads { threads: rts, .. }) && rts.len() == 1 && rts[0].comments.len() == 1 && rts[0].comments[0].id == "PRRC_2"
     // Deleting the last comment in a ReviewThread removes the empty ReviewThread.
     assert s.apply_comment_delete(r, 7, "PRRC_2")
-    assert s.look(q_rt.clone()) is .Some(.ReviewThreads { threads: rts }) && rts.len() == 0
+    assert s.look(q_rt.clone()) is .Some(.ReviewThreads { threads: rts, .. }) && rts.len() == 0
 
     assert s.apply_comment_delete(r, 7, "IC_1")
     assert s.thread(r, 7) is .Some(t) && t.comments == 2 && t.events.len() == 1
@@ -633,7 +637,7 @@ fn clean_fake_gh(program: str) needs { std.sys.Process } {
     let _ = try std.sys.run_bytes(cmd, 0)
 }
 
-fn add_via_cli(script: str) -> Result<patch.Comment, patch.ApiError> needs { std.sys.Process } {
+fn add_via_cli(script: str) -> Result<patch.Comment, patch.ApiError> needs { std.sys.Process, std.sys.Fs } {
     let gh = fake_gh(script)
     defer clean_fake_gh(gh)
     provide { patch.GitHub.Cli(gh.clone()) } {
@@ -772,4 +776,140 @@ test "Store.apply_comment_delete removes all copies across cached pages and pend
     assert s.apply_comment_delete(r, 7, "IC_pend")
     assert s.thread(r, 7) is .Some(t) && t.comments == 4
     assert event_ids(s, r, 7) == ["IC_keep"]
+}
+
+test "Thread, Events, and ReviewThreads parse pending reviews/comments and minimized comments" {
+    let pr_nodes: Vec<str> = [
+        "{\"__typename\":\"PullRequestReview\",\"id\":\"PRR_pend\",\"databaseId\":701,\"author\":{\"__typename\":\"User\",\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"\"},\"authorAssociation\":\"COLLABORATOR\",\"state\":\"PENDING\",\"createdAt\":\"2026-12-31T01:02:03Z\",\"submittedAt\":null,\"body\":\"Draft review\",\"bodyHTML\":\"<p>Draft review</p>\",\"isMinimized\":false,\"minimizedReason\":null,\"viewerCanUpdate\":true,\"viewerCanDelete\":true,\"viewerCanReact\":false,\"viewerDidAuthor\":true,\"reactionGroups\":[]}",
+        "{\"__typename\":\"PullRequestReview\",\"id\":\"PRR_min\",\"databaseId\":702,\"author\":{\"__typename\":\"User\",\"login\":\"alice\",\"avatarUrl\":\"\"},\"authorAssociation\":\"MEMBER\",\"state\":\"COMMENTED\",\"createdAt\":\"2026-12-31T02:00:00Z\",\"submittedAt\":\"2026-12-31T02:05:00Z\",\"body\":\"Old review\",\"bodyHTML\":\"<p>Old review</p>\",\"isMinimized\":true,\"minimizedReason\":\"outdated\",\"viewerCanUpdate\":false,\"viewerCanDelete\":false,\"viewerCanReact\":true,\"viewerDidAuthor\":false,\"reactionGroups\":[]}",
+        "{\"__typename\":\"IssueComment\",\"id\":\"IC_outdated\",\"author\":{\"__typename\":\"User\",\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"\"},\"authorAssociation\":\"COLLABORATOR\",\"createdAt\":\"2026-12-31T03:00:00Z\",\"body\":\"Obsolete steps\",\"bodyHTML\":\"<p>Obsolete steps</p>\",\"isMinimized\":true,\"minimizedReason\":\"outdated\",\"viewerCanUpdate\":false,\"viewerCanDelete\":false,\"viewerCanReact\":false,\"viewerDidAuthor\":false,\"reactionGroups\":[]}",
+        "{\"__typename\":\"IssueComment\",\"id\":\"IC_offtopic\",\"author\":{\"__typename\":\"User\",\"login\":\"u\",\"avatarUrl\":\"\"},\"authorAssociation\":\"NONE\",\"createdAt\":\"2026-12-31T03:01:00Z\",\"body\":\"b\",\"bodyHTML\":\"<p>b</p>\",\"isMinimized\":true,\"minimizedReason\":\"off-topic\",\"viewerCanUpdate\":false,\"viewerCanDelete\":false,\"viewerCanReact\":false,\"viewerDidAuthor\":false,\"reactionGroups\":[]}",
+        "{\"__typename\":\"IssueComment\",\"id\":\"IC_resolved\",\"author\":{\"__typename\":\"User\",\"login\":\"u\",\"avatarUrl\":\"\"},\"authorAssociation\":\"NONE\",\"createdAt\":\"2026-12-31T03:02:00Z\",\"body\":\"b\",\"bodyHTML\":\"<p>b</p>\",\"isMinimized\":true,\"minimizedReason\":\"resolved\",\"viewerCanUpdate\":false,\"viewerCanDelete\":false,\"viewerCanReact\":false,\"viewerDidAuthor\":false,\"reactionGroups\":[]}",
+        "{\"__typename\":\"IssueComment\",\"id\":\"IC_spam\",\"author\":{\"__typename\":\"User\",\"login\":\"u\",\"avatarUrl\":\"\"},\"authorAssociation\":\"NONE\",\"createdAt\":\"2026-12-31T03:03:00Z\",\"body\":\"b\",\"bodyHTML\":\"<p>b</p>\",\"isMinimized\":true,\"minimizedReason\":\"spam\",\"viewerCanUpdate\":false,\"viewerCanDelete\":false,\"viewerCanReact\":false,\"viewerDidAuthor\":false,\"reactionGroups\":[]}",
+        "{\"__typename\":\"IssueComment\",\"id\":\"IC_abuse\",\"author\":{\"__typename\":\"User\",\"login\":\"u\",\"avatarUrl\":\"\"},\"authorAssociation\":\"NONE\",\"createdAt\":\"2026-12-31T03:04:00Z\",\"body\":\"b\",\"bodyHTML\":\"<p>b</p>\",\"isMinimized\":true,\"minimizedReason\":\"abuse\",\"viewerCanUpdate\":false,\"viewerCanDelete\":false,\"viewerCanReact\":false,\"viewerDidAuthor\":false,\"reactionGroups\":[]}",
+        "{\"__typename\":\"IssueComment\",\"id\":\"IC_dup\",\"author\":{\"__typename\":\"User\",\"login\":\"u\",\"avatarUrl\":\"\"},\"authorAssociation\":\"NONE\",\"createdAt\":\"2026-12-31T03:05:00Z\",\"body\":\"b\",\"bodyHTML\":\"<p>b</p>\",\"isMinimized\":true,\"minimizedReason\":\"duplicate\",\"viewerCanUpdate\":false,\"viewerCanDelete\":false,\"viewerCanReact\":false,\"viewerDidAuthor\":false,\"reactionGroups\":[]}",
+        "{\"__typename\":\"IssueComment\",\"id\":\"IC_empty\",\"author\":{\"__typename\":\"User\",\"login\":\"u\",\"avatarUrl\":\"\"},\"authorAssociation\":\"NONE\",\"createdAt\":\"2026-12-31T03:06:00Z\",\"body\":\"b\",\"bodyHTML\":\"<p>b</p>\",\"isMinimized\":true,\"minimizedReason\":\"\",\"viewerCanUpdate\":false,\"viewerCanDelete\":false,\"viewerCanReact\":false,\"viewerDidAuthor\":false,\"reactionGroups\":[]}",
+        "{\"__typename\":\"IssueComment\",\"id\":\"IC_null\",\"author\":{\"__typename\":\"User\",\"login\":\"u\",\"avatarUrl\":\"\"},\"authorAssociation\":\"NONE\",\"createdAt\":\"2026-12-31T03:07:00Z\",\"body\":\"b\",\"bodyHTML\":\"<p>b</p>\",\"isMinimized\":true,\"minimizedReason\":null,\"viewerCanUpdate\":false,\"viewerCanDelete\":false,\"viewerCanReact\":false,\"viewerDidAuthor\":false,\"reactionGroups\":[]}",
+        "{\"__typename\":\"IssueComment\",\"id\":\"IC_normal\",\"author\":{\"__typename\":\"User\",\"login\":\"u\",\"avatarUrl\":\"\"},\"authorAssociation\":\"NONE\",\"createdAt\":\"2026-12-31T03:08:00Z\",\"body\":\"b\",\"bodyHTML\":\"<p>b</p>\",\"isMinimized\":false,\"minimizedReason\":\"outdated\",\"viewerCanUpdate\":false,\"viewerCanDelete\":false,\"viewerCanReact\":false,\"viewerDidAuthor\":false,\"reactionGroups\":[]}",
+    ]
+    let pr_json = "{\"data\":{\"repository\":{\"issueOrPullRequest\":{\"__typename\":\"PullRequest\",\"id\":\"PR_27\",\"number\":27,\"title\":\"Review in progress\",\"state\":\"OPEN\",\"isDraft\":false,\"locked\":false,\"viewerCanClose\":true,\"viewerCanReopen\":false,\"viewerCanUpdate\":true,\"viewerCanReact\":true,\"viewerDidAuthor\":false,\"author\":{\"__typename\":\"User\",\"login\":\"smrdotgg\",\"avatarUrl\":\"\"},\"authorAssociation\":\"OWNER\",\"createdAt\":\"2026-12-30T10:00:00Z\",\"body\":\"PR body\",\"bodyHTML\":\"<p>PR body</p>\",\"reactionGroups\":[],\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"milestone\":null,\"participants\":{\"totalCount\":2,\"nodes\":[]},\"comments\":{\"totalCount\":8},\"headRefName\":\"feat\",\"baseRefName\":\"main\",\"headRepositoryOwner\":{\"login\":\"smrdotgg\"},\"additions\":2,\"deletions\":0,\"changedFiles\":1,\"commits\":{\"totalCount\":1},\"mergedAt\":null,\"mergedBy\":null,\"reviewDecision\":null,\"mergeable\":\"MERGEABLE\",\"linked\":{\"nodes\":[]},\"reviewRequests\":{\"nodes\":[]},\"latestReviews\":{\"nodes\":[]},\"last\":{\"nodes\":[]},\"events\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[${std.text.join(pr_nodes, ",")}]}}}}}"
+
+    let sent_t = std.sync.Channel.new<str>(4)
+    let got_t: Result<patch.Answer, patch.ApiError> = provide { RecordingSend(sent_t, .Ok(pr_json)) } {
+        try patch.Query.Thread { repo: repo(), number: 27 }.run()
+    }
+    let t_queries = std.sync.Channel.into_vec(move sent_t)
+    assert t_queries.len() == 1
+    assert t_queries[0].contains("isMinimized minimizedReason")
+    assert t_queries[0].contains("state createdAt submittedAt")
+
+    let .Ok(.Thread { thread }) = got_t else { assert false; return }
+    assert !thread.opening.is_pending && !thread.opening.is_minimized && thread.opening.minimized_reason.is_empty()
+    assert thread.events.len() == 11
+
+    // Pending PullRequestReview with submittedAt: null falls back to createdAt and flags is_pending.
+    assert thread.events[0] is .Review { id: 701, state: .Pending, comment: pr_pend }
+        && pr_pend.id == "PRR_pend"
+        && pr_pend.is_pending
+        && !pr_pend.is_minimized
+        && pr_pend.minimized_reason.is_empty()
+        && pr_pend.at == patch.epoch("2026-12-31T01:02:03Z")
+
+    // Submitted minimized PullRequestReview.
+    assert thread.events[1] is .Review { id: 702, state: .Commented, comment: pr_min }
+        && !pr_min.is_pending
+        && pr_min.is_minimized
+        && pr_min.minimized_reason == "outdated"
+        && pr_min.at == patch.epoch("2026-12-31T02:05:00Z")
+
+    // IssueComments covering every minimizedReason plus empty, null, and non-minimized.
+    let expected_reasons: Vec<(str, bool, str)> = [
+        ("IC_outdated", true, "outdated"),
+        ("IC_offtopic", true, "off-topic"),
+        ("IC_resolved", true, "resolved"),
+        ("IC_spam", true, "spam"),
+        ("IC_abuse", true, "abuse"),
+        ("IC_dup", true, "duplicate"),
+        ("IC_empty", true, ""),
+        ("IC_null", true, ""),
+        ("IC_normal", false, ""),
+    ]
+    for i in 0..expected_reasons.len() {
+        let (want_id, want_min, want_reason) = expected_reasons[i]
+        assert thread.events[i + 2] is .Comment { comment: c }
+            && c.id == want_id
+            && !c.is_pending
+            && c.is_minimized == want_min
+            && c.minimized_reason == want_reason
+    }
+
+    // Paginated Events query parses pending review & minimized comment identically.
+    let ev_json = "{\"data\":{\"repository\":{\"issueOrPullRequest\":{\"__typename\":\"PullRequest\",\"number\":27,\"events\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"__typename\":\"PullRequestReview\",\"id\":\"PRR_p2\",\"databaseId\":703,\"author\":{\"__typename\":\"User\",\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"\"},\"authorAssociation\":\"COLLABORATOR\",\"state\":\"PENDING\",\"createdAt\":\"2026-12-31T04:00:00Z\",\"submittedAt\":null,\"body\":\"\",\"bodyHTML\":\"\",\"isMinimized\":false,\"minimizedReason\":null,\"viewerCanUpdate\":true,\"viewerCanDelete\":true,\"viewerCanReact\":false,\"viewerDidAuthor\":true,\"reactionGroups\":[]},{\"__typename\":\"IssueComment\",\"id\":\"IC_p2\",\"author\":{\"__typename\":\"User\",\"login\":\"alice\",\"avatarUrl\":\"\"},\"authorAssociation\":\"MEMBER\",\"createdAt\":\"2026-12-31T04:05:00Z\",\"body\":\"dup\",\"bodyHTML\":\"<p>dup</p>\",\"isMinimized\":true,\"minimizedReason\":\"duplicate\",\"viewerCanUpdate\":false,\"viewerCanDelete\":false,\"viewerCanReact\":false,\"viewerDidAuthor\":false,\"reactionGroups\":[]}]}}}}}"
+    let sent_e = std.sync.Channel.new<str>(4)
+    let got_e: Result<patch.Answer, patch.ApiError> = provide { RecordingSend(sent_e, .Ok(ev_json)) } {
+        try patch.Query.Events { repo: repo(), number: 27, after: "CUR1" }.run()
+    }
+    std.sync.Channel.release(move sent_e)
+    let .Ok(.Events { events: evs, .. }) = got_e else { assert false; return }
+    assert evs.len() == 2
+    assert evs[0] is .Review { id: 703, state: .Pending, comment: ep } && ep.is_pending && ep.at == patch.epoch("2026-12-31T04:00:00Z")
+    assert evs[1] is .Comment { comment: ec } && !ec.is_pending && ec.is_minimized && ec.minimized_reason == "duplicate"
+
+    // ReviewThreads: pending review thread, mixed submitted+pending thread, and minimized review comments.
+    let rt_t1_comments: Vec<str> = [
+        "{\"id\":\"PRRC_pend_1\",\"state\":\"PENDING\",\"diffHunk\":\"@@ -0,0 +1,1 @@\\n+hello\",\"author\":{\"__typename\":\"User\",\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"\"},\"authorAssociation\":\"COLLABORATOR\",\"createdAt\":\"2026-12-31T01:02:03Z\",\"body\":\"Unpublished comment\",\"bodyHTML\":\"<p>Unpublished comment</p>\",\"isMinimized\":false,\"minimizedReason\":null,\"viewerCanUpdate\":true,\"viewerCanDelete\":true,\"viewerCanReact\":false,\"viewerDidAuthor\":true,\"reactionGroups\":[],\"pullRequestReview\":{\"databaseId\":701,\"state\":\"PENDING\"}}",
+    ]
+    let rt_t2_comments: Vec<str> = [
+        "{\"id\":\"PRRC_sub_min\",\"state\":\"SUBMITTED\",\"diffHunk\":\"@@ -40,1 +40,3 @@\\n+x\",\"author\":{\"__typename\":\"User\",\"login\":\"alice\",\"avatarUrl\":\"\"},\"authorAssociation\":\"MEMBER\",\"createdAt\":\"2026-12-31T02:00:00Z\",\"body\":\"Stale nit\",\"bodyHTML\":\"<p>Stale nit</p>\",\"isMinimized\":true,\"minimizedReason\":\"resolved\",\"viewerCanUpdate\":false,\"viewerCanDelete\":false,\"viewerCanReact\":true,\"viewerDidAuthor\":false,\"reactionGroups\":[],\"pullRequestReview\":{\"databaseId\":702,\"state\":\"COMMENTED\"}}",
+        "{\"id\":\"PRRC_pend_reply\",\"state\":\"PENDING\",\"diffHunk\":\"@@ -40,1 +40,3 @@\\n+x\",\"author\":{\"__typename\":\"User\",\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"\"},\"authorAssociation\":\"COLLABORATOR\",\"createdAt\":\"2026-12-31T02:10:00Z\",\"body\":\"Draft reply\",\"bodyHTML\":\"<p>Draft reply</p>\",\"isMinimized\":false,\"minimizedReason\":null,\"viewerCanUpdate\":true,\"viewerCanDelete\":true,\"viewerCanReact\":false,\"viewerDidAuthor\":true,\"reactionGroups\":[],\"pullRequestReview\":null}",
+        "{\"id\":\"PRRC_review_pend_fallback\",\"state\":\"SUBMITTED\",\"diffHunk\":\"@@ -40,1 +40,3 @@\\n+x\",\"author\":{\"__typename\":\"User\",\"login\":\"johnrobertsimpson\",\"avatarUrl\":\"\"},\"authorAssociation\":\"COLLABORATOR\",\"createdAt\":\"2026-12-31T02:11:00Z\",\"body\":\"Fallback draft\",\"bodyHTML\":\"<p>Fallback draft</p>\",\"isMinimized\":true,\"minimizedReason\":\"off-topic\",\"viewerCanUpdate\":true,\"viewerCanDelete\":true,\"viewerCanReact\":false,\"viewerDidAuthor\":true,\"reactionGroups\":[],\"pullRequestReview\":{\"databaseId\":701,\"state\":\"PENDING\"}}",
+    ]
+    let rt_nodes: Vec<str> = [
+        "{\"path\":\"examples/review.txt\",\"line\":1,\"originalLine\":1,\"diffSide\":\"RIGHT\",\"isResolved\":false,\"isOutdated\":false,\"comments\":{\"nodes\":[${std.text.join(rt_t1_comments, ",")}]}}",
+        "{\"path\":\"src/app.blood\",\"line\":42,\"originalLine\":42,\"diffSide\":\"RIGHT\",\"isResolved\":false,\"isOutdated\":false,\"comments\":{\"nodes\":[${std.text.join(rt_t2_comments, ",")}]}}",
+    ]
+    let rt_json = "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[${std.text.join(rt_nodes, ",")}]}}}}}"
+
+    let sent_rt = std.sync.Channel.new<str>(4)
+    let got_rt: Result<patch.Answer, patch.ApiError> = provide { RecordingSend(sent_rt, .Ok(rt_json)) } {
+        try patch.Query.ReviewThreads { repo: repo(), number: 27 }.run()
+    }
+    let rt_queries = std.sync.Channel.into_vec(move sent_rt)
+    assert rt_queries.len() == 1
+    assert rt_queries[0].contains("id state diffHunk")
+    assert rt_queries[0].contains("isMinimized minimizedReason")
+    assert rt_queries[0].contains("pullRequestReview{databaseId state}")
+
+    let .Ok(.ReviewThreads { threads, .. }) = got_rt else { assert false; return }
+    assert threads.len() == 2
+    assert threads[0].review == 701 && threads[0].comments.len() == 1
+    assert threads[0].comments[0].id == "PRRC_pend_1" && threads[0].comments[0].is_pending && !threads[0].comments[0].is_minimized && threads[0].comments[0].minimized_reason.is_empty()
+
+    assert threads[1].review == 702 && threads[1].comments.len() == 3
+    let r0 = threads[1].comments[0]
+    let r1 = threads[1].comments[1]
+    let r2 = threads[1].comments[2]
+    assert r0.id == "PRRC_sub_min" && !r0.is_pending && r0.is_minimized && r0.minimized_reason == "resolved"
+    assert r1.id == "PRRC_pend_reply" && r1.is_pending && !r1.is_minimized && r1.minimized_reason.is_empty()
+    assert r2.id == "PRRC_review_pend_fallback" && r2.is_pending && r2.is_minimized && r2.minimized_reason == "off-topic"
+}
+
+test "edit_comment queries and preserves pending and minimized metadata on reviews and comments" {
+    let review_resp = "{\"data\":{\"updatePullRequestReview\":{\"pullRequestReview\":{\"id\":\"PRR_1\",\"author\":{\"__typename\":\"User\",\"login\":\"mona\",\"avatarUrl\":\"\"},\"authorAssociation\":\"MEMBER\",\"state\":\"PENDING\",\"createdAt\":\"2026-12-31T01:00:00Z\",\"submittedAt\":null,\"body\":\"Draft edit\",\"bodyHTML\":\"<p>Draft edit</p>\",\"isMinimized\":true,\"minimizedReason\":\"outdated\",\"viewerCanUpdate\":true,\"viewerCanDelete\":true,\"viewerCanReact\":false,\"viewerDidAuthor\":true,\"reactionGroups\":[]}}}}"
+    let s1 = std.sync.Channel.new<str>(4)
+    let g1 = provide { RecordingSend(s1, .Ok(review_resp)) } {
+        try patch.edit_comment(.Review, "PRR_1", "Draft edit")
+    }
+    let q1 = patch.text(sent_json(std.sync.Channel.into_vec(move s1)[0]), "query")
+    assert q1.contains("state createdAt submittedAt") && q1.contains("isMinimized minimizedReason")
+    assert g1 is .Ok(c) && c.is_pending && c.is_minimized && c.minimized_reason == "outdated" && c.at == patch.epoch("2026-12-31T01:00:00Z")
+
+    let rc_resp = "{\"data\":{\"updatePullRequestReviewComment\":{\"pullRequestReviewComment\":{\"id\":\"PRRC_1\",\"state\":\"PENDING\",\"author\":{\"__typename\":\"User\",\"login\":\"mona\",\"avatarUrl\":\"\"},\"authorAssociation\":\"MEMBER\",\"createdAt\":\"2026-12-31T01:05:00Z\",\"body\":\"Draft inline\",\"bodyHTML\":\"<p>Draft inline</p>\",\"isMinimized\":false,\"minimizedReason\":null,\"viewerCanUpdate\":true,\"viewerCanDelete\":true,\"viewerCanReact\":false,\"viewerDidAuthor\":true,\"reactionGroups\":[],\"pullRequestReview\":{\"state\":\"PENDING\"}}}}}"
+    let s2 = std.sync.Channel.new<str>(4)
+    let g2 = provide { RecordingSend(s2, .Ok(rc_resp)) } {
+        try patch.edit_comment(.ReviewComment, "PRRC_1", "Draft inline")
+    }
+    let q2 = patch.text(sent_json(std.sync.Channel.into_vec(move s2)[0]), "query")
+    assert q2.contains("id state author") && q2.contains("isMinimized minimizedReason") && q2.contains("pullRequestReview{state}")
+    assert g2 is .Ok(c) && c.is_pending && !c.is_minimized && c.minimized_reason.is_empty()
 }

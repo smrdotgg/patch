@@ -14,11 +14,25 @@ pub fn RepoId.parse(s: str) -> Option<RepoId> {
     .Some(RepoId { owner: parts[0].clone(), name: parts[1].clone() })
 }
 
-/// A person, a bot, or a commit's author who has no account (then `avatar` is empty).
+/// What a name belongs to. Only an account has a profile: `.Name` is a commit's author without one, or a team.
+@derive(Copy, Eq, Show)
+pub enum ActorKind { Account, Bot, Name }
+
+/// A person, a bot, or a commit's author who has no account (then `avatar` is mostly empty).
 @derive(Eq, Show)
-pub struct Actor { pub login: str, pub avatar: str }
+pub struct Actor { pub login: str, pub avatar: str, pub name: str = "", pub kind: ActorKind = ActorKind.Account }
 
 pub fn Actor.nobody() -> Actor { Actor { login: "ghost", avatar: "" } }
+
+/// Where they are on github.com. Empty for a name that belongs to no account. A bot is an app there, and
+/// only some answers have the `[bot]` after its name, which the app's address is without.
+pub fn Actor.url(a: Actor) -> str {
+    if a.login.is_empty() || a.kind == .Name { return "" }
+    let is_bot = a.login.ends_with("[bot]")
+    let name = if is_bot { a.login[0..(a.login.len() - 5)].clone() } else { a.login.clone() }
+    if name.is_empty() { return "" }
+    if is_bot || a.kind == .Bot { "https://github.com/apps/${encoded(name)}" } else { "https://github.com/${encoded(name)}" }
+}
 
 /// `about` is empty where only the label's name and colour were asked for.
 pub struct Label { pub name: str, pub color: u32, pub about: str }
@@ -35,6 +49,12 @@ pub struct RepoCard {
     pub is_fork: bool
     pub is_archived: bool
     pub pushed: i64
+    pub is_template: bool = false
+    pub parent: str = ""
+    pub license: str = ""
+    pub topics: Vec<str> = []
+    pub open_issues: u64 = 0
+    pub open_pulls: u64 = 0
 }
 
 pub struct RepoInfo {
@@ -44,6 +64,7 @@ pub struct RepoInfo {
     pub homepage: str
     pub is_private: bool
     pub is_archived: bool
+    pub has_issues: bool = true
     pub is_fork: bool
     pub is_template: bool
     pub parent: str
@@ -157,9 +178,19 @@ pub struct Commit {
     pub title: str
     pub body: str
     pub author: Actor
+    /// All unique authors of the commit in order (primary author followed by co-authors).
+    /// May be empty on synthetic commits constructed with only `author`; prefer `c.all_authors()`.
+    pub authors: Vec<Actor> = []
     pub at: i64
     pub check: Check
     pub parents: Vec<str>
+}
+
+/// All unique authors of this commit in order, falling back to `[c.author]` when `c.authors` was not populated.
+pub fn Commit.all_authors(c: Commit) -> Vec<Actor> {
+    if c.authors.len() > 0 { return c.authors.clone() }
+    if !c.author.login.is_empty() { return [c.author.clone()] }
+    []
 }
 
 /// An issue or a pull request in a list.
@@ -182,8 +213,19 @@ pub struct Ticket {
     pub linked: u64
 }
 
+/// A lightweight issue or pull request reference for `#` autocomplete and quick lookups.
+@derive(Eq, Show)
+pub struct TicketRef {
+    pub number: u64
+    pub title: str
+    pub is_pull: bool
+    pub state: TicketState
+    pub updated: i64 = 0
+    pub author: Actor = Actor { login: "", avatar: "" }
+}
+
 @derive(Copy, Eq, Show)
-pub enum TicketState { Open, Draft, Merged, Closed, NotPlanned }
+pub enum TicketState { Open, Draft, Merged, Closed, NotPlanned, Duplicate }
 
 /// Updated thread state returned by close/reopen mutations, along with authoritative
 /// viewer permissions when GitHub returned them.
@@ -200,7 +242,8 @@ pub fn TicketState.word(s: TicketState) -> str {
         .Draft => "Draft"
         .Merged => "Merged"
         .Closed => "Closed"
-        .NotPlanned => "Closed"
+        .NotPlanned => "Not planned"
+        .Duplicate => "Duplicate"
     }
 }
 
@@ -281,12 +324,24 @@ pub struct Comment {
     pub reactions: Vec<Reaction>
     /// GraphQL node ID.
     pub id: str = ""
+    /// REST / GraphQL numeric `databaseId`, or 0 when unavailable.
+    pub database_id: u64 = 0
     /// Raw Markdown source from GraphQL `body`.
     pub raw: str = ""
     pub can_edit: bool = false
     pub can_delete: bool = false
     pub can_react: bool = false
     pub is_mine: bool = false
+    /// Whether this review or inline review comment is still an unpublished draft (`state == PENDING`).
+    pub is_pending: bool = false
+    /// Whether this comment or review has been hidden/minimized on GitHub (`isMinimized`).
+    pub is_minimized: bool = false
+    /// Why it was minimized, as returned by GitHub (e.g. `"outdated"`, `"off-topic"`, `"resolved"`, `"spam"`, `"abuse"`, `"duplicate"`), or `""`.
+    pub minimized_reason: str = ""
+    /// Seconds since 1970 when the body was last edited, or 0 when unedited.
+    pub edited_at: i64 = 0
+    /// Who last edited the body, when known.
+    pub editor: Option<Actor> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -300,7 +355,7 @@ pub enum ReviewState { Commented, Approved, ChangesRequested, Dismissed, Pending
 
 /// The sign beside a one-line event.
 @derive(Copy, Eq, Show)
-pub enum Sign { Closed, NotPlanned, Reopened, Merged, Tag, Person, Link, Pencil, Milestone, Push, Branch, Eye, Draft, Lock, Pin, Dot }
+pub enum Sign { Closed, PullClosed, NotPlanned, Reopened, Merged, Tag, Person, Link, Pencil, Milestone, Push, Branch, Eye, Draft, Lock, Unlock, Pin, Transfer, Dot }
 
 pub enum Event {
     Comment { comment: Comment }
@@ -331,8 +386,25 @@ pub struct Thread {
     /// GraphQL node ID of the issue or pull request.
     pub id: str = ""
     pub locked: bool = false
+    /// GitHub's `activeLockReason` (`OFF_TOPIC`, `TOO_HEATED`, `RESOLVED`, `SPAM`), or empty.
+    pub lock_reason: str = ""
     pub can_close: bool = false
     pub can_reopen: bool = false
+    /// GitHub issue type (e.g. `"Bug"` with color `"RED"`), or empty.
+    pub issue_type: str = ""
+    pub issue_type_color: str = ""
+    /// Canonical issue/PR when closed as a duplicate.
+    pub duplicate_of: Option<Linked> = .None
+    /// Milestone due date (seconds since 1970, or 0) and closed flag.
+    pub milestone_due: i64 = 0
+    pub milestone_closed: bool = false
+    /// Parent issue, sub-issues (with completion totals), and blocking relationships.
+    pub parent: Option<Linked> = .None
+    pub sub_issues: Vec<Linked> = []
+    pub sub_issues_total: u64 = 0
+    pub sub_issues_completed: u64 = 0
+    pub blocked_by: Vec<Linked> = []
+    pub blocking: Vec<Linked> = []
 }
 
 pub struct Linked { pub number: u64, pub title: str, pub state: TicketState, pub is_pull: bool, pub repo: str = "" }
@@ -348,10 +420,32 @@ pub struct Pull {
     pub commits: u64
     pub check: Check
     pub merged_by: str
+    pub merged_by_kind: ActorKind = ActorKind.Account
     pub merged_at: i64
     pub decision: str
     pub mergeable: str
     pub reviewers: Vec<Reviewer>
+    /// GitHub's `mergeStateStatus` (`CLEAN`, `BLOCKED`, `BEHIND`, `DIRTY`, `UNSTABLE`, `HAS_HOOKS`, `UNKNOWN`), or empty.
+    pub merge_state: str = ""
+    /// Required status check context names from the base branch's protection rules and active rulesets.
+    pub required_checks: Vec<str> = []
+    /// Full repository slug of the head branch (`owner/name`), or empty when unavailable (e.g. deleted fork).
+    pub head_repo: str = ""
+    /// Whether the head branch ref still exists on GitHub (`headRef != null`).
+    pub head_exists: bool = true
+    /// Full head and base commit OIDs for opening exact blobs in Files Changed.
+    pub head_oid: str = ""
+    pub base_oid: str = ""
+    /// Number of Checks API `CheckRun` nodes on the latest commit (excluding legacy `StatusContext`).
+    pub check_runs: u64 = 0
+    /// Whether branch protection or active rulesets require all review conversations to be resolved.
+    pub requires_conversation_resolution: bool = false
+    /// Minimum required approving reviews from branch protection or active rulesets, or 0 when none/unknown.
+    pub required_approving_reviews: u64 = 0
+    /// Total review threads reported by `PullRequest.reviewThreads.totalCount`.
+    pub review_thread_count: u64 = 0
+    /// Unresolved review threads counted from `thread_query` (first 100 threads).
+    pub unresolved_threads: u64 = 0
 }
 
 /// `state` is none while the review is only requested.
@@ -370,6 +464,15 @@ pub struct ReviewThread {
     /// The lines of the diff that lead up to it.
     pub hunk: Vec<DiffRow>
     pub comments: Vec<Comment>
+    /// First line of a multi-line review comment range, or 0 when single-line / absent.
+    pub start_line: u64 = 0
+    /// Whether `start_line` is on the old (`LEFT`) side.
+    pub start_is_old: bool = false
+    /// Original line range before later commits made the thread outdated.
+    pub original_line: u64 = 0
+    pub original_start_line: u64 = 0
+    /// Whether the thread has more than the loaded 50 comments on GitHub.
+    pub has_more_comments: bool = false
 }
 
 pub struct CheckRun {
@@ -383,6 +486,14 @@ pub struct CheckRun {
     pub run: u64
     pub job: u64
     pub url: str
+    /// Whether GitHub considers this check required for the pull request.
+    pub required: bool = false
+    /// Whether `required` came explicitly from GitHub's `isRequired` field.
+    pub required_known: bool = false
+    /// Whether this entry is a legacy commit status (`StatusContext`) rather than a Checks API `CheckRun`.
+    pub is_status: bool = false
+    /// Trigger event of the associated workflow run (e.g. `"push"`, `"pull_request"`), or empty.
+    pub event: str = ""
 }
 
 pub struct Workflow { pub id: u64, pub name: str, pub path: str, pub is_on: bool }
@@ -425,7 +536,494 @@ pub struct Annotation { pub is_error: bool, pub is_warning: bool, pub title: str
 
 /// A file as text, or why it can't be shown as text. `hash` is of the text as GitHub sent it, so it
 /// tells two revisions apart, and `is_cut` says that `lines` leaves out the end of a very long one.
-pub struct Blob { pub size: u64, pub lines: Vec<CodeLine>, pub is_binary: bool, pub hash: str = "", pub is_cut: bool = false }
+/// For a symbolic link (`is_symlink == true`), `target` is the raw link target, `size` is its byte
+/// length, and `lines` holds the target as plain text.
+pub struct Blob {
+    pub size: u64
+    pub lines: Vec<CodeLine>
+    pub is_binary: bool
+    pub hash: str = ""
+    pub is_cut: bool = false
+    pub is_symlink: bool = false
+    pub target: str = ""
+}
+
+/// Top-level notification folders, matching GitHub.com's sidebar.
+@derive(Copy, Eq, Hash, Show)
+pub enum NotificationFolder { Inbox, Saved, Done }
+
+pub fn NotificationFolder.label(f: NotificationFolder) -> str {
+    match f {
+        .Inbox => "Inbox"
+        .Saved => "Saved"
+        .Done => "Done"
+    }
+}
+
+pub fn NotificationFolder.query_token(f: NotificationFolder) -> str {
+    match f {
+        .Inbox => ""
+        .Saved => "is:saved"
+        .Done => "is:done"
+    }
+}
+
+/// Read/unread filter inside a notification folder.
+@derive(Copy, Eq, Hash, Show)
+pub enum NotificationReadFilter { All, Unread, Read }
+
+pub fn NotificationReadFilter.label(f: NotificationReadFilter) -> str {
+    match f {
+        .All => "All"
+        .Unread => "Unread"
+        .Read => "Read"
+    }
+}
+
+pub fn NotificationReadFilter.query_token(f: NotificationReadFilter) -> str {
+    match f {
+        .All => ""
+        .Unread => "is:unread"
+        .Read => "is:read"
+    }
+}
+
+/// Reason filter in the notifications sidebar (composable with folder, read state, repo, and search).
+@derive(Copy, Eq, Hash, Show)
+pub enum NotificationReasonFilter { All, Assigned, Participating, Mentioned, TeamMentioned, ReviewRequested }
+
+pub fn NotificationReasonFilter.label(f: NotificationReasonFilter) -> str {
+    match f {
+        .All => "All"
+        .Assigned => "Assigned"
+        .Participating => "Participating"
+        .Mentioned => "Mentioned"
+        .TeamMentioned => "Team mentioned"
+        .ReviewRequested => "Review requested"
+    }
+}
+
+pub fn NotificationReasonFilter.query_token(f: NotificationReasonFilter) -> str {
+    match f {
+        .All => ""
+        .Assigned => "reason:assign"
+        .Participating => "reason:participating"
+        .Mentioned => "reason:mention"
+        .TeamMentioned => "reason:team-mention"
+        .ReviewRequested => "reason:review-requested"
+    }
+}
+
+/// Whether a GitHub notification `reason` string matches `f`.
+pub fn NotificationReasonFilter.matches(f: NotificationReasonFilter, reason: str) -> bool {
+    let r = std.text.ascii_lower_str(reason.trim())
+    match f {
+        .All => true
+        .Assigned => r == "assign"
+        .Participating => r == "author" || r == "comment" || r == "mention" || r == "review_requested" || r == "assign" || r == "team_mention" || r == "state_change" || r == "your_activity" || r == "approval_requested" || r == "manual"
+        .Mentioned => r == "mention"
+        .TeamMentioned => r == "team_mention"
+        .ReviewRequested => r == "review_requested"
+    }
+}
+
+/// How notifications are grouped in the list.
+@derive(Copy, Eq, Hash, Show)
+pub enum NotificationGroupBy { Date, Repo }
+
+pub fn NotificationGroupBy.label(g: NotificationGroupBy) -> str {
+    match g {
+        .Date => "Date"
+        .Repo => "Repository"
+    }
+}
+
+/// Chronological sort order for notifications.
+@derive(Copy, Eq, Hash, Show)
+pub enum NotificationSort { Newest, Oldest }
+
+pub fn NotificationSort.label(s: NotificationSort) -> str {
+    match s {
+        .Newest => "Newest"
+        .Oldest => "Oldest"
+    }
+}
+
+/// What kind of GitHub item a notification refers to.
+@derive(Copy, Eq, Hash, Show)
+pub enum NotificationSubjectKind { Issue, PullRequest, Release, Commit, Discussion, CheckSuite, Other }
+
+pub fn NotificationSubjectKind.parse(s: str) -> NotificationSubjectKind {
+    match s {
+        "Issue" => .Issue
+        "PullRequest" => .PullRequest
+        "Release" => .Release
+        "Commit" => .Commit
+        "Discussion" => .Discussion
+        "CheckSuite" => .CheckSuite
+        _ => .Other
+    }
+}
+
+pub fn NotificationSubjectKind.api(k: NotificationSubjectKind) -> str {
+    match k {
+        .Issue => "Issue"
+        .PullRequest => "PullRequest"
+        .Release => "Release"
+        .Commit => "Commit"
+        .Discussion => "Discussion"
+        .CheckSuite => "CheckSuite"
+        .Other => "Other"
+    }
+}
+
+pub fn NotificationSubjectKind.label(k: NotificationSubjectKind) -> str {
+    match k {
+        .Issue => "Issue"
+        .PullRequest => "Pull request"
+        .Release => "Release"
+        .Commit => "Commit"
+        .Discussion => "Discussion"
+        .CheckSuite => "Check suite"
+        .Other => "Notification"
+    }
+}
+
+/// Specific triggering comment or review target parsed from `Notification.latest_comment_url`
+/// or a direct GitHub URL fragment (`#issuecomment-...`, `#pullrequestreview-...`, `#discussion_r...`).
+@derive(Copy, Eq, Hash, Show)
+pub enum NotificationTarget {
+    None
+    IssueComment { id: u64 }
+    PullReview { id: u64 }
+    PullReviewComment { id: u64 }
+    CommitComment { id: u64 }
+}
+
+/// Reference to one notification subject for batched GraphQL enrichment.
+@derive(Eq, Hash, Show)
+pub struct NotificationSubjectRef {
+    pub id: str
+    pub repo: RepoId
+    pub kind: NotificationSubjectKind
+    pub number: u64 = 0
+    /// Release numeric ID parsed from `subject.url` (`.../releases/<id>`), or 0.
+    pub release_id: u64 = 0
+}
+
+/// Enriched subject details for one notification thread.
+@derive(Eq, Show)
+pub struct NotificationDetail {
+    pub id: str
+    pub state: Option<TicketState> = .None
+    pub comments: u64 = 0
+    pub participants: Vec<Actor> = []
+    pub participant_count: u64 = 0
+    pub release_tag: str = ""
+    pub release_name: str = ""
+}
+
+/// One GitHub notification thread.
+@derive(Eq, Show)
+pub struct Notification {
+    pub id: str
+    pub repo: RepoId
+    pub title: str
+    pub subject_kind: NotificationSubjectKind
+    /// Issue, pull request, or discussion number parsed from `subject.url`, or 0.
+    pub subject_number: u64 = 0
+    /// Commit SHA parsed from `subject.url`, or empty.
+    pub subject_sha: str = ""
+    /// Raw `subject.url` from GitHub (API URL), or empty.
+    pub subject_url: str = ""
+    /// Raw `subject.latest_comment_url` from GitHub (API URL), or empty.
+    pub latest_comment_url: str = ""
+    /// Why GitHub sent this notification (`mention`, `review_requested`, `assign`, ...).
+    pub reason: str
+    pub unread: bool
+    /// Seconds since 1970 of `updated_at`, or 0.
+    pub updated_at: i64
+}
+
+/// Parses trailing `(prev_segment, last_segment)` from an API URL, ignoring query/fragment/trailing slashes.
+priv fn api_url_tail(url: str) -> (str, str) {
+    let end: u64 = 0
+    while end < url.len() && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    let bare = url[0..end].clone()
+    let segs = [s.clone() for s in bare.split("/") if !s.is_empty()]
+    if segs.len() < 2 { return ("", "") }
+    (segs[segs.len() - 2].clone(), segs[segs.len() - 1].clone())
+}
+
+/// Parses the trailing three segments from an API URL, ignoring query/fragment/trailing slashes.
+priv fn api_url_tail3(url: str) -> (str, str, str) {
+    let end: u64 = 0
+    while end < url.len() && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    let bare = url[0..end].clone()
+    let segs = [s.clone() for s in bare.split("/") if !s.is_empty()]
+    if segs.len() < 3 { return ("", "", "") }
+    (segs[segs.len() - 3].clone(), segs[segs.len() - 2].clone(), segs[segs.len() - 1].clone())
+}
+
+/// Release database ID parsed from `subject_url` (`.../releases/<id>`), or 0.
+pub fn Notification.release_id(n: Notification) -> u64 {
+    if n.subject_kind != .Release || n.subject_url.is_empty() { return 0 }
+    let (prev, last) = api_url_tail(n.subject_url)
+    if prev == "releases" { std.num.parse_u64(last) ?? 0 } else { 0 }
+}
+
+/// Triggering comment target parsed from `latest_comment_url`.
+pub fn Notification.trigger_target(n: Notification) -> NotificationTarget {
+    if n.latest_comment_url.is_empty() { return .None }
+    let (a, b, c) = api_url_tail3(n.latest_comment_url)
+    let id = std.num.parse_u64(c) ?? 0
+    if id == 0 { return .None }
+    if a == "issues" && b == "comments" { return .IssueComment { id } }
+    if (a == "pulls" || a == "pull") && b == "comments" { return .PullReviewComment { id } }
+    if n.subject_kind == .Commit && b == "comments" { return .CommitComment { id } }
+    .None
+}
+
+/// Builds an enrichment reference for this notification, or `.None` when the subject kind is not enriched.
+pub fn Notification.subject_ref(n: Notification) -> Option<NotificationSubjectRef> {
+    if n.id.is_empty() || n.repo.owner.is_empty() || n.repo.name.is_empty() { return .None }
+    match n.subject_kind {
+        .Issue | .PullRequest => {
+            if n.subject_number > 0 {
+                .Some(NotificationSubjectRef { id: n.id.clone(), repo: n.repo.clone(), kind: n.subject_kind, number: n.subject_number })
+            } else { .None }
+        }
+        .Release => {
+            .Some(NotificationSubjectRef { id: n.id.clone(), repo: n.repo.clone(), kind: .Release, release_id: n.release_id() })
+        }
+        _ => .None
+    }
+}
+
+/// The Patch page this notification opens directly, or `.None` when the GUI should open `web_url()` in a browser.
+pub fn Notification.target_page(n: Notification) -> Option<Page> {
+    if n.repo.owner.is_empty() || n.repo.name.is_empty() { return .None }
+    match n.subject_kind {
+        .Issue | .PullRequest => {
+            if n.subject_number > 0 {
+                .Some(.Thread { repo: n.repo.clone(), number: n.subject_number, tab: .Talk })
+            } else { .None }
+        }
+        .Commit => {
+            if !n.subject_sha.is_empty() {
+                .Some(.Commit { repo: n.repo.clone(), sha: n.subject_sha.clone() })
+            } else { .None }
+        }
+        .Release => .Some(.Releases { repo: n.repo.clone(), page: 1 })
+        .Discussion | .CheckSuite | .Other => .None
+    }
+}
+
+/// A safe `https://github.com/...` web URL for this notification (never `api.github.com`),
+/// preserving comment anchors and optional resolved release tag names.
+pub fn Notification.web_url_with_tag(n: Notification, release_tag: str) -> str {
+    if n.repo.owner.is_empty() || n.repo.name.is_empty() { return "https://github.com/notifications" }
+    let base = "https://github.com/${n.repo.slug()}"
+    let anchor = match n.trigger_target() {
+        .IssueComment { id } => "#issuecomment-$id"
+        .PullReview { id } => "#pullrequestreview-$id"
+        .PullReviewComment { id } => "#discussion_r$id"
+        .CommitComment { id } => "#commitcomment-$id"
+        .None => ""
+    }
+    match n.subject_kind {
+        .Issue => if n.subject_number > 0 { "$base/issues/${n.subject_number}$anchor" } else { "$base/issues" }
+        .PullRequest => if n.subject_number > 0 { "$base/pull/${n.subject_number}$anchor" } else { "$base/pulls" }
+        .Commit => if !n.subject_sha.is_empty() { "$base/commit/${n.subject_sha}$anchor" } else { "$base/commits" }
+        .Release => if !release_tag.is_empty() { "$base/releases/tag/${encoded(release_tag)}" } else { "$base/releases" }
+        .Discussion => if n.subject_number > 0 { "$base/discussions/${n.subject_number}" } else { "$base/discussions" }
+        .CheckSuite => "$base/actions"
+        .Other => if n.subject_url.starts_with("https://github.com/") { n.subject_url.clone() } else { "https://github.com/notifications" }
+    }
+}
+
+/// A safe `https://github.com/...` web URL for this notification (never `api.github.com`).
+pub fn Notification.web_url(n: Notification) -> str { n.web_url_with_tag("") }
+
+/// Human-friendly label for a GitHub notification reason string, aligned with GitHub.com.
+pub fn notification_reason_label(reason: str) -> str {
+    match std.text.ascii_lower_str(reason.trim()) {
+        "approval_requested" => "approval requested"
+        "assign" => "assigned"
+        "author" => "author"
+        "ci_activity" => "ci activity"
+        "comment" => "commented"
+        "invitation" => "invitation"
+        "manual" => "manual"
+        "member_feature_requested" => "feature requested"
+        "mention" => "mention"
+        "review_requested" => "review requested"
+        "security_advisory_credit" => "security credit"
+        "security_alert" => "security alert"
+        "state_change" => "state change"
+        "subscribed" => "subscribed"
+        "team_mention" => "team mentioned"
+        "your_activity" => "your activity"
+        "" => ""
+        other => other
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RepoTypeFilter { All, Public, Private, Sources, Forks, Archived, Templates }
+
+pub fn RepoTypeFilter.parse(s: str) -> RepoTypeFilter {
+    match std.text.ascii_lower_str(s.trim()) {
+        "public" => .Public
+        "private" => .Private
+        "source" | "sources" => .Sources
+        "fork" | "forks" => .Forks
+        "archived" => .Archived
+        "template" | "templates" => .Templates
+        _ => .All
+    }
+}
+
+pub fn RepoTypeFilter.param(t: RepoTypeFilter) -> str {
+    match t {
+        .All => ""
+        .Public => "public"
+        .Private => "private"
+        .Sources => "source"
+        .Forks => "fork"
+        .Archived => "archived"
+        .Templates => "template"
+    }
+}
+
+pub fn RepoTypeFilter.label(t: RepoTypeFilter) -> str {
+    match t {
+        .All => "All"
+        .Public => "Public"
+        .Private => "Private"
+        .Sources => "Sources"
+        .Forks => "Forks"
+        .Archived => "Archived"
+        .Templates => "Templates"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RepoSort { Pushed, Name, Stars }
+
+pub fn RepoSort.parse(s: str) -> RepoSort {
+    match std.text.ascii_lower_str(s.trim()) {
+        "name" => .Name
+        "stargazers" | "stars" => .Stars
+        _ => .Pushed
+    }
+}
+
+pub fn RepoSort.param(s: RepoSort) -> str {
+    match s {
+        .Pushed => ""
+        .Name => "name"
+        .Stars => "stargazers"
+    }
+}
+
+pub fn RepoSort.label(s: RepoSort) -> str {
+    match s {
+        .Pushed => "Last pushed"
+        .Name => "Name"
+        .Stars => "Stars"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProfileKind { User, Organization }
+
+@derive(Eq, Show)
+pub struct SocialLink {
+    pub provider: str
+    pub url: str
+    pub display: str
+}
+
+@derive(Eq, Show)
+pub struct ContributionDay {
+    pub date: str
+    pub count: u64
+    /// Intensity level `0..=4` matching GitHub's contribution graph.
+    pub level: u8
+}
+
+pub struct ContributionWeek {
+    pub days: Vec<ContributionDay>
+}
+
+pub struct ContributionCalendar {
+    pub total: u64
+    pub weeks: Vec<ContributionWeek>
+}
+
+pub struct Profile {
+    /// GraphQL node ID.
+    pub id: str = ""
+    pub kind: ProfileKind
+    pub login: str
+    pub name: str
+    pub avatar: str
+    /// `bio` for a User, `description` for an Organization.
+    pub bio: str
+    pub pronouns: str
+    pub company: str
+    pub location: str
+    pub email: str
+    pub website: str
+    pub twitter: str
+    pub socials: Vec<SocialLink>
+    pub status_emoji: str
+    pub status_message: str
+    pub followers: u64
+    pub following: u64
+    /// Total accessible owned repositories (for User) or total accessible org repositories (for Org).
+    pub repos: u64
+    /// Public repository count shown on the Repositories tab badge for visitors.
+    pub public_repos: u64 = 0
+    /// Organization member count (`membersWithRole.totalCount`), or 0 for users.
+    pub members: u64 = 0
+    pub starred: u64
+    pub created: i64
+    pub is_verified: bool
+    pub is_viewer: bool
+    pub viewer_is_member: bool = false
+    pub viewer_can_follow: bool
+    pub viewer_is_following: bool
+    /// `true` when `pinned` comes from GitHub's pinned items; `false` when falling back to popular repos.
+    pub has_pinned: bool
+    pub pinned: Vec<RepoCard>
+    /// Top recently pushed repositories shown on Organization Overview.
+    pub recent_repos: Vec<RepoCard> = []
+    /// Public organizations shown in a User's sidebar.
+    pub orgs: Vec<Actor> = []
+    /// Public/accessible organization members (up to 12) for the Org Overview People card.
+    pub member_list: Vec<Actor> = []
+    /// Languages aggregated from the profile's repository sample (`size` = repository count, descending).
+    pub top_languages: Vec<Language> = []
+    /// Topics aggregated from an organization's repository sample (most frequent first).
+    pub top_topics: Vec<str> = []
+    pub contributions: Option<ContributionCalendar>
+    pub readme_repo: Option<RepoId>
+    pub readme_path: str
+}
+
+/// Repository count shown on the Repositories tab badge: total owned repos for the signed-in owner
+/// (or org member), and public repos for visitors.
+pub fn Profile.repo_badge_count(p: Profile) -> u64 {
+    if p.kind == .User {
+        if p.is_viewer { p.repos } else { p.public_repos }
+    } else {
+        if p.viewer_is_member { p.repos } else { p.public_repos }
+    }
+}
 
 /// Reads `d73a4a`, with or without its `#`.
 pub fn color_of(hex: str) -> u32 {

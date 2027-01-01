@@ -4,11 +4,19 @@ namespace patch_gui
 
 /// A colour by its part, so a change of theme needs no new layout.
 @derive(Copy, Eq)
-pub enum Ink { Fg, Muted, Accent, Tone { tone: syntax.Tone }, Code, Subtle, Canvas, Border, Soft, Alert { kind: patch.AlertKind }, Clear, Hex { hex: u32 } }
+pub enum Ink {
+    Fg, Muted, Accent, Success, Done, Danger, Tone { tone: syntax.Tone }, Code, Subtle, Canvas, Border, Soft, Alert { kind: patch.AlertKind }, Clear, Hex { hex: u32 }
+    /// A ticked box, and the tick on it.
+    Ticked, Tick
+    /// The colours of a diff: a line, its number, and the words that changed.
+    AddLine, AddNum, AddWord, DelLine, DelNum, DelWord
+}
 
 pub enum Mark {
     Words { x: f32, y: f32, w: f32, text: str, font: ui.Font, ink: Ink }
     Slab { x: f32, y: f32, w: f32, h: f32, fill: Ink, edge: Ink, radius: f32 }
+    /// An icon, by the middle of its square: how a font places it is only `draw.blood`'s business.
+    Sign { cx: f32, cy: f32, size: f32, icon: Icon, ink: Ink }
     Image { x: f32, y: f32, w: f32, h: f32, url: str, alt: str, link: str }
     /// Where a click follows a link.
     Link { x: f32, y: f32, w: f32, h: f32, to: str }
@@ -26,14 +34,31 @@ pub struct Laid {
     pub h: f32
     pub marks: Vec<Mark>
     pub has_images: bool
+    /// What it says, as it is copied, and where on the page each part of that is.
+    pub text: str = ""
+    pub runs: Vec<Run> = []
+    /// What it was laid out from, where that isn't a document: see `Print`.
+    pub words: str = ""
+    /// The width there was for it. `w` can be less.
+    pub room: f32 = 0.0
 }
+
+/// Bytes `lo..hi` of a document's text, and the part of a line that shows them. Those with the same
+/// `line` follow each other from left to right.
+@derive(Copy)
+pub struct Run { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub lo: u64, pub hi: u64, pub line: u32, pub font: ui.Font, pub kind: RunKind }
+
+/// Where in a run its characters are: as wide as the font has them, in columns `adv` wide, or
+/// nowhere, for an emoji or a label, which is only selected as a whole.
+@derive(Copy, Eq)
+pub enum RunKind { Words, Grid { adv: f32 }, Whole }
 
 /// Text widths, kept: the same words come back in every paragraph.
 pub struct Ruler {
     /// The faces it measures other scripts in.
     pub scripts: Scripts
     priv widths: Map<str, f32>
-    priv lines: Map<u64, (f32, f32)>
+    priv lines: Map<u64, (f32, f32, f32)>
     priv mono: f32
 }
 
@@ -71,9 +96,27 @@ pub fn Ruler.wide(mut r: Ruler, w: ui.Window, s: str, f: ui.Font, lean: Lean) ->
 
 /// How far a font reaches above and below its baseline.
 pub fn Ruler.reach(mut r: Ruler, w: ui.Window, f: ui.Font) -> (f32, f32) needs { ui.WindowHost } {
+    let (up, down, _) = r.metrics(w, f)
+    (up, down)
+}
+
+/// How tall a font's capitals are.
+pub fn Ruler.cap(mut r: Ruler, w: ui.Window, f: ui.Font) -> f32 needs { ui.WindowHost } {
+    let (_, _, cap) = r.metrics(w, f)
+    cap
+}
+
+/// How far the middle of a font's capitals is below the top of its line of words, which the window
+/// paints in the middle of a box `word_box` tall.
+priv fn Ruler.middle(mut r: Ruler, w: ui.Window, f: ui.Font) -> f32 needs { ui.WindowHost } {
+    let (up, down, cap) = r.metrics(w, f)
+    (word_box(f) + up - down - cap) / 2.0
+}
+
+priv fn Ruler.metrics(mut r: Ruler, w: ui.Window, f: ui.Font) -> (f32, f32, f32) needs { ui.WindowHost } {
     let key = f.face.to_u64() * 100_000 + std.f32.round(f.size_pt * 8.0).to_u64()
     if r.lines.lookup(key) is .Some(x) { return x }
-    let m = if w.font_metrics(f.size_pt, f.face) is .Some(m) { (m.ascent, m.descent) } else { (f.size_pt * 1.07, f.size_pt * 0.29) }
+    let m = if w.font_metrics(f.size_pt, f.face) is .Some(m) { (m.ascent, m.descent, if m.cap_height > 0.0 { m.cap_height } else { f.size_pt * 0.73 }) } else { (f.size_pt * 1.07, f.size_pt * 0.29, f.size_pt * 0.73) }
     r.lines.insert(key, m)
     m
 }
@@ -96,6 +139,50 @@ priv struct Pen {
     marks: Vec<Mark> = []
     folds: u64 = 0
     images: bool = false
+    text: str = ""
+    runs: Vec<Run> = []
+    line: u32 = 0
+    /// What comes between the last run and the next.
+    gap: Gap = Gap.None
+    /// The lines that say something, for what stands beside them.
+    levels: Vec<Level> = []
+}
+
+/// The top of a line and the middle of its capitals. A picture on the line can push those down.
+@derive(Copy)
+priv struct Level { y: f32, mid: f32 }
+
+/// The middle of the capitals of the line at `y`, when it is the first since there were `from` lines.
+/// Where something else is there, such as a picture, code or nothing, it is where a line of plain
+/// words would have it.
+priv fn Pen.level(p: Pen, from: u64, y: f32, way: Way, mut r: Ruler, sh: ui.Window) -> f32 needs { ui.WindowHost } {
+    if from < p.levels.len() && p.levels[from].y == y { return p.levels[from].mid }
+    let font = font_for(way, 0)
+    let (up, down) = r.reach(sh, font)
+    y + (std.f32.round(way.size * way.pitch) - up - down) / 2.0 + r.middle(sh, font)
+}
+
+/// What is between two runs in the text, the stronger ones last.
+@derive(Copy, Eq)
+priv enum Gap { None, Space, Tab, Line }
+
+priv fn Gap.rank(g: Gap) -> u8 { match g { .None => 0, .Space => 1, .Tab => 2, .Line => 3 } }
+
+/// Asks for something before the next run. A line's end takes the place of a space.
+priv fn Pen.part(mut p: Pen, gap: Gap) { if gap.rank() > p.gap.rank() { p.gap = gap } }
+
+/// Adds what a part of a line says.
+priv fn Pen.run(mut p: Pen, s: str, at: ui.Rect, font: ui.Font, kind: RunKind) {
+    if p.runs.len() > 0 { p.text.push(match p.gap { .None => "", .Space => " ", .Tab => "\t", .Line => "\n" }) }
+    p.gap = .None
+    let lo = p.text.len()
+    p.text.push(s)
+    p.runs.push(Run { x: at.x, y: at.y, w: at.w, h: at.h, lo, hi: p.text.len(), line: p.line, font, kind })
+}
+
+priv fn Pen.done(move p: Pen, w: f32, h: f32) -> Laid {
+    let Pen { marks, images, text, runs, .. } = move p
+    Laid { w, h, marks, has_images: images, text, runs }
 }
 
 /// How text looks where it is.
@@ -106,7 +193,7 @@ pub fn lay(d: patch.Doc, width: f32, size: f32, mut r: Ruler, w: ui.Window, fact
     let p = Pen {}
     let way = Way { size, heavy: false, ink: .Fg, side: .Left, pitch: 1.5, lean: blocks_lean(d.blocks) }
     let h = blocks(mut p, d.blocks, 0.0, 0.0, width, way, mut r, w, facts)
-    Laid { w: width, h, marks: move p.marks, has_images: p.images }
+    p.done(width, h)
 }
 
 /// One line of inline text, for sentences outside documents.
@@ -114,7 +201,69 @@ pub fn lay_sentence(text: Vec<patch.Inline>, width: f32, size: f32, muted: bool,
     let p = Pen {}
     let way = Way { size, heavy: false, ink: if muted { .Muted } else { .Fg }, side: .Left, pitch: 1.5, lean: Lean {} }
     let h = flow(mut p, text, 0.0, 0.0, width, way, mut r, w, facts)
-    Laid { w: width, h, marks: move p.marks, has_images: p.images }
+    p.done(width, h)
+}
+
+/// Text outside documents that can be selected as they can: a title, a description, a commit's
+/// message. It wraps in `width`.
+pub struct Print {
+    pub words: str
+    pub width: f32
+    pub size: f32
+    /// How tall a line is.
+    pub lead: f32
+    pub heavy: bool = false
+    pub ink: Ink = Ink.Fg
+    /// Set as code, every space and line kept.
+    pub is_code: bool = false
+    /// Parts between backticks are set as code, as in titles.
+    pub ticks: bool = false
+    /// Only as wide as its words, for something beside it or on both sides.
+    pub hugs: bool = false
+}
+
+pub fn lay_print(x: Print, mut r: Ruler, w: ui.Window) -> Laid needs { ui.WindowHost } {
+    let p = Pen {}
+    let h: f32 = 0.0
+    if x.is_code {
+        let font = mono(x.size)
+        let adv = r.mono(w) * x.size / 12.0
+        let s = std.text.join([patch.untab(line, 0) for line in pad_clean(x.words).split("\n")], "\n")
+        let lean = Lean.of(s)
+        for row in pad_rows(s, columns(x.width, adv)) {
+            let part = s[row.lo..row.hi].clone()
+            grid_words(mut p, part, [], 0.0, h + (x.lead - x.size * 1.5) / 2.0, adv, x.lead, patch.cells(part) + 1, font, .Some(x.ink), lean, mut r, w)
+            p.line += 1
+            p.run(part, ui.Rect { x: 0.0, y: h, w: patch.cells(part).to_f32() * adv, h: x.lead }, font, .Grid { adv })
+            p.part(if row.soft { .None } else { .Line })
+            h += x.lead
+        }
+    } else {
+        let text: Vec<patch.Inline> = []
+        let parts = x.words.split("`")
+        let has_code = x.ticks && parts.len() >= 3 && parts.len() % 2 == 1
+        let all: Vec<str> = []
+        if has_code { all = move parts } else { all.push(x.words.clone()) }
+        for i in 0..all.len() {
+            let lines = all[i].replace("\r", "").split("\n")
+            for k in 0..lines.len() {
+                if k > 0 { text.push(.Break) }
+                if !lines[k].is_empty() { text.push(.Text { text: lines[k].clone(), marks: if i % 2 == 1 { patch.CODE } else { 0 }, link: "" }) }
+            }
+        }
+        let (open, pictures): (Set<str>, Map<str, Picture>) = (Set.new(), Map.new())
+        let way = Way { size: x.size, heavy: x.heavy, ink: x.ink, side: .Left, pitch: x.lead / x.size, lean: Lean.of(x.words) }
+        h = flow(mut p, text, 0.0, 0.0, x.width, way, mut r, w, Facts { open, pictures, key: "" })
+    }
+    let laid = p.done(x.width, h)
+    if x.hugs {
+        let right: f32 = 0.0
+        for run in laid.runs { right = std.num.max(right, run.x + run.w) }
+        laid.w = std.num.min(std.f32.ceil(right), x.width)
+    }
+    laid.words = x.words.clone()
+    laid.room = x.width
+    laid
 }
 
 /// What a whole document says about its Han characters, for the parts that are too short to say.
@@ -129,6 +278,7 @@ priv fn blocks_lean(list: Vec<patch.Block>) -> Lean {
             .Table { rows } => { for row in rows { for c in row { l = l.and(inline_lean(c.text)) } } }
             .Details { summary, blocks: inner, .. } => l = l.and(inline_lean(summary)).and(blocks_lean(inner))
             .Video { title, .. } => l = l.and(Lean.of(title))
+            .Suggestion { lines } => { for x in lines { l = l.and(Lean.of(x.text)) } }
             .Code { .. } | .Rule => {}
         }
     }
@@ -150,6 +300,7 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
         let above: f32 = if i == 0 { 0.0 } else if b is .Heading { .. } | .Rule { 24.0 } else { 0.0 }
         y += if above > gap { above } else { gap }
         gap = 16.0
+        p.part(.Line)
         match b {
             .Heading { level, side, text } => {
                 let k: f32 = match level { 1 => 2.0, 2 => 1.5, 3 => 1.25, 4 => 1.0, 5 => 0.875, _ => 0.85 }
@@ -163,6 +314,7 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
                 }
             }
             .Para { side, text } => y += flow(mut p, text, x, y, w, Way { side, ..way }, mut r, sh, facts)
+            .Suggestion { lines } => y += suggestion(mut p, lines, x, y, w, way.lean, mut r, sh)
             .Code { lines } => y += code_block(mut p, lines, x, y, w, way.size, way.lean, mut r, sh)
             .List { ordered, start, items } => {
                 y += list_block(mut p, ordered, start, items, x, y, w, way, mut r, sh, facts)
@@ -176,8 +328,10 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
                 let from = y
                 y += 8.0
                 let (sign, name) = alert_title(kind)
-                p.marks.push(.Words { x: x + 20.0, y: y + 3.0, w: 16.0, text: sign.text(), font: ui.Font.sized(16.0, ICONS), ink: .Alert { kind } })
+                p.marks.push(.Sign { cx: x + 28.0, cy: y + 1.0 + word_box(medium(way.size)) / 2.0, size: 16.0, icon: sign, ink: .Alert { kind } })
                 p.marks.push(.Words { x: x + 44.0, y: y + 1.0, w: 200.0, text: name.clone(), font: medium(way.size), ink: .Alert { kind } })
+                p.line += 1
+                p.run(name, ui.Rect { x: x + 44.0, y, w: r.width(sh, name, medium(way.size)), h: std.f32.round(way.size * 1.5) }, medium(way.size), .Words)
                 y += way.size * 1.5 + 16.0
                 y += blocks(mut p, inner, x + 20.0, y, w - 36.0, way, mut r, sh, facts) + 8.0
                 p.marks.push(.Slab { x, y: from, w: 4.0, h: y - from, fill: .Alert { kind }, edge: .Clear, radius: 0.0 })
@@ -193,8 +347,10 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
                 let key = "${facts.key}/fold${p.folds}"
                 // The keys are of the folds that aren't as they start.
                 let is_open = facts.open.contains(key) != open
-                p.marks.push(.Words { x, y: y + 3.0, w: 16.0, text: if is_open { Icon.TriangleDown.text() } else { Icon.TriangleRight.text() }, font: ui.Font.sized(16.0, ICONS), ink: way.ink })
+                let (at, from) = (p.marks.len(), p.levels.len())
                 let h = flow(mut p, summary, x + 18.0, y, w - 18.0, way, mut r, sh, facts)
+                let cy = p.level(from, y, way, mut r, sh)
+                let _ = try p.marks.insert(at, .Sign { cx: x + 8.0, cy, size: 16.0, icon: if is_open { .TriangleDown } else { .TriangleRight }, ink: way.ink })
                 p.marks.push(.Fold { x, y, w, h, key })
                 y += h
                 if is_open && inner.len() > 0 { y += 8.0; y += blocks(mut p, inner, x, y, w, way, mut r, sh, facts) }
@@ -213,6 +369,7 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
             }
         }
     }
+    p.part(.Line)
     y - y0
 }
 
@@ -268,6 +425,13 @@ pub fn slug_of(s: str) -> str {
     out.to_str() ?? ""
 }
 
+/// The box of a task, and the icon of the tick in it.
+priv const TASK_BOX: f32 = 13.0
+priv const TICK: f32 = 10.0
+/// How far below the middle of its square the tick is drawn, as a part of the square: it goes from 4 to
+/// 12.75 of 16.
+priv const TICK_LOW: f32 = 0.375 / 16.0
+
 priv fn list_block(mut p: Pen, ordered: bool, start: u64, items: Vec<patch.Item>, x: f32, y0: f32, w: f32, way: Way, mut r: Ruler, sh: ui.Window, facts: Facts) -> f32 needs { ui.WindowHost } {
     let indent = way.size * 2.0
     let y = y0
@@ -279,11 +443,8 @@ priv fn list_block(mut p: Pen, ordered: bool, start: u64, items: Vec<patch.Item>
         if i > 0 { y += way.size * 0.25 }
         let item = items[i]
         match item.task {
-            .Some(done) => {
-                let at = x + indent - 22.0
-                p.marks.push(.Slab { x: at, y: y + (row - 13.0) / 2.0, w: 13.0, h: 13.0, fill: if done { .Accent } else { .Canvas }, edge: if done { .Accent } else { .Border }, radius: 3.0 })
-                if done { p.marks.push(.Words { x: at + 0.5, y: y + (row - 12.0) / 2.0, w: 12.0, text: Icon.Check.text(), font: ui.Font.sized(12.0, ICONS), ink: .Canvas }) }
-            }
+            // Placed below, once its line is.
+            .Some(_) => {}
             .None => {
                 if ordered {
                     let n = "${start + i}."
@@ -294,7 +455,15 @@ priv fn list_block(mut p: Pen, ordered: bool, start: u64, items: Vec<patch.Item>
                 }
             }
         }
+        let (at, from) = (p.marks.len(), p.levels.len())
         let h = blocks(mut p, item.blocks, x + indent, y, w - indent, way, mut r, sh, facts)
+        if item.task is .Some(done) {
+            // Beside the middle of the capitals, on whole points so that its edges are sharp.
+            let left = std.f32.round(x + indent - 22.0)
+            let top = std.f32.round(p.level(from, y, way, mut r, sh) - TASK_BOX / 2.0)
+            let _ = try p.marks.insert(at, .Slab { x: left, y: top, w: TASK_BOX, h: TASK_BOX, fill: if done { .Ticked } else { .Canvas }, edge: if done { .Ticked } else { .Border }, radius: 3.0 })
+            if done { let _ = try p.marks.insert(at + 1, .Sign { cx: left + TASK_BOX / 2.0, cy: top + TASK_BOX / 2.0 - TICK * TICK_LOW, size: TICK, icon: .Check, ink: .Tick }) }
+        }
         y += if h < row { row } else { h }
     }
     y - y0
@@ -310,7 +479,7 @@ priv fn code_block(mut p: Pen, lines: Vec<patch.CodeLine>, x: f32, y0: f32, w: f
     let y = y0 + 16.0
     for l in lines {
         let n = patch.rows_for(l.text, cols)
-        code_line(mut p, l, x + 16.0, y, adv, row, cols, font, lean, mut r, sh)
+        code_line(mut p, l.text, l.tones, x + 16.0, y, adv, row, cols, font, lean, mut r, sh)
         y += row * n.to_f32()
     }
     let h = y + 16.0 - y0
@@ -318,27 +487,114 @@ priv fn code_block(mut p: Pen, lines: Vec<patch.CodeLine>, x: f32, y0: f32, w: f
     h
 }
 
+priv const SUGGESTION_HEAD: f32 = 32.0
+/// The room above and below the text of a suggested line.
+priv const SUGGESTION_PAD: f32 = 3.0
+
+/// A change that a reviewer suggests: a small diff in a box of its own, whose long lines go on below.
+priv fn suggestion(mut p: Pen, lines: Vec<patch.SuggestionLine>, x: f32, y0: f32, w: f32, lean: Lean, mut r: Ruler, sh: ui.Window) -> f32 needs { ui.WindowHost } {
+    let adv = r.mono(sh)
+    let font = mono(12.0)
+    // GitHub numbers these lines in one column. Two are only needed where a line has another number
+    // than it had.
+    let most: u64 = 0
+    let two = false
+    for l in lines {
+        most = std.num.max(most, std.num.max(l.old_line, l.new_line))
+        if l.old_line > 0 && l.new_line > 0 && l.old_line != l.new_line { two = true }
+    }
+    let column: f32 = if most == 0 { 0.0 } else { std.num.max("$most".len(), 3).to_f32() * adv + 16.0 }
+    let gutter = if two { column * 2.0 } else { column }
+    // Deep in lists there can be less room than the numbers take. There it sticks out of the page.
+    let w = std.num.max(w, gutter + 32.0 + adv * 8.0)
+    let cols = columns(w - gutter - 32.0, adv)
+    // Everything is inside the border.
+    let (left, wide) = (x + 1.0, w - 2.0)
+    let at = p.marks.len()
+    let title = regular(12.0)
+    p.marks.push(.Words { x: x + 9.0, y: y0 + 7.0, w: r.width(sh, "Suggested change", title), text: "Suggested change", font: title, ink: .Muted })
+    let y = y0 + SUGGESTION_HEAD
+    p.marks.push(.Slab { x: left, y, w: wide, h: 1.0, fill: .Border, edge: .Clear, radius: 0.0 })
+    y += 1.0
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let h = patch.rows_for(l.text, cols).to_f32() * ROW + SUGGESTION_PAD * 2.0
+        let (fill, num, word, sign): (Ink, Ink, Ink, str) = match l.kind {
+            .Del => (.DelLine, .DelNum, .DelWord, "-")
+            .Add => (.AddLine, .AddNum, .AddWord, "+")
+            .Same => (.Canvas, .Canvas, .Clear, "")
+        }
+        if i + 1 == lines.len() {
+            // The last line has the box's round corners at its bottom.
+            p.marks.push(.Slab { x: left, y, w: wide, h, fill, edge: .Clear, radius: 5.0 })
+            p.marks.push(.Slab { x: left, y, w: wide, h: h - 6.0, fill, edge: .Clear, radius: 0.0 })
+            if gutter > 0.0 {
+                p.marks.push(.Slab { x: left, y, w: gutter, h, fill: num, edge: .Clear, radius: 5.0 })
+                p.marks.push(.Slab { x: left, y, w: gutter, h: h - 6.0, fill: num, edge: .Clear, radius: 0.0 })
+                p.marks.push(.Slab { x: left + 6.0, y, w: gutter - 6.0, h, fill: num, edge: .Clear, radius: 0.0 })
+            }
+        } else {
+            p.marks.push(.Slab { x: left, y, w: wide, h, fill, edge: .Clear, radius: 0.0 })
+            if gutter > 0.0 { p.marks.push(.Slab { x: left, y, w: gutter, h, fill: num, edge: .Clear, radius: 0.0 }) }
+        }
+        let ty = y + SUGGESTION_PAD
+        let old = if l.kind == .Add { 0 } else { l.old_line }
+        let new = if l.kind == .Del || !two && old > 0 { 0 } else { l.new_line }
+        for n in [(old, left + column), (new, left + gutter)] {
+            if n.0 == 0 { continue }
+            let nw = "${n.0}".len().to_f32() * adv
+            p.marks.push(.Words { x: n.1 - 8.0 - nw, y: ty + 2.0, w: nw, text: "${n.0}", font, ink: .Muted })
+        }
+        let tx = left + gutter + 22.0
+        if !sign.is_empty() {
+            p.marks.push(.Words { x: tx - 15.0, y: ty + 2.0, w: adv, text: sign, font, ink: .Fg })
+            for part in patch.code_spans(l.text, l.from, l.to, cols) {
+                p.marks.push(.Slab { x: tx + part.0.to_f32() * adv, y: ty + part.1.to_f32() * ROW + 1.0, w: part.2.to_f32() * adv, h: ROW - 2.0, fill: word, edge: .Clear, radius: 3.0 })
+            }
+        }
+        code_line(mut p, l.text, l.tones, tx, ty + 2.0, adv, ROW, cols, font, lean, mut r, sh)
+        y += h
+    }
+    y += 1.0
+    let _ = try p.marks.insert(at, .Slab { x, y: y0, w, h: y - y0, fill: .Subtle, edge: .Border, radius: 6.0 })
+    y - y0
+}
+
 pub fn columns(w: f32, adv: f32) -> u64 {
     if !(adv > 0.5) || w < adv * 8.0 { return 8 }
     (w / adv).to_u64()
 }
 
-priv fn code_line(mut p: Pen, l: patch.CodeLine, x: f32, y: f32, adv: f32, row: f32, cols: u64, font: ui.Font, lean: Lean, mut r: Ruler, sh: ui.Window) needs { ui.WindowHost } {
-    let own = Lean.of(l.text).or(lean)
-    patch.each_run(l.text, l.tones, cols, { (col: u64, line: u64, s: str, tone: syntax.Tone) -> () =>
+/// A line of code that can be selected, wrapped at `cols`.
+priv fn code_line(mut p: Pen, text: str, tones: Vec<syntax.Span>, x: f32, y: f32, adv: f32, row: f32, cols: u64, font: ui.Font, lean: Lean, mut r: Ruler, sh: ui.Window) needs { ui.WindowHost } {
+    grid_words(mut p, text, tones, x, y, adv, row, cols, font, .None, lean, mut r, sh)
+    p.part(.Line)
+    let rows = patch.code_rows(text, cols)
+    for k in 0..rows.len() {
+        let c = rows[k]
+        p.line += 1
+        p.run(text[c.lo..c.hi].clone(), ui.Rect { x, y: y + k.to_f32() * row, w: c.cells.to_f32() * adv, h: row }, font, .Grid { adv })
+    }
+}
+
+/// Draws a line of code, in the colours of its parts or all in `one`.
+priv fn grid_words(mut p: Pen, text: str, tones: Vec<syntax.Span>, x: f32, y: f32, adv: f32, row: f32, cols: u64, font: ui.Font, one: Option<Ink>, lean: Lean, mut r: Ruler, sh: ui.Window) needs { ui.WindowHost } {
+    let own = Lean.of(text).or(lean)
+    patch.each_run(text, tones, cols, { (col: u64, line: u64, s: str, tone: syntax.Tone) -> () =>
+        let ink = one ?? Ink.Tone { tone }
         if has_script(s) {
             for g in grid_parts(r.parts(s, font, own), font.face) {
                 let f = ui.Font { face: g.face, ..font }
                 let (dx, size) = in_cells(g, r.width(sh, g.text, f), adv, f)
                 p.marks.push(.Words {
                     x: x + (col + g.col).to_f32() * adv + dx, y: y + line.to_f32() * row + (font.size_pt * 1.5 - word_box(ui.Font { size_pt: size, ..f })) / 2.0, w: (g.cells + 1).to_f32() * adv,
-                    text: g.text.clone(), font: ui.Font { size_pt: size, ..f }, ink: .Tone { tone },
+                    text: g.text.clone(), font: ui.Font { size_pt: size, ..f }, ink,
                 })
             }
             return
         }
         p.marks.push(.Words {
-            x: x + col.to_f32() * adv, y: y + line.to_f32() * row, w: (patch.cells(s) + 1).to_f32() * adv, text: s.clone(), font, ink: .Tone { tone },
+            x: x + col.to_f32() * adv, y: y + line.to_f32() * row, w: (patch.cells(s) + 1).to_f32() * adv, text: s.clone(), font, ink,
         })
     })
 }
@@ -355,15 +611,29 @@ pub fn in_cells(g: GridPart, wide: f32, adv: f32, f: ui.Font) -> (f32, f32) {
 /// From 2.2 times its size on, the window would wrap it.
 pub fn word_box(f: ui.Font) -> f32 { f.size_pt * (if f.face >= SCRIPT_SLOTS { 2.1 } else { 1.5 }) }
 
-/// A line of text being filled.
-priv struct Line { words: Vec<Bit> = [], w: f32 = 0.0, tall: f32 = 0.0 }
+/// A line of text being filled. `spaced` when it ends in a space that nothing on it has yet, which `w`
+/// already counts.
+priv struct Line { words: Vec<Bit> = [], w: f32 = 0.0, tall: f32 = 0.0, spaced: bool = false }
 
 /// Something on a line, `x` from the line's start.
 priv enum Bit {
-    /// `joins` when it goes on from the one before, which only has another face.
-    Text { x: f32, w: f32, text: str, font: ui.Font, marks: u8, link: str, joins: bool }
-    Picture { x: f32, w: f32, h: f32, url: str, alt: str, link: str }
-    Tag { x: f32, w: f32, name: str, color: u32 }
+    /// `joins` when it goes on from the one before, which only has another face, and `spaced` when
+    /// there is a space between them that neither has.
+    Text { x: f32, w: f32, text: str, font: ui.Font, marks: u8, link: str, joins: bool, spaced: bool }
+    /// These are `spaced` too when the text before them left its space to them.
+    Picture { x: f32, w: f32, h: f32, url: str, alt: str, link: str, spaced: bool }
+    Tag { x: f32, w: f32, name: str, color: u32, spaced: bool }
+    State { x: f32, w: f32, state: patch.TicketState, is_pull: bool, spaced: bool }
+}
+
+priv fn inline_state_sign(s: patch.TicketState, is_pull: bool) -> (Icon, Ink) {
+    match s {
+        .Open => (if is_pull { .GitPullRequest } else { .IssueOpened }, .Success)
+        .Draft => (.GitPullRequestDraft, .Muted)
+        .Merged => (.GitMerge, .Done)
+        .Closed => if is_pull { (.GitPullRequestClosed, .Danger) } else { (.IssueClosed, .Done) }
+        .NotPlanned | .Duplicate => (.Skip, .Muted)
+    }
 }
 
 priv fn font_for(way: Way, marks: u8) -> ui.Font {
@@ -385,7 +655,14 @@ priv fn flow(mut p: Pen, text: Vec<patch.Inline>, x: f32, y0: f32, w: f32, way: 
     for i in 0..all.len() {
         match all[i] {
             .Break => {
+                if line.words.len() == 0 && p.runs.len() > 0 {
+                    // A line with nothing on it.
+                    p.part(.Line)
+                    p.line += 1
+                    p.run("", ui.Rect { x, y, w: 0.0, h: row }, base, .Words)
+                }
                 y += put_line(mut p, mut line, x, y, w, row, up, down, way, mut r, sh)
+                p.part(.Line)
             }
             .Text { text: s, marks, link } => {
                 let font = font_for(way, marks)
@@ -420,6 +697,7 @@ priv fn flow(mut p: Pen, text: Vec<patch.Inline>, x: f32, y0: f32, w: f32, way: 
                             if k > 0 { gap = 0.0 } else if gap > 0.0 && faces.len() > 0 && line.ends_in(faces[0].face) { gap = r.width(sh, "0 0", faces[0]) - r.width(sh, "00", faces[0]) }
                             if line.w + gap + all_w + pad + (if k + 1 == units.len() { after } else { 0.0 }) > w && line.words.len() > 0 && !clings {
                                 y += put_line(mut p, mut line, x, y, w, row, up, down, way, mut r, sh)
+                                if gap > 0.0 { p.part(.Space) }
                                 line.w = pad
                                 gap = 0.0
                             }
@@ -450,6 +728,7 @@ priv fn flow(mut p: Pen, text: Vec<patch.Inline>, x: f32, y0: f32, w: f32, way: 
                     let ww = r.width(sh, word, font)
                     if line.w + gap + ww + pad + after > w && line.words.len() > 0 && !clings {
                         y += put_line(mut p, mut line, x, y, w, row, up, down, way, mut r, sh)
+                        if gap > 0.0 { p.part(.Space) }
                         line.w = pad
                         gap = 0.0
                     }
@@ -460,7 +739,9 @@ priv fn flow(mut p: Pen, text: Vec<patch.Inline>, x: f32, y0: f32, w: f32, way: 
                             let n = fit(rest, w - pad * 2.0 - line.w, font, mut r, sh)
                             let head = rest[0..n].clone()
                             let hw = r.width(sh, head, font)
-                            line.words.push(.Text { x: line.w, w: hw, text: head, font, marks, link: link.clone(), joins: false })
+                            line.words.push(.Text { x: line.w, w: hw, text: head, font, marks, link: link.clone(), joins: false, spaced: gap > 0.0 || line.spaced })
+                            line.spaced = false
+                            gap = 0.0
                             line.w += hw
                             rest = rest[n..rest.len()].clone()
                             if !rest.is_empty() {
@@ -488,15 +769,24 @@ priv fn flow(mut p: Pen, text: Vec<patch.Inline>, x: f32, y0: f32, w: f32, way: 
                     y += put_line(mut p, mut line, x, y, w, row, up, down, way, mut r, sh)
                     space = 0.0
                 }
-                line.words.push(.Picture { x: line.w + space, w: iw, h: ih, url: url.clone(), alt: alt.clone(), link: link.clone() })
+                line.words.push(.Picture { x: line.w + space, w: iw, h: ih, url: url.clone(), alt: alt.clone(), link: link.clone(), spaced: line.spaced })
+                line.spaced = false
                 line.w += space + iw
                 if ih > line.tall { line.tall = ih }
             }
             .Chip { name, color } => {
                 let cw = r.wide(sh, name, medium(12.0), lean) + 16.0
                 if line.w + cw > w && line.words.len() > 0 { y += put_line(mut p, mut line, x, y, w, row, up, down, way, mut r, sh) }
-                line.words.push(.Tag { x: line.w, w: cw, name: name.clone(), color })
+                line.words.push(.Tag { x: line.w, w: cw, name: name.clone(), color, spaced: line.spaced })
+                line.spaced = false
                 line.w += cw
+            }
+            .State { state, is_pull } => {
+                let sw: f32 = 18.0
+                if line.w + sw > w && line.words.len() > 0 { y += put_line(mut p, mut line, x, y, w, row, up, down, way, mut r, sh) }
+                line.words.push(.State { x: line.w, w: sw, state, is_pull, spaced: line.spaced })
+                line.spaced = false
+                line.w += sw
             }
         }
     }
@@ -522,21 +812,23 @@ priv fn Line.ends_in(line: Line, face: u8) -> bool {
 priv fn add_word(mut line: Line, word: str, gap: f32, ww: f32, font: ui.Font, marks: u8, link: str) {
     let n = line.words.len()
     let joins = false
-    if n > 0 && line.words[n - 1] is .Text { x, w: old, text, marks: m, link: l, font: f, joins: is_joined } && m == marks && l == link && f.size_pt == font.size_pt
+    let spaced = gap > 0.0 || line.spaced
+    if n > 0 && line.words[n - 1] is .Text { x, w: old, text, marks: m, link: l, font: f, joins: is_joined, spaced: was_spaced } && m == marks && l == link && f.size_pt == font.size_pt
         && std.f32.abs(x + old - line.w) < 0.01 {
         if f.face != font.face {
             // One face can't draw both.
-            if word.is_empty() { line.w += gap; return }
+            if word.is_empty() { line.w += gap; line.spaced = spaced; return }
             joins = true
         } else {
         let joined = if gap > 0.0 { "$text $word" } else { "$text$word" }
         let from = x
-        line.words[n - 1] = .Text { x: from, w: line.w + gap + ww - from, text: joined, font, marks, link: link.clone(), joins: is_joined }
+        line.words[n - 1] = .Text { x: from, w: line.w + gap + ww - from, text: joined, font, marks, link: link.clone(), joins: is_joined, spaced: was_spaced }
         line.w += gap + ww
         return
         }
     }
-    line.words.push(.Text { x: line.w + gap, w: ww, text: word.clone(), font, marks, link: link.clone(), joins })
+    line.spaced = false
+    line.words.push(.Text { x: line.w + gap, w: ww, text: word.clone(), font, marks, link: link.clone(), joins, spaced })
     line.w += gap + ww
 }
 
@@ -579,14 +871,21 @@ priv fn image_size(nw: f32, nh: f32, aw: f32, ah: f32, most: f32) -> (f32, f32) 
     if w <= most { (w, h) } else { (most, h * most / w) }
 }
 
-/// Places a filled line and empties it; answers its height.
+/// How far above the line's ground text stands.
+priv fn lift_of(marks: u8) -> f32 { if marks & patch.SMALL != 0 { 4.0 } else { 0.0 } }
+
+/// Places a filled line and empties it; answers its height. A space it still ends in goes before
+/// whatever is next in the text.
 priv fn put_line(mut p: Pen, mut line: Line, x0: f32, y: f32, w: f32, row: f32, up: f32, down: f32, way: Way, mut r: Ruler, sh: ui.Window) -> f32 needs { ui.WindowHost } {
     let words = std.mem.take(mut line.words)
     let used = line.w
     let tall = if line.tall + 6.0 > row && line.tall > 0.0 { line.tall + 6.0 } else { row }
     line.w = 0.0
     line.tall = 0.0
+    let spaced = line.spaced
+    line.spaced = false
     if words.len() == 0 { return row }
+    p.line += 1
     let x = x0 + (match way.side { .Left => 0.0, .Center => (w - used) / 2.0, .Right => w - used })
     // Everything on the line stands on one baseline.
     let ground = y + tall - (row - up - down) / 2.0 - down
@@ -597,12 +896,31 @@ priv fn put_line(mut p: Pen, mut line: Line, x0: f32, y: f32, w: f32, row: f32, 
         k -= 1
         if words[k] is .Text { x: bx, w: bw, .. } { ends[k] = if k + 1 < words.len() && words[k + 1] is .Text { joins: true, .. } { ends[k + 1] } else { bx + bw } }
     }
+    // What stands beside the line is level with its largest letters: code and small text have smaller ones.
+    let says = false
+    let (cap, mid): (f32, f32) = (0.0, ground - up + r.middle(sh, font_for(way, 0)))
+    for b in words {
+        match b {
+            .Text { text, marks, .. } => {
+                if text.trim().is_empty() { continue }
+                says = true
+                let look = font_for(way, marks)
+                let own = r.cap(sh, look)
+                if own > cap { cap = own; mid = ground - r.reach(sh, look).0 - lift_of(marks) + r.middle(sh, look) }
+            }
+            .Picture { url, .. } => { if url.starts_with(EMOJI) { says = true } }
+            .Tag { .. } | .State { .. } => says = true
+        }
+    }
+    if says { p.levels.push(Level { y, mid }) }
     let at: u64 = 0
     for b in move words {
         let end = ends[at]
         at += 1
         match move b {
-            .Text { x: bx, w: part_w, text, font, marks, link, joins } => {
+            .Text { x: bx, w: part_w, text, font, marks, link, joins, spaced } => {
+                if spaced { p.part(.Space) }
+                p.run(text, ui.Rect { x: x + bx, y, w: part_w, h: tall }, font, .Words)
                 let look = font_for(way, marks)
                 let (a, d) = r.reach(sh, if font.face >= SCRIPT_SLOTS { look } else { font })
                 let bw = end - bx
@@ -618,20 +936,32 @@ priv fn put_line(mut p: Pen, mut line: Line, x0: f32, y: f32, w: f32, row: f32, 
                     p.marks.push(.Link { x: x + bx, y: ground - a, w: bw, h: a + d, to: link })
                 }
                 if marks & patch.STRIKE != 0 && !joins { p.marks.push(.Slab { x: x + bx, y: ground - a * 0.32, w: bw, h: 1.0, fill: ink, edge: .Clear, radius: 0.0 }) }
-                let lift: f32 = if marks & patch.SMALL != 0 { 4.0 } else { 0.0 }
+                let lift = lift_of(marks)
                 // The window puts a line in the middle of its box, so a face with another reach is moved
                 // to stand on the same ground.
                 let (own_a, own_d) = r.reach(sh, font)
                 let level = ((a - d) - (own_a - own_d) + font.size_pt * 1.5 - word_box(font)) / 2.0
                 p.marks.push(.Words { x: x + bx, y: ground - a - lift + level, w: part_w + 4.0, text, font, ink })
             }
-            .Picture { x: bx, w: bw, h: bh, url, alt, link } => {
+            .Picture { x: bx, w: bw, h: bh, url, alt, link, spaced } => {
+                if spaced { p.part(.Space) }
+                if url.starts_with(EMOJI) { p.run(alt, ui.Rect { x: x + bx, y, w: bw, h: tall }, medium(12.0), .Whole) }
                 if !link.is_empty() { p.marks.push(.Link { x: x + bx, y: ground - bh + 4.0, w: bw, h: bh, to: link.clone() }) }
                 p.marks.push(.Image { x: x + bx, y: ground - bh + 4.0, w: bw, h: bh, url, alt, link })
             }
-            .Tag { x: bx, w: bw, name, color } => p.marks.push(.Chip { x: x + bx, y: ground - 15.0, w: bw, name, color })
+            .Tag { x: bx, w: bw, name, color, spaced } => {
+                if spaced { p.part(.Space) }
+                p.run(name, ui.Rect { x: x + bx, y, w: bw, h: tall }, medium(12.0), .Whole)
+                p.marks.push(.Chip { x: x + bx, y: ground - 15.0, w: bw, name, color })
+            }
+            .State { x: bx, state, is_pull, spaced, .. } => {
+                if spaced { p.part(.Space) }
+                let (sign, ink) = inline_state_sign(state, is_pull)
+                p.marks.push(.Sign { cx: x + bx + 7.0, cy: ground - 5.0, size: 14.0, icon: sign, ink })
+            }
         }
     }
+    if spaced { p.part(.Space) }
     tall
 }
 
@@ -670,7 +1000,11 @@ priv fn table(mut p: Pen, rows: Vec<Vec<patch.Cell>>, x: f32, y0: f32, w: f32, w
         for c in 0..rows[i].len() {
             let cell = rows[i][c]
             let look = Way { heavy: cell.head, side: cell.side, ..way }
+            p.part(if c == 0 { .Line } else { .Tab })
+            let said = p.runs.len()
             let h = flow(mut p, cell.text, cx + 13.0, y + 6.0, widths[c] - 26.0, look, mut r, sh, facts) + 13.0
+            // An empty cell keeps its column in what is copied.
+            if p.runs.len() == said { p.line += 1; p.run("", ui.Rect { x: cx + 13.0, y: y + 6.0, w: 0.0, h: h - 13.0 }, regular(way.size), .Words) }
             if h > tall { tall = h }
             cx += widths[c]
         }
@@ -721,6 +1055,7 @@ priv fn cell_width(c: patch.Cell, way: Way, mut r: Ruler, sh: ui.Window, facts: 
                 if word < 40.0 { word = if iw < 40.0 { iw } else { 40.0 } }
             }
             .Chip { name, .. } => full += r.wide(sh, name, medium(12.0), lean) + 16.0
+            .State { .. } => full += 18.0
             .Break => { if full > best { best = full }; full = 0.0 }
         }
     }

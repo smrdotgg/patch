@@ -1,16 +1,18 @@
-# Checks the app on every push that touches it. On main, preview, and branches named preview/…, it
-# also builds it for Linux, macOS and Windows, tries the installers there, publishes it to
-# release.smr.gg (and creates a GitHub Release on main and prerelease on preview), and puts the
+# Checks and tests the app on every pushed branch and on external fork pull requests that touch
+# it. On every pushed branch, it also builds for Linux, macOS and Windows, tries the installers
+# there, publishes to release.smr.gg (`stable` on `main`, `beta` on `preview`, `preview-<slug>`
+# on every other branch — with GitHub Releases only on `main` and `preview`), and puts the
 # website up again with it. Installed copies poll their channel manifest on
 # https://patch.smr.gg/release/desktop/<channel>.json and update themselves. Stable versions are
-# 0.1.<run number> (channel `stable`), preview branch versions are 0.1.0-preview.<run number>
-# (channel `beta`), and per-branch preview/* versions are 0.0.0-preview.<run number>, so this file
-# has to keep its name.
+# 0.1.<run number> (`stable`), preview branch versions are 0.1.0-preview.<run number> (`beta`),
+# and other branch versions are 0.0.0-preview.<run number> (`preview-<slug>`), so this file has
+# to keep its name.
 name: Apps
 
 on:
   push:
     branches: ["**"]
+  pull_request:
     paths: [core/**, gui/**, workspace.blood, package.lock, assets/**, scripts/**, website/src/install/**, .github/workflows/apps.yml]
   workflow_dispatch:
 
@@ -27,8 +29,15 @@ defaults:
 
 jobs:
   check:
-    name: Check and test
-    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    name: Check and test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x64, os: ubuntu-24.04 }
+          - { name: Linux arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -37,15 +46,16 @@ jobs:
       - run: blood test
 
   build:
-    if: github.ref_name == 'main' || github.ref_name == 'preview' || startsWith(github.ref_name, 'preview/')
+    if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/heads/')
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: Linux, os: ubuntu-24.04 }
-          - { name: macOS, os: macos-15 }
-          - { name: Windows, os: windows-2025 }
+          - { name: Linux, artifact: Linux, os: ubuntu-24.04 }
+          - { name: Linux arm64, artifact: Linux-arm64, os: ubuntu-24.04-arm }
+          - { name: macOS, artifact: macOS, os: macos-26 }
+          - { name: Windows, artifact: Windows, os: windows-2025 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -63,7 +73,12 @@ jobs:
             channel=beta
             version="0.1.0-preview.$GITHUB_RUN_NUMBER"
           else
-            channel="preview-$(printf %s "$GITHUB_REF_NAME" | tr A-Z a-z | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-//; s/-$//')"
+            slug="$(printf %s "$GITHUB_REF_NAME" | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
+            if [ -z "$slug" ]; then
+              echo "::error::Branch '$GITHUB_REF_NAME' has no alphanumeric characters for a preview channel slug." >&2
+              exit 1
+            fi
+            channel="preview-$slug"
             version="0.0.0-preview.$GITHUB_RUN_NUMBER"
           fi
           printf 'CHANNEL=%s\nVERSION=%s\n' "$channel" "$version" >> "$GITHUB_ENV"
@@ -76,18 +91,19 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: pictures-${{ matrix.name }}
+          name: pictures-${{ matrix.artifact }}
           path: pictures
           retention-days: 14
       - uses: actions/upload-artifact@v7
         with:
-          name: app-${{ matrix.name }}
+          name: app-${{ matrix.artifact }}
           path: out
           if-no-files-found: error
           retention-days: 3
 
   release:
     needs: [check, build]
+    if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/heads/')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -108,7 +124,12 @@ jobs:
             channel=beta
             version="0.1.0-preview.$GITHUB_RUN_NUMBER"
           else
-            channel="preview-$(printf %s "$BRANCH" | tr A-Z a-z | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-//; s/-$//')"
+            slug="$(printf %s "$BRANCH" | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
+            if [ -z "$slug" ]; then
+              echo "::error::Branch '$BRANCH' has no alphanumeric characters for a preview channel slug." >&2
+              exit 1
+            fi
+            channel="preview-$slug"
             version="0.0.0-preview.$GITHUB_RUN_NUMBER"
           fi
           printf 'CHANNEL=%s\nVERSION=%s\n' "$channel" "$version" >> "$GITHUB_ENV"
@@ -118,7 +139,7 @@ jobs:
           path: out
           merge-multiple: true
       - name: Create GitHub release
-        if: github.ref_name == 'main' || github.ref_name == 'preview'
+        if: env.CHANNEL == 'stable' || env.CHANNEL == 'beta'
         run: |
           cd out
           sha256sum patch-* | tee SHA256SUMS
@@ -155,6 +176,7 @@ jobs:
             macos-arm64=out/patch-macos-arm64.tar.gz \
             macos-x64=out/patch-macos-x64.tar.gz \
             linux-x64=out/patch-linux-x64.tar.gz \
+            linux-arm64=out/patch-linux-arm64.tar.gz \
             windows-x64=out/patch-windows-x64.zip \
             install-sh=out/install.sh \
             install-ps1=out/install.ps1

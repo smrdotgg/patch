@@ -10,13 +10,12 @@ pub fn with_state(search: str, state: str) -> str {
     out
 }
 
-/// The line under an issue in a list.
-pub fn Ticket.about(t: Ticket, now: i64) -> str {
-    let out = "#${t.number} "
-    match t.state {
-        .Merged => out.push("by ${t.author.login} was merged ${when(t.closed, now)}")
-        .Closed | .NotPlanned => out.push("by ${t.author.login} was closed ${when(t.closed, now)}")
-        .Open | .Draft => out.push("opened ${when(t.created, now)} by ${t.author.login}")
+/// The line under an issue in a list: what comes before its author's name, and what comes after.
+pub fn Ticket.about(t: Ticket, now: i64) -> (str, str) {
+    let (before, out): (str, str) = match t.state {
+        .Merged => ("#${t.number} by", "was merged ${when(t.closed, now)}")
+        .Closed | .NotPlanned | .Duplicate => ("#${t.number} by", "was closed ${when(t.closed, now)}")
+        .Open | .Draft => ("#${t.number} opened ${when(t.created, now)} by", "")
     }
     if t.state == .Draft { out.push(" · Draft") }
     if t.state == .Open || t.state == .Draft {
@@ -24,7 +23,7 @@ pub fn Ticket.about(t: Ticket, now: i64) -> str {
     }
     match t.check { .Failed => out.push(" · Checks failed"), .Running | .Queued => out.push(" · Checks running"), .Passed => out.push(" · Checks passed"), _ => {} }
     if !t.milestone.is_empty() { out.push(" · ${t.milestone}") }
-    out
+    (before, out.trim())
 }
 
 pub fn tally_checks(list: Vec<CheckRun>) -> (u64, u64, u64, u64) {
@@ -38,29 +37,186 @@ pub fn tally_checks(list: Vec<CheckRun>) -> (u64, u64, u64, u64) {
     (good, bad, live, other)
 }
 
-/// `1 failing, 2 in progress, 14 successful checks`.
-pub fn checks_words(good: u64, bad: u64, live: u64, other: u64) -> str {
+priv fn expected_checks_inner(required: Vec<str>, reported: Vec<CheckRun>) -> Vec<str> {
+    let have: Set<str> = Set.new()
+    for c in reported {
+        if !c.name.is_empty() && (!c.required_known || c.required) {
+            let _ = have.insert(std.text.ascii_lower_str(c.name))
+        }
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for name in required {
+        if name.is_empty() { continue }
+        let low = std.text.ascii_lower_str(name)
+        if !have.contains(low) && seen.insert(low) { out.push(name.clone()) }
+    }
+    out
+}
+
+/// Required status check context names that have not yet reported among `reported`.
+/// Matched ASCII case-insensitively against `CheckRun.name`, preserving order and original casing.
+/// Checks explicitly marked `isRequired: false` do not satisfy a required context of the same name,
+/// and a full 100-context page is treated as potentially truncated rather than missing checks.
+pub fn expected_checks(required: Vec<str>, reported: Vec<CheckRun>) -> Vec<str> {
+    if reported.len() >= 100 { return [] }
+    expected_checks_inner(required, reported)
+}
+
+/// Required status checks that are still expected (not yet reported) for this pull request.
+/// Returns `[]` when GitHub reports `merge_state == "CLEAN"` (all merge requirements satisfied)
+/// or when paginated check loading was truncated (`is_cut == true`).
+pub fn Pull.expected_checks(p: Pull, reported: Vec<CheckRun>, is_cut: bool = false) -> Vec<str> {
+    if p.merge_state == "CLEAN" || is_cut { return [] }
+    expected_checks_inner(p.required_checks, reported)
+}
+
+/// Concrete merge-blocking reasons known for a `BLOCKED` pull request, in GitHub's display order.
+pub fn merge_blockers(p: Pull, reported: Vec<CheckRun>, expected: Vec<str>, unresolved: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.requires_conversation_resolution && unresolved > 0 {
+        out.push("All comments must be resolved.")
+    }
+    match p.decision {
+        "CHANGES_REQUESTED" => {
+            let n: u64 = 0
+            for r in p.reviewers { if r.state == .Some(.ChangesRequested) { n += 1 } }
+            if n == 1 { out.push("1 review requesting changes by reviewers with write access.") }
+            else if n > 1 { out.push("$n reviews requesting changes by reviewers with write access.") }
+            else { out.push("Reviewers with write access have requested changes.") }
+        }
+        "REVIEW_REQUIRED" => {
+            let req = if p.required_approving_reviews > 1 { p.required_approving_reviews } else { 1 }
+            out.push("At least ${plural(req, "approving review", "approving reviews")} is required by reviewers with write access.")
+        }
+        _ => {}
+    }
+    let req_bad = false
+    let req_live = false
+    for c in reported {
+        if is_check_required(c, p.required_checks) {
+            if c.check == .Failed { req_bad = true }
+            else if c.check.is_live() { req_live = true }
+        }
+    }
+    if req_bad { out.push("Required status checks have not passed.") }
+    if req_live { out.push("Required status checks are still in progress.") }
+    if expected.len() > 0 {
+        out.push("Waiting on ${plural(expected.len(), "required check", "required checks")} to report.")
+    }
+    out
+}
+
+/// Short line-range badge for a review thread, such as `"R3–R4"`, `"L12"`, or `"File"`.
+pub fn ReviewThread.short_range(t: ReviewThread) -> str {
+    let end = if t.line > 0 { t.line } else { t.original_line }
+    if end == 0 { return "File" }
+    let end_side = if t.is_old { "L" } else { "R" }
+    let start = if t.line > 0 { t.start_line } else { t.original_start_line }
+    if start > 0 && start != end {
+        let start_side = if t.start_is_old { "L" } else { "R" }
+        "${start_side}${start}–${end_side}${end}"
+    } else {
+        "${end_side}${end}"
+    }
+}
+
+/// Full line-range heading for an inline review thread, such as `"Comment on lines R3 to R4"` or `"Comment on line R2"`.
+pub fn ReviewThread.range_label(t: ReviewThread) -> str {
+    let end = if t.line > 0 { t.line } else { t.original_line }
+    if end == 0 { return "Comment on file" }
+    let end_side = if t.is_old { "L" } else { "R" }
+    let start = if t.line > 0 { t.start_line } else { t.original_start_line }
+    let prefix = if t.is_outdated { "Outdated comment on " } else { "Comment on " }
+    if start > 0 && start != end {
+        let start_side = if t.start_is_old { "L" } else { "R" }
+        "${prefix}lines ${start_side}${start} to ${end_side}${end}"
+    } else {
+        "${prefix}line ${end_side}${end}"
+    }
+}
+
+/// Whether a reported check is required for the pull request, trusting GitHub's explicit
+/// `isRequired` flag when present and falling back to context-name matching otherwise.
+pub fn is_check_required(check: CheckRun, required: Vec<str>) -> bool {
+    if check.required_known { return check.required }
+    if check.required { return true }
+    if check.name.is_empty() { return false }
+    let low = std.text.ascii_lower_str(check.name)
+    for name in required {
+        if !name.is_empty() && std.text.ascii_lower_str(name) == low { return true }
+    }
+    false
+}
+
+/// Reported Checks API runs (`CheckRun` nodes), excluding legacy commit statuses (`StatusContext`).
+/// Matches GitHub's Checks tab and its count badge.
+pub fn check_runs_only(list: Vec<CheckRun>) -> Vec<CheckRun> {
+    let out: Vec<CheckRun> = []
+    for c in list {
+        if !c.is_status { out.push(c.clone()) }
+    }
+    out
+}
+
+priv fn merge_check_rank(c: Check) -> u64 {
+    match c {
+        .Failed => 0
+        .Waiting | .Running | .Queued => 1
+        .Cancelled => 2
+        .Passed => 3
+        .Neutral | .Skipped | .None => 4
+    }
+}
+
+/// Orders reported checks and commit statuses for the Conversation merge summary:
+/// failed first, then pending/in-progress, then cancelled, then passed, then neutral/skipped.
+/// Within each status bucket, required checks come before optional ones, preserving input order
+/// among ties.
+pub fn sort_merge_checks(list: Vec<CheckRun>, required: Vec<str>) -> Vec<CheckRun> {
+    let indexed: Vec<(u64, u64, u64)> = []
+    for i in 0..list.len() {
+        let c = list[i]
+        let req_rank: u64 = if is_check_required(c, required) { 0 } else { 1 }
+        indexed.push((merge_check_rank(c.check), req_rank, i))
+    }
+    indexed.sort_by { a, b =>
+        if a.0 != b.0 { a.0.cmp(b.0) }
+        else if a.1 != b.1 { a.1.cmp(b.1) }
+        else { a.2.cmp(b.2) }
+    }
+    let out: Vec<CheckRun> = []
+    for entry in indexed {
+        out.push(list[entry.2].clone())
+    }
+    out
+}
+
+/// `1 failing, 2 in progress, 1 expected, 14 successful checks`.
+pub fn checks_words(good: u64, bad: u64, live: u64, other: u64, expected: u64 = 0) -> str {
     let parts: Vec<str> = []
     if bad > 0 { parts.push("$bad failing") }
     if live > 0 { parts.push("$live in progress") }
+    if expected > 0 { parts.push("$expected expected") }
     if other > 0 { parts.push("$other skipped or neutral") }
     if good > 0 { parts.push("$good successful") }
-    let n = good + bad + live + other
+    let n = good + bad + live + other + expected
+    if n == 0 { return "0 checks" }
     "${std.text.join(parts, ", ")} ${if n == 1 { "check" } else { "checks" }}"
 }
 
-/// What started a run.
-pub fn Run.about(r: Run) -> str {
+/// What started a run, up to the name of who did. Nobody started a scheduled one.
+pub fn Run.about(r: Run) -> (str, Option<Actor>) {
     let how = match r.event {
-        "push" => "Commit ${short_sha(r.sha)} pushed by ${r.actor.login}"
-        "pull_request" | "pull_request_target" => if r.pull > 0 { "Pull request #${r.pull} by ${r.actor.login}" } else { "Pull request by ${r.actor.login}" }
-        "schedule" => "Scheduled"
-        "workflow_dispatch" => "Manually run by ${r.actor.login}"
-        "release" => "Release by ${r.actor.login}"
-        "issues" | "issue_comment" => "Issue activity by ${r.actor.login}"
-        _ => "${r.event.replace("_", " ")} by ${r.actor.login}"
+        "push" => "Commit ${short_sha(r.sha)} pushed by"
+        "pull_request" | "pull_request_target" => if r.pull > 0 { "Pull request #${r.pull} by" } else { "Pull request by" }
+        "schedule" => return ("#${r.number}: Scheduled", .None)
+        "workflow_dispatch" => "Manually run by"
+        "release" => "Release by"
+        "issues" | "issue_comment" => "Issue activity by"
+        _ => "${r.event.replace("_", " ")} by"
     }
-    "#${r.number}: $how"
+    ("#${r.number}: $how", .Some(r.actor.clone()))
 }
 
 /// How a job went.
@@ -74,10 +230,29 @@ pub fn Job.about(j: Job, now: i64) -> str {
     }
 }
 
-/// The sentence of a one-line event: who, what, when.
+/// The sentence of a one-line event: who, what, when. The name is a link, but not GitHub's for deleted accounts.
 pub fn note_words(by: Actor, text: Vec<Inline>, at: i64, now: i64) -> Vec<Inline> {
-    let out: Vec<Inline> = [.Text { text: "${by.login} ", marks: BOLD, link: "" }]
+    let link = if by.login == "ghost" { "" } else { by.url() }
+    let out: Vec<Inline> = [.Text { text: by.login.clone(), marks: BOLD, link }, .Text { text: " ", marks: BOLD, link: "" }]
     for t in text { out.push(t.clone()) }
     out.push(.Text { text: " ${when(at, now)}", marks: 0, link: "" })
     out
 }
+
+/// Formats commit authors for display: `"alice"`, `"alice and bob"`, or `"alice, bob, and carol"`.
+pub fn authors_words(authors: Vec<Actor>) -> str {
+    if authors.len() == 0 { return "" }
+    if authors.len() == 1 { return authors[0].login.clone() }
+    if authors.len() == 2 { return "${authors[0].login} and ${authors[1].login}" }
+    let out = ""
+    for i in 0..(authors.len() - 1) {
+        if i > 0 { out.push(", ") }
+        out.push(authors[i].login)
+    }
+    out.push(", and ")
+    out.push(authors[authors.len() - 1].login)
+    out
+}
+
+/// Display text for this commit's author and co-authors (e.g. `"johnrobertsimpson and smrdotgg"`).
+pub fn Commit.authors_words(c: Commit) -> str { authors_words(c.all_authors()) }

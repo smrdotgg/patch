@@ -35,6 +35,7 @@ target_map = {
     "patch-macos-arm64.tar.gz": "macos-arm64",
     "patch-macos-x64.tar.gz": "macos-x64",
     "patch-linux-x64.tar.gz": "linux-x64",
+    "patch-linux-arm64.tar.gz": "linux-arm64",
     "patch-windows-x64.zip": "windows-x64",
 }
 
@@ -213,6 +214,29 @@ case "$(uname -s)/$(uname -m)" in
     HOME="$special_home" XDG_DATA_HOME="$special_data" remove > /dev/null
     if [ -e "$special_home/.local/bin/patch-gui" ] || [ -e "$special_data/applications/patch-gui.desktop" ] || [ -e "$special_data/icons/hicolor/scalable/apps/patch-gui.svg" ]; then
       echo "::error::special-path uninstall left files behind"
+      exit 1
+    fi
+
+    echo "--- linux install with unset SHELL"
+    no_shell_home="$web/no-shell-home"
+    mkdir -p "$no_shell_home"
+    curl -fsSL "$at/install.sh" | env -u SHELL -u XDG_DATA_HOME HOME="$no_shell_home" sh > /dev/null || {
+      echo "::error::install failed with SHELL unset"
+      exit 1
+    }
+    [ -r "$no_shell_home/.profile" ] || { echo "::error::expected $no_shell_home/.profile to be created when SHELL is unset"; exit 1; }
+    grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' "$no_shell_home/.profile" || {
+      echo "::error::$no_shell_home/.profile missing PATH export for \$HOME/.local/bin"
+      cat "$no_shell_home/.profile"
+      exit 1
+    }
+    check_linux_desktop "$no_shell_home/.local/bin" "$no_shell_home/.local/share"
+    curl -fsSL "$at/install.sh" | env -u SHELL -u XDG_DATA_HOME HOME="$no_shell_home" sh -s -- --uninstall > /dev/null || {
+      echo "::error::uninstall failed with SHELL unset"
+      exit 1
+    }
+    if [ -e "$no_shell_home/.local/bin/patch-gui" ] || [ -e "$no_shell_home/.local/share/applications/patch-gui.desktop" ] || [ -e "$no_shell_home/.local/share/icons/hicolor/scalable/apps/patch-gui.svg" ]; then
+      echo "::error::unset-SHELL uninstall left files behind"
       exit 1
     fi
     ;;

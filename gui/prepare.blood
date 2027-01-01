@@ -8,7 +8,11 @@ pub fn App.prepare(mut a: App, mut r: Ruler, w: ui.Window) -> bool needs { ui.Wi
     if adv != a.adv { a.adv = adv; a.settle_pads() }
     let made = false
     match a.page.clone() {
-        .Home { .. } | .Commits { .. } | .Tickets { .. } | .Actions { .. } => {}
+        .Home { .. } | .Notifications { .. } | .Commits { .. } | .Tickets { .. } | .Actions { .. } | .Broken { .. } => {}
+        .Profile { .. } => if a.profile_readme() is .Some(q) && a.store.look(q) is .Some(.Page { doc }) {
+            let laid = a.fresh("page", doc, a.profile_readme_w(), 16.0, mut r, w)
+            made = a.keep("page", move laid)
+        }
         .Code { repo, rev, path } => {
             let has_readme = if path.is_empty() { true } else if a.store.dir(repo, rev, path) is .Some(entries) { patch.readme_of(entries) is .Some(_) } else { false }
             if has_readme && a.store.look(.Readme { repo, rev, path }) is .Some(.Page { doc }) {
@@ -19,7 +23,11 @@ pub fn App.prepare(mut a: App, mut r: Ruler, w: ui.Window) -> bool needs { ui.Wi
             }
         }
         .File { repo, rev, path } => {
-            if a.store.look(.Page { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) is .Some(.Page { doc }) {
+            let is_symlink = a.store.look(.Blob { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) is .Some(.Blob { blob }) && blob.is_symlink
+            if is_symlink {
+                // GitHub's page for it, if one came first, is of the file it goes to.
+                if a.laid.remove("page") is .Some(_) { made = true }
+            } else if a.store.look(.Page { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) is .Some(.Page { doc }) {
                 let laid = a.fresh("page", doc, std.num.min(a.file_w() - 66.0, 948.0), 16.0, mut r, w)
                 made = a.keep("page", move laid)
             }
@@ -52,20 +60,80 @@ pub fn App.prepare(mut a: App, mut r: Ruler, w: ui.Window) -> bool needs { ui.Wi
             let laid = a.fresh_preview(.NewIssue, mut r, w)
             made = a.keep(PadTarget.NewIssue.paper(), move laid)
         }
-        .Thread { repo, number, tab } => made = a.prepare_thread(repo, number, tab, mut r, w)
+        .Thread { repo, number, tab, .. } => made = a.prepare_thread(repo, number, tab, mut r, w)
         .Run { repo, job, .. } => {
             if job != 0 && a.store.look(.Log { repo, job }) is .Some(.Log { lines }) {
-                let cols = columns(a.log_w() - LOG_GUTTER - 32.0, a.adv)
+                // The lines of a group start two columns further in.
+                let cols = columns(a.log_w() - LOG_GUTTER - 32.0, a.adv) - 2
                 if a.stale("log", cols) {
                     // The lines of a folded group take no room.
-                    let tops = tops_of(lines.len(), { i => if lines[i].group != 0 && !a.open.contains("group/${lines[i].group - 1}") { 0 } else { patch.rows_for(lines[i].text, cols - 2) } })
+                    let tops = tops_of(lines.len(), { i => if lines[i].group != 0 && !a.open.contains("group/${lines[i].group - 1}") { 0 } else { patch.rows_for(lines[i].text, cols) } })
                     a.rows.insert("log", Rows { cols, tops })
                     made = true
                 }
             }
         }
     }
+    if a.lay_prints(mut r, w) { made = true }
+    if a.settle_selection(mut r, w, made) { made = true }
+    if made { a.mark_layout_dirty() }
     made
+}
+
+/// The page's titles and other text that is no document but can be selected as one, by the key each
+/// has in `laid`.
+priv fn App.prints(a: App) -> Vec<(str, Print)> {
+    let out: Vec<(str, Print)> = []
+    match a.page {
+        .Home { search } => {
+            if a.listed(search) is .Some(repos) {
+                // By name, as typing moves them.
+                for r in repos { if !r.about.is_empty() { out.push(("repo/${r.id.slug()}", Print { words: r.about.clone(), width: a.about_w(search), size: 14.0, lead: 21.0, ink: .Muted })) } }
+            }
+        }
+        .Profile { login, tab, search, repo_type, language, sort, page, .. } => a.profile_prints(login, tab, search, repo_type, language, sort, page, mut out)
+        .Code { repo, path, .. } => if path.is_empty() && a.store.repo(repo) is .Some(info) && !info.about.is_empty() {
+            out.push(("about", Print { words: info.about.clone(), width: if a.is_wide() { SIDE } else { a.full() }, size: 16.0, lead: 24.0 }))
+        }
+        .Commit { repo, sha } => if a.store.look(.Commit { repo: repo.clone(), sha: sha.clone() }) is .Some(.Commit { commit: c, .. }) {
+            out.push(("commit-title", Print { words: c.title.clone(), width: a.full() - 34.0, size: 18.0, lead: 27.0, heavy: true }))
+            if !c.body.is_empty() { out.push(("commit-body", Print { words: c.body.clone(), width: a.full() - 34.0, size: 12.0, lead: 18.0, ink: .Muted, is_code: true })) }
+        }
+        .Releases { repo, page } => if a.store.look(.Releases { repo: repo.clone(), page }) is .Some(.Releases { releases, .. }) {
+            // The pills beside it keep their room.
+            for i in 0..releases.len() { out.push(("release-name$i", Print { words: releases[i].name.clone(), width: a.release_w() - 180.0, size: 24.0, lead: 34.0, heavy: true, hugs: true })) }
+        }
+        .Thread { repo, number, .. } => if a.store.thread(repo, number) is .Some(t) {
+            out.push(("title", Print { words: "${t.title} #${t.number}", width: a.thread_title_w(repo, t), size: 30.0, lead: 40.0, heavy: true, ticks: true }))
+        }
+        .Run { repo, id, job } => {
+            if a.store.run(repo, id) is .Some(run) { out.push(("run-title", Print { words: "${run.title} #${run.number}", width: a.full() - 220.0, size: 20.0, lead: 28.0, heavy: true })) }
+            if job == 0 {
+                let notes = a.notes_of(repo, id)
+                for i in 0..std.num.min(notes.len(), NOTES) {
+                    out.push(("note-title$i", Print { words: note_heading(notes[i]), width: a.log_w() - 62.0, size: 14.0, lead: 21.0, heavy: true }))
+                    out.push(("note$i", Print { words: notes[i].text.clone(), width: a.log_w() - 62.0, size: 12.0, lead: 18.0, ink: .Muted }))
+                }
+            }
+        }
+        .Broken { url, .. } => out.push((BROKEN_URL, Print { words: url.clone(), width: a.broken_url_w(), size: 13.0, lead: 20.0, is_code: true }))
+        _ => {}
+    }
+    for q in a.page_wants() {
+        // The folder tree is too narrow for this.
+        if q is .Paths { .. } { continue }
+        if a.store.error(q) is .Some(e) { out.push(("error/${q.key()}", Print { words: e.message(), width: std.num.min(a.full() - 66.0, 720.0), size: 14.0, lead: 21.0, ink: .Muted, hugs: true })) }
+    }
+    out
+}
+
+priv fn App.lay_prints(mut a: App, mut r: Ruler, w: ui.Window) -> bool needs { ui.WindowHost } {
+    let some: Vec<(str, Laid)> = []
+    for x in a.prints() {
+        if a.laid.get_view(x.0) is .Some(old) && old.room == x.1.width && old.words == x.1.words { continue }
+        some.push((x.0.clone(), lay_print(x.1, mut r, w)))
+    }
+    a.keep_all(move some)
 }
 
 /// The space for line numbers beside a file, a unified diff, half a split diff and a log.
@@ -181,8 +249,8 @@ priv fn App.prepare_thread(mut a: App, repo: patch.RepoId, number: u64, tab: pat
         for target in [PadTarget.Reply, .Edit] { if a.fresh_preview(target, mut r, w) is .Some(x) { docs.push((target.paper(), x)) } }
     }
     if tab == .Talk || tab == .Files {
-        if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads }) {
-            let tw = if tab == .Talk { width - 18.0 } else { INLINE_W - 34.0 }
+        if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads, .. }) {
+            let tw = if tab == .Talk { width - 18.0 } else { std.num.max(80.0, a.inline_w() - 34.0) }
             for i in 0..threads.len() {
                 for k in 0..threads[i].comments.len() {
                     let key = "t$i/$k"
@@ -219,6 +287,7 @@ pub fn App.long_id(a: App, inner: ui.Id) -> ui.Id {
         .Commit { .. } => inner.child("commit").child("long")
         .Thread { .. } => inner.child("thread").child("cols").child("diffs").child("long")
         .Run { .. } => inner.child("run").child("cols").child("main").child("box").child("long")
+        .Profile { .. } => inner.child("profile").child("cols").child("main").child("readme").child("in").child("page")
         _ => ui.NO_KEY
     }
 }
@@ -241,6 +310,8 @@ pub fn App.diff_w(a: App) -> f32 {
 pub fn App.log_w(a: App) -> f32 { if a.is_wide() { a.full() - 256.0 - 24.0 } else { a.full() } }
 /// A conversation inside a diff.
 pub const INLINE_W: f32 = 760.0
+/// How wide one is where a diff has less room than that: 8 points and an edge on each side.
+pub fn App.inline_w(a: App) -> f32 { std.num.min(INLINE_W, a.diff_w() - 18.0) }
 /// Where the page's document starts, for scrolling to a section.
 pub fn App.doc_top(a: App) -> f32 {
     match a.page {
@@ -250,6 +321,8 @@ pub fn App.doc_top(a: App) -> f32 {
             let tallies = if path.is_empty() && a.is_narrow() { TALLIES_H } else { 0.0 }
             250.0 + tallies + n.to_f32() * 41.0
         }
+        // Too much comes before it to say how tall that is, so the last frame does.
+        .Profile { .. } => a.long_top
         _ => 190.0
     }
 }

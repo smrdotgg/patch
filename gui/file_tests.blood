@@ -25,7 +25,11 @@ fn query() -> patch.Query { .Blob { repo: repo(), rev: "", path: "logo.svg" } }
 
 /// `logo.svg` arrives from GitHub with this in it.
 fn land(mut a: patch_gui.App, bytes: Vec<u8>) {
-    provide { Hub(bytes.clone()) } {
+    let is_bin = false
+    for b in bytes { if b == 0 { is_bin = true; break } }
+    let text_json = if is_bin { "null" } else { patch.quoted(std.text.from_utf8_lossy(bytes)) }
+    let reply = "{\"data\":{\"repository\":{\"blob\":{\"__typename\":\"Blob\",\"byteSize\":${bytes.len()},\"isBinary\":$is_bin,\"isTruncated\":false,\"text\":$text_json,\"oid\":\"0123456789abcdef0123456789abcdef01234567\"},\"tree\":{\"entries\":[{\"name\":\"logo.svg\",\"mode\":33188}]}}}}"
+    provide { Hub(std.bytes.of_str(reply)) } {
         let result: Result<patch.Answer, patch.ApiError> = try query().run()
         a.land(patch.Landed { key: query().key(), result })
     }
@@ -272,4 +276,293 @@ test "a binary file's link opens it on GitHub at the revision that is shown" {
             assert d.a.chores.len() == 1 && d.a.chores[0] is .Browse { url: to } && to == url
         }
     }
+}
+
+const HEAD: str = "page/beside/main/file/head"
+const TALLY: str = "Symbolic link · 1 line · 8 Bytes"
+
+fn symlink() -> patch.Blob {
+    patch.Blob { size: 8, lines: [patch.CodeLine { text: "greet.py", tones: [] }], is_binary: false, hash: "ab", is_symlink: true, target: "greet.py" }
+}
+
+fn at_root(path: str) -> patch.Page { .File { repo: patch_gui.menu_tests.repo(), rev: "", path: path.clone() } }
+
+fn blob_at(path: str) -> patch.Query { .Blob { repo: patch_gui.menu_tests.repo(), rev: "", path: path.clone() } }
+
+/// The page of a file in a window `w` wide, as it is once `blob` has come and its lines are measured.
+fn landed(path: str, move blob: patch.Blob, w: f32, dark: bool = true) -> patch_gui.menu_tests.Desk {
+    let d = patch_gui.menu_tests.open_at(at_root(path), w, 900.0)
+    d.a.dark = dark
+    let tops: Vec<u32> = [i.to_u32() for i in 0..=blob.lines.len()]
+    d.a.land(patch.Landed { key: blob_at(path).key(), result: .Ok(.Blob { blob }) })
+    d.a.rows.insert("blob", patch_gui.Rows { cols: 80, tops })
+    d.w.invalidate()
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText { advance: MEASURED }, patch_gui.menu_tests.draw)
+    d
+}
+
+/// Whether some text on the page is exactly this.
+fn says(d: patch_gui.menu_tests.Desk, words: str) -> bool {
+    let t = d.w.slab.v.decl
+    for i in 0..t.len() {
+        let at = t.text_at[i].to_u64()
+        if std.text.from_utf8_lossy(t.bytes.slice(at, at + t.text_len[i].to_u64())) == words { return true }
+    }
+    false
+}
+
+/// What is painted rather than laid out: the numbers and the lines of a file.
+fn paints(d: patch_gui.menu_tests.Desk) -> Vec<str> {
+    let t = d.w.slab.v.decl
+    [std.text.from_utf8_lossy(t.bytes.slice(p.byte_off.to_u64(), (p.byte_off + p.byte_len).to_u64())) for p in t.paint_texts]
+}
+
+/// What the button that copies the file copies.
+fn copies(mut d: patch_gui.menu_tests.Desk) -> str needs { std.r#test.Asserts } {
+    d.a.chores.clear()
+    d.click("$HEAD/Copy file")
+    assert d.a.chores.len() == 1
+    if d.a.chores[0] is .Copy { text } { text.clone() } else { "" }
+}
+
+test "a symbolic link says that it is one, and shows and copies the path it goes to" {
+    let d = landed("greeting-link", symlink(), 1280.0)
+    assert says(d, TALLY)
+    assert paints(d) == ["1", "greet.py"]
+    assert copies(mut d) == "greet.py"
+    // Without a path to go by it is the text that shows.
+    let bare = landed("greeting-link", patch.Blob { target: "", ..symlink() }, 1280.0)
+    assert copies(mut bare) == "greet.py\n"
+    // Any other file is as it was.
+    let plain = landed("greet.py", patch.Blob { is_symlink: false, target: "", ..symlink() }, 1280.0)
+    assert says(plain, "1 line · 8 Bytes") && !says(plain, TALLY) && copies(mut plain) == "greet.py\n"
+}
+
+test "a symbolic link is no document or drawing, whatever it is called" {
+    for path in ["docs.md", "README.md", "icon.svg", "LOGO.SVG"] {
+        for raw in [false, true] {
+            let d = landed(path, symlink(), 1280.0)
+            if raw { d.a.act(.Raw { on: true }); d.show() }
+            assert says(d, TALLY) && d.find("$HEAD/as") is .None
+            assert d.find("page/beside/main/file/long") is .Some(_) && paints(d) == ["1", "greet.py"]
+            assert d.find("page/beside/main/file/doc") is .None && d.find("page/beside/main/file/picture") is .None
+            assert d.a.order(patch_gui.drawing_key(patch_gui.menu_tests.repo(), "", path, symlink())) is .None
+        }
+        // A file of that name still has both.
+        let file = landed(path, patch.Blob { is_symlink: false, target: "", ..symlink() }, 1280.0)
+        assert file.find("$HEAD/as") is .Some(_) && file.find("page/beside/main/file/long") is .None
+    }
+}
+
+test "GitHub's page of the file that a symbolic link goes to is never laid out" {
+    provide { ui.WindowHost } {
+        patch_gui.select_tests.on(at_root("docs.md"), patch_gui.select_tests.Hub {}, 1280.0) { mut d, win =>
+            let page = patch.Query.Page { repo: patch_gui.menu_tests.repo(), rev: "", path: "docs.md" }
+            d.a.land(patch.Landed { key: page.key(), result: .Ok(.Page { doc: patch.Doc.from_html("<p>Of the target</p>") }) })
+            d.show(win)
+            assert d.a.laid.contains("page")
+            d.a.land(patch.Landed { key: blob_at("docs.md").key(), result: .Ok(.Blob { blob: symlink() }) })
+            d.show(win)
+            assert !d.a.laid.contains("page")
+            // The path is text like any other code.
+            let box = d.box("beside/main/file/long")
+            d.click(win, (box.x + patch_gui.CODE_GUTTER + 1.0, patch_gui.select_tests.row_y(box, 0)))
+            d.all(win)
+            assert d.copied(win) == "greet.py"
+        }
+    }
+}
+
+test "the bar above a symbolic link fits every window, in both themes" {
+    for dark in [true, false] {
+        for i in 0..89 {
+            let w = 400.0 + i.to_f32() * 10.0
+            let d = landed("greeting-link", symlink(), w, dark)
+            let (head, tally, copy, raw) = (d.box(HEAD), d.box("$HEAD/link"), d.box("$HEAD/Copy file"), d.box("$HEAD/Raw"))
+            assert head.x + head.w <= w && tally.x >= head.x + 12.0
+            assert tally.x + tally.w <= copy.x && copy.x + copy.w <= raw.x && raw.x + raw.w <= head.x + head.w - 11.95
+            // One line, that says at least what it is, and all of it where there is room.
+            assert tally.h == patch_gui.line_box(patch_gui.mono(12.0)) && tally.w >= "Symbolic link".len().to_f32() * MEASURED
+            if w >= 520.0 { assert tally.w >= patch.cells(TALLY).to_f32() * MEASURED }
+        }
+    }
+}
+
+test "slash-branch GitHub URL resolves in place without Not found flicker, preserves Back history, and hits cache on revisit" {
+    let url = "https://github.com/smrdotgg/github-client-fixtures-public/blob/sample/diff/greet.py"
+    let .Some(unsplit) = patch.Page.typed(url) else { assert false; return }
+    let r = patch.RepoId { owner: "smrdotgg", name: "github-client-fixtures-public" }
+    assert unsplit == .File { repo: r.clone(), rev: "sample", path: "diff/greet.py" }
+
+    // Navigate from Home to the unsplit slash-branch URL.
+    let home = patch.Page.Home { search: "" }
+    let d = patch_gui.menu_tests.open_at(home.clone(), 1280.0, 900.0)
+    let _ = d.a.store.take_jobs()
+    d.a.go(unsplit.clone())
+    assert d.a.back == [home.clone()]
+    let _ = d.a.store.take_jobs()
+
+    // Initial Blob and Paths return NotFound -> triggers ResolveRef without showing "Not found".
+    let bad_blob = patch.Query.Blob { repo: r.clone(), rev: "sample", path: "diff/greet.py" }
+    let bad_paths = patch.Query.Paths { repo: r.clone(), rev: "sample" }
+    d.a.land(patch.Landed { key: bad_paths.key(), result: .Err(.NotFound) })
+    d.show()
+    assert !says(d, "Not found")
+    d.a.land(patch.Landed { key: bad_blob.key(), result: .Err(.NotFound) })
+    let resolve_q = patch.Query.ResolveRef { repo: r.clone(), kind: .Blob, rev: "sample", path: "diff/greet.py" }
+    let after_nf = [q.key() for q in d.a.store.take_jobs()]
+    assert after_nf.contains(resolve_q.key())
+    assert d.a.is_resolving_ref(bad_blob) && d.a.is_resolving_ref(bad_paths)
+    d.show()
+    assert !says(d, "Not found")
+
+    // ResolveRef lands ("sample/diff", "greet.py") -> rewrites a.page in place without touching Back/Forward.
+    d.a.land(patch.Landed { key: resolve_q.key(), result: .Ok(.ResolvedRef { found: .Some(("sample/diff", "greet.py")) }) })
+    let canonical = patch.Page.File { repo: r.clone(), rev: "sample/diff", path: "greet.py" }
+    assert d.a.page == canonical
+    assert d.a.back == [home.clone()] && d.a.forward.len() == 0
+
+    // Wave-1 queries for the canonical branch are queued immediately.
+    let good_blob = patch.Query.Blob { repo: r.clone(), rev: "sample/diff", path: "greet.py" }
+    let good_paths = patch.Query.Paths { repo: r.clone(), rev: "sample/diff" }
+    let good_latest = patch.Query.Latest { repo: r.clone(), rev: "sample/diff", path: "greet.py", names: [], part: 0 }
+    let queued = [q.key() for q in d.a.store.take_jobs()]
+    assert queued.contains(good_blob.key()) && queued.contains(good_paths.key()) && queued.contains(good_latest.key())
+
+    // Land canonical Blob and Paths -> renders file content and branch name "sample/diff".
+    let py = patch.Blob { size: 15, lines: [patch.CodeLine { text: "print('hello')", tones: [] }], is_binary: false }
+    d.a.land(patch.Landed { key: good_blob.key(), result: .Ok(.Blob { blob: py }) })
+    d.a.land(patch.Landed { key: good_paths.key(), result: .Ok(.Paths { paths: ["greet.py"], is_cut: false }) })
+    d.a.rows.insert("blob", patch_gui.Rows { cols: 80, tops: [0, 1] })
+    d.show()
+    assert !says(d, "Not found") && says(d, "sample/diff") && paints(d) == ["1", "print('hello')"]
+
+    // Pressing Back returns directly to Home (unsplit page was never pushed to Back).
+    d.a.act(.Back)
+    assert d.a.page == home && d.a.back.len() == 0 && d.a.forward == [canonical.clone()]
+
+    // Second visit to the exact same unsplit URL resolves immediately from cache with zero ResolveRef fetches.
+    let _ = d.a.store.take_jobs()
+    d.a.go(unsplit)
+    assert d.a.page == canonical
+    let revisit_jobs = [q.key() for q in d.a.store.take_jobs()]
+    assert !revisit_jobs.contains(resolve_q.key())
+    assert !revisit_jobs.contains(bad_blob.key())
+    assert !revisit_jobs.contains(bad_paths.key())
+}
+
+test "genuinely missing slash-path file displays Not found once ResolveRef settles to None" {
+    let url = "https://github.com/smrdotgg/github-client-fixtures-public/blob/main/no/such/file.py"
+    let .Some(missing) = patch.Page.typed(url) else { assert false; return }
+    let r = patch.RepoId { owner: "smrdotgg", name: "github-client-fixtures-public" }
+    let d = patch_gui.menu_tests.open_at(missing.clone(), 1280.0, 900.0)
+    let _ = d.a.store.take_jobs()
+
+    let q_blob = patch.Query.Blob { repo: r.clone(), rev: "main", path: "no/such/file.py" }
+    let q_resolve = patch.Query.ResolveRef { repo: r.clone(), kind: .Blob, rev: "main", path: "no/such/file.py" }
+    d.a.land(patch.Landed { key: q_blob.key(), result: .Err(.NotFound) })
+    let jobs = [q.key() for q in d.a.store.take_jobs()]
+    assert jobs.contains(q_resolve.key())
+    d.show()
+    assert !says(d, "Not found")
+
+    // Once ResolveRef confirms no matching split exists, "Not found" is shown normally.
+    d.a.land(patch.Landed { key: q_resolve.key(), result: .Ok(.ResolvedRef { found: .None }) })
+    assert d.a.page == missing
+    assert !d.a.is_resolving_ref(q_blob)
+    d.show()
+    assert says(d, "Not found")
+}
+
+test "ResolveRef non-NotFound failure surfaces Couldn't load this and resolver error instead of Not found" {
+    let url = "https://github.com/smrdotgg/github-client-fixtures-public/blob/sample/diff/greet.py"
+    let .Some(unsplit) = patch.Page.typed(url) else { assert false; return }
+    let r = patch.RepoId { owner: "smrdotgg", name: "github-client-fixtures-public" }
+    let q_blob = patch.Query.Blob { repo: r.clone(), rev: "sample", path: "diff/greet.py" }
+    let q_resolve = patch.Query.ResolveRef { repo: r, kind: .Blob, rev: "sample", path: "diff/greet.py" }
+
+    // 1. RateLimited on ResolveRef surfaces "Couldn't load this" + RateLimited message (not "Not found").
+    let d1 = patch_gui.menu_tests.open_at(unsplit.clone(), 1280.0, 900.0)
+    let _ = d1.a.store.take_jobs()
+    d1.a.land(patch.Landed { key: q_blob.key(), result: .Err(.NotFound) })
+    let _ = d1.a.store.take_jobs()
+    d1.a.land(patch.Landed { key: q_resolve.key(), result: .Err(.RateLimited) })
+    assert d1.a.resolve_ref_error(q_blob) == .Some(.RateLimited)
+    d1.show()
+    assert !says(d1, "Not found")
+    assert says(d1, "Couldn't load this")
+    assert says(d1, patch.ApiError.RateLimited.message())
+
+    // 2. Offline retry exhaustion on ResolveRef surfaces "Couldn't load this" + Offline message.
+    let d2 = patch_gui.menu_tests.open_at(unsplit, 1280.0, 900.0)
+    let _ = d2.a.store.take_jobs()
+    d2.a.land(patch.Landed { key: q_blob.key(), result: .Err(.NotFound) })
+    let _ = d2.a.store.take_jobs()
+    // Exhaust MAX_RETRIES + 1 attempts on Offline.
+    for attempt in 0..=patch.MAX_RETRIES {
+        d2.a.now_ms += 10_000
+        d2.a.land(patch.Landed { key: q_resolve.key(), result: .Err(.Offline) })
+        if attempt < patch.MAX_RETRIES {
+            d2.a.now_ms += 10_000
+            d2.a.store.tick(d2.a.now_ms)
+            let _ = d2.a.store.take_jobs()
+        }
+    }
+    assert !d2.a.is_resolving_ref(q_blob)
+    assert d2.a.resolve_ref_error(q_blob) == .Some(.Offline)
+    d2.show()
+    assert !says(d2, "Not found")
+    assert says(d2, "Couldn't load this")
+    assert says(d2, patch.ApiError.Offline.message())
+}
+
+test "disk-hydrated stale ResolveRef retains origin until revalidation updates or restores page" {
+    let r = patch.RepoId { owner: "o", name: "r" }
+    let orig = patch.Page.File { repo: r.clone(), rev: "a", path: "b/c/d.py" }
+    let rq = patch.Query.ResolveRef { repo: r.clone(), kind: .Blob, rev: "a", path: "b/c/d.py" }
+    let wall_now: u64 = 1_700_000_000_000
+    let stale_wall = wall_now - patch.APP_STALE_MS - 10_000
+
+    // Case 1: Stale disk entry ("a/b", "c/d.py") revalidates on network to ("a/b/c", "d.py").
+    let a1 = patch_gui.App.new_with_disk(orig.clone(), true, 0, 1_000, [(rq.key(), stale_wall)], wall_now)
+    let _ = a1.store.take_jobs()
+    // Primary Blob returns NotFound -> queues rq for both disk hydration and SWR network revalidation.
+    a1.land(patch.Landed { key: patch.Query.Blob { repo: r.clone(), rev: "a", path: "b/c/d.py" }.key(), result: .Err(.NotFound) })
+    let loads1 = a1.store.take_disk_loads()
+    let jobs1 = [q.key() for q in a1.store.take_jobs()]
+    assert loads1.len() == 1 && loads1[0] == rq && jobs1.contains(rq.key())
+    // Hydrate stale disk answer ("a/b", "c/d.py") and apply eagerly while keeping resolve_origin.
+    assert a1.store.hydrate(rq.clone(), .ResolvedRef { found: .Some(("a/b", "c/d.py")) }, a1.visit_epoch, a1.now_ms)
+    assert a1.apply_resolved_ref()
+    assert a1.page == .File { repo: r.clone(), rev: "a/b", path: "c/d.py" }
+    assert a1.resolve_origin == .Some(orig.clone())
+    a1.ask()
+    assert [q.key() for q in a1.page_wants()].contains(rq.key())
+    let _ = a1.store.take_jobs()
+    // Network revalidation lands fresher split ("a/b/c", "d.py") -> updates page and clears resolve_origin!
+    a1.land(patch.Landed { key: rq.key(), result: .Ok(.ResolvedRef { found: .Some(("a/b/c", "d.py")) }) })
+    assert a1.page == .File { repo: r.clone(), rev: "a/b/c", path: "d.py" }
+    assert a1.resolve_origin is .None
+    let new_jobs = [q.key() for q in a1.store.take_jobs()]
+    assert new_jobs.contains(patch.Query.Blob { repo: r.clone(), rev: "a/b/c", path: "d.py" }.key())
+
+    // Case 2: Stale disk entry ("a/b", "c/d.py") revalidates on network to .None -> restores orig and shows Not found.
+    let a2 = patch_gui.App.new_with_disk(orig.clone(), true, 0, 1_000, [(rq.key(), stale_wall)], wall_now)
+    let _ = a2.store.take_jobs()
+    a2.land(patch.Landed { key: patch.Query.Blob { repo: r.clone(), rev: "a", path: "b/c/d.py" }.key(), result: .Err(.NotFound) })
+    let _ = a2.store.take_disk_loads()
+    let _ = a2.store.take_jobs()
+    assert a2.store.hydrate(rq.clone(), .ResolvedRef { found: .Some(("a/b", "c/d.py")) }, a2.visit_epoch, a2.now_ms)
+    assert a2.apply_resolved_ref()
+    assert a2.page == .File { repo: r.clone(), rev: "a/b", path: "c/d.py" }
+    assert a2.resolve_origin == .Some(orig.clone())
+    a2.ask()
+    let _ = a2.store.take_jobs()
+    // Network revalidation returns .None -> restores orig, clears resolve_origin, and re-queries orig.
+    a2.land(patch.Landed { key: rq.key(), result: .Ok(.ResolvedRef { found: .None }) })
+    assert a2.page == orig
+    assert a2.resolve_origin is .None
+    let restored_jobs = [q.key() for q in a2.store.take_jobs()]
+    assert restored_jobs.contains(patch.Query.Blob { repo: r.clone(), rev: "a", path: "b/c/d.py" }.key())
+    assert !restored_jobs.contains(rq.key())
 }

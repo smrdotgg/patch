@@ -22,6 +22,9 @@ function joins(g, k, put) {
 }
 export const wide = (s, k = 1) => [...s].reduce((w, c) => w + (F[c].split("|")[0].length + 1) * k, -k)
 
+// Stitch density baked at 55% (fill 0.10, shade 0.90, width 0.396, inset 0.142) for crisp legibility with thread texture.
+const FILL = .1, SHADE = .9, WIDTH = .396, INSET = .142
+
 let C, off, D, ctx, mine = new Set, stamps = {}
 
 // One length of thread, two strands, lit from the upper left
@@ -29,18 +32,24 @@ function thread(x, x0, y0, x1, y1, w, color, top = 1) {
   const dx = x1 - x0, dy = y1 - y0, l = Math.hypot(dx, dy), nx = -dy / l, ny = dx / l
   const go = (c, lw, ox = 0, oy = 0) => { x.strokeStyle = c; x.lineWidth = lw; x.beginPath(); x.moveTo(x0 + ox, y0 + oy); x.lineTo(x1 + ox, y1 + oy); x.stroke() }
   x.lineCap = "round"
-  go("rgba(50,30,10,.34)", w, w * .08, w * .3); go(color, w)
-  go("rgba(0,0,0,.24)", Math.max(.6, w * .2)); const q = (ny < 0 ? 1 : -1) * w * .26; go(`rgba(255,255,255,${top ? .4 : .22})`, Math.max(.6, w * .2), nx * q, ny * q)
-  go("rgba(0,0,0,.16)", Math.max(.6, w * .2), -nx * w * .42, -ny * w * .42)
+  go(`rgba(50,30,10,${.34 * SHADE})`, w, w * .08, w * .3); go(color, w)
+  go(`rgba(0,0,0,${.24 * SHADE})`, Math.max(.6, w * .2)); const q = (ny < 0 ? 1 : -1) * w * .26; go(`rgba(255,255,255,${(top ? .4 : .22) * SHADE})`, Math.max(.6, w * .2), nx * q, ny * q)
+  go(`rgba(0,0,0,${.16 * SHADE})`, Math.max(.6, w * .2), -nx * w * .42, -ny * w * .42)
 }
 function stamp(t, v, s) {
   const id = [t, v, s]; if (stamps[id]) return stamps[id]
   const p = Math.ceil(s * .4), cv = document.createElement("canvas"); cv.width = cv.height = Math.ceil((s + 2 * p) * D); const x = cv.getContext("2d"); x.scale(D, D); x.translate(p, p)
-  let q = 0; const a = s * .13, j = () => (rnd(v * 17 + q++) - .5) * s * .1
-  thread(x, a + j(), s - a + j(), s - a + j(), a + j(), s * .36, T[t], 0); thread(x, a + j(), a + j(), s - a + j(), s - a + j(), s * .36, T[t])
+  const m = s * .21 * SHADE * SHADE; x.beginPath(); x.rect(-m, -m, s + 2 * m, s + 2 * m); x.clip()
+  let q = 0; const a = s * INSET, j = () => (rnd(v * 17 + q++) - .5) * s * .1 * SHADE
+  thread(x, a + j(), s - a + j(), s - a + j(), a + j(), s * WIDTH, T[t], 0); thread(x, a + j(), a + j(), s - a + j(), s - a + j(), s * WIDTH, T[t])
   return stamps[id] = cv
 }
 const cross = (c, r, t, s = 1) => { const z = C * s, p = Math.ceil(z * .4); ctx.drawImage(stamp(t, Math.floor(rnd(c * 7.3 + r * 311) * 5), z), off + c * C - p, r * C - p, z + 2 * p, z + 2 * p) }
+// Subtle primary fill under each stitch, snapped to whole pixels so neighbours meet without a seam
+function square(c, r, t, s = 1) {
+  const px = v => Math.round(v * D - 1e-6) / D, x = off + c * C, y = r * C, l = px(x), o = px(y)
+  ctx.globalAlpha = FILL; ctx.fillStyle = T[t]; ctx.fillRect(l, o, px(x + C * s) - l, px(y + C * s) - o); ctx.globalAlpha = 1
+}
 
 function aida(base = "#e9e0cd") {
   const hi = base === "#e9e0cd" ? 1 : .22
@@ -56,28 +65,29 @@ export function sew({ cell, margin, plan }) {
   const cv = $("#cloth"), root = document.documentElement
   const draw = () => {
     const W = root.clientWidth, small = W < 760; C = cell(W, small); stamps = {}; mine = new Set; root.style.setProperty("--u", small ? 1 : Math.max(1, Math.min(1.35, W / 1440)))
-    const cols = Math.floor(W / C), m = margin(small), jobs = []; off = (W - cols * C) / 2 | 0
+    const cols = Math.floor(W / C), m = margin(small), jobs = [], squares = []; off = (W - cols * C) / 2 | 0
     const s = {
       W, C, small, cols, m, inner: cols - 2 * m, off,
-      put: (c, r, t, z) => jobs.push(() => cross(c, r, t, z)),
+      put(c, r, t, z) { squares.push([c, r, t, z]); jobs.push(() => cross(c, r, t, z)) },
       word(text, c, r, k, t, z = 1, join = false) { for (const ch of text) { const g = F[ch].split("|"); g.forEach((l, y) => [...l].forEach((p, x) => { if (p === "#") for (let a = 0; a < k; a++) for (let b = 0; b < k; b++) s.put(c + (x * k + a) * z, r + (y * k + b) * z, t, z) })); if (k > 1 && join) joins(g, k, (a, b) => s.put(c + a * z, r + b * z, t, z)); c += (g[0].length + 1) * k * z } return c },
       pic(name, c, r, z = 1) { const g = PIC[name].split("|"); g.forEach((l, y) => [...l].forEach((p, x) => p !== "." && s.put(c + x * z, r + y * z, p, z))); return [g[0].length * z, g.length * z] },
       // Another colour of cloth: edge to edge, or from one column to another
       panel(r0, r1, color, c0, c1) { const e = document.createElement("div"); e.className = "panel made"; e.style.cssText = `top:${r0 * C}px;height:${(r1 - r0) * C}px;background-image:${aida(color)}` + (c0 === undefined ? "" : `;left:${off + c0 * C}px;right:auto;width:${(c1 - c0) * C}px;background-position:0 0`); cv.before(e); return e },
       // A row of long stitches. With hold, they are only returned, for a page to sew on a canvas of its own.
-      run(c, r, n, step, t, w = .62, hold) { const list = Array.from({ length: n }, (_, i) => (x = ctx) => { const j = (rnd(i * 3 + r) - .5) * .12; thread(x, off + (c + i * step + step * .1) * C, (r + j) * C, off + (c + i * step + step * .74) * C, (r - j) * C, w * C, T[t]) }); if (!hold) jobs.push(...list); return list },
+      run(c, r, n, step, t, w = .62, hold) { const list = Array.from({ length: n }, (_, i) => (x = ctx) => { const j = (rnd(i * 3 + r) - .5) * .12 * SHADE; thread(x, off + (c + i * step + step * .1 * SHADE) * C, (r + j) * C, off + (c + i * step + step * (.74 + .26 * FILL)) * C, (r - j) * C, (w + (1 - w) * FILL) * C, T[t]) }); if (!hold) jobs.push(...list); return list },
       place(id, c, r, w) { const e = $(id).style; e.left = off + c * C + "px"; e.top = r * C + "px"; e.width = w ? w * C + "px" : "" },
       right(id, r) { const e = $(id).style; e.left = "auto"; e.right = W - off - (cols - m) * C + "px"; e.top = r * C + "px" },
       high: id => Math.ceil($(id).offsetHeight / C),
     }
     const H = Math.max(plan(s) * C, innerHeight); D = Math.min(devicePixelRatio || 1, 2); const most = /iP|Mac/.test(navigator.platform) && navigator.maxTouchPoints > 1 ? 1.6e7 : 4e7; if (H * W * D * D > most) D = Math.sqrt(most / (H * W))
-    cv.width = W * D; cv.height = H * D; cv.style.width = W + "px"; cv.style.height = H + "px"; ctx = cv.getContext("2d"); ctx.scale(D, D); jobs.forEach(j => j())
+    cv.width = W * D; cv.height = H * D; cv.style.width = W + "px"; cv.style.height = H + "px"; ctx = cv.getContext("2d"); ctx.scale(D, D)
+    for (const q of squares) square(...q); jobs.forEach(j => j())
     const de = root.style; de.setProperty("--aida", aida()); de.setProperty("--c", C + "px"); de.setProperty("--off", off + "px"); de.setProperty("--tall", H + "px")
   }
   draw(); document.fonts.ready.then(draw)
   let last = root.clientWidth; addEventListener("resize", () => { if (root.clientWidth !== last) { last = root.clientWidth; draw() } })
   // Drag on bare cloth to add your own
-  let on = false, from; const add = e => { const b = cv.getBoundingClientRect(), c = Math.floor((e.clientX - b.left - off) / C), r = Math.floor((e.clientY - b.top) / C), k = c + r * 1000; if (!mine.has(k)) { mine.add(k); cross(c, r, "r") } }
+  let on = false, from; const add = e => { const b = cv.getBoundingClientRect(), c = Math.floor((e.clientX - b.left - off) / C), r = Math.floor((e.clientY - b.top) / C), k = c + r * 1000; if (!mine.has(k)) { mine.add(k); square(c, r, "r"); cross(c, r, "r") } }
   cv.addEventListener("pointerdown", e => { if (e.button || e.pointerType === "touch") return; on = true; from = [e.clientX, e.clientY]; e.preventDefault() }); addEventListener("pointermove", e => { if (on && (!from || Math.hypot(e.clientX - from[0], e.clientY - from[1]) > C)) { from = null; add(e) } }); addEventListener("pointerup", () => on = false)
   return draw
 }

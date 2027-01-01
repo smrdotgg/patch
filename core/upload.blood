@@ -1,0 +1,554 @@
+/// Uploading pasted images to GitHub user-attachments, sniffing image headers,
+/// formatting GitHub-style `<img>` Markdown, and reading images from the OS clipboard.
+namespace patch
+
+/// Maximum image attachment size accepted by GitHub (10 MiB).
+pub const MAX_UPLOAD_IMAGE_BYTES: u64 = 10 * 1024 * 1024
+
+/// Sniffed image metadata extracted from raw header bytes.
+@derive(Eq, Show)
+pub struct ImageInfo {
+    pub mime: str
+    pub ext: str
+    pub width: u32
+    pub height: u32
+}
+
+/// An image read from the OS clipboard, validated and sniffed.
+@derive(Eq, Show)
+pub struct ClipboardImage {
+    pub name: str
+    pub bytes: Vec<u8>
+    pub info: ImageInfo
+}
+
+/// Result of reading an image from the OS clipboard.
+@derive(Eq, Show)
+pub enum ClipboardRead {
+    Empty
+    Image { image: ClipboardImage }
+    TooLarge { name: str, size: u64 }
+}
+
+priv fn u16_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 8) | b[at + 1].to_u32()
+}
+
+priv fn u16_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8)
+}
+
+priv fn u24_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16)
+}
+
+priv fn u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+priv fn u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn match4(b: [u8], at: u64, a0: u8, a1: u8, a2: u8, a3: u8) -> bool {
+    at + 4 <= b.len() && b[at] == a0 && b[at + 1] == a1 && b[at + 2] == a2 && b[at + 3] == a3
+}
+
+priv fn sniff_png(b: [u8]) -> Option<ImageInfo> {
+    if b.len() < 24 { return .None }
+    if b[0] != 0x89u8 || b[1] != 0x50u8 || b[2] != 0x4Eu8 || b[3] != 0x47u8
+        || b[4] != 0x0Du8 || b[5] != 0x0Au8 || b[6] != 0x1Au8 || b[7] != 0x0Au8 {
+        return .None
+    }
+    // First chunk must be IHDR with 13-byte payload.
+    if u32_be(b, 8) != 13u32 { return .None }
+    if !match4(b, 12, 'I', 'H', 'D', 'R') { return .None }
+    let width = u32_be(b, 16)
+    let height = u32_be(b, 20)
+    if width == 0 || height == 0 { return .None }
+    .Some(ImageInfo { mime: "image/png", ext: "png", width, height })
+}
+
+priv fn sniff_gif(b: [u8]) -> Option<ImageInfo> {
+    if b.len() < 10 { return .None }
+    if b[0] != 'G' || b[1] != 'I' || b[2] != 'F' || b[3] != '8' || b[5] != 'a' {
+        return .None
+    }
+    if b[4] != '7' && b[4] != '9' { return .None }
+    let width = u16_le(b, 6)
+    let height = u16_le(b, 8)
+    if width == 0 || height == 0 { return .None }
+    .Some(ImageInfo { mime: "image/gif", ext: "gif", width, height })
+}
+
+priv fn sniff_jpeg(b: [u8]) -> Option<ImageInfo> {
+    if b.len() < 4 || b[0] != 0xFFu8 || b[1] != 0xD8u8 { return .None }
+    let pos: u64 = 2
+    while pos < b.len() {
+        if b[pos] != 0xFFu8 { return .None }
+        while pos < b.len() && b[pos] == 0xFFu8 { pos += 1 }
+        if pos >= b.len() { return .None }
+        let marker = b[pos]
+        pos += 1
+        // Stuffed byte, TEM, RST0..RST7, or repeated SOI have no length field.
+        if marker == 0x00u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD8u8) {
+            continue
+        }
+        // EOI or SOS (scan data) before any SOF means no valid frame header was found.
+        if marker == 0xD9u8 || marker == 0xDAu8 { return .None }
+        if pos + 2 > b.len() { return .None }
+        let seg_len = u16_be(b, pos).to_u64()
+        if seg_len < 2 || seg_len > b.len() - pos { return .None }
+        if marker == 0xC0u8 || marker == 0xC1u8 || marker == 0xC2u8 {
+            if seg_len < 8 || pos + 8 > b.len() { return .None }
+            let comps = b[pos + 7].to_u64()
+            if comps == 0 || seg_len != 8 + 3 * comps { return .None }
+            let height = u16_be(b, pos + 3)
+            let width = u16_be(b, pos + 5)
+            if width == 0 || height == 0 { return .None }
+            return .Some(ImageInfo { mime: "image/jpeg", ext: "jpg", width, height })
+        }
+        pos += seg_len
+    }
+    .None
+}
+
+priv fn sniff_webp(b: [u8]) -> Option<ImageInfo> {
+    if b.len() < 20 { return .None }
+    if !match4(b, 0, 'R', 'I', 'F', 'F') || !match4(b, 8, 'W', 'E', 'B', 'P') {
+        return .None
+    }
+    let riff_size = u32_le(b, 4).to_u64()
+    let chunk_size = u32_le(b, 16).to_u64()
+    if riff_size < 12 || riff_size > b.len() - 8 { return .None }
+    if chunk_size > riff_size - 12 || chunk_size > b.len() - 20 { return .None }
+    // Lossy VP8: 10-byte uncompressed keyframe header starting at byte 20.
+    if match4(b, 12, 'V', 'P', '8', ' ') {
+        if b.len() < 30 || chunk_size < 10 { return .None }
+        // Bit 0 of frame tag must be 0 (keyframe); bytes 23..26 must be VP8 start code 9D 01 2A.
+        if (b[20] & 0x01u8) != 0u8 { return .None }
+        if b[23] != 0x9Du8 || b[24] != 0x01u8 || b[25] != 0x2Au8 { return .None }
+        let width = u16_le(b, 26) & 0x3FFFu32
+        let height = u16_le(b, 28) & 0x3FFFu32
+        if width == 0 || height == 0 { return .None }
+        return .Some(ImageInfo { mime: "image/webp", ext: "webp", width, height })
+    }
+    // Lossless VP8L: signature 0x2F at byte 20 followed by packed 14-bit (w-1), 14-bit (h-1).
+    if match4(b, 12, 'V', 'P', '8', 'L') {
+        if b.len() < 25 || chunk_size < 5 { return .None }
+        if b[20] != 0x2Fu8 { return .None }
+        let bits = u32_le(b, 21)
+        let width = (bits & 0x3FFFu32) + 1u32
+        let height = ((bits >> 14) & 0x3FFFu32) + 1u32
+        if width == 0 || height == 0 { return .None }
+        return .Some(ImageInfo { mime: "image/webp", ext: "webp", width, height })
+    }
+    // Extended VP8X: 4-byte flags at 20..24, 24-bit LE (w-1) at 24..27, 24-bit LE (h-1) at 27..30.
+    if match4(b, 12, 'V', 'P', '8', 'X') {
+        if b.len() < 30 || chunk_size != 10 { return .None }
+        let width = u24_le(b, 24) + 1u32
+        let height = u24_le(b, 27) + 1u32
+        if width == 0 || height == 0 { return .None }
+        return .Some(ImageInfo { mime: "image/webp", ext: "webp", width, height })
+    }
+    .None
+}
+
+/// Sniffs a PNG, GIF, JPEG, or WebP header and extracts its dimensions without panicking on
+/// arbitrary or truncated input. Returns `.None` for unsupported, corrupt, or truncated data.
+pub fn sniff_image(bytes: [u8]) -> Option<ImageInfo> {
+    if bytes.len() < 4 { return .None }
+    if bytes[0] == 0x89u8 { return sniff_png(bytes) }
+    if bytes[0] == 'G' { return sniff_gif(bytes) }
+    if bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 { return sniff_jpeg(bytes) }
+    if bytes[0] == 'R' { return sniff_webp(bytes) }
+    .None
+}
+
+priv fn escape_html_attr(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' { out.push_bytes(b"&amp;") }
+        else if b == '"' { out.push_bytes(b"&quot;") }
+        else if b == '<' { out.push_bytes(b"&lt;") }
+        else if b == '>' { out.push_bytes(b"&gt;") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Formats an uploaded image URL as a GitHub-style `<img>` tag, escaping HTML attribute characters
+/// in `alt` (defaulting to `"Image"` when `alt` is blank).
+pub fn image_markdown(url: str, alt: str, width: u32, height: u32) -> str {
+    let raw_alt = if alt.trim().is_empty() { "Image" } else { alt.clone() }
+    let safe_alt = escape_html_attr(raw_alt)
+    if width > 0 && height > 0 {
+        "<img width=\"$width\" height=\"$height\" alt=\"$safe_alt\" src=\"$url\" />"
+    } else {
+        "<img alt=\"$safe_alt\" src=\"$url\" />"
+    }
+}
+
+priv fn sanitize_upload_name(name: str, fallback_ext: str) -> str {
+    // Strip any path prefix on POSIX or Windows.
+    let start: u64 = 0
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' { start = i + 1 }
+    }
+    let tail = name[start..name.len()].trim()
+    let clean_bytes = std.bytes.Bytes.new()
+    for i in 0..tail.len() {
+        let b = tail.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 || b == '"' || b == '<' || b == '>' { continue }
+        clean_bytes.push_byte(b)
+    }
+    let trimmed = (clean_bytes.to_str() ?? "").trim()
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "image.$fallback_ext"
+    }
+    trimmed
+}
+
+priv fn is_valid_dns_label(label: str) -> bool {
+    let n = label.len()
+    if n == 0 || n > 63 { return false }
+    if label.byte(0) == '-' || label.byte(n - 1) == '-' { return false }
+    for i in 0..n {
+        let b = label.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_valid_github_asset_host(authority: str) -> bool {
+    if authority.is_empty() { return false }
+    for i in 0..authority.len() {
+        let b = authority.byte(i)
+        if b == '@' || b == ':' { return false }
+    }
+    let host = std.text.ascii_lower_str(authority)
+    if host == "github.com" { return true }
+    let suffix = ".githubusercontent.com"
+    if !host.ends_with(suffix) || host.len() <= suffix.len() { return false }
+    let sub = host[0..(host.len() - suffix.len())].clone()
+    if sub.is_empty() || sub.byte(0) == '.' || sub.byte(sub.len() - 1) == '.' { return false }
+    for label in sub.split(".") {
+        if !is_valid_dns_label(label) { return false }
+    }
+    true
+}
+
+priv fn is_safe_asset_url(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() <= 8 { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '"' || b == '<' || b == '>' || b == '\\' { return false }
+    }
+    let auth_end = url.len()
+    for i in 8..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let authority = url[8..auth_end].clone()
+    if !is_valid_github_asset_host(authority) { return false }
+    if auth_end >= url.len() || url.byte(auth_end) != '/' || auth_end + 1 >= url.len() { return false }
+    true
+}
+
+/// Validates and uploads an image to GitHub's `user-attachments` endpoint for `repo`.
+/// Resolves the numeric `repository_id` via `GET repos/{owner}/{repo}`, uploads the raw bytes,
+/// and returns `(asset_url, info)`.
+pub fn upload_image(repo: RepoId, name: str, bytes: Vec<u8>) -> (str, ImageInfo) needs { GitHub } fails { ApiError } {
+    if bytes.is_empty() || bytes.len() > MAX_UPLOAD_IMAGE_BYTES {
+        fail .Refused { why: "Images up to 10 MB can be attached." }
+    }
+    let .Some(info) = sniff_image(bytes) else {
+        fail .Refused { why: "Only PNG, JPEG, GIF, and WebP images can be attached." }
+    }
+    let owner = ""
+    std.url.encode_component(mut owner, repo.owner)
+    let repo_name = ""
+    std.url.encode_component(mut repo_name, repo.name)
+    let repo_raw = GitHub.send(.Rest { path: "repos/$owner/$repo_name", accept: "", head: false })?
+    let repo_json = std.json.Value.parse_bytes(repo_raw) catch {
+        _ => fail .Refused { why: "Could not read repository metadata from GitHub." }
+    }
+    let repo_id = count(repo_json, "id")
+    if repo_id == 0 {
+        fail .NotFound
+    }
+    let filename = sanitize_upload_name(name, info.ext)
+    let enc_name = ""
+    std.url.encode_component(mut enc_name, filename)
+    let enc_mime = ""
+    std.url.encode_component(mut enc_mime, info.mime)
+    let url = "https://uploads.github.com/user-attachments/assets?name=$enc_name&content_type=$enc_mime&repository_id=$repo_id"
+    let resp_raw = GitHub.send(.Upload { url, content_type: info.mime.clone(), bytes: bytes.clone() })?
+    let resp_json = std.json.Value.parse_bytes(resp_raw) catch {
+        _ => fail .Refused { why: "GitHub returned an unreadable upload response." }
+    }
+    let asset_url = text(resp_json, "url").trim()
+    if !is_safe_asset_url(asset_url) {
+        fail .Refused { why: "GitHub did not return a valid image URL." }
+    }
+    (asset_url, info)
+}
+
+/// Picks the highest-priority supported image MIME type from newline-separated clipboard targets
+/// (`wl-paste --list-types` or `xclip -selection clipboard -t TARGETS -o`).
+/// Priority: `image/png` > `image/jpeg` > `image/webp` > `image/gif`.
+pub fn pick_image_mime(types_output: str) -> Option<str> {
+    let has_png = false
+    let has_jpeg = false
+    let has_webp = false
+    let has_gif = false
+    for raw in types_output.split("\n") {
+        let t = std.text.ascii_lower_str(raw.trim())
+        if t == "image/png" { has_png = true }
+        else if t == "image/jpeg" { has_jpeg = true }
+        else if t == "image/webp" { has_webp = true }
+        else if t == "image/gif" { has_gif = true }
+    }
+    if has_png { return .Some("image/png") }
+    if has_jpeg { return .Some("image/jpeg") }
+    if has_webp { return .Some("image/webp") }
+    if has_gif { return .Some("image/gif") }
+    .None
+}
+
+priv fn env_get(base_env: Vec<(str, str)>, key: str, fold_ascii: bool) -> str {
+    let want = if fold_ascii { std.text.ascii_upper_str(key) } else { key.clone() }
+    for entry in base_env {
+        let k = if fold_ascii { std.text.ascii_upper_str(entry.0) } else { entry.0.clone() }
+        if k == want { return entry.1.clone() }
+    }
+    ""
+}
+
+priv fn env_with_var(base_env: Vec<(str, str)>, key: str, value: str, fold_ascii: bool) -> Vec<str> {
+    let want = if fold_ascii { std.text.ascii_upper_str(key) } else { key.clone() }
+    let out: Vec<str> = []
+    for entry in base_env {
+        let (k, v) = entry
+        if k.is_empty() { continue }
+        let cmp = if fold_ascii { std.text.ascii_upper_str(k) } else { k.clone() }
+        if cmp == want { continue }
+        out.push("$k=$v")
+    }
+    out.push("$key=$value")
+    out
+}
+
+priv fn create_private_temp_dir(base_dir: str, prefix: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(prefix)
+    let tid = std.perf.thread_id()
+    let ns = std.perf.now_ns()
+    let attempt: u64 = 0
+    while attempt < 64 {
+        let path = std.path.join(base_dir, "$prefix-$pid-$tid-${seed + attempt}-$ns")
+        let made = try std.sys.Fs.create_dir_mode(path, 0o700)
+        match made {
+            .Ok(()) => return path
+            .Err(e) => {
+                if e.kind is .Exists {
+                    attempt += 1
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+    fail std.sys.io(.Exists, base_dir)
+}
+
+priv fn cleanup_temp_dir(dir: str) needs { std.sys.Fs } {
+    if !dir.is_empty() { let _ = try std.sys.Fs.remove_tree(dir) }
+}
+
+priv fn ext_for_mime(mime: str) -> str {
+    if mime == "image/jpeg" { "jpg" }
+    else if mime == "image/webp" { "webp" }
+    else if mime == "image/gif" { "gif" }
+    else { "png" }
+}
+
+priv fn find_in_env_path(base_env: Vec<(str, str)>, prog: str) -> str needs { std.sys.Fs } {
+    let path_val = env_get(base_env, "PATH", false)
+    if path_val.is_empty() { return prog.clone() }
+    for dir in path_val.split(":") {
+        if dir.is_empty() { continue }
+        let cand = std.path.join(dir, prog)
+        if (try std.sys.Fs.exists(cand)).ok() ?? false { return cand }
+    }
+    prog.clone()
+}
+
+priv fn validate_clipboard_bytes(name: str, move bytes: Vec<u8>) -> ClipboardRead {
+    if bytes.is_empty() { return .Empty }
+    if bytes.len() > MAX_UPLOAD_IMAGE_BYTES {
+        let ext = if sniff_image(bytes) is .Some(info) { info.ext } else { "png" }
+        let clean_name = sanitize_upload_name(name, ext)
+        return .TooLarge { name: clean_name, size: bytes.len() }
+    }
+    let .Some(info) = sniff_image(bytes) else { return .Empty }
+    let clean_name = sanitize_upload_name(name, info.ext)
+    .Image { image: ClipboardImage { name: clean_name, bytes: move bytes, info } }
+}
+
+priv fn read_linux_tool(
+    list_prog: str,
+    list_args: Vec<str>,
+    read_prog: str,
+    read_prefix_args: Vec<str>,
+    read_suffix_args: Vec<str>,
+    env: Option<Vec<str>>,
+) -> ClipboardRead needs { std.sys.Process } {
+    let list_cmd = std.sys.command(list_prog)
+    for a in list_args { std.sys.arg(mut list_cmd, a) }
+    list_cmd.env = env.clone()
+    list_cmd.timeout_ns = 2_000_000_000
+    let .Ok(list_out) = try std.sys.run_bytes(list_cmd, 65_536) else { return .Empty }
+    if list_out.timed_out || !(list_out.status is .Code(0)) { return .Empty }
+    let .Some(mime) = pick_image_mime(std.text.from_utf8_lossy(list_out.stdout)) else { return .Empty }
+
+    let read_cmd = std.sys.command(read_prog)
+    for a in read_prefix_args { std.sys.arg(mut read_cmd, a) }
+    std.sys.arg(mut read_cmd, mime)
+    for a in read_suffix_args { std.sys.arg(mut read_cmd, a) }
+    read_cmd.env = env.clone()
+    read_cmd.timeout_ns = 3_000_000_000
+    let .Ok(read_out) = try std.sys.run_bytes(read_cmd, MAX_UPLOAD_IMAGE_BYTES + 1) else { return .Empty }
+    if read_out.timed_out { return .Empty }
+    if read_out.truncated || read_out.stdout.len() > MAX_UPLOAD_IMAGE_BYTES {
+        let ext = if sniff_image(read_out.stdout) is .Some(info) { info.ext } else { ext_for_mime(mime) }
+        let size = if read_out.stdout.len() > MAX_UPLOAD_IMAGE_BYTES { read_out.stdout.len() } else { MAX_UPLOAD_IMAGE_BYTES + 1 }
+        return .TooLarge { name: "image.$ext", size }
+    }
+    if !(read_out.status is .Code(0)) { return .Empty }
+    validate_clipboard_bytes("", move read_out.stdout)
+}
+
+priv fn read_clipboard_linux(base_env: Vec<(str, str)>) -> ClipboardRead needs { std.sys.Process, std.sys.Fs } {
+    let wayland = env_get(base_env, "WAYLAND_DISPLAY", false)
+    let x11 = env_get(base_env, "DISPLAY", false)
+    let child_env: Option<Vec<str>> = if base_env.is_empty() { .None } else { .Some(env_with_gh_token(base_env, .None, false)) }
+    if !wayland.is_empty() {
+        let wl = find_in_env_path(base_env, "wl-paste")
+        match read_linux_tool(wl.clone(), ["--list-types"], wl, ["--no-newline", "--type"], [], child_env.clone()) {
+            .Empty => {}
+            other => return move other
+        }
+    }
+    if !x11.is_empty() {
+        let xc = find_in_env_path(base_env, "xclip")
+        return read_linux_tool(xc.clone(), ["-selection", "clipboard", "-t", "TARGETS", "-o"], xc, ["-selection", "clipboard", "-t"], ["-o"], child_env)
+    }
+    .Empty
+}
+
+priv enum HelperOutcome {
+    Empty
+    Ok { name: str }
+    TooLarge { name: str, size: u64 }
+}
+
+priv fn parse_clipboard_helper_output(raw: str) -> HelperOutcome {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Empty }
+    if trimmed.starts_with("TOO_LARGE:") {
+        let rest = trimmed[10..trimmed.len()].clone()
+        let colon: Option<u64> = .None
+        for i in 0..rest.len() {
+            if rest.byte(i) == ':' { colon = .Some(i); break }
+        }
+        let (sz_str, name_str) = match colon {
+            .Some(at) => (rest[0..at].clone(), rest[(at + 1)..rest.len()].clone())
+            .None => (rest, "")
+        }
+        let parsed = std.num.parse_u64(sz_str.trim()) ?? (MAX_UPLOAD_IMAGE_BYTES + 1)
+        let size = if parsed > MAX_UPLOAD_IMAGE_BYTES { parsed } else { MAX_UPLOAD_IMAGE_BYTES + 1 }
+        return .TooLarge { name: sanitize_upload_name(name_str, "png"), size }
+    }
+    if trimmed.starts_with("OK:") {
+        return .Ok { name: trimmed[3..trimmed.len()].trim() }
+    }
+    .Empty
+}
+
+priv fn finish_helper_clipboard(out_path: str, stdout: str) -> ClipboardRead needs { std.sys.Fs } {
+    match parse_clipboard_helper_output(stdout) {
+        .Empty => .Empty
+        .TooLarge { name, size } => .TooLarge { name, size }
+        .Ok { name } => {
+            match try std.sys.Fs.read_regular_bounded_nofollow(out_path, MAX_UPLOAD_IMAGE_BYTES) {
+                .Ok(buf) => validate_clipboard_bytes(name, std.bytes.Bytes.into_vec(move buf))
+                .Err(_) => {
+                    if (try std.sys.Fs.stat(out_path)) is .Ok(st) && st.len > MAX_UPLOAD_IMAGE_BYTES {
+                        .TooLarge { name: sanitize_upload_name(name, "png"), size: st.len }
+                    } else {
+                        .Empty
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv const MACOS_CLIPBOARD_JXA: str = "ObjC.import('AppKit'); ObjC.import('Foundation'); function run(argv) { var outPath = argv[0]; var pb = $$.NSPasteboard.generalPasteboard; var maxBytes = 10485760; var data = pb.dataForType($$.NSPasteboardTypePNG); if (data && !data.isNil() && data.length > 0) { if (data.length > maxBytes) { return 'TOO_LARGE:' + data.length + ':image.png'; } if (data.writeToFileAtomically(outPath, true)) { return 'OK:image.png'; } return ''; } var tiff = pb.dataForType($$.NSPasteboardTypeTIFF); if (tiff && !tiff.isNil() && tiff.length > 0) { var rep = $$.NSBitmapImageRep.imageRepWithData(tiff); if (rep && !rep.isNil()) { var pngType = (typeof $$.NSBitmapImageFileTypePNG !== 'undefined') ? $$.NSBitmapImageFileTypePNG : 4; var png = rep.representationUsingTypeProperties(pngType, $$()); if (png && !png.isNil() && png.length > 0) { if (png.length > maxBytes) { return 'TOO_LARGE:' + png.length + ':image.png'; } if (png.writeToFileAtomically(outPath, true)) { return 'OK:image.png'; } } } return ''; } var items = pb.pasteboardItems; if (items && !items.isNil() && items.count === 1) { var urlStr = items.objectAtIndex(0).stringForType('public.file-url'); if (urlStr && !urlStr.isNil()) { var url = $$.NSURL.URLWithString(urlStr); if (url && !url.isNil() && url.isFileURL) { var path = url.path; var pathStr = ObjC.unwrap(path); var dot = pathStr.lastIndexOf('.'); var ext = dot >= 0 ? pathStr.slice(dot + 1).toLowerCase() : ''; if (ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'gif' || ext === 'webp') { var fm = $$.NSFileManager.defaultManager; var attrs = fm.attributesOfItemAtPathError(path, $$()); if (attrs && !attrs.isNil()) { var sz = ObjC.unwrap(attrs.objectForKey($$.NSFileSize)); var slash = pathStr.lastIndexOf('/'); var baseName = slash >= 0 ? pathStr.slice(slash + 1) : pathStr; if (sz > maxBytes) { return 'TOO_LARGE:' + sz + ':' + baseName; } if (sz > 0) { var fd = $$.NSData.dataWithContentsOfFile(path); if (fd && !fd.isNil() && fd.length > 0) { if (fd.length > maxBytes) { return 'TOO_LARGE:' + fd.length + ':' + baseName; } if (fd.writeToFileAtomically(outPath, true)) { return 'OK:' + baseName; } } } } } } } } return ''; }"
+
+priv fn read_clipboard_macos(temp_dir: str) -> ClipboardRead needs { std.sys.Process, std.sys.Fs } {
+    let .Ok(tmp_dir) = try create_private_temp_dir(temp_dir, "patch-clip") else { return .Empty }
+    defer cleanup_temp_dir(tmp_dir)
+    let out_path = std.path.join(tmp_dir, "clip.bin")
+    let cmd = std.sys.command("osascript")
+    for a in ["-l", "JavaScript", "-e", MACOS_CLIPBOARD_JXA, out_path.clone()] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 5_000_000_000
+    let .Ok(out) = try std.sys.run_bytes(cmd, 4096) else { return .Empty }
+    if out.timed_out || !(out.status is .Code(0)) { return .Empty }
+    finish_helper_clipboard(out_path, std.text.from_utf8_lossy(out.stdout))
+}
+
+priv const WINDOWS_CLIPBOARD_PS: str = "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $$out = $$env:PATCH_CLIP_OUT; if ([string]::IsNullOrEmpty($$out)) { exit 1 }; if ([System.Windows.Forms.Clipboard]::ContainsImage()) { $$img = [System.Windows.Forms.Clipboard]::GetImage(); if ($$null -ne $$img) { try { $$img.Save($$out, [System.Drawing.Imaging.ImageFormat]::Png); $$len = (New-Object System.IO.FileInfo($$out)).Length; if ($$len -gt 10485760) { [System.IO.File]::Delete($$out); [Console]::Out.Write('TOO_LARGE:' + $$len + ':image.png') } else { [Console]::Out.Write('OK:image.png') } } finally { $$img.Dispose() } } } elseif ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) { $$files = [System.Windows.Forms.Clipboard]::GetFileDropList(); if ($$null -ne $$files -and $$files.Count -eq 1) { $$p = $$files[0]; if ([System.IO.File]::Exists($$p)) { $$fi = New-Object System.IO.FileInfo($$p); $$ext = $$fi.Extension.ToLowerInvariant(); if ($$ext -eq '.png' -or $$ext -eq '.jpg' -or $$ext -eq '.jpeg' -or $$ext -eq '.gif' -or $$ext -eq '.webp') { if ($$fi.Length -gt 10485760) { [Console]::Out.Write('TOO_LARGE:' + $$fi.Length + ':' + $$fi.Name) } elseif ($$fi.Length -gt 0) { [System.IO.File]::Copy($$p, $$out, $$true); [Console]::Out.Write('OK:' + $$fi.Name) } } } } }"
+
+priv fn read_clipboard_windows(base_env: Vec<(str, str)>, temp_dir: str) -> ClipboardRead needs { std.sys.Process, std.sys.Fs } {
+    if base_env.is_empty() { return .Empty }
+    let .Ok(tmp_dir) = try create_private_temp_dir(temp_dir, "patch-clip") else { return .Empty }
+    defer cleanup_temp_dir(tmp_dir)
+    let out_path = std.path.join(tmp_dir, "clip.bin")
+    let cmd = std.sys.command("powershell.exe")
+    for a in ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-STA", "-Command", WINDOWS_CLIPBOARD_PS] { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(env_with_var(base_env, "PATCH_CLIP_OUT", out_path.clone(), true))
+    cmd.timeout_ns = 5_000_000_000
+    let .Ok(out) = try std.sys.run_bytes(cmd, 4096) else { return .Empty }
+    if out.timed_out || !(out.status is .Code(0)) { return .Empty }
+    finish_helper_clipboard(out_path, std.text.from_utf8_lossy(out.stdout))
+}
+
+priv fn read_clipboard_image_impl(base_env: Vec<(str, str)>, temp_dir: str) -> ClipboardRead needs { std.sys.Process, std.sys.Fs } {
+    match std.os.target() {
+        .Linux => read_clipboard_linux(base_env)
+        .MacOs => read_clipboard_macos(temp_dir)
+        .Windows => read_clipboard_windows(base_env, temp_dir)
+        _ => .Empty
+    }
+}
+
+/// Reads an image from the OS clipboard using a pre-captured environment (`capture_env()`),
+/// safe to call directly on background worker threads without requiring non-shareable `std.sys.Env`.
+/// Returns `.TooLarge` when the clipboard image exceeds 10 MiB, or `.Empty` if it holds non-image data
+/// or helper tools are missing.
+pub fn read_clipboard_image_with_env(base_env: Vec<(str, str)>) -> ClipboardRead needs { std.sys.Process, std.sys.Fs } {
+    read_clipboard_image_impl(base_env, temp_dir_from_env(base_env))
+}
+
+/// Reads an image from the OS clipboard (Linux Wayland/X11, macOS AppKit/JXA, Windows Forms/PowerShell).
+/// Enforces `MAX_UPLOAD_IMAGE_BYTES` and validates headers via `sniff_image`.
+pub fn read_clipboard_image() -> ClipboardRead needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    read_clipboard_image_impl(capture_env(), std.sys.temp_dir())
+}
