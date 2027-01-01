@@ -53,7 +53,7 @@ test "ReactionKind helpers cover all 8 GitHub reactions in order" {
     assert patch.ReactionKind.Rocket.emoji() == "🚀" && patch.ReactionKind.Rocket.api() == "ROCKET" && patch.ReactionKind.Rocket.label() == "Rocket"
     assert patch.ReactionKind.Eyes.emoji() == "👀" && patch.ReactionKind.Eyes.api() == "EYES" && patch.ReactionKind.Eyes.label() == "Eyes"
     assert patch.ReactionKind.parse("UNKNOWN") is .None
-    assert patch.CACHE_VERSION == 12
+    assert patch.CACHE_VERSION == 13
 }
 
 test "Thread, Events, and ReviewThreads parse ids, raw bodies, viewer permissions, lock state, and reactionGroups" {
@@ -1132,4 +1132,121 @@ test "an answer that was asked for before it was outdated doesn't count" {
     assert s.take_jobs().len() == 1
     s.land(patch.Landed { key: q.key(), result: .Ok(.Checks { checks: [job("new", 1, .Passed)] }) }, 3_000)
     assert s.look(q) is .Some(.Checks { checks, .. }) && checks[0].name == "new"
+}
+
+enum Ask {
+    Reply { id: str, body: str }
+    Resolve { id: str, on: bool }
+    Review { id: str, oid: str, event: patch.ReviewEvent, body: str }
+    Line { id: str, oid: str, path: str, line: u32, side: str, body: str }
+    Viewed { id: str, path: str, on: bool }
+}
+
+fn Ask.run(q: Ask) -> str needs { patch.GitHub } fails { patch.ApiError } {
+    match q {
+        .Reply { id, body } => { let c = patch.reply_review_thread(id, body)?; "${c.id} ${c.raw} ${c.can_delete}" }
+        .Resolve { id, on } => "${patch.set_review_thread_resolved(id, on)?}"
+        .Review { id, oid, event, body } => { patch.submit_pull_review(id, oid, event, body)?; "" }
+        .Line { id, oid, path, line, side, body } => { patch.add_diff_comment(id, oid, path, line, side, body)?; "" }
+        .Viewed { id, path, on } => { patch.set_file_viewed(id, path, on)?; "" }
+    }
+}
+
+/// What was sent to GitHub, and what came of it.
+fn sent_by(answer: str, q: Ask) -> (Vec<str>, Result<str, patch.ApiError>) {
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<str, patch.ApiError> = provide { RecordingSend(sent, .Ok(answer.clone())) } { try q.run() }
+    (std.sync.Channel.into_vec(move sent), move got)
+}
+
+const DENIED: str = "{\"data\":null,\"errors\":[{\"type\":\"FORBIDDEN\",\"message\":\"Nope.\"}]}"
+
+test "Track 1B: a reply to a conversation posts to its thread and comes back as a comment" {
+    let body = "{\"data\":{\"addPullRequestReviewThreadReply\":{\"comment\":${sample_comment_json("PRRC_9", "Done", "<p>Done</p>", true)}}}}"
+    let (reqs, got) = sent_by(body, .Reply { id: "PRRT_1", body: "Done" })
+    assert reqs.len() == 1
+    let req = sent_json(reqs[0])
+    assert patch.text(req, "query").contains("addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$$threadId,body:$$body}){comment{")
+    assert patch.text(req, "variables.threadId") == "PRRT_1" && patch.text(req, "variables.body") == "Done"
+    assert got is .Ok(c) && c == "PRRC_9 Done true"
+
+    for (id, words) in [("", "Done"), ("PRRT_1", " \n")] {
+        let (none, refused) = sent_by(body, .Reply { id: id.clone(), body: words.clone() })
+        assert none.len() == 0 && refused is .Err(.Refused { .. })
+    }
+    let (_, denied) = sent_by(DENIED, .Reply { id: "PRRT_1", body: "Done" })
+    assert denied is .Err(.Refused { why }) && why == "Nope."
+    let (_, odd) = sent_by("{\"data\":{\"addPullRequestReviewThreadReply\":{\"comment\":null}}}", .Reply { id: "PRRT_1", body: "Done" })
+    assert odd is .Err(.Refused { .. })
+}
+
+test "Track 1B: a conversation is resolved and opened again" {
+    for (on, name) in [(true, "resolveReviewThread"), (false, "unresolveReviewThread")] {
+        let (reqs, got) = sent_by("{\"data\":{\"$name\":{\"thread\":{\"isResolved\":$on}}}}", .Resolve { id: "PRRT_1", on })
+        let req = sent_json(reqs[0])
+        assert patch.text(req, "query") == "mutation($$threadId:ID!){$name(input:{threadId:$$threadId}){thread{isResolved}}}"
+        assert patch.text(req, "variables.threadId") == "PRRT_1"
+        assert got is .Ok(now) && now == "$on"
+        let (_, denied) = sent_by(DENIED, .Resolve { id: "PRRT_1", on })
+        assert denied is .Err(.Refused { why }) && why == "Nope."
+    }
+    let (none, refused) = sent_by("{}", .Resolve { id: " ", on: true })
+    assert none.len() == 0 && refused is .Err(.Refused { .. })
+}
+
+test "Track 1B: a review is of one commit, and only an approval goes without words" {
+    let ok = "{\"data\":{\"addPullRequestReview\":{\"pullRequestReview\":{\"id\":\"PRR_1\",\"state\":\"APPROVED\"}}}}"
+    for (event, name) in [(patch.ReviewEvent.Comment, "COMMENT"), (.Approve, "APPROVE"), (.RequestChanges, "REQUEST_CHANGES")] {
+        let (reqs, got) = sent_by(ok, .Review { id: "PR_1", oid: "abc", event, body: "Looks \"good\"" })
+        let req = sent_json(reqs[0])
+        assert patch.text(req, "query").contains("addPullRequestReview(input:{pullRequestId:$$pullRequestId,commitOID:$$commitOID,event:$$event,body:$$body,threads:$$threads})")
+        assert patch.text(req, "variables.pullRequestId") == "PR_1" && patch.text(req, "variables.commitOID") == "abc"
+        assert patch.text(req, "variables.event") == name && patch.text(req, "variables.body") == "Looks \"good\""
+        assert !patch.has(req, "variables.threads")
+        assert got is .Ok(_)
+        let (sent, empty) = sent_by(ok, .Review { id: "PR_1", oid: "abc", event, body: " \n" })
+        assert if event == .Approve { sent.len() == 1 && empty is .Ok(_) } else { sent.len() == 0 && empty is .Err(.Refused { .. }) }
+    }
+    for (id, oid) in [("", "abc"), ("PR_1", "")] {
+        let (none, refused) = sent_by(ok, .Review { id: id.clone(), oid: oid.clone(), event: .Approve, body: "" })
+        assert none.len() == 0 && refused is .Err(.Refused { .. })
+    }
+    let (_, denied) = sent_by(DENIED, .Review { id: "PR_1", oid: "abc", event: .Approve, body: "" })
+    assert denied is .Err(.Refused { why }) && why == "Nope."
+}
+
+test "Track 1B: a comment on a line is published at once, on its commit and side" {
+    let ok = "{\"data\":{\"addPullRequestReview\":{\"pullRequestReview\":{\"id\":\"PRR_1\",\"state\":\"COMMENTED\"}}}}"
+    for side in ["RIGHT", "LEFT"] {
+        let (reqs, got) = sent_by(ok, .Line { id: "PR_1", oid: "abc", path: "src/a \"b\".blood", line: 12, side: side.clone(), body: "Why?" })
+        let req = sent_json(reqs[0])
+        assert patch.text(req, "variables.event") == "COMMENT" && patch.text(req, "variables.commitOID") == "abc" && !patch.has(req, "variables.body")
+        let .Some(threads) = patch.at(req, "variables.threads") else { assert false; return }
+        let .Some(t) = threads.at_view(0) else { assert false; return }
+        assert threads.len() == 1 && patch.text(t, "path") == "src/a \"b\".blood" && patch.count(t, "line") == 12
+        assert patch.text(t, "side") == side && patch.text(t, "body") == "Why?"
+        assert got is .Ok(_)
+    }
+    for (oid, path, line, side, body) in [("", "a", 1u32, "RIGHT", "x"), ("abc", "", 1, "RIGHT", "x"), ("abc", "a", 0, "RIGHT", "x"), ("abc", "a", 1, "BOTH", "x"), ("abc", "a", 1, "RIGHT", " ")] {
+        let (none, refused) = sent_by(ok, .Line { id: "PR_1", oid: oid.clone(), path: path.clone(), line, side: side.clone(), body: body.clone() })
+        assert none.len() == 0 && refused is .Err(.Refused { .. })
+    }
+    let (_, denied) = sent_by(DENIED, .Line { id: "PR_1", oid: "abc", path: "a", line: 1, side: "RIGHT", body: "x" })
+    assert denied is .Err(.Refused { why }) && why == "Nope."
+}
+
+test "Track 1B: a file is marked as viewed and as not viewed" {
+    for (on, name) in [(true, "markFileAsViewed"), (false, "unmarkFileAsViewed")] {
+        let (reqs, got) = sent_by("{\"data\":{\"$name\":{\"pullRequest\":{\"id\":\"PR_1\"}}}}", .Viewed { id: "PR_1", path: "src/a.blood", on })
+        let req = sent_json(reqs[0])
+        assert patch.text(req, "query").contains("$name(input:{pullRequestId:$$pullRequestId,path:$$path})")
+        assert patch.text(req, "variables.pullRequestId") == "PR_1" && patch.text(req, "variables.path") == "src/a.blood"
+        assert got is .Ok(_)
+        let (_, denied) = sent_by(DENIED, .Viewed { id: "PR_1", path: "a", on })
+        assert denied is .Err(.Refused { why }) && why == "Nope."
+    }
+    for (id, path) in [("", "a"), ("PR_1", "")] {
+        let (none, refused) = sent_by("{}", .Viewed { id: id.clone(), path: path.clone(), on: true })
+        assert none.len() == 0 && refused is .Err(.Refused { .. })
+    }
 }

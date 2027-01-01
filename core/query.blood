@@ -66,6 +66,10 @@ pub enum Query {
     PullFiles { repo: RepoId, number: u64, page: u64 }
     PullCommits { repo: RepoId, number: u64 }
     PullChecks { repo: RepoId, number: u64 }
+    /// Which files of a pull request the person has seen.
+    PullViewed { repo: RepoId, number: u64 }
+    /// The checks and statuses of one commit.
+    CommitStatus { repo: RepoId, sha: str }
     Workflows { repo: RepoId }
     /// `workflow` 0 means all of them.
     Runs { repo: RepoId, workflow: u64, page: u64 }
@@ -116,6 +120,8 @@ pub enum Answer {
     ReviewThreads { threads: Vec<ReviewThread>, is_cut: bool = false, total: u64 = 0 }
     Files { files: Vec<FileDiff> }
     Checks { checks: Vec<CheckRun>, is_cut: bool = false }
+    /// By path.
+    Viewed { files: Map<str, ViewedState> }
     Workflows { workflows: Vec<Workflow> }
     Runs { runs: Vec<Run>, total: u64 }
     Run { run: Run }
@@ -169,6 +175,8 @@ pub fn Query.key(q: Query) -> str {
         .PullFiles { repo, number, page } => "files$page ${repo.slug()} $number"
         .PullCommits { repo, number } => "pull-commits ${repo.slug()} $number"
         .PullChecks { repo, number } => "checks ${repo.slug()} $number"
+        .PullViewed { repo, number } => "pull-viewed ${repo.slug()} $number"
+        .CommitStatus { repo, sha } => "commit-status ${repo.slug()} $sha"
         .Workflows { repo } => "workflows ${repo.slug()}"
         .Runs { repo, workflow, page } => "runs$page ${repo.slug()} $workflow"
         .Run { repo, id } => "run ${repo.slug()} $id"
@@ -802,6 +810,34 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
                 is_cut = true
                 if next_cursor.is_empty() { break }
                 after = next_cursor
+            }
+            .Checks { checks, is_cut }
+        }
+        .PullViewed { repo, number } => {
+            let files: Map<str, ViewedState> = Map.new()
+            let after = ""
+            for _ in 0..10 {
+                let v = ask(graph(repo, pull_viewed_query(number, after)))?
+                let .Some(list) = at(v, "data.repository.pullRequest.files") else { break }
+                for f in move each(list, "nodes", { f => (text(f, "path"), read_viewed_state(text(f, "viewerViewedState"))) }) { files.insert(f.0, f.1) }
+                if !flag(list, "pageInfo.hasNextPage") { break }
+                after = text(list, "pageInfo.endCursor")
+                if after.is_empty() { break }
+            }
+            .Viewed { files }
+        }
+        .CommitStatus { repo, sha } => {
+            let checks: Vec<CheckRun> = []
+            let after = ""
+            let is_cut = false
+            for _ in 0..5 {
+                let v = ask(graph(repo, commit_status_query(sha, after)))?
+                // A commit that nothing checked has none.
+                let .Some(list) = at(v, "data.repository.object.statusCheckRollup.contexts") else { is_cut = false; break }
+                for one in move each(list, "nodes", { x => read_check(x) }) { checks.push(move one) }
+                is_cut = flag(list, "pageInfo.hasNextPage")
+                after = text(list, "pageInfo.endCursor")
+                if !is_cut || after.is_empty() { break }
             }
             .Checks { checks, is_cut }
         }
@@ -1760,7 +1796,17 @@ priv fn thread_query(number: u64, after: str) -> str {
 
 priv fn review_threads_query(number: u64, after: str) -> str {
     let start = if after.is_empty() { "" } else { ",after:${quoted(after)}" }
-    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){reviewThreads(first:100$start){totalCount pageInfo{hasNextPage endCursor} nodes{path line startLine originalLine originalStartLine diffSide startDiffSide isResolved isOutdated comments(first:50){pageInfo{hasNextPage} nodes{id state diffHunk databaseId author{...A} authorAssociation createdAt lastEditedAt editor{...A} body bodyHTML isMinimized minimizedReason viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}} pullRequestReview{databaseId state}}}}}}}} $ACTOR"
+    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){reviewThreads(first:100$start){totalCount pageInfo{hasNextPage endCursor} nodes{id viewerCanReply viewerCanResolve viewerCanUnresolve resolvedBy{login} path line startLine originalLine originalStartLine diffSide startDiffSide isResolved isOutdated comments(first:50){pageInfo{hasNextPage} nodes{id state diffHunk databaseId author{...A} authorAssociation createdAt lastEditedAt editor{...A} body bodyHTML isMinimized minimizedReason viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}} pullRequestReview{databaseId state}}}}}}}} $ACTOR"
+}
+
+priv fn pull_viewed_query(number: u64, after: str) -> str {
+    let start = if after.is_empty() { "" } else { ",after:${quoted(after)}" }
+    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){files(first:100$start){pageInfo{hasNextPage endCursor} nodes{path viewerViewedState}}}}}"
+}
+
+priv fn commit_status_query(sha: str, after: str) -> str {
+    let start = if after.is_empty() { "" } else { ",after:${quoted(after)}" }
+    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){object(expression:${quoted(sha)}){...on Commit{statusCheckRollup{contexts(first:100$start){pageInfo{hasNextPage endCursor} nodes{__typename ...on CheckRun{databaseId name title status conclusion startedAt completedAt detailsUrl checkSuite{app{name} workflowRun{databaseId event workflow{name}}}} ...on StatusContext{context state description targetUrl createdAt}}}}}}}}"
 }
 
 priv fn pull_commits_query(number: u64, after: str) -> str {

@@ -1089,6 +1089,102 @@ pub fn Store.change_thread(mut s: Store, repo: RepoId, number: u64, state_change
     hit
 }
 
+/// Changes the conversation `id` on the diff of a loaded pull request with `f`, and keeps the count of those that aren't
+/// resolved. False when it isn't loaded.
+priv fn Store.change_review_thread(mut s: Store, repo: RepoId, number: u64, id: str, f: (mut ReviewThread) -> ()) -> bool {
+    if id.is_empty() { return false }
+    let key = Query.ReviewThreads { repo: repo.clone(), number }.key()
+    let .Some(ans) = s.answers.remove(key) else { return false }
+    let hit = false
+    let fewer: u64 = 0
+    let more: u64 = 0
+    let next: Answer = match move ans {
+        .ReviewThreads { threads, is_cut, total } => {
+            for t in mut threads {
+                if t.id != id { continue }
+                let was = t.is_resolved
+                f(mut t)
+                hit = true
+                if !was && t.is_resolved { fewer += 1 }
+                if was && !t.is_resolved { more += 1 }
+            }
+            .ReviewThreads { threads: move threads, is_cut, total }
+        }
+        other => move other
+    }
+    s.answers.insert(key, move next)
+    if fewer == more { return hit }
+    let tkey = Query.Thread { repo: repo.clone(), number }.key()
+    let .Some(tans) = s.answers.remove(tkey) else { return hit }
+    let changed: Answer = match move tans {
+        .Thread { thread } => {
+            if thread.pull is .Some(p) {
+                let n = p.unresolved_threads + more
+                thread.pull = .Some(Pull { unresolved_threads: if n > fewer { n - fewer } else { 0 }, ..p.clone() })
+            }
+            .Thread { thread: move thread }
+        }
+        other => move other
+    }
+    s.answers.insert(tkey, move changed)
+    hit
+}
+
+/// Puts a new reply at the end of its conversation, and has the pull request load again.
+pub fn Store.apply_review_reply(mut s: Store, repo: RepoId, number: u64, thread_id: str, comment: Comment) -> bool {
+    let hit = s.change_review_thread(repo, number, thread_id) { mut t =>
+        let known = false
+        for c in t.comments { if c.id == comment.id { known = true } }
+        // One that isn't at the end of what is loaded would be out of place.
+        if !known && !t.has_more_comments { t.comments.push(comment.clone()) }
+    }
+    s.invalidate_thread(repo, number, false)
+    hit
+}
+
+/// Shows a conversation as resolved by `by`, or as open again. Nothing loads.
+pub fn Store.show_resolved(mut s: Store, repo: RepoId, number: u64, thread_id: str, resolved: bool, by: str) -> bool {
+    s.change_review_thread(repo, number, thread_id) { mut t =>
+        if t.is_resolved == resolved { return }
+        t.is_resolved = resolved
+        t.resolved_by = if resolved { by.clone() } else { "" }
+        // Who can do one can do the other.
+        t.can_resolve = !resolved
+        t.can_unresolve = resolved
+    }
+}
+
+/// Whether it is known which files of a pull request the person has seen.
+pub fn Store.knows_viewed(s: Store, repo: RepoId, number: u64) -> bool { s.look(.PullViewed { repo: repo.clone(), number }) is .Some(.Viewed { .. }) }
+
+/// Whether the person has seen a file of a pull request. Until that is known they haven't.
+pub fn Store.viewed_state(s: Store, repo: RepoId, number: u64, path: str) -> ViewedState {
+    if s.look(.PullViewed { repo: repo.clone(), number }) is .Some(.Viewed { files }) { files.lookup(path) ?? .Unviewed } else { .Unviewed }
+}
+
+/// How many files of a pull request the person has seen.
+pub fn Store.viewed_count(s: Store, repo: RepoId, number: u64) -> u64 {
+    let n: u64 = 0
+    if s.look(.PullViewed { repo: repo.clone(), number }) is .Some(.Viewed { files }) { files.for_each { _, x => if x == .Viewed { n += 1 } } }
+    n
+}
+
+/// Keeps what GitHub confirmed about one file. An answer that is on its way may be from before that, so it is asked for again.
+pub fn Store.apply_viewed(mut s: Store, repo: RepoId, number: u64, path: str, viewed: bool) {
+    let q = Query.PullViewed { repo: repo.clone(), number }
+    let key = q.key()
+    if s.asked.lookup(key) is .Some(a) && a.loading { s.outdate(q) }
+    // What is on the disk, or about to be, says otherwise.
+    s.cancel_disk_saves_if { k => k == key }
+    if s.disk.remove(key) is .Some(_) { s.disk_deletes.push(key.clone()) }
+    let .Some(ans) = s.answers.remove(key) else { return }
+    let next: Answer = match move ans {
+        .Viewed { files } => { files.insert(path.clone(), if viewed { .Viewed } else { .Unviewed }); .Viewed { files: move files } }
+        other => move other
+    }
+    s.answers.insert(key, move next)
+}
+
 /// Has an answer load again with the next `sync`. What is there stays until then, and an answer that is on its way was
 /// asked for too early to count.
 pub fn Store.outdate(mut s: Store, q: Query) {
@@ -2144,7 +2240,8 @@ pub fn Store.each_event(s: Store, repo: RepoId, number: u64, f: (u64, Event) -> 
 pub fn Store.each_file(s: Store, page: Page, f: FileDiff -> () from { f }) {
     match page {
         .Commit { repo, sha } => { if s.look(.Commit { repo: repo.clone(), sha: sha.clone() }) is .Some(.Commit { files, .. }) { for x in files { f(x) } } }
-        .Thread { repo, number, .. } => {
+        .Thread { repo, number, commit, .. } => {
+            if !commit.is_empty() { s.each_file(.Commit { repo: repo.clone(), sha: commit.clone() }, f); return }
             let .Some(t) = s.thread(repo, number) else { return }
             let .Some(pull) = t.pull else { return }
             let pages = file_pages(pull)
