@@ -26,6 +26,7 @@ priv fn read_issue_meta(v: std.json.Value) -> IssueMeta {
         },
         labels: each(v, "labels.nodes") { l => read_label(l) },
         assignees: each(v, "assignableUsers.nodes") { a => read_actor(a, "") },
+        milestones: each(v, "milestones.nodes") { m => MilestoneRef { id: text(m, "id"), number: count(m, "number"), title: text(m, "title"), due: epoch(text(m, "dueOn")) } },
     }
 }
 
@@ -736,7 +737,49 @@ priv fn read_thread(v: std.json.Value, repo: RepoId) -> Thread {
         sub_issues,
         blocked_by: if is_pull { [] } else { read_linked_list(v, "blockedBy.nodes", false) },
         blocking: if is_pull { [] } else { read_linked_list(v, "blocking.nodes", false) },
+        can_assign: flag(v, "viewerCanAssign"),
+        can_label: flag(v, "viewerCanLabel"),
+        can_subscribe: flag(v, "viewerCanSubscribe"),
+        subscription: read_subscription(text(v, "viewerSubscription")),
     }
+}
+
+priv fn read_subscription(state: str) -> Option<SubscriptionState> {
+    match state {
+        "SUBSCRIBED" => .Some(.Subscribed)
+        "UNSUBSCRIBED" => .Some(.Unsubscribed)
+        "IGNORED" => .Some(.Ignored)
+        _ => .None
+    }
+}
+
+/// What the repository of a thread says: the person's role in it, and how it merges pull requests.
+priv fn read_rules(v: std.json.Value, mut t: Thread) {
+    t.permission = text(v, "viewerPermission")
+    let .Some(p) = move std.mem.replace(mut t.pull, .None) else { return }
+    if flag(v, "mergeCommitAllowed") { p.merge_methods.push(.Merge) }
+    if flag(v, "squashMergeAllowed") { p.merge_methods.push(.Squash) }
+    if flag(v, "rebaseMergeAllowed") { p.merge_methods.push(.Rebase) }
+    p.deletes_branch = flag(v, "deleteBranchOnMerge")
+    t.pull = .Some(move p)
+}
+
+/// The deployments of a commit, which GitHub gives from the oldest. An environment that had several shows the last.
+priv fn read_deployments(v: std.json.Value) -> Vec<DeploymentInfo> {
+    let all = each(v, "commit.deployments.nodes") { d =>
+        DeploymentInfo {
+            environment: text(d, "environment"), state: either(text(d, "latestStatus.state"), text(d, "state")),
+            url: text(d, "latestStatus.environmentUrl"), about: text(d, "latestStatus.description"),
+            at: epoch(either(text(d, "latestStatus.createdAt"), text(d, "createdAt"))),
+        }
+    }
+    let out: Vec<DeploymentInfo> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..all.len() {
+        let d = all[all.len() - 1 - i]
+        if seen.insert(d.environment.clone()) { out.push(d.clone()) }
+    }
+    out
 }
 
 /// A number that may have a fraction, without it.
@@ -838,6 +881,8 @@ priv fn read_pull(v: std.json.Value) -> Pull {
     for c in each(v, "last.nodes", { n =>
         (Check.read(text(n, "commit.statusCheckRollup.state"), ""), count(n, "commit.statusCheckRollup.contexts.checkRunCount"))
     }) { check = c.0; check_runs = c.1 }
+    let deployments: Vec<DeploymentInfo> = []
+    for list in each(v, "last.nodes", { n => read_deployments(n) }) { deployments = list.clone() }
     let reviewers: Vec<Reviewer> = each(v, "latestReviews.nodes") { r =>
         Reviewer { who: read_actor(r, "author"), state: .Some(read_review_state(text(r, "state"))) }
     }
@@ -882,6 +927,13 @@ priv fn read_pull(v: std.json.Value) -> Pull {
         required_approving_reviews: read_required_approving_reviews(v),
         review_thread_count: count(v, "reviewThreads.totalCount"),
         unresolved_threads,
+        can_bypass: flag(v, "viewerCanMergeAsAdmin"),
+        can_delete_head: flag(v, "viewerCanDeleteHeadRef"),
+        can_update_branch: flag(v, "viewerCanUpdateBranch"),
+        can_rebase: flag(v, "canBeRebased"),
+        merge_title: text(v, "mergeHeadline"), merge_message: text(v, "mergeBody"),
+        squash_title: text(v, "squashHeadline"), squash_message: text(v, "squashBody"),
+        deployments,
     }
 }
 
@@ -966,6 +1018,7 @@ priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull:
     let cur_slug = repo.slug()
     let s = Say {}
     let sign: Sign = .Dot
+    let dismissed: Option<Dismissal> = .None
     match text(v, "__typename") {
         "IssueComment" => return .Some(.Comment { comment: read_comment(v) })
         "PullRequestReview" => {
@@ -1211,8 +1264,17 @@ priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull:
                 s.actor_link(read_named_actor(v, "requestedReviewer"))
             } else { s.plain("requested a review from "); s.bold(who) }
         }
+        "ReviewRequestRemovedEvent" => {
+            sign = .Eye
+            let login = text(v, "requestedReviewer.login")
+            let who = either(login, text(v, "requestedReviewer.name"))
+            s.plain("removed review request for ")
+            if who.is_empty() { s.plain("a team") } else if login.is_empty() { s.bold(who) } else { s.actor_link(read_named_actor(v, "requestedReviewer")) }
+        }
         "ReviewDismissedEvent" => {
             sign = .Eye
+            let id = count(v, "review.databaseId")
+            if id > 0 && has(v, "previousReviewState") { dismissed = .Some(Dismissal { review: id, was: read_review_state(text(v, "previousReviewState")) }) }
             let reviewer = text(v, "review.author.login")
             let actor = text(v, "actor.login")
             let what = match text(v, "previousReviewState") {
@@ -1244,9 +1306,10 @@ priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull:
         "ReadyForReviewEvent" => { sign = .Eye; s.plain("marked this pull request as ready for review") }
         "ConvertToDraftEvent" => { sign = .Draft; s.plain("marked this pull request as draft") }
         "AutoMergeEnabledEvent" => { sign = .Merged; s.plain("enabled auto-merge") }
+        "AutoMergeDisabledEvent" => { sign = .Merged; s.plain("disabled auto-merge") }
         _ => return .None
     }
-    .Some(.Note { sign, by: read_actor(v, "actor"), at: epoch(text(v, "createdAt")), text: move s.text })
+    .Some(.Note { sign, by: read_actor(v, "actor"), at: epoch(text(v, "createdAt")), text: move s.text, dismissed })
 }
 
 priv fn read_review_thread(v: std.json.Value) -> ReviewThread {

@@ -1,0 +1,466 @@
+/// Merging a pull request, and what else can be changed about a thread: its title, what is beside it, its branch, and
+/// its workflow runs. Also the bar that stays when the title has scrolled away.
+namespace patch_gui.thread_change_tests
+
+const NOW: i64 = 1_800_000_000
+const BYPASS: str = "Merge without waiting for requirements to be met (bypass branch protections)"
+const ACT: str = "cols/main/merge/box/act"
+
+/// GitHub: confirms what it is asked and writes that down, and refuses whatever has `not` in it.
+layer Hub(sent: std.sync.Channel<str>, not: str): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let words = match r {
+            .Post { path, body, .. } => "POST $path $body"
+            .Patch { path, body, .. } => "PATCH $path $body"
+            .Put { path, body, .. } => "PUT $path $body"
+            .Delete { path, body, .. } => "DELETE $path $body"
+            _ => fail .NotFound
+        }
+        let _ = sent.try_send(words.clone())
+        if !not.is_empty() && words.contains(not) { fail .Refused { why: if r is .Post { path: "graphql", .. } { "Not today." } else { "Not today. (HTTP 405)" } } }
+        for x in [("updatePullRequestBranch", "pullRequest"), ("convertPullRequestToDraft", "pullRequest"), ("markPullRequestReadyForReview", "pullRequest"), ("updatePullRequest", "pullRequest"), ("updateIssue", "issue"), ("updateSubscription", "subscribable")] {
+            if words.contains("${x.0}(") { return std.bytes.of_str("{\"data\":{\"${x.0}\":{\"${x.1}\":{\"id\":\"x\"}}}}") }
+        }
+        std.bytes.of_str("{}")
+    }
+}
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+fn who(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
+fn label(name: str) -> patch.Label { patch.Label { name: name.clone(), color: 0xFF0000, about: "" } }
+
+fn head(merge_state: str) -> patch.Pull {
+    patch.Pull {
+        head: "twice", base: "main", head_owner: "a", head_repo: "a/b", head_exists: true, head_oid: "abc123", additions: 1, deletions: 1, files: 1, commits: 2, check: .Passed, merged_by: "", merged_at: 0,
+        decision: "", mergeable: if merge_state == "DIRTY" { "CONFLICTING" } else { "MERGEABLE" }, reviewers: [], merge_state: merge_state.clone(),
+        merge_methods: [patch.MergeMethod.Merge, .Squash, .Rebase], can_rebase: true, merge_title: "Merge pull request #7", merge_message: "It works", squash_title: "It works (#7)", squash_message: "* one",
+    }
+}
+
+/// A pull request of someone who may write to the repository.
+fn pull(p: patch.Pull, state: patch.TicketState = .Open) -> patch.Thread {
+    patch.Thread { pull: .Some(p.clone()), permission: "WRITE", can_assign: true, can_label: true, can_subscribe: true, subscription: .Some(.Unsubscribed), assignees: [who("mona")], labels: [label("bug")], ..patch_gui.thread_actions_tests.pull(state) }
+}
+
+fn issue() -> patch.Thread {
+    patch.Thread { permission: "WRITE", can_assign: true, can_label: true, can_subscribe: true, subscription: .Some(.Subscribed), assignees: [who("mona")], labels: [label("bug")], milestone: "v1", ..patch_gui.thread_actions_tests.issue() }
+}
+
+/// The whole app, in a window that isn't there.
+struct Win { d: patch_gui.thread_actions_tests.Desk }
+
+fn open(t: patch.Thread, w: f32 = 1280.0) -> Win { Win { d: patch_gui.thread_actions_tests.open(t, w) } }
+
+/// The id of something in the thread.
+fn Win.id(x: Win, path: str) -> ui.Id {
+    let id = x.d.a.thread_id()
+    for n in path.split("/") { id = id.child(n) }
+    id
+}
+fn Win.has(x: Win, path: str) -> bool { x.d.w.rect_of(x.id(path)) is .Some(_) }
+fn Win.texts(x: Win) -> Vec<str> { patch_gui.pr_parity_tests.texts(x.d.w) }
+fn Win.says(x: Win, words: str) -> bool { x.d.says(words) }
+
+fn Win.press(mut x: Win, id: ui.Id) needs { std.r#test.Asserts } {
+    let at = x.d.w.rect_of(id)
+    assert at is .Some(_)
+    if at is .Some(r) { x.d.press(r.x + r.w / 2.0, r.y + r.h / 2.0) }
+}
+fn Win.click(mut x: Win, path: str) needs { std.r#test.Asserts } { x.press(x.id(path)) }
+fn Win.act(mut x: Win, move act: patch_gui.Do) { x.d.a.act(move act); x.d.show() }
+
+/// Has GitHub do what is asked of it, and gives back what that was. It has `t` as the thread from then on.
+fn Win.serve(mut x: Win, not: str = "") -> Vec<str> {
+    let sent = std.sync.Channel.new<str>(16)
+    let done: Vec<patch_gui.Report> = []
+    for e in std.mem.take(mut x.d.a.errands) { provide { Hub(sent, not), patch_gui.upload_tests.Holding(.Empty) } { done.push(e.run()) } }
+    for r in move done { x.d.a.report(move r) }
+    x.d.show()
+    std.sync.Channel.into_vec(move sent)
+}
+
+/// What GitHub says of the thread from now on.
+fn Win.load(mut x: Win, t: patch.Thread) {
+    x.d.t = t.clone()
+    x.d.a.land(patch.Landed { key: patch.Query.Thread { repo: repo(), number: 7 }.key(), result: .Ok(.Thread { thread: t.clone() }) })
+    x.d.show()
+}
+
+fn Win.meta(mut x: Win) {
+    let meta = patch.IssueMeta {
+        has_issues: true, can_triage: true, labels: [label("bug"), label("docs")], assignees: [who("hubot"), who("mona"), who("octocat"), who("zed")],
+        milestones: [patch.MilestoneRef { id: "MI_1", number: 1, title: "v1" }, patch.MilestoneRef { id: "MI_2", number: 2, title: "v2" }],
+    }
+    x.d.a.land(patch.Landed { key: patch.Query.IssueMeta { repo: repo() }.key(), result: .Ok(.IssueMeta { meta }) })
+    x.d.show()
+}
+
+fn Win.checks(mut x: Win, checks: Vec<patch.CheckRun>) {
+    x.d.a.land(patch.Landed { key: patch.Query.PullChecks { repo: repo(), number: 7 }.key(), result: .Ok(.Checks { checks: checks.clone() }) })
+    x.d.show()
+}
+
+/// Whether the button that starts a merge can be pressed.
+fn Win.can_merge(x: Win) -> bool {
+    let .Some(t) = x.d.a.store.thread(repo(), 7) else { return false }
+    x.has("$ACT/go/merge/go") && x.d.a.merge_offer(repo(), t) is .Some(o) && o.is_ready && !o.is_busy
+}
+
+test "who may merge sees the button, and can press it when GitHub would merge" {
+    for x in [("CLEAN", true), ("UNSTABLE", true), ("HAS_HOOKS", true), ("DIRTY", false), ("BLOCKED", false), ("BEHIND", false)] {
+        let w = open(pull(head(x.0)))
+        assert w.has("$ACT/go/merge/go") && w.says("Merge pull request")
+        assert w.can_merge() == x.1 && !w.says(BYPASS)
+        // One that is off does nothing.
+        w.click("$ACT/go/merge/go")
+        assert w.d.a.form.merging == x.1 && w.has("$ACT/form") == x.1
+    }
+    for t in [patch.Thread { permission: "READ", ..pull(head("CLEAN")) }, patch.Thread { permission: "", ..pull(head("CLEAN")) }, pull(patch.Pull { merge_methods: [], ..head("CLEAN") }), pull(head("CLEAN"), .Closed), pull(head("CLEAN"), .Merged)] {
+        assert !open(t).has("$ACT/go/merge")
+    }
+    // Nothing is offered in a repository that is archived.
+    let d = patch_gui.thread_actions_tests.open(pull(head("CLEAN")), 1280.0, true)
+    assert !Win { d: move d }.has(ACT)
+}
+
+test "a merge commit is written, sent once, and the page shows it merged" {
+    let w = open(pull(head("CLEAN")))
+    w.click("$ACT/go/merge/go")
+    assert w.says("Commit title") && w.says("Commit message") && w.says("Confirm merge") && !w.has("$ACT/go")
+    assert w.d.a.form.title == "Merge pull request #7" && w.d.a.form.text.body.text == "It works"
+    w.act(.Type { field: .MergeTitle, text: "Mine" })
+    w.click("$ACT/form/end/confirm")
+    assert w.says("Merging…") && w.d.a.errands.len() == 1
+    w.click("$ACT/form/end/confirm")
+    w.act(.ConfirmMerge)
+    w.act(.CancelMerge)
+    assert w.d.a.errands.len() == 1 && w.d.a.form.merging
+    assert w.serve() == ["PUT repos/a/b/pulls/7/merge {\"sha\":\"abc123\",\"merge_method\":\"merge\",\"commit_title\":\"Mine\",\"commit_message\":\"It works\"}"]
+    assert w.d.thread().state == .Merged && w.says("Pull request successfully merged and closed") && !w.has("$ACT/form")
+    // It asks GitHub how things are now.
+    assert w.d.a.store.take_jobs().any { q => q is .Thread { number: 7, .. } }
+}
+
+test "a refused merge says why and keeps what was written" {
+    let w = open(pull(head("CLEAN")))
+    w.click("$ACT/go/merge/go")
+    w.act(.Type { field: .MergeTitle, text: "Mine" })
+    w.click("$ACT/form/end/confirm")
+    let _ = w.serve("merge")
+    assert w.has("$ACT/form") && w.d.a.form.title == "Mine" && w.d.a.form.text.body.text == "It works"
+    assert w.d.a.change_trouble(repo(), 7, .Merge) is .Some(e) && e.1 == "Not today."
+    assert w.says("Not today.")
+    assert w.d.thread().state == .Open
+    w.click("$ACT/form/end/cancel")
+    assert !w.has("$ACT/form") && w.d.a.change_trouble(repo(), 7, .Merge) is .None && w.can_merge()
+}
+
+test "the method is chosen from those that are allowed, and stays" {
+    let w = open(pull(patch.Pull { can_rebase: false, ..head("CLEAN") }))
+    assert !w.has("$ACT/methods")
+    w.click("$ACT/go/merge/how")
+    assert w.has("$ACT/methods/merge") && w.has("$ACT/methods/squash") && w.has("$ACT/methods/rebase")
+    // It can't be rebased.
+    w.click("$ACT/methods/rebase")
+    assert w.d.a.form.method is .None && w.says("This branch can't be rebased because of conflicts.")
+    w.click("$ACT/methods/squash")
+    assert !w.has("$ACT/methods") && w.says("Squash and merge")
+    w.d.load()
+    assert w.says("Squash and merge")
+    w.click("$ACT/go/merge/go")
+    assert w.says("Confirm squash and merge") && w.d.a.form.title == "It works (#7)" && w.d.a.form.text.body.text == "* one"
+
+    // A rebase writes no commit.
+    let w = open(pull(patch.Pull { merge_methods: [patch.MergeMethod.Rebase], ..head("CLEAN") }))
+    assert w.says("Rebase and merge") && !w.has("$ACT/go/merge/how")
+    w.click("$ACT/go/merge/go")
+    assert w.says("Confirm rebase and merge") && !w.says("Commit title")
+    w.click("$ACT/form/end/confirm")
+    assert w.serve() == ["PUT repos/a/b/pulls/7/merge {\"sha\":\"abc123\",\"merge_method\":\"rebase\"}"]
+}
+
+test "rules are passed over only by who may, and only after saying so" {
+    let w = open(pull(patch.Pull { can_bypass: true, ..head("BLOCKED") }))
+    assert w.says(BYPASS) && !w.d.a.form.bypass && !w.can_merge()
+    w.click("$ACT/go/merge/go")
+    assert !w.d.a.form.merging
+    w.click("$ACT/bypass/box")
+    assert w.d.a.form.bypass && w.can_merge()
+    w.click("$ACT/go/merge/go")
+    assert w.d.a.form.merging
+    // Taking it back closes the form.
+    w.click("$ACT/bypass/box")
+    assert !w.d.a.form.bypass && !w.d.a.form.merging && !w.can_merge()
+    // No rule stands in the way of this one. That of conflicts can't be passed over.
+    for s in ["CLEAN", "DIRTY"] { assert !open(pull(patch.Pull { can_bypass: true, ..head(s) })).says(BYPASS) }
+}
+
+test "a branch that is behind is updated, and the page waits for its commits" {
+    let p = patch.Pull { can_update_branch: true, ..head("BEHIND") }
+    assert !open(pull(head("BEHIND"))).says("Update branch") && !open(pull(patch.Pull { can_update_branch: true, ..head("CLEAN") })).says("Update branch")
+    let w = open(pull(p))
+    w.click("$ACT/go/update")
+    let sent = w.serve()
+    assert sent.len() == 1 && sent[0].contains("updatePullRequestBranch") && sent[0].contains("\"expectedHeadOid\":\"abc123\"")
+    // GitHub takes its time.
+    w.d.load()
+    assert w.says("Updating branch…") && w.d.a.is_live()
+    w.load(pull(patch.Pull { head_oid: "def456", ..head("CLEAN") }))
+    assert !w.says("Updating branch…") && !w.d.a.is_unsettled() && w.can_merge()
+    // It doesn't ask forever.
+    let w = open(pull(patch.Pull { mergeable: "UNKNOWN", ..head("UNKNOWN") }))
+    assert w.d.a.is_unsettled()
+    for _ in 0..patch_gui.MOST_POLLS { w.d.a.act(.Poll) }
+    assert !w.d.a.is_unsettled()
+}
+
+test "a draft becomes ready, and an open one a draft" {
+    let w = open(pull(head("DRAFT"), .Draft))
+    assert w.says("Ready for review") && !w.can_merge() && !w.says("Still in progress?")
+    w.click("$ACT/go/ready")
+    assert w.says("Marking as ready…")
+    assert w.serve()[0].contains("markPullRequestReadyForReview")
+    assert w.d.thread().state == .Open
+    let w = open(pull(head("CLEAN")))
+    assert w.says("Still in progress?") && !w.says("Ready for review")
+    w.click("$ACT/draft/to-draft")
+    assert w.serve()[0].contains("convertPullRequestToDraft")
+    assert w.d.thread().state == .Draft
+    // Only those who may edit it.
+    for s in [patch.TicketState.Open, .Draft] {
+        let t = pull(head("CLEAN"), s)
+        t.opening.can_edit = false
+        let w = open(t)
+        assert !w.says("Ready for review") && !w.says("Still in progress?")
+    }
+}
+
+test "the branch of a pull request that is over is deleted and restored" {
+    for state in [patch.TicketState.Merged, .Closed] {
+        let gone = "cols/main/pr-status/box/act/go/branch"
+        let w = open(pull(patch.Pull { can_delete_head: true, ..head("") }, state))
+        assert w.says("Delete branch")
+        w.click(gone)
+        assert w.serve() == ["DELETE repos/a/b/git/refs/heads/twice "]
+        assert w.says("Restore branch") && !w.says("Delete branch")
+        w.load(pull(patch.Pull { head_exists: false, ..head("") }, state))
+        w.click(gone)
+        assert w.serve() == ["POST repos/a/b/git/refs {\"ref\":\"refs/heads/twice\",\"sha\":\"abc123\"}"]
+        assert w.says("Delete branch")
+        // Refused: it is still there, and says why.
+        w.load(pull(patch.Pull { can_delete_head: true, ..head("") }, state))
+        w.click(gone)
+        let _ = w.serve("DELETE")
+        assert w.says("Delete branch") && w.says("Not today.")
+    }
+    assert !open(pull(patch.Pull { can_delete_head: true, ..head("CLEAN") })).says("Delete branch")
+    let t = patch.Thread { permission: "READ", ..pull(head(""), .Merged) }
+    assert !open(t).says("Delete branch")
+    let t = patch.Thread { permission: "READ", ..pull(patch.Pull { head_exists: false, ..head("") }, .Merged) }
+    assert !open(t).says("Restore branch")
+}
+
+test "a title is changed in its place" {
+    for t in [pull(head("CLEAN")), issue()] {
+        for width in [1280.0f32, 500.0] {
+            let w = open(t, width)
+            let edit = if width < 640.0 { "top/new_row/edit_title" } else { "top/title/new_wrap/edit_title" }
+            w.click(edit)
+            let field = w.id("top/title/edit/field")
+            assert w.has("top/title/edit/field") && !w.has(edit) && w.d.a.form.renaming == .Some("It breaks")
+            w.press(field)
+            w.act(.Type { field: .ThreadTitle, text: "  " })
+            w.d.key(.Enter)
+            assert w.d.a.errands.is_empty()
+            w.act(.Type { field: .ThreadTitle, text: "It works" })
+            w.d.key(.Enter)
+            assert w.says("Saving…") && w.d.a.errands.len() == 1
+            let _ = w.serve("It works")
+            // It says why not, and keeps both.
+            assert w.says("Not today.")
+            assert w.d.a.form.renaming == .Some("It works")
+            assert w.d.thread().title == "It breaks"
+            w.click("top/title/edit/end/save")
+            let sent = w.serve()
+            assert sent.len() == 1 && sent[0].contains(if t.pull is .Some(_) { "updatePullRequest(" } else { "updateIssue(" }) && sent[0].contains("\"title\":\"It works\"")
+            assert w.d.thread().title == "It works" && !w.has("top/title/edit") && w.has(edit)
+            // Escape leaves it as it is.
+            w.click(edit)
+            w.press(w.id("top/title/edit/field"))
+            w.act(.Type { field: .ThreadTitle, text: "Other" })
+            w.d.key(.Escape)
+            assert !w.has("top/title/edit") && w.d.a.errands.is_empty() && w.d.thread().title == "It works"
+        }
+    }
+    let t = issue()
+    t.opening.can_edit = false
+    assert !open(t).has("top/title/new_wrap/edit_title")
+}
+
+test "people and labels are picked from a list, and sent when it closes" {
+    for t in [pull(head("CLEAN")), issue()] {
+        let w = open(t)
+        w.click("cols/side/Assignees/open")
+        // It asks only now what there is.
+        assert w.has("cols/side/Assignees/list") && w.d.a.store.issue_meta(repo()) is .None
+        assert w.d.a.store.take_jobs().any { q => q is .IssueMeta { .. } }
+        w.meta()
+        w.act(.PickItem { name: "hubot" })
+        w.act(.PickItem { name: "mona" })
+        assert w.d.a.errands.is_empty()
+        w.act(.Shut)
+        assert !w.has("cols/side/Assignees/list") && w.serve() == ["PATCH repos/a/b/issues/7 {\"assignees\":[\"hubot\"]}"]
+        assert [x.login.clone() for x in w.d.thread().assignees] == ["hubot"]
+
+        // What is picked and let go again changes nothing.
+        w.click("cols/side/Labels/open")
+        w.act(.PickItem { name: "docs" })
+        w.act(.PickItem { name: "docs" })
+        w.act(.Shut)
+        assert w.d.a.errands.is_empty()
+        // A refusal puts back what there was.
+        w.click("cols/side/Labels/open")
+        w.act(.PickItem { name: "docs" })
+        w.act(.Shut)
+        assert w.says("docs")
+        assert w.serve("labels") == ["PATCH repos/a/b/issues/7 {\"labels\":[\"bug\",\"docs\"]}"]
+        assert !w.says("docs") && w.d.a.change_trouble(repo(), 7, .Labels) is .Some(_)
+        // Going somewhere else sends it too.
+        w.click("cols/side/Labels/open")
+        w.act(.PickItem { name: "docs" })
+        w.act(.Go { page: .Home { search: "" } })
+        assert w.serve() == ["PATCH repos/a/b/issues/7 {\"labels\":[\"bug\",\"docs\"]}"]
+    }
+}
+
+test "a row of a list is clicked and searched for" {
+    let w = open(issue())
+    w.click("cols/side/Assignees/open")
+    w.meta()
+    w.act(.Type { field: .Pick, text: "octo" })
+    assert w.says("octocat") && !w.says("zed")
+    let .Some(r) = w.d.w.rect_of(w.id("cols/side/Assignees/list/rows")) else { assert false; return }
+    w.d.press(r.x + 60.0, r.y + 20.0)
+    w.act(.Shut)
+    assert w.serve() == ["PATCH repos/a/b/issues/7 {\"assignees\":[\"mona\",\"octocat\"]}"]
+}
+
+test "a milestone is chosen at once" {
+    let w = open(issue())
+    w.click("cols/side/Milestone/open")
+    w.meta()
+    w.act(.PickMilestone { milestone: patch.MilestoneRef { id: "MI_2", number: 2, title: "v2" } })
+    assert w.says("v2") && !w.has("cols/side/Milestone/list")
+    assert w.serve() == ["PATCH repos/a/b/issues/7 {\"milestone\":2}"] && w.d.thread().milestone == "v2"
+    // The one it has is taken away.
+    w.click("cols/side/Milestone/open")
+    w.act(.PickMilestone { milestone: patch.MilestoneRef { id: "MI_2", number: 2, title: "v2" } })
+    assert w.serve() == ["PATCH repos/a/b/issues/7 {\"milestone\":null}"] && w.d.thread().milestone == ""
+}
+
+test "reviewers are asked and let go, but never the author" {
+    let w = open(pull(patch.Pull { reviewers: [patch.Reviewer { who: who("mona"), state: .None }], ..head("CLEAN") }))
+    w.click("cols/side/Reviewers/open")
+    w.meta()
+    w.act(.Type { field: .Pick, text: "hubot" })
+    assert w.says("Nothing to show")
+    w.act(.PickItem { name: "octocat" })
+    w.act(.PickItem { name: "mona" })
+    w.act(.Shut)
+    let path = "repos/a/b/pulls/7/requested_reviewers"
+    assert w.serve() == ["POST $path {\"reviewers\":[\"octocat\"]}", "DELETE $path {\"reviewers\":[\"mona\"]}"]
+}
+
+test "who may not change what is beside a thread can't open its lists" {
+    let w = open(patch.Thread { can_assign: false, can_label: false, can_subscribe: false, ..pull(head("CLEAN")) })
+    for x in ["Reviewers", "Assignees", "Labels", "Milestone"] { assert w.has("cols/side/$x") && !w.has("cols/side/$x/open") }
+    assert !w.has("cols/side/Notifications")
+}
+
+test "the person subscribes and unsubscribes" {
+    let (on, off) = ("You're receiving notifications because you're subscribed to this thread.", "You're not receiving notifications from this thread.")
+    for t in [pull(head("CLEAN")), issue()] {
+        let w = open(t)
+        let was = t.subscription == .Some(.Subscribed)
+        for is_on in [was, !was] {
+            assert w.says(if is_on { "Unsubscribe" } else { "Subscribe" }) && w.says(if is_on { on } else { off })
+            w.click("cols/side/Notifications/subscribe")
+            let sent = w.serve()
+            assert sent.len() == 1 && sent[0].contains("\"state\":\"${if is_on { "UNSUBSCRIBED" } else { "SUBSCRIBED" }}\"")
+        }
+        w.click("cols/side/Notifications/subscribe")
+        let _ = w.serve("updateSubscription")
+        assert w.d.a.change_trouble(repo(), 7, .Notifications) is .Some(_) && w.says(if was { on } else { off })
+    }
+}
+
+test "a bar stays once the title has scrolled away" {
+    for t in [pull(head("CLEAN")), issue()] {
+        for width in [1280.0f32, 640.0, 420.0] {
+            let w = open(t, width)
+            let bar = ui.key("root").child("sticky").child("at").child("bar")
+            assert w.d.w.rect_of(bar) is .None
+            w.d.a.scrolled = 1_000.0
+            w.d.show()
+            let .Some(r) = w.d.w.rect_of(bar) else { assert false; return }
+            // Right below the tabs, and clear of the scrollbar.
+            assert r.h == patch_gui.STICKY_H && r.y > 40.0 && r.y < 200.0 && r.x == 0.0 && r.x + r.w <= width
+            assert w.d.w.rect_of(bar.child("in").child("title")) is .Some(b) && b.w > 40.0 && b.x + b.w <= r.w
+            assert w.says("#7") && w.says("Open")
+            assert w.says("main ← twice") == (t.pull is .Some(_) && width > 800.0)
+            // The title leads back to the top.
+            w.press(bar.child("in").child("title"))
+            assert w.d.a.chores.any { c => c is .Top { offset } && offset == 0.0 }
+            w.d.a.scrolled = 20.0
+            w.d.show()
+            assert w.d.w.rect_of(bar) is .None
+        }
+    }
+}
+
+test "where the head is deployed is in the merge box" {
+    let list: Vec<patch.DeploymentInfo> = [patch.DeploymentInfo { environment: "preview", state: "SUCCESS", url: "https://p.example.com", at: NOW - 60 }, patch.DeploymentInfo { environment: "production", state: "FAILURE" }, patch.DeploymentInfo { environment: "staging", state: "IN_PROGRESS" }]
+    let w = open(pull(patch.Pull { deployments: list, ..head("CLEAN") }))
+    for x in ["Deployments", "preview", "Active", "production", "Failed", "staging", "In progress"] { assert w.says(x) }
+    assert w.has("cols/main/merge/box/deploys/d0/view") && !w.has("cols/main/merge/box/deploys/d1/view")
+    assert !open(pull(head("CLEAN"))).says("Deployments")
+}
+
+fn job(name: str, run: u64, check: patch.Check) -> patch.CheckRun { patch.CheckRun { name: name.clone(), group: "CI", event: "push", check, about: "", started: 0, ended: 0, run, job: 1, url: "" } }
+
+test "jobs run again once they are all over" {
+    let w = open(pull(head("CLEAN")))
+    w.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Checks } })
+    w.checks([job("a", 9, .Failed), job("b", 9, .Passed)])
+    assert w.says("Re-run failed jobs") && w.says("Re-run all jobs")
+    w.act(.Rerun { run: 9, failed_only: true })
+    assert w.says("Re-running…") && w.serve() == ["POST repos/a/b/actions/runs/9/rerun-failed-jobs "]
+    assert w.d.a.is_live() && !w.says("Re-run all jobs")
+    w.checks([job("a", 9, .Passed), job("b", 9, .Passed)])
+    assert !w.says("Re-run failed jobs")
+    w.act(.Rerun { run: 9, failed_only: false })
+    let _ = w.serve("rerun")
+    assert w.says("Not today.") && w.says("Re-run all jobs")
+    // One that runs, one that isn't of a workflow, and someone who may not.
+    w.checks([job("a", 9, .Running)])
+    assert !w.says("Re-run all jobs")
+    w.checks([job("a", 0, .Passed)])
+    assert !w.says("Re-run all jobs")
+    let w = open(patch.Thread { permission: "READ", ..pull(head("CLEAN")) })
+    w.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Checks } })
+    w.checks([job("a", 9, .Failed)])
+    assert !w.says("Re-run all jobs")
+}
+
+test "a dismissed review says what it was, and expected checks are counted once" {
+    for x in [(patch.ReviewState.Approved, "approved (dismissed)"), (.ChangesRequested, "requested changes (dismissed)"), (.Commented, "left a review that was dismissed")] {
+        let t = pull(head("CLEAN"))
+        let words: Vec<patch.Inline> = []
+        t.events = [.Review { id: 5, state: .Dismissed, comment: patch_gui.thread_actions_tests.comment("PRR_1", "") }, .Note { sign: .Eye, by: who("mona"), at: NOW, text: words, dismissed: .Some(patch.Dismissal { review: 5, was: x.0 }) }]
+        let w = open(t)
+        for y in ["approved (dismissed)", "requested changes (dismissed)", "left a review that was dismissed"] { assert w.texts().any({ said => said.starts_with(y) }) == (y == x.1) }
+    }
+    let w = open(pull(patch.Pull { required_checks: ["one", "two"], ..head("BLOCKED") }))
+    w.checks([])
+    assert w.says("Waiting on 2 required checks to report")
+}

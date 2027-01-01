@@ -224,3 +224,115 @@ pub fn toggle_reaction(subject_id: str, kind: ReactionKind, add: bool) -> Vec<Re
     }
     fail fail_mutation(v, "GitHub didn't return the updated reactions.")
 }
+
+/// Sends a REST request, and has a refusal say only what GitHub said, without the status that `gh` adds to it.
+priv fn change(r: Request) -> Vec<u8> needs { GitHub } fails { ApiError } {
+    GitHub.send(r) catch { e => fail match e {
+        .Refused { why } => {
+            let at = why.find(" (HTTP ") ?? why.len()
+            ApiError.Refused { why: if at == 0 { why.clone() } else { why[0..at].clone() } }
+        }
+        other => other
+    } }
+}
+
+priv fn names_json(names: Vec<str>) -> str { "[${std.text.join([quoted(n) for n in names], ",")}]" }
+
+/// Merges a pull request, unless its head isn't `head_sha` anymore. GitHub writes the title and the message itself
+/// where they are empty. A rebase makes no commit of its own, so it has neither.
+pub fn merge_pull(repo: RepoId, number: u64, head_sha: str, method: MergeMethod, title: str, message: str) needs { GitHub } fails { ApiError } {
+    if head_sha.trim().is_empty() { fail .Refused { why: "Missing head commit." } }
+    let body = "{\"sha\":${quoted(head_sha)},\"merge_method\":${quoted(method.api())}"
+    if method != .Rebase {
+        if !title.trim().is_empty() { body.push(",\"commit_title\":${quoted(title)}") }
+        if !message.trim().is_empty() { body.push(",\"commit_message\":${quoted(message)}") }
+    }
+    body.push("}")
+    let _ = change(.Put { path: "repos/${repo.slug()}/pulls/$number/merge", body, accept: "" })?
+}
+
+/// Merges the base branch into the head of a pull request, unless that isn't `expected_head_oid` anymore.
+pub fn update_pull_branch(pull_id: str, expected_head_oid: str) needs { GitHub } fails { ApiError } {
+    if pull_id.trim().is_empty() { fail .Refused { why: "Missing pull request ID." } }
+    if expected_head_oid.trim().is_empty() { fail .Refused { why: "Missing head commit." } }
+    let query = "mutation($$pullRequestId:ID!,$$expectedHeadOid:GitObjectID!){updatePullRequestBranch(input:{pullRequestId:$$pullRequestId,expectedHeadOid:$$expectedHeadOid}){pullRequest{id}}}"
+    let v = mutate_raw(query, "{\"pullRequestId\":${quoted(pull_id)},\"expectedHeadOid\":${quoted(expected_head_oid)}}")?
+    if at(v, "data.updatePullRequestBranch.pullRequest") is .Some(node) && node.is_object() { return }
+    fail fail_mutation(v, "GitHub didn't confirm updating the branch.")
+}
+
+/// Makes a pull request a draft, or marks it as ready for review.
+pub fn set_pull_draft(pull_id: str, draft: bool) needs { GitHub } fails { ApiError } {
+    if pull_id.trim().is_empty() { fail .Refused { why: "Missing pull request ID." } }
+    let name = if draft { "convertPullRequestToDraft" } else { "markPullRequestReadyForReview" }
+    let v = mutate_raw("mutation($$pullRequestId:ID!){$name(input:{pullRequestId:$$pullRequestId}){pullRequest{isDraft}}}", "{\"pullRequestId\":${quoted(pull_id)}}")?
+    if at(v, "data.$name.pullRequest") is .Some(node) && node.is_object() { return }
+    fail fail_mutation(v, "GitHub didn't return the updated pull request.")
+}
+
+pub fn delete_branch(repo: RepoId, branch: str) needs { GitHub } fails { ApiError } {
+    if branch.trim().is_empty() { fail .Refused { why: "Missing branch name." } }
+    let _ = change(.Delete { path: "repos/${repo.slug()}/git/refs/heads/${encoded(branch)}", accept: "" })?
+}
+
+/// Makes a branch again at the commit it was at.
+pub fn restore_branch(repo: RepoId, branch: str, sha: str) needs { GitHub } fails { ApiError } {
+    if branch.trim().is_empty() { fail .Refused { why: "Missing branch name." } }
+    if sha.trim().is_empty() { fail .Refused { why: "Missing head commit." } }
+    let _ = change(.Post { path: "repos/${repo.slug()}/git/refs", body: "{\"ref\":${quoted("refs/heads/$branch")},\"sha\":${quoted(sha)}}", accept: "" })?
+}
+
+/// Renames an issue or a pull request.
+pub fn update_thread_title(is_pull: bool, id: str, title: str) needs { GitHub } fails { ApiError } {
+    if id.trim().is_empty() { fail .Refused { why: "Missing thread ID." } }
+    if title.trim().is_empty() { fail .Refused { why: "The title can't be empty." } }
+    let (query, path): (str, str) = if is_pull {
+        ("mutation($$id:ID!,$$title:String!){updatePullRequest(input:{pullRequestId:$$id,title:$$title}){pullRequest{title}}}", "data.updatePullRequest.pullRequest")
+    } else {
+        ("mutation($$id:ID!,$$title:String!){updateIssue(input:{id:$$id,title:$$title}){issue{title}}}", "data.updateIssue.issue")
+    }
+    let v = mutate_raw(query, "{\"id\":${quoted(id)},\"title\":${quoted(title.trim())}}")?
+    if at(v, path) is .Some(node) && node.is_object() { return }
+    fail fail_mutation(v, "GitHub didn't return the updated title.")
+}
+
+priv fn patch_thread(repo: RepoId, number: u64, body: str) needs { GitHub } fails { ApiError } {
+    let _ = change(.Patch { path: "repos/${repo.slug()}/issues/$number", body: body.clone(), accept: "" })?
+}
+
+/// Replaces who an issue or a pull request is assigned to.
+pub fn set_thread_assignees(repo: RepoId, number: u64, logins: Vec<str>) needs { GitHub } fails { ApiError } {
+    patch_thread(repo, number, "{\"assignees\":${names_json(logins)}}")?
+}
+
+/// Replaces the labels of an issue or a pull request.
+pub fn set_thread_labels(repo: RepoId, number: u64, names: Vec<str>) needs { GitHub } fails { ApiError } {
+    patch_thread(repo, number, "{\"labels\":${names_json(names)}}")?
+}
+
+/// Puts an issue or a pull request in a milestone, or in none.
+pub fn set_thread_milestone(repo: RepoId, number: u64, milestone_number: Option<u64>) needs { GitHub } fails { ApiError } {
+    patch_thread(repo, number, "{\"milestone\":${if milestone_number is .Some(n) { "$n" } else { "null" }}}")?
+}
+
+/// Asks people to review a pull request, and takes back what was asked of others.
+pub fn set_pull_reviewers(repo: RepoId, number: u64, add: Vec<str>, remove: Vec<str>) needs { GitHub } fails { ApiError } {
+    let path = "repos/${repo.slug()}/pulls/$number/requested_reviewers"
+    if add.len() > 0 { let _ = change(.Post { path: path.clone(), body: "{\"reviewers\":${names_json(add)}}", accept: "" })? }
+    if remove.len() > 0 { let _ = change(.Delete { path, accept: "", body: "{\"reviewers\":${names_json(remove)}}" })? }
+}
+
+/// Has GitHub tell the person what happens in a thread, or not anymore.
+pub fn update_subscription(subscribable_id: str, subscribe: bool) needs { GitHub } fails { ApiError } {
+    if subscribable_id.trim().is_empty() { fail .Refused { why: "Missing thread ID." } }
+    let query = "mutation($$id:ID!,$$state:SubscriptionState!){updateSubscription(input:{subscribableId:$$id,state:$$state}){subscribable{viewerSubscription}}}"
+    let v = mutate_raw(query, "{\"id\":${quoted(subscribable_id)},\"state\":${quoted(if subscribe { "SUBSCRIBED" } else { "UNSUBSCRIBED" })}}")?
+    if at(v, "data.updateSubscription.subscribable") is .Some(node) && node.is_object() { return }
+    fail fail_mutation(v, "GitHub didn't return the updated subscription.")
+}
+
+/// Runs a workflow run again: all of it, or only what failed.
+pub fn rerun_jobs(repo: RepoId, run_id: u64, failed_only: bool) needs { GitHub } fails { ApiError } {
+    if run_id == 0 { fail .Refused { why: "Missing workflow run." } }
+    let _ = change(.Post { path: "repos/${repo.slug()}/actions/runs/$run_id/${if failed_only { "rerun-failed-jobs" } else { "rerun" }}", body: "", accept: "" })?
+}

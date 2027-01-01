@@ -11,7 +11,7 @@ layer RecordingSend(sent: std.sync.Channel<str>, move answer: Result<str, patch.
             .Post { path, body, accept } => "POST $path $body$accept"
             .Patch { path, body, accept } => "PATCH $path $body$accept"
             .Put { path, body, accept } => "PUT $path $body$accept"
-            .Delete { path, accept } => "DELETE $path $accept"
+            .Delete { path, accept, body } => "DELETE $path $body$accept"
             .Upload { url, content_type, .. } => "UPLOAD $url $content_type"
         }
         let _ = sent.try_send(words)
@@ -53,7 +53,7 @@ test "ReactionKind helpers cover all 8 GitHub reactions in order" {
     assert patch.ReactionKind.Rocket.emoji() == "🚀" && patch.ReactionKind.Rocket.api() == "ROCKET" && patch.ReactionKind.Rocket.label() == "Rocket"
     assert patch.ReactionKind.Eyes.emoji() == "👀" && patch.ReactionKind.Eyes.api() == "EYES" && patch.ReactionKind.Eyes.label() == "Eyes"
     assert patch.ReactionKind.parse("UNKNOWN") is .None
-    assert patch.CACHE_VERSION == 10
+    assert patch.CACHE_VERSION == 11
 }
 
 test "Thread, Events, and ReviewThreads parse ids, raw bodies, viewer permissions, lock state, and reactionGroups" {
@@ -912,4 +912,191 @@ test "edit_comment queries and preserves pending and minimized metadata on revie
     let q2 = patch.text(sent_json(std.sync.Channel.into_vec(move s2)[0]), "query")
     assert q2.contains("id state author") && q2.contains("isMinimized minimizedReason") && q2.contains("pullRequestReview{state}")
     assert g2 is .Ok(c) && c.is_pending && !c.is_minimized && c.minimized_reason.is_empty()
+}
+
+/// What a change sent to GitHub, and what came of it.
+fn told(move sent: std.sync.Channel<str>, got: Result<(), patch.ApiError>) -> (Vec<str>, str) {
+    (std.sync.Channel.into_vec(move sent), if got is .Err(e) { e.message() } else { "ok" })
+}
+fn line() -> std.sync.Channel<str> { std.sync.Channel.new<str>(8) }
+
+test "merge_pull sends the head, the method and the commit, and says why GitHub refused" {
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"merged\":true}")) } { try patch.merge_pull(repo(), 7, "abc", .Merge, "Merge #7", "Why \"so\"") }
+    let (sent, got) = told(move hub, got_back)
+    assert got == "ok" && sent == ["PUT repos/a/b/pulls/7/merge {\"sha\":\"abc\",\"merge_method\":\"merge\",\"commit_title\":\"Merge #7\",\"commit_message\":\"Why \\\"so\\\"\"}"]
+    // GitHub writes what is left empty.
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.merge_pull(repo(), 7, "abc", .Squash, " ", "") }
+    let (sent, _) = told(move hub, got_back)
+    assert sent == ["PUT repos/a/b/pulls/7/merge {\"sha\":\"abc\",\"merge_method\":\"squash\"}"]
+    // A rebase has no commit of its own.
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.merge_pull(repo(), 7, "abc", .Rebase, "title", "message") }
+    let (sent, _) = told(move hub, got_back)
+    assert sent == ["PUT repos/a/b/pulls/7/merge {\"sha\":\"abc\",\"merge_method\":\"rebase\"}"]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Err(.Refused { why: "Head branch was modified. Review and try the merge again. (HTTP 409)" })) } { try patch.merge_pull(repo(), 7, "abc", .Merge, "", "") }
+    let (_, got) = told(move hub, got_back)
+    assert got == "Head branch was modified. Review and try the merge again."
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.merge_pull(repo(), 7, " ", .Merge, "", "") }
+    let (sent, got) = told(move hub, got_back)
+    assert sent.is_empty() && got == "Missing head commit."
+}
+
+test "update_pull_branch and set_pull_draft name the pull request, and need GitHub to confirm" {
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"data\":{\"updatePullRequestBranch\":{\"pullRequest\":{\"id\":\"PR_7\"}}}}")) } { try patch.update_pull_branch("PR_7", "abc") }
+    let (sent, got) = told(move hub, got_back)
+    assert got == "ok" && sent.len() == 1 && sent[0].contains("updatePullRequestBranch(input:{pullRequestId:$$pullRequestId,expectedHeadOid:$$expectedHeadOid})")
+    let v = sent_json(sent[0])
+    assert patch.text(v, "variables.pullRequestId") == "PR_7" && patch.text(v, "variables.expectedHeadOid") == "abc"
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"data\":{\"updatePullRequestBranch\":null},\"errors\":[{\"message\":\"merge conflict between base and head\"}]}")) } { try patch.update_pull_branch("PR_7", "abc") }
+    let (_, got) = told(move hub, got_back)
+    assert got == "merge conflict between base and head"
+    for x in [(true, "convertPullRequestToDraft"), (false, "markPullRequestReadyForReview")] {
+        let hub = line()
+        let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"data\":{\"${x.1}\":{\"pullRequest\":{\"isDraft\":${x.0}}}}}")) } { try patch.set_pull_draft("PR_7", x.0) }
+        let (sent, got) = told(move hub, got_back)
+        assert got == "ok" && sent[0].contains("${x.1}(input:{pullRequestId:$$pullRequestId})") && patch.text(sent_json(sent[0]), "variables.pullRequestId") == "PR_7"
+        let hub = line()
+        let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_pull_draft("PR_7", x.0) }
+        let (_, got) = told(move hub, got_back)
+        assert got != "ok"
+    }
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_pull_draft("", true) }
+    let (sent, got) = told(move hub, got_back)
+    assert sent.is_empty() && got == "Missing pull request ID."
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.update_pull_branch("PR_7", "") }
+    let (sent, got) = told(move hub, got_back)
+    assert sent.is_empty() && got == "Missing head commit."
+}
+
+test "delete_branch and restore_branch take a name with slashes and marks" {
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("")) } { try patch.delete_branch(repo(), "fix/a#1") }
+    let (sent, got) = told(move hub, got_back)
+    assert got == "ok" && sent == ["DELETE repos/a/b/git/refs/heads/${patch.encoded("fix/a#1")} "]
+    assert !sent[0].contains("#")
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.restore_branch(repo(), "fix/a#1", "abc") }
+    let (sent, got) = told(move hub, got_back)
+    assert got == "ok" && sent == ["POST repos/a/b/git/refs {\"ref\":\"refs/heads/fix/a#1\",\"sha\":\"abc\"}"]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("")) } { try patch.delete_branch(repo(), "") }
+    let (sent, got) = told(move hub, got_back)
+    assert sent.is_empty() && got == "Missing branch name."
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Err(.Refused { why: "Reference already exists (HTTP 422)" })) } { try patch.restore_branch(repo(), "x", "abc") }
+    let (_, got) = told(move hub, got_back)
+    assert got == "Reference already exists"
+}
+
+test "update_thread_title renames issues and pull requests, but not to nothing" {
+    for x in [(true, "updatePullRequest", "pullRequest"), (false, "updateIssue", "issue")] {
+        let hub = line()
+        let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"data\":{\"${x.1}\":{\"${x.2}\":{\"title\":\"New\"}}}}")) } { try patch.update_thread_title(x.0, "ID_7", " New \"one\" ") }
+        let (sent, got) = told(move hub, got_back)
+        assert got == "ok" && sent[0].contains("${x.1}(input:")
+        let v = sent_json(sent[0])
+        assert patch.text(v, "variables.id") == "ID_7" && patch.text(v, "variables.title") == "New \"one\""
+    }
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.update_thread_title(true, "ID_7", "  ") }
+    let (sent, got) = told(move hub, got_back)
+    assert sent.is_empty() && got == "The title can't be empty."
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"data\":{\"updateIssue\":null},\"errors\":[{\"message\":\"Title is too long\"}]}")) } { try patch.update_thread_title(false, "ID_7", "x") }
+    let (_, got) = told(move hub, got_back)
+    assert got == "Title is too long"
+}
+
+test "assignees, labels, milestone and reviewers go to GitHub's REST API" {
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_thread_assignees(repo(), 7, ["mona", "hubot"]) }
+    let (sent, _) = told(move hub, got_back)
+    assert sent == ["PATCH repos/a/b/issues/7 {\"assignees\":[\"mona\",\"hubot\"]}"]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_thread_assignees(repo(), 7, []) }
+    let (sent, _) = told(move hub, got_back)
+    assert sent == ["PATCH repos/a/b/issues/7 {\"assignees\":[]}"]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_thread_labels(repo(), 7, ["good \"first\" issue"]) }
+    let (sent, _) = told(move hub, got_back)
+    assert sent == ["PATCH repos/a/b/issues/7 {\"labels\":[\"good \\\"first\\\" issue\"]}"]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_thread_milestone(repo(), 7, .Some(3)) }
+    let (sent, _) = told(move hub, got_back)
+    assert sent == ["PATCH repos/a/b/issues/7 {\"milestone\":3}"]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_thread_milestone(repo(), 7, .None) }
+    let (sent, _) = told(move hub, got_back)
+    assert sent == ["PATCH repos/a/b/issues/7 {\"milestone\":null}"]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_pull_reviewers(repo(), 7, ["mona"], ["hubot"]) }
+    let (sent, _) = told(move hub, got_back)
+    let path = "repos/a/b/pulls/7/requested_reviewers"
+    assert sent == ["POST $path {\"reviewers\":[\"mona\"]}", "DELETE $path {\"reviewers\":[\"hubot\"]}"]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_pull_reviewers(repo(), 7, [], ["hubot"]) }
+    let (sent, _) = told(move hub, got_back)
+    assert sent == ["DELETE $path {\"reviewers\":[\"hubot\"]}"]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Err(.Refused { why: "Validation Failed (HTTP 422)" })) } { try patch.set_thread_labels(repo(), 7, ["x"]) }
+    let (_, got) = told(move hub, got_back)
+    assert got == "Validation Failed"
+    // A body makes gh read it from where nobody else can see it.
+    assert patch.gh_args(.Delete { path: "x", accept: "", body: "{}" }).contains("--input")
+    assert !patch.gh_args(.Delete { path: "x", accept: "" }).contains("--input")
+}
+
+test "update_subscription and rerun_jobs" {
+    for x in [(true, "SUBSCRIBED"), (false, "UNSUBSCRIBED")] {
+        let hub = line()
+        let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"data\":{\"updateSubscription\":{\"subscribable\":{\"viewerSubscription\":\"${x.1}\"}}}}")) } { try patch.update_subscription("I_7", x.0) }
+        let (sent, got) = told(move hub, got_back)
+        assert got == "ok" && sent[0].contains("updateSubscription(input:")
+        let v = sent_json(sent[0])
+        assert patch.text(v, "variables.id") == "I_7" && patch.text(v, "variables.state") == x.1
+    }
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.update_subscription("I_7", true) }
+    let (_, got) = told(move hub, got_back)
+    assert got != "ok"
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.rerun_jobs(repo(), 99, true) }
+    let (sent, _) = told(move hub, got_back)
+    assert sent == ["POST repos/a/b/actions/runs/99/rerun-failed-jobs "]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.rerun_jobs(repo(), 99, false) }
+    let (sent, _) = told(move hub, got_back)
+    assert sent == ["POST repos/a/b/actions/runs/99/rerun "]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.rerun_jobs(repo(), 0, false) }
+    let (sent, got) = told(move hub, got_back)
+    assert sent.is_empty() && got == "Missing workflow run."
+}
+
+fn job(name: str, run: u64, check: patch.Check) -> patch.CheckRun { patch.CheckRun { name: name.clone(), group: "CI", check, about: "", started: 1, ended: 2, run, job: 1, url: "" } }
+
+test "a changed thread shows at once and loads again; checks that run again wait" {
+    let s = patch.Store.new()
+    let (q, qc) = (patch.Query.Thread { repo: repo(), number: 7 }, patch.Query.PullChecks { repo: repo(), number: 7 })
+    s.sync([q.clone(), qc.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    assert !s.change_thread(repo(), 7, false, { mut t => t.title = "x" })
+    s.land(patch.Landed { key: q.key(), result: .Ok(.Thread { thread: make_thread(7, .Open, 0, []) }) }, 1_000)
+    s.land(patch.Landed { key: qc.key(), result: .Ok(.Checks { checks: [job("a", 1, .Failed), job("b", 1, .Passed), job("c", 2, .Failed)] }) }, 1_000)
+    assert s.change_thread(repo(), 7, false, { mut t => t.title = "x" })
+    assert s.thread(repo(), 7) is .Some(t) && t.title == "x"
+    s.sync([q.clone(), qc.clone()], 2, 2_000)
+    assert s.take_jobs().any { j => j == q }
+    s.requeue_checks(repo(), 7, 1, true)
+    assert s.look(qc) is .Some(.Checks { checks, .. }) && [c.check for c in checks] == [patch.Check.Queued, .Passed, .Failed]
+    s.requeue_checks(repo(), 7, 1, false)
+    assert s.look(qc) is .Some(.Checks { checks, .. }) && [c.check for c in checks] == [patch.Check.Queued, .Queued, .Failed]
 }

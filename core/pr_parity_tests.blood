@@ -60,15 +60,16 @@ test "H1 + H2 + M1 + M4: Thread query parses conversation resolution, totalComme
     assert p.requires_conversation_resolution && p.required_approving_reviews == 2
     assert p.review_thread_count == 2 && p.unresolved_threads == 1
 
-    let blockers = patch.merge_blockers(p, [], ["fixture/validate"], 1)
-    assert blockers.len() == 3
+    let blockers = patch.merge_blockers(p, [], 1)
+    assert blockers.len() == 2
     assert blockers[0] == "All comments must be resolved."
     assert blockers[1] == "1 review requesting changes by reviewers with write access."
-    assert blockers[2] == "Waiting on 1 required check to report."
+    // The checks say what they wait for.
+    assert patch.expected_words(1) == "Waiting on 1 required check to report" && patch.expected_words(2) == "Waiting on 2 required checks to report" && patch.expected_words(0) == ""
 
     // Without requires_conversation_resolution, open threads do not generate a resolution blocker.
     let p_no_conv = patch.Pull { requires_conversation_resolution: false, decision: "REVIEW_REQUIRED", ..p.clone() }
-    let b2 = patch.merge_blockers(p_no_conv, [], [], 3)
+    let b2 = patch.merge_blockers(p_no_conv, [], 3)
     assert b2.len() == 1 && b2[0] == "At least 2 approving reviews is required by reviewers with write access."
 
     // Deleted fork/head ref sets head_exists = false and head_repo = "".
@@ -253,4 +254,41 @@ test "Round 2 Low: adjacent duplicate anonymous team review requests by the same
     assert b3.login == "bob" && patch.plain(t3) == "requested review from a team"
     let .Note { sign: .Eye, by: b4, text: t4, .. } = thread.events[4] else { assert false; return }
     assert b4.login == "bob" && patch.plain(t4) == "requested review from a team"
+}
+
+test "Track 1A: Thread query reads merge settings, permissions, suggested commits and deployments" {
+    let extra = "\"viewerCanMergeAsAdmin\":true,\"viewerCanDeleteHeadRef\":true,\"viewerCanUpdateBranch\":true,\"canBeRebased\":true,\"viewerCanAssign\":true,\"viewerCanLabel\":true,\"viewerCanSubscribe\":true,\"viewerSubscription\":\"UNSUBSCRIBED\",\"mergeHeadline\":\"Merge pull request #21\",\"mergeBody\":\"Trim\",\"squashHeadline\":\"Trim (#21)\",\"squashBody\":\"* one\",\"last\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":null,\"deployments\":{\"nodes\":[{\"environment\":\"preview\",\"state\":\"ERROR\",\"createdAt\":\"2026-12-31T01:00:00Z\",\"latestStatus\":{\"state\":\"FAILURE\",\"environmentUrl\":null,\"description\":\"\",\"createdAt\":\"2026-12-31T01:01:00Z\"}},{\"environment\":\"production\",\"state\":\"IN_PROGRESS\",\"createdAt\":\"2026-12-31T01:00:00Z\",\"latestStatus\":null},{\"environment\":\"preview\",\"state\":\"ACTIVE\",\"createdAt\":\"2026-12-31T02:00:00Z\",\"latestStatus\":{\"state\":\"SUCCESS\",\"environmentUrl\":\"https://p.example.com\",\"description\":\"up\",\"createdAt\":\"2026-12-31T02:01:00Z\"}}]}}}]},"
+    let body = make_pr_payload(extra, "").replace("\"repository\":{", "\"repository\":{\"viewerPermission\":\"WRITE\",\"mergeCommitAllowed\":false,\"squashMergeAllowed\":true,\"rebaseMergeAllowed\":true,\"deleteBranchOnMerge\":true,")
+    let (reqs, res) = run_scripted(.Thread { repo: repo(), number: 21 }, [body])
+    for x in ["viewerPermission mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed deleteBranchOnMerge", "viewerCanMergeAsAdmin", "viewerCanDeleteHeadRef", "viewerCanUpdateBranch", "canBeRebased", "viewerCanAssign viewerCanLabel viewerCanSubscribe viewerSubscription", "mergeHeadline:viewerMergeHeadlineText(mergeType:MERGE)", "mergeBody:viewerMergeBodyText(mergeType:MERGE)", "squashHeadline:viewerMergeHeadlineText(mergeType:SQUASH)", "squashBody:viewerMergeBodyText(mergeType:SQUASH)", "deployments(last:5)", "REVIEW_REQUEST_REMOVED_EVENT", "AUTO_MERGE_DISABLED_EVENT"] { assert reqs[0].contains(x) }
+    let .Ok(.Thread { thread: t }) = res else { assert false; return }
+    assert t.can_assign && t.can_label && t.can_subscribe && t.subscription == .Some(.Unsubscribed) && t.permission == "WRITE" && patch.can_write(t.permission)
+    let .Some(p) = t.pull else { assert false; return }
+    assert p.merge_methods == [patch.MergeMethod.Squash, .Rebase] && p.deletes_branch && p.can_bypass && p.can_delete_head && p.can_update_branch && p.can_rebase
+    assert p.merge_title == "Merge pull request #21" && p.merge_message == "Trim" && p.squash_title == "Trim (#21)" && p.squash_message == "* one"
+    // The last one of each environment, the latest first.
+    assert [d.environment.clone() for d in p.deployments] == ["preview", "production"]
+    assert p.deployments[0].url == "https://p.example.com" && p.deployments[0].status() == ("Active", patch.Check.Passed)
+    assert p.deployments[1].url == "" && p.deployments[1].status() == ("In progress", patch.Check.Running)
+    assert patch.DeploymentInfo { environment: "x", state: "FAILURE" }.status() == ("Failed", patch.Check.Failed)
+    for x in ["READ", "TRIAGE", ""] { assert !patch.can_write(x) }
+}
+
+test "Track 1A: removed review requests, disabled auto-merge and dismissed reviews are on the timeline" {
+    let who = "\"actor\":{\"__typename\":\"User\",\"login\":\"mona\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-12-31T01:00:00Z\""
+    let events = "{\"__typename\":\"ReviewRequestRemovedEvent\",$who,\"requestedReviewer\":{\"__typename\":\"User\",\"login\":\"hubot\"}},{\"__typename\":\"AutoMergeDisabledEvent\",$who},{\"__typename\":\"ReviewDismissedEvent\",$who,\"dismissalMessage\":\"\",\"previousReviewState\":\"APPROVED\",\"pullRequestCommit\":null,\"review\":{\"databaseId\":55,\"author\":{\"__typename\":\"User\",\"login\":\"hubot\",\"avatarUrl\":\"\"}}}"
+    let (_, res) = run_scripted(.Thread { repo: repo(), number: 21 }, [make_pr_payload("", events)])
+    let .Ok(.Thread { thread: t }) = res else { assert false; return }
+    assert t.events.len() == 3
+    let words = [if e is .Note { text, .. } { patch.plain(text) } else { "" } for e in t.events]
+    assert words[0] == "removed review request for hubot" && words[1] == "disabled auto-merge"
+    assert t.events[2] is .Note { dismissed: .Some(d), .. } && d.review == 55 && d.was == .Approved
+    assert t.events[0] is .Note { dismissed: .None, .. }
+}
+
+test "Track 1A: IssueMeta has the open milestones" {
+    let (reqs, res) = run_scripted(.IssueMeta { repo: repo() }, ["{\"data\":{\"repository\":{\"hasIssuesEnabled\":true,\"viewerPermission\":\"WRITE\",\"labels\":{\"nodes\":[]},\"assignableUsers\":{\"nodes\":[]},\"milestones\":{\"nodes\":[{\"id\":\"MI_1\",\"number\":4,\"title\":\"v2\",\"dueOn\":\"2027-01-02T00:00:00Z\"},{\"id\":\"MI_2\",\"number\":5,\"title\":\"Later\",\"dueOn\":null}]}}}}"])
+    assert reqs[0].contains("milestones(first:50,states:OPEN,orderBy:{field:DUE_DATE,direction:ASC})")
+    let .Ok(.IssueMeta { meta }) = res else { assert false; return }
+    assert meta.can_triage && meta.milestones == [patch.MilestoneRef { id: "MI_1", number: 4, title: "v2", due: patch.epoch("2027-01-02T00:00:00Z") }, patch.MilestoneRef { id: "MI_2", number: 5, title: "Later", due: 0 }]
 }
