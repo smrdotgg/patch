@@ -25,8 +25,8 @@ layer QueueGitHub(seen: std.sync.Channel<str>, replies: std.sync.Channel<str>): 
 }
 
 fn run_scripted(q: patch.Query, bodies: Vec<str>) -> (Vec<str>, Result<patch.Answer, patch.ApiError>) {
-    let seen = std.sync.Channel.new<str>(16)
-    let replies = std.sync.Channel.new<str>(16)
+    let seen = std.sync.Channel.new<str>(64)
+    let replies = std.sync.Channel.new<str>(64)
     for b in bodies { let _ = replies.try_send(b.clone()) }
     let res: Result<patch.Answer, patch.ApiError> = provide { QueueGitHub(seen, replies) } { try q.run() }
     let reqs = std.sync.Channel.into_vec(move seen)
@@ -310,7 +310,7 @@ fn viewed_page(nodes: str, next: str) -> str {
     "{\"data\":{\"repository\":{\"pullRequest\":{\"files\":{\"pageInfo\":{\"hasNextPage\":${!next.is_empty()},\"endCursor\":${patch.quoted(next)}},\"nodes\":[$nodes]}}}}}"
 }
 
-test "Track 1B: PullViewed reads every page of files, and stops after ten" {
+test "Track 1B: PullViewed reads every page of files, up to the 3,000 that GitHub serves" {
     let q = patch.Query.PullViewed { repo: repo(), number: 21 }
     assert q.key() == "pull-viewed smrdotgg/github-client-fixtures-public 21"
     let first = viewed_page("{\"path\":\"a\",\"viewerViewedState\":\"VIEWED\"},{\"path\":\"b\",\"viewerViewedState\":\"DISMISSED\"}", "CUR")
@@ -318,8 +318,58 @@ test "Track 1B: PullViewed reads every page of files, and stops after ten" {
     assert sent.len() == 2 && sent[0].contains("files(first:100){pageInfo{hasNextPage endCursor} nodes{path viewerViewedState}}") && sent[1].contains("files(first:100,after:\"CUR\")")
     let .Ok(.Viewed { files }) = res else { assert false; return }
     assert files.len() == 3 && files.lookup("a") == .Some(.Viewed) && files.lookup("b") == .Some(.Dismissed) && files.lookup("c") == .Some(.Unviewed)
-    let (most, _) = run_scripted(q, [viewed_page("{\"path\":\"f$i\",\"viewerViewedState\":\"VIEWED\"}", "C$i") for i in 0..12])
-    assert most.len() == 10
+    let (most, all) = run_scripted(q, [viewed_page("{\"path\":\"f$i\",\"viewerViewedState\":\"VIEWED\"}", "C$i") for i in 0..32])
+    assert most.len() == 30
+    let .Ok(.Viewed { files }) = all else { assert false; return }
+    assert files.len() == 30 && files.lookup("f29") == .Some(.Viewed)
+}
+
+/// What GitHub says of a commit with `n` files on this page.
+fn commit_page(n: u64, first: u64 = 0) -> str {
+    let files = std.text.join(["{\"filename\":\"f${first + i}\",\"status\":\"modified\",\"additions\":1,\"deletions\":0,\"patch\":\"@@ -1 +1 @@\\n+a\"}" for i in 0..n], ",")
+    "{\"sha\":\"abc1234\",\"commit\":{\"message\":\"One\\n\\nCo-authored-by: Hubot <hubot@example.com>\",\"author\":{\"name\":\"Mona\",\"email\":\"mona@example.com\",\"date\":\"2026-01-02T03:04:05Z\"}},\"author\":{\"login\":\"mona\",\"avatar_url\":\"\"},\"stats\":{\"additions\":250,\"deletions\":0},\"parents\":[],\"files\":[$files]}"
+}
+
+test "Track 1B: a commit's files are read by the page" {
+    let q = patch.Query.Commit { repo: repo(), sha: "abc1234" }
+    let third = patch.Query.Commit { repo: repo(), sha: "abc1234", page: 3 }
+    // The first is called what it was before there were others.
+    assert q.key() == "commit smrdotgg/github-client-fixtures-public abc1234" && third.key() == "commit smrdotgg/github-client-fixtures-public abc1234 p3"
+    let (sent, res) = run_scripted(q, [commit_page(100), "{}"])
+    assert sent[0] == "GET repos/smrdotgg/github-client-fixtures-public/commits/abc1234?per_page=100&page=1"
+    let .Ok(.Commit { files, additions, .. }) = res else { assert false; return }
+    assert files.len() == 100 && additions == 250
+    // Who else made it is known from the first.
+    let (sent, res) = run_scripted(third, [commit_page(50, 200)])
+    assert sent == ["GET repos/smrdotgg/github-client-fixtures-public/commits/abc1234?per_page=100&page=3"]
+    let .Ok(.Commit { files, .. }) = res else { assert false; return }
+    assert files.len() == 50 && files[0].path == "f200"
+}
+
+test "Track 1B: a commit has every page of its files, and says when GitHub has no more" {
+    let r = patch.RepoId { owner: "o", name: "r" }
+    for page in [patch.Page.Commit { repo: r.clone(), sha: "abc1234" }, .Thread { repo: r.clone(), number: 7, tab: .Files, commit: "abc1234" }] {
+        // How many files each page has, and the one that is asked for next.
+        let cases: Vec<(Vec<u64>, u64, bool)> = [([7], 0, false), ([100], 2, false), ([100, 100], 3, false), ([100, 100, 50], 0, false), ([100, 0], 0, false), ([100 for _ in 0..30], 0, true)]
+        for x in cases {
+            let s = patch.Store.new()
+            let sum: u64 = 0
+            for i in 0..x.0.len() {
+                let n = x.0[i]
+                let q = patch.Query.Commit { repo: r.clone(), sha: "abc1234", page: i + 1 }
+                s.land(patch.Landed { key: q.key(), result: .Ok(.Commit { commit: patch.Commit { sha: "abc1234", title: "One", body: "", author: patch.Actor { login: "mona", avatar: "" }, at: 1, check: .None, parents: [] }, files: [file_of("f${sum + j}") for j in 0..n], additions: 1, deletions: 0 }) }, 11)
+                sum += n
+            }
+            let paths: Vec<str> = []
+            s.each_file(page) { f => paths.push(f.path.clone()) }
+            assert paths == ["f$i" for i in 0..sum]
+            let c = s.commit_files(r, "abc1234")
+            assert c.n == sum && c.is_loaded == (x.1 == 0) && c.is_cut == x.2
+            let keys = [q.key() for q in page.wants(s)]
+            let last = if x.1 > 0 { x.1 } else { x.0.len() }
+            for p in 2..=32 { assert keys.contains("commit o/r abc1234 p$p") == (p <= last) }
+        }
+    }
 }
 
 test "Track 1B: CommitStatus lists check runs and statuses, and nothing for a commit without any" {
@@ -429,4 +479,24 @@ test "Track 1B: the store resolves, replies to and counts conversations, and kee
     assert s.viewed_state(r, 7, "b") == .Viewed
     s.sync([qv.clone()], 1, 24)
     assert !([q.key() for q in s.take_jobs()]).contains(qv.key())
+}
+
+test "Track 1B: undoing a resolution leaves the count right, whatever loaded in between" {
+    let r = patch.RepoId { owner: "o", name: "r" }
+    let (qt, qr) = (patch.Query.Thread { repo: r.clone(), number: 7 }, patch.Query.ReviewThreads { repo: r.clone(), number: 7 })
+    for was in [false, true] {
+        // The pull request loads again in between with either count, or not at all. So do the conversations.
+        for count in [99u64, 0, 1, 2] {
+            for loads_talks in [false, true] {
+                let s = patch.Store.new()
+                let open: u64 = if was { 1 } else { 2 }
+                s.land(patch.Landed { key: qt.key(), result: .Ok(.Thread { thread: thread_of(pull_of(1, open)) }) }, 11)
+                s.land(patch.Landed { key: qr.key(), result: .Ok(.ReviewThreads { threads: [talk_of("T1", was), talk_of("T2", false)] }) }, 11)
+                assert s.show_resolved(r, 7, "T1", !was, "mona") && first_talk(s, r).3 == if was { 2 } else { 1 }
+                if count != 99 { s.land(patch.Landed { key: qt.key(), result: .Ok(.Thread { thread: thread_of(pull_of(1, count)) }) }, 12) }
+                if loads_talks { s.land(patch.Landed { key: qr.key(), result: .Ok(.ReviewThreads { threads: [talk_of("T1", was), talk_of("T2", false)] }) }, 12) }
+                assert s.show_resolved(r, 7, "T1", was, "mona") && first_talk(s, r).0 == was && first_talk(s, r).3 == open
+            }
+        }
+    }
 }

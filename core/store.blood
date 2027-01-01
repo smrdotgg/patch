@@ -1096,32 +1096,25 @@ priv fn Store.change_review_thread(mut s: Store, repo: RepoId, number: u64, id: 
     let key = Query.ReviewThreads { repo: repo.clone(), number }.key()
     let .Some(ans) = s.answers.remove(key) else { return false }
     let hit = false
-    let fewer: u64 = 0
-    let more: u64 = 0
+    let open: u64 = 0
     let next: Answer = match move ans {
         .ReviewThreads { threads, is_cut, total } => {
             for t in mut threads {
-                if t.id != id { continue }
-                let was = t.is_resolved
-                f(mut t)
-                hit = true
-                if !was && t.is_resolved { fewer += 1 }
-                if was && !t.is_resolved { more += 1 }
+                if t.id == id { f(mut t); hit = true }
+                if !t.is_resolved { open += 1 }
             }
             .ReviewThreads { threads: move threads, is_cut, total }
         }
         other => move other
     }
     s.answers.insert(key, move next)
-    if fewer == more { return hit }
+    if !hit { return false }
+    // Counted anew, as the thread may have loaded again since the last change, and have it in its count already.
     let tkey = Query.Thread { repo: repo.clone(), number }.key()
     let .Some(tans) = s.answers.remove(tkey) else { return hit }
     let changed: Answer = match move tans {
         .Thread { thread } => {
-            if thread.pull is .Some(p) {
-                let n = p.unresolved_threads + more
-                thread.pull = .Some(Pull { unresolved_threads: if n > fewer { n - fewer } else { 0 }, ..p.clone() })
-            }
+            if thread.pull is .Some(p) { thread.pull = .Some(Pull { unresolved_threads: open, ..p.clone() }) }
             .Thread { thread: move thread }
         }
         other => move other
@@ -1160,6 +1153,11 @@ pub fn Store.knows_viewed(s: Store, repo: RepoId, number: u64) -> bool { s.look(
 /// Whether the person has seen a file of a pull request. Until that is known they haven't.
 pub fn Store.viewed_state(s: Store, repo: RepoId, number: u64, path: str) -> ViewedState {
     if s.look(.PullViewed { repo: repo.clone(), number }) is .Some(.Viewed { files }) { files.lookup(path) ?? .Unviewed } else { .Unviewed }
+}
+
+/// Goes over the files of a pull request and whether the person has seen them, as far as that is known.
+pub fn Store.each_viewed(s: Store, repo: RepoId, number: u64, f: (str, ViewedState) -> () from { f }) {
+    if s.look(.PullViewed { repo: repo.clone(), number }) is .Some(.Viewed { files }) { files.for_each { path, x => f(path.clone(), x) } }
 }
 
 /// How many files of a pull request the person has seen.
@@ -2239,7 +2237,11 @@ pub fn Store.each_event(s: Store, repo: RepoId, number: u64, f: (u64, Event) -> 
 /// pages of 100.
 pub fn Store.each_file(s: Store, page: Page, f: FileDiff -> () from { f }) {
     match page {
-        .Commit { repo, sha } => { if s.look(.Commit { repo: repo.clone(), sha: sha.clone() }) is .Some(.Commit { files, .. }) { for x in files { f(x) } } }
+        .Commit { repo, sha } => for page in 1..=MAX_FILE_PAGES {
+            let .Some(.Commit { files, .. }) = s.look(.Commit { repo: repo.clone(), sha: sha.clone(), page }) else { return }
+            for x in files { f(x) }
+            if files.len() < FILES_PER_PAGE { return }
+        }
         .Thread { repo, number, commit, .. } => {
             if !commit.is_empty() { s.each_file(.Commit { repo: repo.clone(), sha: commit.clone() }, f); return }
             let .Some(t) = s.thread(repo, number) else { return }
@@ -2289,4 +2291,25 @@ pub fn Store.is_live(s: Store, p: Page) -> bool {
         if live { return true }
     }
     false
+}
+
+/// How far the files of a commit have loaded.
+pub struct CommitFiles {
+    /// How many are here.
+    pub n: u64
+    /// The last page that there is, as far as that is known. It may not be here yet.
+    pub page: u64
+    pub is_loaded: bool
+    /// Whether GitHub has no more of them to give, though there may be.
+    pub is_cut: bool
+}
+
+pub fn Store.commit_files(s: Store, repo: RepoId, sha: str) -> CommitFiles {
+    let n: u64 = 0
+    for page in 1..=MAX_FILE_PAGES {
+        let .Some(.Commit { files, .. }) = s.look(.Commit { repo: repo.clone(), sha: sha.clone(), page }) else { return CommitFiles { n, page, is_loaded: false, is_cut: false } }
+        n += files.len()
+        if files.len() < FILES_PER_PAGE { return CommitFiles { n, page, is_loaded: true, is_cut: false } }
+    }
+    CommitFiles { n, page: MAX_FILE_PAGES, is_loaded: true, is_cut: true }
 }

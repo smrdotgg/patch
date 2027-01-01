@@ -35,6 +35,8 @@ pub struct Notes {
     pub event: patch.ReviewEvent = patch.ReviewEvent.Comment
     /// Those that made room for another of their kind. They come back when they are opened again.
     pub kept: Vec<Note> = []
+    /// The one whose preview was turned to last. The keys send it.
+    pub shown: Option<PadTarget> = .None
 }
 
 /// Something to do about a pull request's review on GitHub.
@@ -269,10 +271,20 @@ pub fn App.reply_to(mut a: App, thread: str, in_panel: bool) {
     a.open_note(.TalkReply, thread, Note { key: thread.clone(), in_panel })
 }
 
+/// Whether a note is open on this page, to write in or to look at.
+pub fn App.is_note_open(a: App, target: PadTarget) -> bool {
+    match target {
+        .TalkReply => !a.reply_id().is_none()
+        .LineNote => !a.line_note_id().is_none()
+        .Review => a.menu == .Review && !a.is_signed_out() && a.review_menu_visible() && !a.notes.review.key.is_empty()
+        _ => false
+    }
+}
+
 /// Sends the answer to a conversation, or the comment on a line.
 pub fn App.send_note(mut a: App, target: PadTarget) {
     let .Some(at) = a.thread_place() else { return }
-    if !a.note(target).is_ready() || !a.is_pad_drawn(target) { return }
+    if !a.note(target).is_ready() || !a.is_note_open(target) { return }
     let n = a.note(target)
     let body = n.text.body.text.clone()
     let act: ReviewAct = match target {
@@ -357,12 +369,34 @@ pub fn App.is_own_pull(a: App) -> bool { a.page is .Thread { repo, number, .. } 
 pub fn App.start_review(mut a: App) {
     let .Thread { repo, number, .. } = a.page else { return }
     if !a.can_review() { a.set_menu(.None); return }
-    let oid = if a.store.thread(repo, number) is .Some(t) && t.pull is .Some(p) { p.head_oid.clone() } else { "" }
+    let oid = a.head_of(repo, number)
     if a.notes.review.key.is_empty() {
         let text = a.new_writing()
         a.notes.review = Note { key: "review", oid, text }
-    } else if a.notes.review.out == 0 { a.notes.review.oid = oid }
+    } else {
+        // What was begun is about the commits that were there then. The panel says when there are others.
+        let n = a.notes.review
+        let is_begun = n.out != 0 || n.text.is_waiting() || !n.text.body.text.trim().is_empty() || !n.error.is_empty() || a.notes.event != .Comment
+        if !is_begun { a.notes.review.oid = oid }
+    }
     if !a.notes.review.text.preview { a.focus = .Pad { target: .Review } }
+}
+
+/// The newest commit of a pull request, if it is known.
+priv fn App.head_of(a: App, repo: patch.RepoId, number: u64) -> str { if a.store.thread(repo, number) is .Some(t) && t.pull is .Some(p) { p.head_oid.clone() } else { "" } }
+
+/// Whether the pull request has other commits than when the review was begun. It isn't sent until the person takes them.
+pub fn App.is_review_old(a: App) -> bool {
+    let .Thread { repo, number, .. } = a.page else { return false }
+    let n = a.notes.review
+    !n.key.is_empty() && n.out == 0 && n.oid != a.head_of(repo, number)
+}
+
+pub fn App.review_latest(mut a: App) {
+    let .Thread { repo, number, .. } = a.page else { return }
+    if a.menu != .Review || !a.can_review() || !a.is_review_old() { return }
+    let oid = a.head_of(repo, number)
+    a.notes.review.oid = oid
 }
 
 pub fn App.pick_event(mut a: App, event: patch.ReviewEvent) {
@@ -373,7 +407,7 @@ pub fn App.pick_event(mut a: App, event: patch.ReviewEvent) {
 /// Whether the review can be sent: only an approval goes without words.
 pub fn App.is_review_ready(a: App) -> bool {
     let n = a.notes.review
-    if n.key.is_empty() || n.out != 0 || n.text.is_waiting() || a.notes.event != .Comment && a.is_own_pull() { return false }
+    if n.key.is_empty() || n.out != 0 || n.text.is_waiting() || a.is_review_old() || a.notes.event != .Comment && a.is_own_pull() { return false }
     !a.notes.event.needs_body() || !n.text.body.text.trim().is_empty()
 }
 
@@ -416,6 +450,22 @@ pub fn App.file_fold(a: App, path: str) -> (str, bool) {
     if a.viewed_place() is .Some(at) && a.viewed_state(at, path) == .Viewed { ("seen/${at.repo.slug()}/${at.number}/$path", true) } else { ("file/$path", false) }
 }
 
+/// Opens the files that changed since they were seen, once each time that happens: the person may close them again.
+pub fn App.unfold_changed(mut a: App) {
+    let .Some(at) = a.viewed_place() else { return }
+    let place = "${at.repo.slug()}/${at.number}"
+    let changed: Vec<str> = []
+    let other: Vec<str> = []
+    a.store.each_viewed(at.repo, at.number) { path, x => if x == .Dismissed { changed.push(path.clone()) } else { other.push(path.clone()) } }
+    for path in other { let _ = a.open.remove("changed/$place/$path") }
+    for path in changed {
+        if !a.open.insert("changed/$place/$path") { continue }
+        let _ = a.open.remove("file/$path")
+        let _ = a.open.remove("seen/$place/$path")
+        a.mark_layout_dirty()
+    }
+}
+
 /// Marks a file as seen, which closes it, or as not seen, which opens it.
 pub fn App.set_viewed(mut a: App, path: str, on: bool) {
     let .Some(at) = a.viewed_place() else { return }
@@ -425,6 +475,7 @@ pub fn App.set_viewed(mut a: App, path: str, on: bool) {
     a.forget_review_trouble("file/$path")
     let errand = a.run(.Review { at: at.clone(), act: .View { pull: t.id.clone(), path: path.clone(), on } })
     let _ = a.open.remove(if on { "seen/${at.repo.slug()}/${at.number}/$path" } else { "file/$path" })
+    let _ = a.open.remove("changed/${at.repo.slug()}/${at.number}/$path")
     a.viewing.push(Viewing { errand, at, path: path.clone(), on })
     a.mark_layout_dirty()
     a.drop_hidden_focus()

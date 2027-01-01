@@ -10,6 +10,9 @@ const PANEL: str = "diffs/review-bar/review/panel"
 const INLINE: str = "diffs/long/one.rs/talk0/w/talk/end"
 const IN_PANEL: str = "diffs/talks-panel/item0/body/card/end"
 const ON_TALK: str = "main/t0/open/end"
+const NEWER: str = "bbbb1111cccc2222dddd3333eeee4444ffff5555"
+const PUSHED: str = "New commits were pushed since you started this review"
+const CMD: ui.Mods = ui.Mods { cmd: true }
 const NOTE: str = "diffs/long/one.rs/note/w/card/in/reply"
 
 /// GitHub: confirms what it is asked and writes that down, and refuses whatever has `not` in it.
@@ -59,8 +62,9 @@ fn commits() -> Vec<patch.Commit> {
     out
 }
 
-/// The app in a window that isn't there, on `tab`. What GitHub has is in `d` and beside it.
-struct Bench { d: patch_gui.thread_actions_tests.Desk, seen: Map<str, patch.ViewedState>, asked: Vec<str>, deaf: str }
+/// The app in a window that isn't there, on `tab`. What GitHub has is in `d` and beside it. With `big`, every commit has
+/// that many files.
+struct Bench { d: patch_gui.thread_actions_tests.Desk, seen: Map<str, patch.ViewedState>, asked: Vec<str>, deaf: str, big: u64 }
 
 /// What a test starts from, where that isn't the usual.
 struct Want { tab: patch.ThreadTab = .Files, t: Option<patch.Thread> = .None, talks: Option<Vec<patch.ReviewThread>> = .None, w: f32 = 1400.0, archived: bool = false, commit: str = "", split: bool = false }
@@ -73,7 +77,7 @@ fn open(want: Want = Want {}) -> Bench needs { ui.WindowHost } {
     a.split = split
     let d = patch_gui.thread_actions_tests.Desk { a, w: ui.Scene.open<patch_gui.Do>(8192, w, 2400.0), sh: ui.FakeShell {}, t: t ?? pull(), talks: talks ?? [talk()], archived, time: 1 }
     d.w.prefer(.Instant)
-    let b = Bench { d, seen: Map.new(), asked: [], deaf: "" }
+    let b = Bench { d, seen: Map.new(), asked: [], deaf: "", big: 0 }
     b.load()
     b
 }
@@ -84,6 +88,7 @@ fn Bench.answer(b: Bench, q: patch.Query) -> Option<patch.Answer> {
         .PullFiles { .. } => .Files { files: files() }
         .PullViewed { .. } => .Viewed { files: b.seen.clone() }
         .PullCommits { .. } => .Commits { commits: commits(), more: false }
+        .Commit { page, .. } if b.big > 0 => .Commit { commit: commits()[1].clone(), files: [file("f$i.rs", "@@ -1 +1 @@\n-a\n+b") for i in (page - 1) * 100..std.num.min(page * 100, b.big)], additions: 1, deletions: 1 }
         .Commit { .. } => .Commit { commit: commits()[1].clone(), files: [files()[1].clone()], additions: 1, deletions: 1 }
         .CommitStatus { .. } => .Checks { checks: [
             patch.CheckRun { name: "build", group: "CI", check: .Passed, about: "Took 3m", started: 0, ended: 0, run: 0, job: 0, url: "https://ci.test/1" },
@@ -103,6 +108,23 @@ fn Bench.load(mut b: Bench) needs { ui.WindowHost } {
             if b.answer(q) is .Some(x) { b.d.a.land(patch.Landed { key: q.key(), result: .Ok(move x), gen: b.d.a.store.account_gen }) }
         }
     }
+    b.draw()
+}
+
+/// Somebody pushes, and the pull request loads with that as its last commit.
+fn Bench.push(mut b: Bench, oid: str) needs { ui.WindowHost } {
+    if b.d.t.pull is .Some(p) { b.d.t.pull = .Some(patch.Pull { head_oid: oid.clone(), ..p.clone() }) }
+    b.reload(b.d.t.clone())
+}
+/// The pull request loads, as `t`.
+fn Bench.reload(mut b: Bench, t: patch.Thread) needs { ui.WindowHost } {
+    b.d.a.land(patch.Landed { key: patch.Query.Thread { repo: repo(), number: 7 }.key(), result: .Ok(.Thread { thread: t.clone() }), gen: b.d.a.store.account_gen })
+    b.draw()
+}
+/// Which files were seen loads, as `seen`.
+fn Bench.look_again(mut b: Bench, path: str, state: patch.ViewedState) needs { ui.WindowHost } {
+    b.seen.insert(path.clone(), state)
+    b.d.a.land(patch.Landed { key: patch.Query.PullViewed { repo: repo(), number: 7 }.key(), result: .Ok(.Viewed { files: b.seen.clone() }), gen: b.d.a.store.account_gen })
     b.draw()
 }
 
@@ -345,6 +367,288 @@ test "a review says what it is, and is sent" {
     }
 }
 
+/// How a review is begun: with words, with what it says of the pull request, or with one that GitHub refused.
+enum Begun { Words, Event, Refused }
+
+fn Begun.start(x: Begun, mut b: Bench) needs { ui.WindowHost, std.r#test.Asserts } {
+    b.click("$BAR/review/Review changes")
+    match x {
+        .Words => b.write(.Review, "I looked")
+        .Event => b.click("$PANEL/events/Approve")
+        .Refused => { b.click("$PANEL/events/Approve"); b.click("$PANEL/end/Submit"); let _ = b.serve("addPullRequestReview"); assert b.has("$PANEL/trouble") }
+    }
+}
+
+test "a review stays of the commits it was begun on until the person takes the new ones" {
+    provide { ui.WindowHost } {
+        for x in [Begun.Words, .Event, .Refused] {
+            for away in [false, true] {
+                let b = open()
+                x.start(mut b)
+                let (words, event) = (b.words(.Review), b.d.a.notes.event)
+                b.act(.Pop { menu: .Review })
+                b.push(NEWER)
+                if away {
+                    b.act(.Go { page: .Code { repo: repo(), rev: "", path: "" } })
+                    b.act(.Back)
+                    b.load()
+                }
+                b.click("$BAR/review/Review changes")
+                assert b.d.a.notes.review.oid == HEAD && b.has("$PANEL/old") && b.says(PUSHED)
+                // Opening it once more doesn't take them either.
+                b.act(.Pop { menu: .Review })
+                b.click("$BAR/review/Review changes")
+                b.click("$PANEL/end/Submit")
+                b.act(.SubmitReview)
+                b.d.key(.Enter, CMD)
+                assert b.d.a.errands.len() == 0 && b.d.a.notes.review.oid == HEAD && b.has("$PANEL/old")
+                b.click("$PANEL/old/latest")
+                assert b.d.a.notes.review.oid == NEWER && !b.has("$PANEL/old") && !b.says(PUSHED) && b.words(.Review) == words && b.d.a.notes.event == event
+                b.click("$PANEL/end/Submit")
+                let all = b.serve()
+                assert all.len() == 1 && sent(all[0], "commitOID") == NEWER && sent(all[0], "body") == words
+            }
+        }
+    }
+}
+
+test "a review with nothing in it yet is of the newest commits when it opens" {
+    provide { ui.WindowHost } {
+        let b = open()
+        b.click("$BAR/review/Review changes")
+        b.act(.Pop { menu: .Review })
+        b.push(NEWER)
+        b.click("$BAR/review/Review changes")
+        assert b.d.a.notes.review.oid == NEWER && !b.has("$PANEL/old")
+        // While it is open, nothing changes behind the person's back.
+        b.push(HEAD)
+        assert b.d.a.notes.review.oid == NEWER && b.has("$PANEL/old")
+        b.push(NEWER)
+        assert !b.has("$PANEL/old")
+        b.write(.Review, "I looked")
+        b.push(HEAD)
+        b.click("$PANEL/end/Cancel")
+        b.click("$BAR/review/Review changes")
+        assert b.d.a.notes.review.oid == HEAD && !b.has("$PANEL/old")
+    }
+}
+
+test "a review that is refused after a push is still of the commits it was begun on" {
+    provide { ui.WindowHost } {
+        let b = open()
+        b.click("$BAR/review/Review changes")
+        b.write(.Review, "I looked")
+        b.click("$PANEL/end/Submit")
+        b.push(NEWER)
+        assert !b.has("$PANEL/old") && b.says("Submitting…")
+        assert sent(b.serve("addPullRequestReview")[0], "commitOID") == HEAD
+        assert b.has("$PANEL/trouble") && b.has("$PANEL/old") && b.d.a.notes.review.oid == HEAD && b.words(.Review) == "I looked"
+    }
+}
+
+test "what is written is sent from its preview as it is from the text" {
+    provide { ui.WindowHost } {
+        // What is written in, where its box is, its button, and what GitHub is asked.
+        let all: Vec<(patch_gui.PadTarget, patch.ThreadTab, str, str, str)> = [
+            (.TalkReply, .Talk, "$ON_TALK/reply", "Send", "addPullRequestReviewThreadReply("), (.TalkReply, .Files, "$INLINE/reply", "Send", "addPullRequestReviewThreadReply("), (.TalkReply, .Files, "$IN_PANEL/reply", "Send", "addPullRequestReviewThreadReply("),
+            (.LineNote, .Files, NOTE, "Send", "addPullRequestReview("), (.Review, .Files, PANEL, "Submit", "addPullRequestReview("),
+        ]
+        for x in all {
+            for is_shown in [false, true] {
+                for is_drawn in [false, true] {
+                    for by_key in [false, true] {
+                        let in_panel = x.2.starts_with(IN_PANEL)
+                        let b = at_talk((x.1, "", in_panel))
+                        match x.0 {
+                            .TalkReply => b.click("${if x.1 == .Talk { ON_TALK } else if in_panel { IN_PANEL } else { INLINE }}/acts/Reply")
+                            .LineNote => { b.act(.CommentOn { line: patch_gui.LineAt { path: "one.rs", line: 2, is_old: false } }); b.click("$NOTE/write/Line comment") }
+                            _ => b.click("$BAR/review/Review changes")
+                        }
+                        b.write(x.0, "As you say")
+                        if is_shown {
+                            b.click("${x.2}/write/tabs/Preview")
+                            assert unless(b.d.a.note(x.0).text.preview && b.d.a.focused_pad() is .None, "${x.2} ${b.d.a.note(x.0).text.preview} ${b.d.a.focused_pad()}") == ""
+                            if is_drawn { let _ = b.serve(); assert b.d.a.note(x.0).text.drawn is .Ready { doc } && !doc.is_empty() }
+                        }
+                        if by_key { b.d.key(.Enter, CMD) } else { b.click("${x.2}/end/${x.3}") }
+                        let why = "${x.2} shown $is_shown drawn $is_drawn key $by_key"
+                        let asked = [body.clone() for body in b.serve() if body.contains(x.4)]
+                        assert unless(asked.len() == 1 && asked[0].contains("As you say"), why) == ""
+                        assert unless(b.words(x.0) == "" && !b.has(x.2), why) == ""
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the keys send no preview that isn't there any more" {
+    provide { ui.WindowHost } {
+        let b = open()
+        b.click("$BAR/review/Review changes")
+        b.write(.Review, "I looked")
+        b.act(.Preview { target: .Review, on: true })
+        let _ = b.serve()
+        b.act(.Pop { menu: .Review })
+        b.d.key(.Enter, CMD)
+        b.act(.SubmitReview)
+        assert b.d.a.errands.len() == 0
+        b.act(.CommentOn { line: patch_gui.LineAt { path: "one.rs", line: 2, is_old: false } })
+        b.write(.LineNote, "Why?")
+        b.act(.Preview { target: .LineNote, on: true })
+        let _ = b.serve()
+        // Not in the changes of one commit, nor on another tab.
+        b.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Files, commit: SHAS[1] } })
+        b.load()
+        b.d.key(.Enter, CMD)
+        b.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Talk } })
+        b.load()
+        b.d.key(.Enter, CMD)
+        b.act(.SendNote { target: .LineNote })
+        assert b.d.a.errands.len() == 0
+    }
+}
+
+test "a refusal leaves the count right, whatever loaded while it was on its way" {
+    provide { ui.WindowHost } {
+        for p in places() {
+            // GitHub may have counted it by then, or not.
+            for t in [quiet(), pull()] {
+                let b = at_talk(p)
+                b.click("${p.1}/acts/Resolve")
+                assert b.unresolved() == 0
+                b.reload(t)
+                let _ = b.serve("resolveReviewThread")
+                assert !b.talk().is_resolved && b.unresolved() == 1
+
+                let b = at_talk(p, .Some(done()), .Some(quiet()))
+                b.click("${p.1}/acts/Resolve")
+                assert b.unresolved() == 1
+                b.reload(t)
+                let _ = b.serve("unresolveReviewThread")
+                assert b.talk().is_resolved && b.unresolved() == 0
+            }
+        }
+    }
+}
+
+test "a file that changes after it was seen opens, and can be closed again" {
+    provide { ui.WindowHost } {
+        for was in [patch.ViewedState.Unviewed, .Viewed] {
+            let b = open()
+            // It was closed by hand, seen and looked at again, or only seen.
+            b.click("diffs/long/one.rs/head/Hide file")
+            assert !b.is_open("one.rs")
+            if was == .Viewed {
+                b.look_again("one.rs", .Viewed)
+                assert !b.is_open("one.rs")
+                b.click("diffs/long/one.rs/head/Show file")
+                assert b.is_open("one.rs")
+                b.click("diffs/long/one.rs/head/Hide file")
+            }
+            b.click("diffs/long/two.rs/head/Hide file")
+            b.look_again("one.rs", .Dismissed)
+            assert b.is_open("one.rs") && b.says("Changed since last view") && !b.is_open("two.rs")
+            // Once: it isn't opened again for the same change.
+            b.click("diffs/long/one.rs/head/Hide file")
+            b.look_again("one.rs", .Dismissed)
+            b.act(.Refresh)
+            b.load()
+            assert !b.is_open("one.rs")
+            b.look_again("one.rs", .Viewed)
+            assert !b.is_open("one.rs")
+            b.look_again("one.rs", .Dismissed)
+            assert b.is_open("one.rs")
+            // Also when it was marked here in between.
+            b.click("diffs/long/one.rs/head/viewed")
+            let _ = b.serve()
+            assert !b.is_open("one.rs")
+            b.look_again("one.rs", .Dismissed)
+            assert b.is_open("one.rs")
+        }
+    }
+}
+
+test "a file that changed while the page was away is open when it is back" {
+    provide { ui.WindowHost } {
+        let b = open()
+        b.click("diffs/long/one.rs/head/Hide file")
+        b.act(.Go { page: .Code { repo: repo(), rev: "", path: "" } })
+        b.look_again("one.rs", .Dismissed)
+        b.act(.Back)
+        b.load()
+        assert b.is_open("one.rs") && b.says("Changed since last view")
+    }
+}
+
+test "new commits have the files and what was seen of them load again" {
+    provide { ui.WindowHost } {
+        let b = open()
+        b.asked.clear()
+        b.push(HEAD)
+        b.load()
+        assert !b.asked.any { k => k.starts_with("pull-viewed") }
+        b.push(NEWER)
+        b.load()
+        assert b.asked.any { k => k.starts_with("pull-viewed") } && b.asked.any { k => k == patch.Query.PullFiles { repo: repo(), number: 7, page: 1 }.key() }
+    }
+}
+
+/// The `n`th page of the files of a commit loads, or doesn't.
+fn Bench.land_page(mut b: Bench, n: u64, fails_: bool = false) {
+    let q = patch.Query.Commit { repo: repo(), sha: SHAS[1], page: n }
+    let result: Result<patch.Answer, patch.ApiError> = if !fails_ && b.answer(q) is .Some(x) { .Ok(move x) } else { .Err(.Refused { why: "Not today." }) }
+    b.d.a.land(patch.Landed { key: q.key(), result: move result, gen: b.d.a.store.account_gen })
+}
+fn cut(n: u64) -> str { "Showing the first ${patch.commas(n)} changed files. GitHub lists no more of a commit." }
+fn Bench.file_count(b: Bench) -> u64 {
+    let n: u64 = 0
+    b.d.a.store.each_file(b.d.a.page) { _ => n += 1 }
+    n
+}
+
+test "a commit of many files has them all, and says when some are missing" {
+    provide { ui.WindowHost } {
+        for page in [patch.Page.Commit { repo: repo(), sha: SHAS[1] }, .Thread { repo: repo(), number: 7, tab: .Files, commit: SHAS[1] }] {
+            let b = open()
+            b.big = 250
+            b.act(.Go { page: page.clone() })
+            b.load()
+            assert b.file_count() == 250 && b.says("250 files changed") && b.asked.any { k => k.ends_with(" p3") } && !b.asked.any { k => k.ends_with(" p4") }
+            assert !b.says(cut(250)) && !b.says("Couldn’t load all changed files")
+
+            // One page that can't load doesn't take the others away, and is asked for again.
+            let b = open()
+            b.big = 250
+            b.deaf = patch.Query.Commit { repo: repo(), sha: SHAS[1], page: 2 }.key()
+            b.act(.Go { page: page.clone() })
+            b.load()
+            b.land_page(2, true)
+            b.draw()
+            assert b.file_count() == 100 && b.says("100 files changed") && b.says("Couldn’t load all changed files") && b.says("Not today.") && b.says("Retry")
+            b.deaf = ""
+            b.act(.Refresh)
+            b.load()
+            assert b.file_count() == 250 && !b.says("Couldn’t load all changed files")
+        }
+    }
+}
+
+test "a commit of more files than GitHub lists says so" {
+    provide { ui.WindowHost } {
+        for page in [patch.Page.Commit { repo: repo(), sha: SHAS[1] }, .Thread { repo: repo(), number: 7, tab: .Files, commit: SHAS[1] }] {
+            let b = open()
+            b.big = 3500
+            b.act(.Go { page: page.clone() })
+            b.load()
+            for n in 1..=30 { b.land_page(n) }
+            b.load()
+            assert b.file_count() == 3000 && b.says(cut(3000)) && b.says("3,000 files changed") && b.says("View commit on GitHub")
+            assert !b.asked.any { k => k.ends_with(" p31") }
+        }
+    }
+}
+
 test "nobody approves their own pull request" {
     provide { ui.WindowHost } {
         let t = pull()
@@ -410,6 +714,11 @@ test "the review has room in every window" {
                 let r = b.box("$bar/review/panel/$part")
                 assert unless(r.x >= panel.x && r.x + r.w <= panel.x + panel.w + 0.5 && r.y + r.h <= panel.y + panel.h, "$w $part") == ""
             }
+            // Nor is there less when it has to say that there are new commits.
+            b.push(NEWER)
+            let (panel, old, end) = (b.box("$bar/review/panel"), b.box("$bar/review/panel/old"), b.box("$bar/review/panel/end"))
+            let col = b.box("diffs")
+            assert unless(old.x >= panel.x && old.x + old.w <= panel.x + panel.w + 0.5 && end.y + end.h <= panel.y + panel.h && panel.y + panel.h <= col.y + col.h && old.y + old.h <= b.box("$bar/review/panel/write").y, "$w old") == ""
             // What is beside each other in the bar doesn't overlap.
             let review = b.box("$bar/review")
             if b.find("$bar/progress") is .Some(r) { assert unless(r.x + r.w <= review.x + 0.5 && r.x >= col.x - 0.5, "$w") == "" }

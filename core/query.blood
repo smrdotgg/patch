@@ -51,7 +51,8 @@ pub enum Query {
     Page { repo: RepoId, rev: str, path: str }
     Blob { repo: RepoId, rev: str, path: str }
     Commits { repo: RepoId, rev: str, path: str, page: u64 }
-    Commit { repo: RepoId, sha: str }
+    /// A commit with its files. Later pages are only asked for their files: see `Store.commit_files`.
+    Commit { repo: RepoId, sha: str, page: u64 = 1 }
     Releases { repo: RepoId, page: u64 }
     /// Issues or pull requests that match a search, 25 to a page.
     Tickets { repo: RepoId, pulls: bool, search: str, page: u64 }
@@ -164,7 +165,7 @@ pub fn Query.key(q: Query) -> str {
         .Page { repo, rev, path } => "page ${repo.slug()} $rev:$path"
         .Blob { repo, rev, path } => "blob ${repo.slug()} $rev:$path"
         .Commits { repo, rev, path, page } => "commits$page ${repo.slug()} $rev:$path"
-        .Commit { repo, sha } => "commit ${repo.slug()} $sha"
+        .Commit { repo, sha, page } => "commit ${repo.slug()} $sha${if page > 1 { " p$page" } else { "" }}"
         .Releases { repo, page } => "releases$page ${repo.slug()}"
         .Tickets { repo, pulls, search, page } => "tickets$page ${repo.slug()} $pulls $search"
         .TicketRefs { repo } => "ticket-refs ${repo.slug()}"
@@ -274,7 +275,7 @@ pub fn Query.prefetch_cost(q: Query) -> u64 {
         .ReviewThreads { .. } => 3
         .Contributors { .. } => 2
         .Blob { .. } => 2
-        .Commit { .. } => 2
+        .Commit { page, .. } => if page > 1 { 1 } else { 2 }
         .Commits { page, .. } => if page > 1 { 2 } else { 1 }
         _ => 1
     }
@@ -283,6 +284,9 @@ pub fn Query.prefetch_cost(q: Query) -> u64 {
 priv const MARKDOWN: str = "application/vnd.github.html"
 priv const TICKETS_PER_PAGE: u64 = 25
 priv const COMMITS_PER_PAGE: u64 = 35
+/// GitHub serves the files of a pull request or a commit 100 at a time, and at most 3,000 of them.
+pub const FILES_PER_PAGE: u64 = 100
+pub const MAX_FILE_PAGES: u64 = 30
 /// Maximum extra release pages scanned for unpublished drafts when a maintainer views a repo with >100 releases.
 priv const MAX_RELEASE_DRAFT_PAGES: u64 = 20
 pub const PROFILE_REPOS_PER_PAGE: u64 = 30
@@ -686,12 +690,13 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             let commits = each(obj, "history.nodes") { c => read_commit(c) }
             .Commits { more: flag(obj, "history.pageInfo.hasNextPage"), commits }
         }
-        .Commit { repo, sha } => {
-            let v = ask(rest("repos/${repo.slug()}/commits/$sha?per_page=100"))?
+        .Commit { repo, sha, page } => {
+            let p = std.num.max(page, 1)
+            let v = ask(rest("repos/${repo.slug()}/commits/$sha?per_page=$FILES_PER_PAGE&page=$p"))?
             let message = text(v, "commit.message")
             let rest_authors = read_rest_commit_authors(v, message)
             let commit = read_rest_commit_with_authors(v, message, move rest_authors.actors.clone())
-            if has_coauthor_trailer(message) {
+            if p == 1 && has_coauthor_trailer(message) {
                 let target = if !commit.sha.is_empty() { commit.sha.clone() } else { sha.clone() }
                 if fetch_commit_authors(repo, target) is .Some(resolved) && resolved.actors.len() > 0 {
                     let final_authors = merge_commit_authors(move resolved, rest_authors)
@@ -816,7 +821,8 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
         .PullViewed { repo, number } => {
             let files: Map<str, ViewedState> = Map.new()
             let after = ""
-            for _ in 0..10 {
+            // As many as `Query.PullFiles` has.
+            for _ in 0..MAX_FILE_PAGES {
                 let v = ask(graph(repo, pull_viewed_query(number, after)))?
                 let .Some(list) = at(v, "data.repository.pullRequest.files") else { break }
                 for f in move each(list, "nodes", { f => (text(f, "path"), read_viewed_state(text(f, "viewerViewedState"))) }) { files.insert(f.0, f.1) }
