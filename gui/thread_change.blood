@@ -26,13 +26,19 @@ pub enum ThreadChange {
     Lock { on: bool, reason: patch.LockReason }
     /// Keeps an issue at the top of the repository's list, or no longer.
     Pin { on: bool }
+    /// Moves an issue to another step of the repository's workflow, for a duplicate with what it duplicates. `now` is what GitHub
+    /// made of it, once it has.
+    Status { to: patch.IssueStatus, duplicate: Option<patch.TicketRef> = .None, now: Option<patch.StatusUpdate> = .None }
+    /// Makes `issue` what `kind` says to this one, or no longer.
+    Relate { kind: patch.RelationKind, issue: patch.Linked, on: bool }
+    NewSubIssue { title: str }
     /// Runs the jobs of a workflow run again.
     Rerun { run: u64, failed_only: bool }
 }
 
 /// Where on the page a change is made, which is where it says what went wrong. Each makes one at a time.
 @derive(Copy, Eq, Show)
-pub enum ThreadPart { Merge, Title, Base, Reviewers, Assignees, Labels, Type, Milestone, Notifications, Checks, Lock, Pin }
+pub enum ThreadPart { Merge, Title, Base, Reviewers, Assignees, Labels, Type, Milestone, Notifications, Checks, Lock, Pin, Status, SubIssues, Relations }
 
 /// The name of its section beside the conversation, for those that have one.
 pub fn ThreadPart.label(p: ThreadPart) -> str {
@@ -49,6 +55,9 @@ pub fn ThreadPart.label(p: ThreadPart) -> str {
         .Type => "Type"
         .Lock => "Lock"
         .Pin => "Pin"
+        .Status => "Status"
+        .SubIssues => "Sub-issues"
+        .Relations => "Relationships"
     }
 }
 
@@ -97,6 +106,10 @@ pub struct ThreadForm {
     /// Who and what was picked here. What was found by its name isn't in the repository's lists.
     pub met: Vec<patch.Actor> = []
     pub met_labels: Vec<patch.Label> = []
+    /// The title of a sub-issue that is about to be created.
+    pub sub_issue: Option<str> = .None
+    /// The status that waits for the issue that this one duplicates to be picked.
+    pub duplicate_status: Option<patch.IssueStatus> = .None
 }
 
 /// What was chosen in an open list, and for each whether the thread is to have it. That holds also when the thread
@@ -120,6 +133,9 @@ pub fn ThreadChange.part(c: ThreadChange) -> ThreadPart {
         .Type { .. } => .Type
         .Lock { .. } => .Lock
         .Pin { .. } => .Pin
+        .Status { .. } => .Status
+        .Relate { kind, .. } => relation_part(kind)
+        .NewSubIssue { .. } => .SubIssues
     }
 }
 
@@ -141,6 +157,10 @@ priv fn ThreadChange.failed(c: ThreadChange) -> str {
         .Type { .. } => "Couldn't change the type"
         .Lock { on, .. } => if on { "Couldn't lock the conversation" } else { "Couldn't unlock the conversation" }
         .Pin { on } => if on { "Couldn't pin the issue" } else { "Couldn't unpin the issue" }
+        .Status { .. } => "Couldn't change the status"
+        .Relate { kind: .SubIssue, on, .. } => if on { "Couldn't add the sub-issue" } else { "Couldn't remove the sub-issue" }
+        .Relate { .. } => "Couldn't change the relationship"
+        .NewSubIssue { .. } => "Couldn't create the sub-issue"
     }
 }
 
@@ -150,6 +170,13 @@ pub fn run_change(at: Place, subject: str, change: ThreadChange) -> Outcome need
         return match move now {
             .Ok(keys) => .Changed { at: at.clone(), change: .Reviewers { add: [k.clone() for k in keys if !had.contains(k)], remove: [k.clone() for k in had if !keys.contains(k)], had: had.clone() }, result: .Ok(()) }
             .Err(e) => .Changed { at: at.clone(), change: change.clone(), result: .Err(move e) }
+        }
+    }
+    // What came of this one is more than that it worked.
+    if change is .Status { to, duplicate, .. } {
+        return match try run_status(at.repo, subject, to, duplicate) {
+            .Ok(now) => .Changed { at: at.clone(), change: .Status { to: to.clone(), duplicate: duplicate.clone(), now: .Some(now) }, result: .Ok(()) }
+            .Err(e) => .Changed { at: at.clone(), change: change.clone(), result: .Err(e) }
         }
     }
     let result: Result<(), patch.ApiError> = match change {
@@ -170,6 +197,9 @@ pub fn run_change(at: Place, subject: str, change: ThreadChange) -> Outcome need
         .Type { to } => try patch.set_issue_type(subject, if to is .Some(x) { .Some(x.id.clone()) } else { .None })
         .Lock { on, reason } => if on { try patch.lock_thread(subject, reason) } else { try patch.unlock_thread(subject) }
         .Pin { on } => try patch.set_issue_pinned(subject, on)
+        .Status { .. } => .Ok(())
+        .Relate { kind, issue, on } => try run_relate(at.repo, subject, kind, issue, on)
+        .NewSubIssue { title } => try run_new_sub_issue(at.repo, subject, title)
     }
     .Changed { at: at.clone(), change: change.clone(), result }
 }
@@ -353,7 +383,7 @@ pub fn team_actor(t: patch.Team) -> patch.Actor { patch.Actor { login: t.name.cl
 
 /// Which part of a thread a list is for, if any.
 pub fn Menu.part(m: Menu) -> Option<ThreadPart> {
-    match m { .Reviewers => .Some(.Reviewers), .Assignees => .Some(.Assignees), .Labels => .Some(.Labels), .Milestone => .Some(.Milestone), .Type => .Some(.Type), _ => .None }
+    match m { .Reviewers => .Some(.Reviewers), .Assignees => .Some(.Assignees), .Labels => .Some(.Labels), .Milestone => .Some(.Milestone), .Type => .Some(.Type), .Status => .Some(.Status), _ => .None }
 }
 
 /// Whether the person may change a part of a thread. Only those who triage have a say in milestones, as in labels.
@@ -363,6 +393,7 @@ pub fn can_pick(t: patch.Thread, part: ThreadPart) -> bool {
         .Assignees => t.can_assign
         .Labels | .Milestone => t.can_label
         .Type => t.can_type && t.pull is .None
+        .Status => t.can_set_status && t.pull is .None
         _ => false
     }
 }
@@ -381,6 +412,8 @@ pub fn App.change_menu_visible(a: App) -> bool {
     let .Some(t) = a.store.thread(repo, number) else { return false }
     if a.menu == .MergeMethod { return a.merge_offer(repo, t) is .Some(o) && o.methods.len() > 1 && !a.form.merging && !o.is_busy }
     if a.menu == .Lock { return a.can_lock(repo, t) && !t.locked && a.changing(repo, number, .Lock) is .None }
+    if a.menu == .StatusDuplicate && a.form.duplicate_status is .None { return false }
+    if a.menu is .Status | .StatusDuplicate { return a.can_move(repo, t) && a.changing(repo, number, .Status) is .None }
     if a.menu.part() is .Some(part) { can_pick(t, part) && a.changing(repo, number, part) is .None } else { false }
 }
 
@@ -569,7 +602,7 @@ pub fn App.set_locked(mut a: App, on: bool) {
 pub fn App.set_pinned(mut a: App, on: bool) {
     let .Some(at) = a.open_thread() else { return }
     let .Some(t) = a.store.thread(at.repo, at.number) else { return }
-    if a.can_pin(at.repo, t) && t.pinned != on { a.change(at, .Pin { on }) }
+    if a.can_pin(at.repo, t) && t.pinned != on && (!on || t.pins < patch.MAX_PINS) { a.change(at, .Pin { on }) }
 }
 
 pub fn App.rerun(mut a: App, run: u64, failed_only: bool) { if a.open_thread() is .Some(at) { a.change(at, .Rerun { run, failed_only }) } }
@@ -854,7 +887,8 @@ priv fn App.is_edit_done(a: App, at: Place) -> bool {
 pub fn App.report_change(mut a: App, id: u64, at: Place, change: ThreadChange, result: Result<(), patch.ApiError>) {
     a.changes.retain { c => c.errand != id }
     let is_mine = a.form.number == at.number && a.form.repo is .Some(r) && r == at.repo
-    let turns = change is .Merge { .. } | .Draft { .. }
+    // What the list of issues shows too.
+    let turns = change is .Merge { .. } | .Draft { .. } | .Status { .. } | .Relate { .. } | .NewSubIssue { .. }
     if result is .Err(e) {
         a.change_troubles.push(ChangeTrouble { at: at.clone(), part: change.part(), title: change.failed(), why: e.message() })
         if !(change is .Rerun { .. }) { a.doubt(at, turns) }
@@ -960,7 +994,24 @@ pub fn App.report_change(mut a: App, id: u64, at: Place, change: ThreadChange, r
             if is_mine { a.form.lock_reason = .None }
             let _ = a.store.change_thread(at.repo, at.number, false) { mut t => t.locked = on; t.lock_reason = if on { reason.api() } else { "" } }
         }
-        .Pin { on } => { let _ = a.store.change_thread(at.repo, at.number, false) { mut t => t.pinned = on } }
+        .Pin { on } => {
+            let _ = a.store.change_thread(at.repo, at.number, true) { mut t =>
+                if t.pinned == on { return }
+                t.pinned = on
+                t.pins = if on { t.pins + 1 } else if t.pins > 0 { t.pins - 1 } else { 0 }
+            }
+        }
+        .Status { duplicate, now, .. } => if now is .Some(x) { a.show_status(at, x, duplicate) }
+        .Relate { kind, issue, on } => {
+            let _ = a.store.change_thread(at.repo, at.number, true) { mut t => relate_in(mut t, at.repo, kind, issue, on) }
+            // The other one says the same from its side.
+            a.store.invalidate_thread(issue.home(at.repo), issue.number, false)
+        }
+        .NewSubIssue { .. } => {
+            if is_mine { a.form.sub_issue = .None }
+            // GitHub's answer has the issue itself.
+            let _ = a.store.change_thread(at.repo, at.number, true) { mut t => t.sub_issues_total = std.num.max(t.sub_issues_total, t.sub_issues.len()) + 1 }
+        }
         .Rerun { run, failed_only } => {
             // GitHub has them as they were for a moment longer. That they wait now has them asked for again soon.
             a.store.requeue_checks(at.repo, at.number, run, failed_only)
@@ -978,7 +1029,8 @@ pub const STICKY_H: f32 = 48.0
 /// How far down the page the title and the line under it have gone.
 pub fn App.sticky_from(a: App) -> f32 {
     let title_h = if a.laid.get_view("title") is .Some(d) { d.h } else { 40.0 }
-    140.0 + std.num.max(title_h - 40.0, 0.0)
+    let more: f32 = if a.page is .Thread { repo, number, .. } && a.store.thread(repo, number) is .Some(t) && has_relations(t) { 40.0 } else { 0.0 }
+    140.0 + std.num.max(title_h - 40.0, 0.0) + more
 }
 
 pub fn App.is_stuck(a: App) -> bool {

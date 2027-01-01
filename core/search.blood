@@ -168,10 +168,64 @@ pub fn toggle_label(search: str, name: str) -> str {
     join_words(out)
 }
 
-/// The search with its state changed and the rest kept.
+/// The search with its state changed and the rest kept. Active issues are a state too.
 pub fn with_state(search: str, state: str) -> str {
-    let rest = set_group(search, "state", "")
+    let (inactive, _) = split_active(search)
+    let rest = set_group(inactive, "state", "")
     if rest.is_empty() { state.clone() } else { "$state $rest" }
+}
+
+/// What finds the issues that someone has planned or works on, in the words of github.com.
+pub const ACTIVE: str = "(category:planned OR category:started)"
+
+/// A search without the expression for active issues, and whether it had that. One that is a part of a longer
+/// expression says something else, and stays.
+priv fn split_active(search: str) -> (str, bool) {
+    let all = search_tokens(search)
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < all.len() {
+        if depth == 0 && i + 2 < all.len() && is_active_words(all[i], all[i + 1], all[i + 2])
+            && !(i > 0 && is_operator(all[i - 1])) && !(i + 3 < all.len() && is_operator(all[i + 3])) {
+            found = true
+            i += 3
+            continue
+        }
+        let (opened, closed) = parens(all[i])
+        depth += opened
+        depth = if closed > depth { 0 } else { depth - closed }
+        out.push(all[i].clone())
+        i += 1
+    }
+    if found { (join_words(out), true) } else { (search.clone(), false) }
+}
+
+priv fn is_active_words(a: str, or: str, b: str) -> bool {
+    if or != "OR" { return false }
+    let first = std.text.ascii_lower_str(a)
+    let last = std.text.ascii_lower_str(b)
+    first == "(category:planned" && last == "category:started)" || first == "(category:started" && last == "category:planned)"
+}
+
+/// Whether a search is for active issues only.
+pub fn is_active(search: str) -> bool { split_active(search).1 }
+
+/// The search for the active ones of what it finds, in place of its state.
+pub fn with_active(search: str) -> str { with_state(search, ACTIVE) }
+
+/// The milestone that a search is about, or nothing when it names none or several. Its words may have another case than the title.
+pub fn searched_milestone(search: str) -> str {
+    let out = ""
+    for w in search_words(search) {
+        if w.fixed { continue }
+        let .Some((key, values)) = qualifier(w.text) else { continue }
+        if key != "milestone" { continue }
+        if values.len() != 1 || !out.is_empty() || values[0] == "*" { return "" }
+        out = values[0].trim().clone()
+    }
+    out
 }
 
 /// A search with a space in place of every parenthesis outside quotes for which `drop` says so. It is given the place.
@@ -222,9 +276,12 @@ priv fn readable(search: str) -> (str, bool) {
 /// Only this repository is looked in, whatever the search says: `repo:` and its like are left out, and an expression is
 /// in parentheses, as `OR` binds less than the space between words and would reach past the repository. The filters
 /// that stand beside an expression hold for all of it, as they show on the page.
-priv fn repo_search(repo: RepoId, pulls: bool, search: str) -> (str, str) {
-    let (s, is_expression) = readable(search)
-    let scope = "repo:${repo.slug()} ${if pulls { "is:pr" } else { "is:issue" }}"
+///
+/// With `mixed` both issues and pull requests are looked for. The count is without `ACTIVE` as well, which is a state.
+priv fn repo_search(repo: RepoId, pulls: bool, mixed: bool, search: str) -> (str, str) {
+    let (inactive, only_active) = split_active(search)
+    let (s, is_expression) = readable(inactive)
+    let scope = "repo:${repo.slug()}${if mixed { "" } else if pulls { " is:pr" } else { " is:issue" }}"
     // As on github.com. By itself the search would put what fits best first.
     let order = if has_sort_qualifier(s) { "" } else { "sort:created-desc" }
     let states: Vec<str> = []
@@ -242,7 +299,9 @@ priv fn repo_search(repo: RepoId, pulls: bool, search: str) -> (str, str) {
     }
     let words = join_words(rest)
     if is_expression && !words.is_empty() { words = "($words)" }
-    (join_words([scope.clone(), join_words(states), join_words(held), words.clone(), order]), join_words([scope, join_words(held), words]))
+    let either = join_words([scope.clone(), join_words(held), words.clone()])
+    // Both where someone asks for both: `with_active` is what puts one in the other's place.
+    (join_words([scope, if only_active { ACTIVE } else { "" }, join_words(states), join_words(held), words, order]), either)
 }
 
 /// The order a search asks for, like `created-desc`, which is also what it is without one.
@@ -269,21 +328,33 @@ pub fn is_default_search(search: str) -> bool {
     words.len() == 1 && !words[0].fixed && has_qualifier(search, OPEN)
 }
 
-/// A list of issues or pull requests from a whole search, as github.com has it. Its `is:pr` or `is:issue` decides
-/// which of them, and isn't kept: the page has that already.
+/// Whether an issue list shows what it does when nothing was searched for, in whatever order. That is where GitHub has
+/// the pinned issues.
+pub fn is_unfiltered(pulls: bool, mixed: bool, search: str) -> bool { !pulls && !mixed && is_default_search(set_group(search, "sort", "")) }
+
+/// A list of issues, of pull requests or of both, from a whole search, as github.com has it. Its `is:pr` or `is:issue`
+/// decides which of them, and isn't kept: the page has that already. Without either it is both. `pulls` is the tab that it
+/// is on then.
 pub fn tickets_page(repo: RepoId, pulls: bool, search: str, page: u64) -> Page {
     let is_pulls = pulls
+    let mixed = true
     for w in search_words(search) {
         if w.fixed || group_of(w.text) != "kind" { continue }
         let (_, values) = said(w.text)
         is_pulls = values[0] != "issue"
+        mixed = false
     }
-    .Tickets { repo: repo.clone(), pulls: is_pulls, search: set_group(search, "kind", ""), page: std.num.clamp(page, 1, MAX_TICKETS_PAGE) }
+    .Tickets { repo: repo.clone(), pulls: is_pulls, mixed, search: set_group(search, "kind", ""), page: std.num.clamp(page, 1, MAX_TICKETS_PAGE) }
+}
+
+/// The whole search of a list, with the `is:issue` or `is:pr` that the page keeps apart.
+pub fn whole_search(pulls: bool, mixed: bool, search: str) -> str {
+    join_words([if mixed { "" } else if pulls { "is:pr" } else { "is:issue" }, search.clone()])
 }
 
 /// Reads the query of such a list's address. Without a search it is the one that GitHub starts with.
 priv fn read_tickets_address(repo: RepoId, pulls: bool, query: str) -> Page {
-    let search = OPEN
+    let search = whole_search(pulls, false, OPEN)
     let page: u64 = 1
     for pair in query.split("&") {
         let eq = pair.find("=") ?? pair.len()

@@ -491,8 +491,8 @@ pub fn App.comment_permalink(a: App, target: patch.CommentTarget, database_id: u
 }
 
 /// What the menu of a comment has in it: to quote, to edit and to delete.
-pub fn comment_actions(c: patch.Comment, target: patch.CommentTarget, quotes: bool) -> (bool, bool, bool) {
-    (quotes && !c.raw.is_empty(), c.can_edit && !c.id.is_empty(), c.can_delete && !c.id.is_empty() && target is .IssueComment | .ReviewComment)
+pub fn comment_actions(c: patch.Comment, target: patch.CommentTarget, quotes: bool, tucked: bool = false) -> (bool, bool, bool) {
+    (quotes && !c.raw.is_empty(), !tucked && c.can_edit && !c.id.is_empty(), !tucked && c.can_delete && !c.id.is_empty() && target is .IssueComment | .ReviewComment)
 }
 
 /// Whether the person may hide a comment from everyone, and show it again once it is hidden.
@@ -507,7 +507,7 @@ pub fn App.is_hiding(a: App, id: str) -> Option<bool> {
 
 /// Whether a comment's `...` menu has at least one read or write action available.
 pub fn App.has_comment_menu(a: App, c: patch.Comment, target: patch.CommentTarget, quotes: bool, tucked: bool = false) -> bool {
-    let (quote, edit, delete) = if tucked { (false, false, false) } else { comment_actions(c, target, quotes) }
+    let (quote, edit, delete) = comment_actions(c, target, quotes, tucked)
     !a.comment_permalink(target, c.database_id).is_empty() || !c.raw.is_empty() || quote || edit || delete || can_hide(c) || can_unhide(c)
 }
 
@@ -630,6 +630,27 @@ pub fn App.quote(mut a: App, raw: str) {
     a.chores.push(.Reveal { id: a.thread_id().child("cols").child("main").child("compose") })
 }
 
+/// Whether a new issue can be started from a comment here.
+pub fn App.can_refer(a: App, c: patch.Comment) -> bool {
+    a.page is .Thread { repo, .. } && !c.raw.trim().is_empty() && a.store.repo(repo) is .Some(info) && info.has_issues && !info.is_archived
+}
+
+/// Starts a new issue from a comment, which it names. What is already written there stays.
+pub fn App.refer(mut a: App, c: patch.CommentRef) {
+    a.set_menu(.None)
+    let .Thread { repo, .. } = a.page else { return }
+    a.go(.NewIssue { repo: repo.clone() })
+    if a.draft.sending { return }
+    let (title, body) = patch.refer_to(c)
+    if a.draft.title.trim().is_empty() { a.draft.title = title }
+    // It is written into the editor that is there, which may still wait for pictures.
+    let was = a.draft.text.body
+    let gap = if was.is_waiting() { "\n\n" } else if was.text.trim().is_empty() || was.text.ends_with("\n\n") { "" } else if was.text.ends_with("\n") { "\n" } else { "\n\n" }
+    a.draft.text.preview = false
+    a.write(.NewIssue, .Climb { down: true, by: .All, extend: false })
+    a.write(.NewIssue, .Insert { text: "$gap$body" })
+}
+
 /// Opens a comment for editing, in place of another one that was. One that is open stays as it is.
 pub fn App.edit_comment(mut a: App, target: patch.CommentTarget, id: str, raw: str) {
     a.menu = .None
@@ -688,7 +709,7 @@ pub fn App.hide_comment(mut a: App, id: str, reason: Option<patch.HideReason>) {
     a.hiding.push(Hiding { errand, id: id.clone(), hides: reason is .Some(_) })
 }
 
-// Closing an issue as a duplicate of another one.
+// Closing an issue as a duplicate of another one. Its relationships are picked from the same search.
 
 /// How many issues are listed to choose from.
 priv const MOST_DUPLICATES: u64 = 20
@@ -696,6 +717,10 @@ priv const MOST_DUPLICATES: u64 = 20
 /// Gives the keyboard to the field that looks for them.
 pub fn App.start_duplicate(mut a: App) {
     a.dup = TicketSearch {}
+    if a.menu == .StatusDuplicate {
+        if a.change_menu_visible() { a.focus = .At { id: a.thread_id().child("top").child("state").child("status").child("duplicates").child("list").child("find").child("q").child("f") } }
+        return
+    }
     if a.thread_menu_visible() { a.focus = .At { id: a.thread_id().child("cols").child("main").child("compose").child("box").child("end").child("above").child("duplicates").child("list").child("find").child("q").child("f") } }
 }
 
@@ -705,25 +730,37 @@ priv fn duplicate_words(typed: str) -> str {
     if s.starts_with("#") { s[1..s.len()].trim() } else { s }
 }
 
+/// The same for the list that is open. In one of relationships an issue can be named with its repository, which this one doesn't
+/// need.
+priv fn App.picker_words(a: App) -> str {
+    if a.menu is .Relate { .. } && patch.read_issue_name(a.draft.find) is .Some((repo, n)) { return if a.page.repo() is .Some(here) && here.is_same(repo) { "$n" } else { "${repo.slug()}#$n" } }
+    duplicate_words(a.draft.find)
+}
+
+/// The issue of another repository that is typed, if one is.
+pub fn App.sought_elsewhere(a: App) -> Option<(patch.RepoId, u64)> { if a.menu is .Relate { .. } { patch.read_issue_name(a.picker_words()) } else { .None } }
+
 /// The issues that are known here or were found, and match what is typed. Never this one, and no pull requests.
 pub fn App.duplicates(a: App, repo: patch.RepoId, number: u64) -> Vec<patch.TicketRef> {
-    let all = [x.clone() for x in a.dup.found]
+    let all = [x.clone() for x in a.dup.found if x.repo.is_empty()]
     for x in a.store.known_ticket_refs(repo) { all.push(x.clone()) }
     let some = [x.clone() for x in all if !x.is_pull && x.number != number]
-    patch.rank_ticket_refs(some, duplicate_words(a.draft.find), number, [], MOST_DUPLICATES)
+    patch.rank_ticket_refs(some, a.picker_words(), number, [], MOST_DUPLICATES)
 }
 
 /// Waits again before GitHub is asked, as something else is typed now. The same words are asked for again only after
 /// that failed.
 pub fn App.look_for_duplicate(mut a: App) {
-    let words = duplicate_words(a.draft.find)
+    let words = a.picker_words()
     if words == a.dup.words && a.dup.error.is_empty() { return }
-    a.dup = TicketSearch { words, since_ms: a.now_ms, found: a.dup.found.clone() }
+    // Issues of different repositories have the same numbers, so what was found for one isn't shown for another.
+    let found: Vec<patch.TicketRef> = if a.sought_elsewhere() is .Some(_) { [] } else { [x.clone() for x in a.dup.found if x.repo.is_empty()] }
+    a.dup = TicketSearch { words, since_ms: a.now_ms, found }
 }
 
 /// When GitHub is to be asked for it. The duplicate of a new issue may well be older than all that is known here.
 pub fn App.duplicate_search_due(a: App) -> Option<u64> {
-    if a.menu != .Duplicate || a.dup.words.is_empty() || a.dup.asked || !a.menu_visible() { return .None }
+    if !a.menu.picks_issue() || a.dup.words.is_empty() || a.dup.asked || !a.menu_visible() { return .None }
     .Some(a.dup.since_ms + TICKET_SEARCH_AFTER_MS)
 }
 
@@ -732,6 +769,7 @@ pub fn App.search_duplicate(mut a: App) -> bool {
     let .Some(repo) = a.page.repo() else { return false }
     if a.now_ms < due { return false }
     let query = a.dup.words.clone()
+    if a.sought_elsewhere() is .Some((there, n)) { repo = there; query = "$n" }
     a.dup.asked = true
     a.dup.id = a.run(.FindTicketRefs { repo, query, issues_only: true })
     true
@@ -740,9 +778,12 @@ pub fn App.search_duplicate(mut a: App) -> bool {
 /// Takes what GitHub found. What it found for other words stays, as it may match these too.
 pub fn App.show_found_duplicates(mut a: App, repo: patch.RepoId, move result: Result<Vec<patch.TicketRef>, patch.ApiError>) {
     a.dup.id = 0
-    if !(a.page.repo() is .Some(r) && r == repo) { return }
+    let is_here = a.page.repo() is .Some(r) && r == repo
+    if !is_here && !(a.sought_elsewhere() is .Some((r, _)) && r == repo) { return }
     match move result {
         .Ok(items) => {
+            // Each says where it is only when that is elsewhere. A repository may have another name by now.
+            for x in mut items { if is_here { x.repo = "" } else if x.repo.is_empty() { x.repo = repo.slug() } }
             for x in a.dup.found { items.push(x.clone()) }
             a.dup.found = items
         }
@@ -752,6 +793,7 @@ pub fn App.show_found_duplicates(mut a: App, repo: patch.RepoId, move result: Re
 
 /// Has the button below close the issue as a duplicate of this one.
 pub fn App.pick_duplicate(mut a: App, issue: patch.TicketRef) {
+    if a.menu == .StatusDuplicate { a.pick_status_duplicate(issue); return }
     if a.menu != .Duplicate || !a.thread_menu_visible() { return }
     a.compose.reason = .Duplicate
     a.compose.duplicate = .Some(issue.clone())

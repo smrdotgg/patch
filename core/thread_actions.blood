@@ -38,6 +38,34 @@ pub fn quote_markdown(raw: str) -> str {
     out
 }
 
+/// A comment that a new issue is about: its Markdown, who wrote it, and its address.
+@derive(Eq)
+pub struct CommentRef { pub raw: str, pub login: str, pub link: str }
+
+/// How long a title made of a comment gets.
+priv const MOST_TITLE: u64 = 120
+
+/// The first line with words of the comment's own, without its marks. Empty where it has none.
+priv fn first_words(raw: str) -> str {
+    let fenced = false
+    for line in raw.replace("\r\n", "\n").split("\n") {
+        let s = line.trim()
+        if s.starts_with("```") || s.starts_with("~~~") { fenced = !fenced; continue }
+        if fenced || s.starts_with(">") || s.starts_with("<!--") || s.starts_with("![") || s.starts_with("<") { continue }
+        while !s.is_empty() && s.byte(0) is '#' | '-' | '*' | '+' | '_' | ' ' { s = s[1..s.len()].trim() }
+        if s.starts_with("[ ]") || s.starts_with("[x]") { s = s[3..s.len()].trim() }
+        if s.is_empty() { continue }
+        if s.len() <= MOST_TITLE { return s.clone() }
+        return "${s[0..s.floor_char_boundary(MOST_TITLE)].trim()}…"
+    }
+    ""
+}
+
+/// The title and the text that a new issue about a comment starts with.
+pub fn refer_to(c: CommentRef) -> (str, str) {
+    (first_words(c.raw), "${c.raw.replace("\r\n", "\n").trim_end()}\n\n_Originally posted by @${c.login} in ${c.link}_")
+}
+
 /// Maps one GraphQL error object to an `ApiError`.
 priv fn graphql_error_item(first: std.json.Value) -> ApiError {
     let msg = text(first, "message")
@@ -155,10 +183,9 @@ pub fn delete_comment(target: CommentTarget, id: str) needs { GitHub } fails { A
     fail fail_mutation(v, "GitHub didn't confirm deleting this comment.")
 }
 
-/// The node ID of the issue `number`, for another one to be closed as its duplicate. A pull request or a number that
-/// nobody has is refused, and so is `not`, which is the issue that is to be closed.
-pub fn find_issue_id(repo: RepoId, number: u64, not: str = "") -> str needs { GitHub } fails { ApiError } {
-    if number == 0 { fail .Refused { why: "Choose the issue that this one duplicates." } }
+/// The node ID of the issue `number`. A pull request or a number that nobody has is refused.
+pub fn issue_node_id(repo: RepoId, number: u64) -> str needs { GitHub } fails { ApiError } {
+    if number == 0 { fail .Refused { why: "Choose an issue." } }
     let v = ask(graph(repo, "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){issue(number:$number){id}}}")) catch {
         ApiError.NotFound => fail .Refused { why: "There is no issue #$number in ${repo.slug()}." }
         _ => ?
@@ -171,6 +198,13 @@ pub fn find_issue_id(repo: RepoId, number: u64, not: str = "") -> str needs { Gi
         }
         fail .Refused { why: "There is no issue #$number in ${repo.slug()}." }
     }
+    id
+}
+
+/// The node ID of the issue `number`, for another one to be closed as its duplicate, which is the issue `not`.
+pub fn find_issue_id(repo: RepoId, number: u64, not: str = "") -> str needs { GitHub } fails { ApiError } {
+    if number == 0 { fail .Refused { why: "Choose the issue that this one duplicates." } }
+    let id = issue_node_id(repo, number)?
     if id == not { fail .Refused { why: "An issue can't be a duplicate of itself." } }
     id
 }
@@ -488,6 +522,57 @@ pub fn set_issue_type(id: str, type_id: Option<str>) needs { GitHub } fails { Ap
     fail fail_mutation(v, "GitHub didn't confirm the new issue type.")
 }
 
+/// Moves an issue to another step of its workflow. Some of them close it and others open it again, so this returns what it is
+/// now and what the person may do with it. One that says it is a duplicate needs the issue that it duplicates, by its node ID.
+pub fn set_issue_status(id: str, to: IssueStatus, duplicate_id: str = "") -> StatusUpdate needs { GitHub } fails { ApiError } {
+    if id.trim().is_empty() { fail .Refused { why: "Missing issue ID." } }
+    if to.id.trim().is_empty() { fail .Refused { why: "Choose a status." } }
+    let is_duplicate = to.state == .Duplicate
+    if is_duplicate && duplicate_id.trim().is_empty() { fail .Refused { why: "Choose the issue that this one duplicates." } }
+    if is_duplicate && duplicate_id == id { fail .Refused { why: "An issue can't be a duplicate of itself." } }
+    let (head, input, vars): (str, str, str) = if is_duplicate { (",$$duplicateIssueId:ID!", ",duplicateIssueId:$$duplicateIssueId", ",\"duplicateIssueId\":${quoted(duplicate_id)}") } else { ("", "", "") }
+    let v = mutate_raw(
+        "mutation($$issueId:ID!,$$statusId:ID!$head){setIssueStatus(input:{issueId:$$issueId,statusId:$$statusId$input}){issue{state stateReason viewerCanClose viewerCanReopen viewerCanSetStatus status{$STATUS}}}}",
+        "{\"issueId\":${quoted(id)},\"statusId\":${quoted(to.id)}$vars}",
+    )?
+    if at(v, "data.setIssueStatus.issue") is .Some(node) && read_thread_state_update(node) is .Some(state) && text(node, "status.id") == to.id {
+        return StatusUpdate { status: read_status_of(node) ?? to.clone(), state, can_set_status: if at(node, "viewerCanSetStatus") is .Some(x) { x.as_bool() } else { .None } }
+    }
+    fail fail_mutation(v, "GitHub didn't confirm the new status.")
+}
+
+/// Makes `other` what `kind` says to the issue `id`, or takes that back. Both are node IDs.
+pub fn set_relation(id: str, kind: RelationKind, other: str, on: bool) needs { GitHub } fails { ApiError } {
+    if id.trim().is_empty() || other.trim().is_empty() { fail .Refused { why: "Missing issue ID." } }
+    if id == other { fail .Refused { why: "An issue can't have itself as ${match kind { .SubIssue => "a sub-issue", .Parent => "its parent", .BlockedBy | .Blocking => "a blocker" }}." } }
+    // A parent is the same relation seen from below, and so is what an issue blocks.
+    let (name, first, second, node): (str, str, str, str) = match kind {
+        .SubIssue | .Parent => (if on { "addSubIssue" } else { "removeSubIssue" }, "issueId", "subIssueId", "subIssue")
+        .BlockedBy | .Blocking => (if on { "addBlockedBy" } else { "removeBlockedBy" }, "issueId", "blockingIssueId", "blockingIssue")
+    }
+    let (above, below): (str, str) = if kind is .Parent | .Blocking { (other.clone(), id.clone()) } else { (id.clone(), other.clone()) }
+    let v = mutate_raw(
+        "mutation($$a:ID!,$$b:ID!){$name(input:{$first:$$a,$second:$$b}){issue{id} $node{id}}}", "{\"a\":${quoted(above)},\"b\":${quoted(below)}}",
+    )?
+    if text(v, "data.$name.issue.id") == above && text(v, "data.$name.$node.id") == below { return }
+    fail fail_mutation(v, "GitHub didn't confirm the change.")
+}
+
+/// Creates an issue under `parent`, a node ID, in the same repository. Returns it as the parent lists it.
+pub fn create_sub_issue(repo: RepoId, parent: str, title: str) -> Linked needs { GitHub } fails { ApiError } {
+    if parent.trim().is_empty() { fail .Refused { why: "Missing issue ID." } }
+    if title.trim().is_empty() { fail .Refused { why: "The sub-issue needs a title." } }
+    let found = ask(graph(repo, "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){id}}"))?
+    let home = text(found, "data.repository.id")
+    if home.is_empty() { fail .NotFound }
+    let v = mutate_raw(
+        "mutation($$repositoryId:ID!,$$title:String!,$$parentIssueId:ID){createIssue(input:{repositoryId:$$repositoryId,title:$$title,parentIssueId:$$parentIssueId}){issue{$ISSUE_LINK}}}",
+        "{\"repositoryId\":${quoted(home)},\"title\":${quoted(title.trim())},\"parentIssueId\":${quoted(parent)}}",
+    )?
+    if at(v, "data.createIssue.issue") is .Some(node) && read_linked_issue(node, false) is .Some(x) { return x }
+    fail fail_mutation(v, "GitHub didn't say whether the issue was created. Check the list of issues before you try again.")
+}
+
 priv const KEPT: str = "isMinimized minimizedReason viewerCanMinimize viewerCanUnminimize"
 
 /// Hides a comment from everyone for a reason, or shows it again without one.
@@ -609,6 +694,11 @@ pub fn change_all(repo: RepoId, steps: Vec<BulkStep>) -> BulkReport needs { GitH
     let stop: Option<ApiError> = .None
     for x in steps {
         if stop is .Some(e) { out.failed.push((x.number, e.clone())); continue }
+        // A pull request would just be closed, which isn't what was asked for.
+        if x.is_pull && x.change is .Close { reason } && reason != .Completed {
+            out.failed.push((x.number, .Refused { why: "A pull request can't be closed as ${if reason == .NotPlanned { "not planned" } else { "a duplicate" }}." }))
+            continue
+        }
         match try change_one(repo, x) {
             .Ok(_) => out.done.push(x.number)
             .Err(e) => {

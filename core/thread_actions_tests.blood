@@ -53,7 +53,7 @@ test "ReactionKind helpers cover all 8 GitHub reactions in order" {
     assert patch.ReactionKind.Rocket.emoji() == "🚀" && patch.ReactionKind.Rocket.api() == "ROCKET" && patch.ReactionKind.Rocket.label() == "Rocket"
     assert patch.ReactionKind.Eyes.emoji() == "👀" && patch.ReactionKind.Eyes.api() == "EYES" && patch.ReactionKind.Eyes.label() == "Eyes"
     assert patch.ReactionKind.parse("UNKNOWN") is .None
-    assert patch.CACHE_VERSION == 17
+    assert patch.CACHE_VERSION == 18
 }
 
 test "Thread, Events, and ReviewThreads parse ids, raw bodies, viewer permissions, lock state, and reactionGroups" {
@@ -1356,6 +1356,87 @@ test "locking, pinning, and choosing a type send their mutations and need GitHub
     assert std.sync.Channel.into_vec(move sent).len() == 0
 }
 
+fn status_json(id: str, state: str, reason: str) -> str { "{\"data\":{\"setIssueStatus\":{\"issue\":{\"state\":\"$state\",\"stateReason\":$reason,\"viewerCanClose\":false,\"viewerCanReopen\":true,\"status\":{\"id\":\"$id\",\"name\":\"Done\",\"category\":{\"key\":\"completed\",\"state\":\"CLOSED\",\"stateReason\":\"COMPLETED\"}}}}}}" }
+
+fn set_status(answer: str, id: str = "I_1", to: str = "IS_6", state: patch.TicketState = .Closed, duplicate: str = "") -> (Vec<str>, Result<patch.StatusUpdate, patch.ApiError>) {
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<patch.StatusUpdate, patch.ApiError> = provide { RecordingSend(sent, .Ok(answer.clone())) } { try patch.set_issue_status(id, patch.IssueStatus { id: to.clone(), name: "N", category: "c", state }, duplicate) }
+    (std.sync.Channel.into_vec(move sent), move got)
+}
+
+test "a status is set by its ID, and says what the issue became" {
+    let (sent, got) = set_status(status_json("IS_6", "CLOSED", "\"COMPLETED\""))
+    assert sent.len() == 1 && patch.text(sent_json(sent[0]), "query").contains("setIssueStatus(input:{issueId:$$issueId,statusId:$$statusId})") && sent[0].contains("\"variables\":{\"issueId\":\"I_1\",\"statusId\":\"IS_6\"}")
+    assert got is .Ok(x) && x.can_set_status is .None && x.status == patch.IssueStatus { id: "IS_6", name: "Done", category: "completed", state: .Closed } && x.state.state == .Closed && x.state.can_reopen == .Some(true)
+    // Another status than the one that was asked for isn't a yes, and neither is a refusal.
+    assert set_status(status_json("IS_1", "OPEN", "null")).1.is_err() && set_status(DENIED).1 is .Err(_) && set_status("{\"data\":{\"setIssueStatus\":null}}").1.is_err()
+    for (id, to) in [("", "IS_6"), ("I_1", " ")] { let (sent, got) = set_status("{}", id, to); assert sent.is_empty() && got is .Err(.Refused { .. }) }
+}
+
+test "a duplicate's status is only ever set with what it duplicates" {
+    let answer = status_json("IS_7", "CLOSED", "\"DUPLICATE\"").replace("\"viewerCanReopen\":true", "\"viewerCanReopen\":false,\"viewerCanSetStatus\":false")
+    for x in ["", "  ", "I_1"] { let (sent, got) = set_status(answer, "I_1", "IS_7", .Duplicate, x); assert sent.is_empty() && got is .Err(.Refused { .. }) }
+    let (sent, got) = set_status(answer, "I_1", "IS_7", .Duplicate, "I_3")
+    assert sent.len() == 1 && patch.text(sent_json(sent[0]), "query").contains("setIssueStatus(input:{issueId:$$issueId,statusId:$$statusId,duplicateIssueId:$$duplicateIssueId})")
+    assert sent[0].contains("\"variables\":{\"issueId\":\"I_1\",\"statusId\":\"IS_7\",\"duplicateIssueId\":\"I_3\"}")
+    // What the person may do then is as GitHub says.
+    assert got is .Ok(x) && x.state.state == .Duplicate && x.state.can_reopen == .Some(false) && x.state.can_close == .Some(false) && x.can_set_status == .Some(false)
+}
+
+test "an issue is named with its repository" {
+    assert patch.read_issue_name(" cli/cli#9569 ") == .Some((patch.RepoId { owner: "cli", name: "cli" }, 9569)) && patch.read_issue_name("a-b/c.d_e#1") == .Some((patch.RepoId { owner: "a-b", name: "c.d_e" }, 1))
+    for s in ["", "#3", "3", "cli#3", "cli/cli", "cli/cli#", "cli/cli#0", "cli/cli#x", "cli/cli#1#2", "a/b/c#1", "a b/c#1", "a/b\"#1", "a/..#1", "a/b#99999999999", "/b#1", "a/#1"] { assert patch.read_issue_name(s) is .None }
+    assert patch.RepoId { owner: "A", name: "b" }.is_same(patch.RepoId { owner: "a", name: "B" }) && !patch.RepoId { owner: "a", name: "b" }.is_same(patch.RepoId { owner: "a", name: "c" })
+}
+
+/// What was sent to relate `I_1` to `I_2`, and whether GitHub's answer counted as a yes.
+fn relate(kind: patch.RelationKind, on: bool, answer: str) -> (str, bool) {
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<(), patch.ApiError> = provide { RecordingSend(sent, .Ok(answer.clone())) } { try patch.set_relation("I_1", kind, "I_2", on) }
+    (std.sync.Channel.into_vec(move sent)[0].clone(), got.is_ok())
+}
+
+test "sub-issues and blockers are added and removed from either side" {
+    // What it is called, whether it is added, and which of the two is above the other.
+    let cases: Vec<(patch.RelationKind, bool, str, str, str, str)> = [
+        (.SubIssue, true, "addSubIssue(input:{issueId:$$a,subIssueId:$$b}){issue{id} subIssue{id}}", "addSubIssue\":{\"issue\":{\"id\":\"I_1\"},\"subIssue\":{\"id\":\"I_2\"}}", "I_1", "I_2"),
+        (.SubIssue, false, "removeSubIssue(input:{issueId:$$a,subIssueId:$$b})", "removeSubIssue\":{\"issue\":{\"id\":\"I_1\"},\"subIssue\":{\"id\":\"I_2\"}}", "I_1", "I_2"),
+        (.Parent, true, "addSubIssue(", "addSubIssue\":{\"issue\":{\"id\":\"I_2\"},\"subIssue\":{\"id\":\"I_1\"}}", "I_2", "I_1"),
+        (.BlockedBy, true, "addBlockedBy(input:{issueId:$$a,blockingIssueId:$$b}){issue{id} blockingIssue{id}}", "addBlockedBy\":{\"issue\":{\"id\":\"I_1\"},\"blockingIssue\":{\"id\":\"I_2\"}}", "I_1", "I_2"),
+        (.BlockedBy, false, "removeBlockedBy(", "removeBlockedBy\":{\"issue\":{\"id\":\"I_1\"},\"blockingIssue\":{\"id\":\"I_2\"}}", "I_1", "I_2"),
+        // What this one blocks is blocked by it.
+        (.Blocking, true, "addBlockedBy(", "addBlockedBy\":{\"issue\":{\"id\":\"I_2\"},\"blockingIssue\":{\"id\":\"I_1\"}}", "I_2", "I_1"),
+        (.Blocking, false, "removeBlockedBy(", "removeBlockedBy\":{\"issue\":{\"id\":\"I_2\"},\"blockingIssue\":{\"id\":\"I_1\"}}", "I_2", "I_1"),
+    ]
+    for c in cases {
+        let (sent, ok) = relate(c.0, c.1, "{\"data\":{\"${c.3}}}")
+        assert ok && patch.text(sent_json(sent), "query").contains(c.2) && sent.contains("\"variables\":{\"a\":\"${c.4}\",\"b\":\"${c.5}\"}")
+        assert !relate(c.0, c.1, "{\"data\":{\"${c.3.replace("I_2", "I_9")}}}").1 && !relate(c.0, c.1, DENIED).1
+    }
+    let sent = std.sync.Channel.new<str>(4)
+    provide { RecordingSend(sent, .Ok("{}")) } {
+        assert (try patch.set_relation("", .SubIssue, "I_2", true)) is .Err(.Refused { .. }) && (try patch.set_relation("I_1", .BlockedBy, "", true)) is .Err(.Refused { .. })
+        assert (try patch.set_relation("I_1", .SubIssue, "I_1", true)) is .Err(.Refused { why }) && why == "An issue can't have itself as a sub-issue."
+        assert (try patch.create_sub_issue(repo(), "I_1", "  ")) is .Err(.Refused { .. }) && (try patch.create_sub_issue(repo(), "", "x")) is .Err(.Refused { .. })
+        assert (try patch.issue_node_id(repo(), 0)) is .Err(.Refused { .. })
+    }
+    assert std.sync.Channel.into_vec(move sent).is_empty()
+}
+
+test "a new sub-issue is created under its parent, in the same repository" {
+    let sent = std.sync.Channel.new<str>(4)
+    // The same answer says both what the repository is called and what was made.
+    let answer = "{\"data\":{\"repository\":{\"id\":\"R_1\"},\"createIssue\":{\"issue\":{\"id\":\"I_9\",\"number\":9,\"title\":\"Write docs\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"a/b\"}}}}}"
+    let got: Result<patch.Linked, patch.ApiError> = provide { RecordingSend(sent, .Ok(answer)) } { try patch.create_sub_issue(repo(), "I_1", " Write docs ") }
+    let asked = std.sync.Channel.into_vec(move sent)
+    assert asked.len() == 2 && asked[1].contains("\"variables\":{\"repositoryId\":\"R_1\",\"title\":\"Write docs\",\"parentIssueId\":\"I_1\"}") && patch.text(sent_json(asked[1]), "query").contains("createIssue(input:{repositoryId:$$repositoryId,title:$$title,parentIssueId:$$parentIssueId})")
+    assert got == .Ok(patch.Linked { number: 9, title: "Write docs", state: .Open, is_pull: false, repo: "a/b", id: "I_9" })
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<patch.Linked, patch.ApiError> = provide { RecordingSend(sent, .Ok("{\"data\":{\"repository\":{\"id\":\"R_1\"}}}")) } { try patch.create_sub_issue(repo(), "I_1", "x") }
+    std.sync.Channel.release(move sent)
+    assert got is .Err(.Refused { .. })
+}
+
 test "a comment is hidden for each of GitHub's reasons, and shown again" {
     for r in patch.HideReason.all() {
         let sent = std.sync.Channel.new<str>(4)
@@ -1405,4 +1486,18 @@ test "Store.apply_hidden hides a comment wherever it is loaded, and shows it aga
         assert s.look(q_events.clone()) is .Some(.Events { events: pe, .. }) && pe[0] is .Comment { comment: c } && hidden_as(c, to)
         assert s.look(q_rt.clone()) is .Some(.ReviewThreads { threads: rts, .. }) && hidden_as(rts[0].comments[0], to)
     }
+}
+
+fn about(raw: str) -> (str, str) { patch.refer_to(patch.CommentRef { raw: raw.clone(), login: "mona", link: "https://github.com/a/b/issues/7#issuecomment-1" }) }
+
+test "a new issue about a comment starts with its words, and says whose they are" {
+    let (title, body) = about("It breaks when I click.\r\n\r\nEvery time.\n")
+    assert title == "It breaks when I click." && body == "It breaks when I click.\n\nEvery time.\n\n_Originally posted by @mona in https://github.com/a/b/issues/7#issuecomment-1_"
+    // What is quoted, hidden or drawn isn't a title, and neither are the marks of what is.
+    for x in [
+        ("> They said so\n\n## Still broken", "Still broken"), ("<!-- hidden -->\n- [ ] Check the **door**", "Check the **door**"), ("```\ncode\n```\nAfter it", "After it"), ("![shot](x.png)\n* One", "One"),
+        ("> only a quote", ""), ("   ", ""), ("#", ""),
+    ] { assert about(x.0).0 == x.1 }
+    let long = about("é".repeat(200)).0
+    assert long.len() <= 124 && long.ends_with("…") && long.starts_with("éé")
 }

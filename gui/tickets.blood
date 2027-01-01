@@ -1,15 +1,23 @@
 /// The lists of issues and pull requests.
 namespace patch_gui
 
-pub fn tickets(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, page: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
+/// A list of issues, of pull requests, or with `mixed` of both, on the tab that `pulls` says.
+pub fn tickets(a: App, l: Look, repo: patch.RepoId, pulls: bool, mixed: bool, search: str, page: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let q = patch.Query.Tickets { repo: repo.clone(), pulls, mixed, search: search.clone(), page }
+    let answer = a.store.look(q)
+    let archived: Option<i64> = if a.store.repo(repo) is .Some(info) && info.is_archived { .Some(info.archived_at) } else { .None }
     v.col("tickets", ui.Box { w: .Fixed(a.full()), gap: 16.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
+        if archived is .Some(at) { archived_notice(l, at, mut v) }
         v.row("find", ui.Box { gap: 8.0 }) { mut v =>
             list_menu(a, l, .Presets, .Plain, 0.0, a.full(), mut v)
-            search_field(mut v, l, "q", if pulls { "Search pull requests" } else { "Search issues" }, a.search_words, 0.0, .Search)
-            let to: Link = if pulls { .Page { page: a.pull_start(repo) } } else { .Page { page: .NewIssue { repo: repo.clone() } } }
-            button(mut v, l, "new", .None, if pulls { "New pull request" } else { "New issue" }, .None, .Primary, .Link { to })
+            search_field(mut v, l, "q", if mixed { "Search issues and pull requests" } else if pulls { "Search pull requests" } else { "Search issues" }, a.search_words, 0.0, .Search)
+            // Nothing new can be opened in an archived one.
+            if archived is .None {
+                let to: Link = if pulls { .Page { page: a.pull_start(repo) } } else { .Page { page: .NewIssue { repo: repo.clone() } } }
+                button(mut v, l, "new", .None, if pulls { "New pull request" } else { "New issue" }, .None, .Primary, .Link { to })
+            }
         }
-        if !patch.is_default_search(search) {
+        if mixed || !patch.is_default_search(search) {
             v.row("clear", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 icon_in(mut v, .X, 16.0, l.muted, l.accent)
                 v.text("t", "Clear current search query, filters, and sorts", v.style(ui.Style { font: medium(14.0), color: .Some(l.muted), hover_color: .Some(l.accent), inherit_hover: true }))
@@ -17,15 +25,15 @@ pub fn tickets(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, pa
             on_link(mut v, .Page { page: .Tickets { repo: repo.clone(), pulls, search: patch.OPEN, page: 1 }, prefetch: .Force { mode: .None } })
         }
         if a.bulk.trouble_in == .Some(repo.clone()) { banner(mut v, l, a.bulk.trouble, a.bulk.why, .Some(.Bulk { act: .Hush })) }
-        let q = patch.Query.Tickets { repo: repo.clone(), pulls, search: search.clone(), page }
-        let answer = a.store.look(q)
+        if a.listed_milestone(q) is .Some(m) { milestone_head(a, l, repo, m, mut v) }
+        if answer is .Some(.Tickets { pinned, .. }) && pinned.len() > 0 { pinned_cards(a, l, repo, pinned, mut v) }
         let can_bulk = a.can_bulk(repo)
         // The menus reach out of it.
         v.col("list", ui.Box { pad: ui.Insets.all(1.0), style: loose_frame(mut v, l) }) { mut v =>
             let picked = a.picked_tickets().len()
             let count: u64 = if answer is .Some(.Tickets { tickets: list, .. }) { list.len() } else { 0 }
-            let counts: (str, str) = if answer is .Some(.Tickets { open: o, closed: c, .. }) { (patch.commas(o), patch.commas(c)) } else { ("", "") }
-            list_head(a, l, repo, pulls, search, counts, if can_bulk { count } else { 0 }, picked, mut v)
+            let counts: Option<(u64, u64, u64)> = if answer is .Some(.Tickets { open, closed, active, .. }) { .Some((open, active, closed)) } else { .None }
+            list_head(a, l, repo, pulls, mixed, search, counts, if can_bulk { count } else { 0 }, picked, mut v)
             let .Some(found) = answer else {
                 rule(mut v, "r", l.border)
                 waiting(a, l, mut v, q, 10)
@@ -37,7 +45,7 @@ pub fn tickets(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, pa
                 v.col("none", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(32.0, 64.0) }) { mut v =>
                     icon(mut v, if pulls { .GitPullRequest } else { .IssueOpened }, 24.0, l.muted)
                     say(mut v, "No results", bold(20.0), l.fg)
-                    say(mut v, if pulls { "No pull requests match this search." } else { "No issues match this search." }, regular(14.0), l.muted)
+                    say(mut v, if mixed { "No issues or pull requests match this search." } else if pulls { "No pull requests match this search." } else { "No issues match this search." }, regular(14.0), l.muted)
                 }
             }
             for i in 0..list.len() {
@@ -45,32 +53,103 @@ pub fn tickets(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, pa
                 ticket_row(a, l, repo, i, list[i], can_bulk, i + 1 == list.len(), mut v)
             }
         }
-        if answer is .Some(.Tickets { total, .. }) { page_bar(a, l, repo, pulls, search, page, total, mut v) }
+        if answer is .Some(.Tickets { total, .. }) { page_bar(a, l, a.page, page, total, mut v) }
     }
+}
+
+/// The milestone that the list is about: what it is for, when it is due, and how much of it is done.
+priv fn milestone_head(a: App, l: Look, repo: patch.RepoId, m: patch.Milestone, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let w = a.full()
+    v.col("milestone", ui.Box { gap: 8.0, pad: ui.Insets.all(16.0), style: frame(mut v, l) }) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            icon(mut v, .Milestone, 16.0, l.muted)
+            let state = if m.closed { "Closed" } else { "Open" }
+            let web_w = std.f32.ceil(wide(mut v, "View on GitHub", regular(12.0))) + 1.0
+            let pill_w = std.f32.ceil(wide(mut v, state, medium(12.0))) + 16.0
+            let room = std.num.max(48.0, w - 34.0 - 16.0 - 8.0 * 4.0 - web_w - pill_w)
+            line(mut v, "title", m.title, bold(16.0), l.fg, .Fixed(std.num.min(room, std.f32.ceil(wide(mut v, m.title, bold(16.0))) + 1.0)))
+            outline_pill(mut v, "state", state, if m.closed { l.done } else { l.success }, if m.closed { l.done } else { l.success })
+            v.space()
+            link(mut v, "web", "View on GitHub", regular(12.0), l.accent, l.accent, .Hug, .Web { url: patch.Page.Milestone { repo: repo.clone(), number: m.number }.url() })
+        }
+        if !m.about.trim().is_empty() { prose(mut v, "about", m.about.trim(), regular(14.0), l.fg, w - 34.0) }
+        bar(mut v, l, "bar", w - 34.0, m.done)
+        v.row("facts", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            let (due, is_late) = patch.due_words(m.due, m.closed, l.now)
+            if !due.is_empty() { say(mut v, due, if is_late { bold(12.0) } else { regular(12.0) }, if is_late { l.danger } else { l.muted }) }
+            say(mut v, "${m.done}% complete", regular(12.0), l.muted)
+            say(mut v, "${patch.commas(m.open_count)} open", regular(12.0), l.muted)
+            say(mut v, "${patch.commas(m.closed_count)} closed", regular(12.0), l.muted)
+        }
+    }
+}
+
+/// How far something is, in percent.
+pub fn bar(mut v: ui.View<Do>, l: Look, key: str, w: f32, done: u64) needs { Pictures, Targets } {
+    let part = w * std.num.min(done, 100).to_f32() / 100.0
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(l.counter), radius: 4.0, clip_children: true }) }) { mut v =>
+        if part > 0.0 { v.rect("done", ui.Box { w: .Fixed(part), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(l.success), radius: 4.0 }) }) }
+    }
+    v.describe_label("$done% complete")
+}
+
+/// The issues that the repository pins, over the list and whatever its order: side by side, or in a narrow window below each other.
+priv fn pinned_cards(a: App, l: Look, repo: patch.RepoId, list: Vec<patch.Ticket>, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let n = std.num.min(list.len(), patch.MAX_PINS)
+    let is_wide = a.full() >= 760.0
+    let w = if is_wide { std.f32.floor((a.full() - 12.0 * (n - 1).to_f32()) / n.to_f32()) } else { a.full() }
+    if is_wide {
+        v.row("pinned", ui.Box { gap: 12.0, align: .Start }) { mut v => for i in 0..n { pinned_card(l, repo, list[i], w, mut v) } }
+    } else {
+        v.col("pinned", ui.Box { gap: 8.0 }) { mut v => for i in 0..n { pinned_card(l, repo, list[i], w, mut v) } }
+    }
+}
+
+priv fn pinned_card(l: Look, repo: patch.RepoId, t: patch.Ticket, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(l.canvas), hover_bg: .Some(l.subtle), border: .Some(l.border), border_w: 1.0, radius: 6.0 })
+    v.row("pin${t.number}", ui.Box { w: .Fixed(w), min_h: 84.0, gap: 8.0, align: .Start, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        let (sign, ink) = ticket_sign(l, t.state, t.is_pull)
+        v.col("s", ui.Box { w: .Fixed(16.0), pad: ui.Insets { top: 2.0, left: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v => icon(mut v, sign, 16.0, ink) }
+        let room = w - 26.0 - 16.0 * 2.0 - 8.0 * 2.0
+        v.col("t", ui.Box { w: .Fixed(room), gap: 4.0 }) { mut v =>
+            line(mut v, "title", t.title, bold(14.0), l.fg, .Fill)
+            let (before, after) = t.about(l.now)
+            line(mut v, "about", "$before ${t.author.login}${if after.is_empty() { "" } else { " $after" }}", regular(12.0), l.muted, .Fill)
+            if t.comments > 0 { small_fact(mut v, l, "c", .Comment, patch.commas(t.comments)) }
+        }
+        icon(mut v, .Pin, 16.0, l.muted)
+    }
+    on_link(mut v, .Page { page: .Thread { repo: repo.clone(), number: t.number, tab: .Talk } })
+    v.describe_click_label("Pinned: ${t.title} #${t.number}")
 }
 
 priv const HEAD_GAP: f32 = 16.0
 
 /// Over the list: how many there are and the filters, or what can be done to those that are selected. What doesn't fit
 /// beside the counts goes on lines of its own. `most` is how many can be selected.
-priv fn list_head(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, counts: (str, str), most: u64, picked: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn list_head(a: App, l: Look, repo: patch.RepoId, pulls: bool, mixed: bool, search: str, counts: Option<(u64, u64, u64)>, most: u64, picked: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let bg = v.style(ui.Style { bg: .Some(l.subtle) })
     let room = a.full() - 2.0 - 32.0
     let box_w: f32 = if most > 0 { 28.0 + 8.0 } else { 0.0 }
     let is_busy = a.bulk.errand != 0
     let menus: Vec<ListMenu> = if picked > 0 { [.MarkAs, .SetLabels, .Assign, .SetMilestone] } else {
-        let has_types = !pulls && a.store.repo(repo) is .Some(info) && info.issue_types.len() > 0
-        [m for m in [ListMenu.Author, .Label, .Milestone, .Assignee, .Review, .Type, .Sort] if match m { .Review => pulls, .Type => has_types, _ => true }]
+        let has_types = (mixed || !pulls) && a.store.repo(repo) is .Some(info) && info.issue_types.len() > 0
+        [m for m in [ListMenu.Author, .Label, .Milestone, .Assignee, .Review, .Type, .Sort] if match m { .Review => pulls && !mixed, .Type => has_types, _ => true }]
     }
     let kind: ButtonKind = if picked > 0 { .Plain } else { .Ghost }
     let gap: f32 = if picked > 0 { 8.0 } else { 0.0 }
     let widths = [list_menu_w(mut v, m, kind) for m in menus]
     let menus_w: f32 = 0.0
     for w in widths { menus_w += w + gap }
-    let is_open = patch.has_qualifier(search, "is:open")
-    let is_closed = patch.has_qualifier(search, "is:closed") || patch.has_qualifier(search, "is:merged")
-    let told = if is_busy { "Updating ${a.bulk.count}…" } else { "$picked selected" }
-    let first_w: f32 = box_w + if picked > 0 { wide(mut v, told, bold(14.0)) } else { state_w(mut v, "Open", counts.0, is_open) + HEAD_GAP + state_w(mut v, "Closed", counts.1, is_closed) }
+    let n: Vec<str> = if counts is .Some(c) { [patch.commas(c.0), patch.commas(c.1), patch.commas(c.2)] } else { ["", "", ""] }
+    let states: Vec<(str, str, bool, str)> = [("Open", n[0].clone(), patch.has_qualifier(search, "is:open"), patch.with_state(search, "is:open"))]
+    // Only issues are planned, and where nobody plans them a mixed list has nothing to say about it.
+    if !pulls && !mixed || patch.is_active(search) || counts is .Some(c) && c.1 > 0 { states.push(("Active", n[1].clone(), patch.is_active(search), patch.with_active(search))) }
+    states.push(("Closed", n[2].clone(), patch.has_qualifier(search, "is:closed") || patch.has_qualifier(search, "is:merged"), patch.with_state(search, "is:closed")))
+    let states_w: f32 = HEAD_GAP * (states.len() - 1).to_f32()
+    for s in states { states_w += state_w(mut v, s.0, s.1, s.2) }
+    let told = if is_busy { "Updating ${a.bulk.count}…" } else { "$picked of $most selected" }
+    let first_w: f32 = box_w + if picked > 0 { wide(mut v, told, bold(14.0)) } else { states_w }
     let fits = first_w + HEAD_GAP + menus_w <= room
     v.row("head", ui.Box { h: .Fixed(48.0), gap: HEAD_GAP, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle), radii: .Some(FRAME_TOP) }) }) { mut v =>
         if most > 0 {
@@ -79,8 +158,7 @@ priv fn list_head(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str,
             v.row("all", ui.Box { w: .Fixed(28.0 - 8.0), h: .Fixed(28.0) }) { mut v => checkbox(mut v, l, "box", state, "Select all", .Bulk { act: .SelectAll }) }
         }
         if picked > 0 { say(mut v, told, bold(14.0), l.fg) } else {
-            state_link(mut v, l, "Open", counts.0, is_open, .Page { page: .Tickets { repo: repo.clone(), pulls, search: patch.with_state(search, "is:open"), page: 1 } })
-            state_link(mut v, l, "Closed", counts.1, is_closed, .Page { page: .Tickets { repo: repo.clone(), pulls, search: patch.with_state(search, "is:closed"), page: 1 } })
+            for s in states { state_link(mut v, l, s.0, s.1, s.2, .Page { page: .Tickets { repo: repo.clone(), pulls, mixed, search: s.3.clone(), page: 1 } }) }
         }
         if fits {
             v.space()
@@ -167,7 +245,7 @@ priv fn ticket_row(a: App, l: Look, repo: patch.RepoId, i: u64, t: patch.Ticket,
     }
 }
 
-/// The title on as many lines as it needs, and its labels after it: beside a title of one line as far as they fit,
+/// The title on as many lines as it needs, and its type and its labels after it: beside a title of one line as far as they fit,
 /// then on more. Past `MOST_LABELS` only how many more there are.
 priv fn title_lines(a: App, l: Look, t: patch.Ticket, to: patch.Page, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let lines = title_fill(mut v, t.title, bold(16.0), w)
@@ -176,7 +254,9 @@ priv fn title_lines(a: App, l: Look, t: patch.Ticket, to: patch.Page, w: f32, mu
     let used: f32 = std.f32.ceil(widest) + 1.0
     let first: u64 = 0
     let shown = std.num.min(t.labels.len(), MOST_LABELS)
-    let sizes: Vec<f32> = [std.num.min(w, std.f32.ceil(wide(mut v, t.labels[i].name, medium(12.0))) + 15.0) for i in 0..shown]
+    let sizes: Vec<f32> = []
+    if !t.issue_type.is_empty() { sizes.push(std.num.min(w, std.f32.ceil(wide(mut v, t.issue_type, medium(12.0))) + 15.0)) }
+    for i in 0..shown { sizes.push(std.num.min(w, std.f32.ceil(wide(mut v, t.labels[i].name, medium(12.0))) + 15.0)) }
     let more = if t.labels.len() > shown { "+${t.labels.len() - shown}" } else { "" }
     if !more.is_empty() { sizes.push(std.f32.ceil(wide(mut v, more, medium(12.0))) + 1.0) }
     if lines.len() == 1 && sizes.len() > 0 && used + 6.0 + sizes[0] <= w {
@@ -203,8 +283,23 @@ priv fn title_lines(a: App, l: Look, t: patch.Ticket, to: patch.Page, w: f32, mu
 priv const MOST_LABELS: u64 = 12
 
 priv fn label_or_more(a: App, l: Look, t: patch.Ticket, i: u64, more: str, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    if i < MOST_LABELS { label_chip(a, l, t.labels[i], w, mut v); return }
+    let at = i
+    if !t.issue_type.is_empty() {
+        if i == 0 { type_badge(a, l, t, w, mut v); return }
+        at = i - 1
+    }
+    if at < MOST_LABELS { label_chip(a, l, t.labels[at], w, mut v); return }
     v.row("more", ui.Box { w: .Fixed(w), h: .Fixed(20.0), align: .Center }) { mut v => say(mut v, more, medium(12.0), l.muted) }
+}
+
+/// What kind of issue it is. It has corners and no filling, so that it isn't one of the labels beside it, which may be called the
+/// same. It filters the list as those do.
+priv fn type_badge(a: App, l: Look, t: patch.Ticket, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let (_, ink, edge) = label_colors(l, patch.issue_type_hex(t.issue_type_color))
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), border: .Some(edge), border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(7.0, 0.0) })
+    v.row("type", ui.Box { w: .Fixed(w), h: .Fixed(20.0), align: .Center, style: st }) { mut v => line(mut v, "n", t.issue_type, medium(12.0), if l.dark { ink } else { rgb(patch.issue_type_hex(t.issue_type_color)) }, .Fill) }
+    on_link(mut v, a.filter_link(patch.quoted_qualifier("type", t.issue_type)))
+    v.describe_click_label("Type ${t.issue_type}")
 }
 
 /// A label that filters the list by it, or no longer does.
@@ -329,7 +424,7 @@ priv fn parts_in(mut v: ui.View<Do>, key: str, parts: Vec<Part>, look: ui.Style)
 }
 
 /// A piece of the line under a title.
-priv enum AboutBit { Words { text: str }, By, Review { text: str, word: str }, Checks { text: str }, Stack, Milestone }
+priv enum AboutBit { Words { text: str }, By, Review { text: str, word: str }, Checks { text: str }, Stack, Milestone, Subs, Blocked, Status { name: str } }
 
 /// Under the title: who opened it and when, what its reviews and checks came to, and where it belongs. What doesn't fit
 /// goes on another line.
@@ -342,6 +437,10 @@ priv fn about_lines(a: App, l: Look, repo: patch.RepoId, t: patch.Ticket, w: f32
     let bits: Vec<(AboutBit, bool)> = [(.Words { text: before }, false), (.By, false)]
     if !after.is_empty() { bits.push((.Words { text: after }, false)) }
     if t.state == .Draft { bits.push((.Words { text: "Draft" }, true)) }
+    if t.state == .Duplicate { bits.push((.Words { text: "Duplicate" }, true)) }
+    if t.blocked_by > 0 && t.state == .Open { bits.push((.Blocked, true)) }
+    if t.status is .Some(s) && s.is_active() { bits.push((.Status { name: s.name.clone() }, true)) }
+    if t.sub_total > 0 { bits.push((.Subs, true)) }
     if !review.is_empty() { bits.push((.Review { text: review, word }, true)) }
     if t.is_pull && t.check != .None { bits.push((.Checks { text: ratio }, true)) }
     if t.stack_size > 0 { bits.push((.Stack, true)) }
@@ -353,6 +452,9 @@ priv fn about_lines(a: App, l: Look, repo: patch.RepoId, t: patch.Ticket, w: f32
         .Checks { text } => if text.is_empty() { 16.0 } else { count_w(mut v, text) }
         .Stack => count_w(mut v, "${t.stack_at}/${t.stack_size}")
         .Milestone => count_w(mut v, t.milestone)
+        .Subs => count_w(mut v, "${t.sub_done}/${t.sub_total}")
+        .Blocked => count_w(mut v, "Blocked")
+        .Status { name } => count_w(mut v, name)
     }) for x in bits]
     v.col("about", ui.Box { gap: 2.0 }) { mut v =>
         let i: u64 = 0
@@ -391,6 +493,15 @@ priv fn about_lines(a: App, l: Look, repo: patch.RepoId, t: patch.Ticket, w: f32
                             v.describe_click_label(if text.is_empty() { "Checks" } else { "${t.checks_good} of ${t.checks} checks passed" })
                         }
                         .Stack => { small_fact(mut v, l, "stack", .Stack, "${t.stack_at}/${t.stack_size}"); v.describe_label("${t.stack_at} of ${t.stack_size} in a stack") }
+                        .Subs => { small_fact(mut v, l, "subs", .Checklist, "${t.sub_done}/${t.sub_total}"); v.describe_label("${t.sub_done} of ${t.sub_total} sub-issues done") }
+                        .Blocked => {
+                            v.row("blocked", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                                icon(mut v, .NoEntry, 16.0, l.danger)
+                                say(mut v, "Blocked", font, l.danger)
+                            }
+                            v.describe_label("Blocked by ${patch.plural(t.blocked_by, "issue", "issues")}")
+                        }
+                        .Status { name } => { small_fact(mut v, l, "status", .Circle, name); v.describe_label("Status $name") }
                         .Milestone => {
                             v.row("milestone", ui.Box { w: size, gap: 4.0, align: .Center }) { mut v =>
                                 icon_in(mut v, .Milestone, 16.0, l.muted, l.accent)
@@ -406,10 +517,14 @@ priv fn about_lines(a: App, l: Look, repo: patch.RepoId, t: patch.Ticket, w: f32
     }
 }
 
-priv fn list_page(repo: patch.RepoId, pulls: bool, search: str, page: u64) -> patch.Page { .Tickets { repo: repo.clone(), pulls, search: search.clone(), page } }
+/// Another page of the same list.
+priv fn on_page(list: patch.Page, n: u64) -> patch.Page {
+    let .Tickets { repo, pulls, mixed, search, .. } = list else { return list.clone() }
+    .Tickets { repo: repo.clone(), pulls, mixed, search: search.clone(), page: n }
+}
 
 /// The numbers of the pages under a list, as far as GitHub's search goes.
-priv fn page_bar(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, page: u64, total: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn page_bar(a: App, l: Look, list: patch.Page, page: u64, total: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let last = patch.ticket_pages(total)
     if last <= 1 && page <= 1 { return }
     let here = std.num.min(page, last)
@@ -418,7 +533,7 @@ priv fn page_bar(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, 
     let all = std.f32.ceil(button_w(mut v, .Some(.ChevronLeft), "Previous", .None, .Ghost) + button_w(mut v, .None, "Next", .Some(.ChevronRight), .Ghost)) + 8.0
     for w in sizes { all += w + 4.0 }
     v.row("pager", ui.Box { gap: 4.0, align: .Center, justify: .Center, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
-        if page > 1 { button(mut v, l, "back", .Some(.ChevronLeft), "Previous", .None, .Ghost, .Link { to: .Page { page: list_page(repo, pulls, search, std.num.min(page - 1, last)) } }) } else { button_face(mut v, l, "back", .Some(.ChevronLeft), "Previous", .None, .Ghost, false) }
+        if page > 1 { button(mut v, l, "back", .Some(.ChevronLeft), "Previous", .None, .Ghost, .Link { to: .Page { page: on_page(list, std.num.min(page - 1, last)) } }) } else { button_face(mut v, l, "back", .Some(.ChevronLeft), "Previous", .None, .Ghost, false) }
         // A window this narrow is one that is zoomed in.
         if all > a.full() { say(mut v, "Page $page of $last", regular(14.0), l.muted) } else {
             for i in 0..numbers.len() {
@@ -428,16 +543,18 @@ priv fn page_bar(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, 
                 let st = v.style(ui.Style { bg: .Some(if is_here { l.accent_fill } else { ui.Color.clear() }), hover_bg: .Some(if is_here { l.accent_fill } else { l.hover }), radius: 6.0 })
                 v.row("p$n", ui.Box { w: .Fixed(sizes[i]), h: .Fixed(32.0), align: .Center, justify: .Center, style: st }) { mut v => say(mut v, "$n", medium(14.0), if is_here { rgb(0xFFFFFF) } else { l.fg }) }
                 if is_here { v.describe_label("Page $n, current page"); continue }
-                on_link(mut v, .Page { page: list_page(repo, pulls, search, n), prefetch: .Pointed })
+                on_link(mut v, .Page { page: on_page(list, n), prefetch: .Pointed })
                 v.describe_click_label("Page $n")
             }
         }
-        if page < last { button(mut v, l, "on", .None, "Next", .Some(.ChevronRight), .Ghost, .Link { to: .Page { page: list_page(repo, pulls, search, page + 1) } }) } else { button_face(mut v, l, "on", .None, "Next", .Some(.ChevronRight), .Ghost, false) }
+        if page < last { button(mut v, l, "on", .None, "Next", .Some(.ChevronRight), .Ghost, .Link { to: .Page { page: on_page(list, page + 1) } }) } else { button_face(mut v, l, "on", .None, "Next", .Some(.ChevronRight), .Ghost, false) }
     }
     if total > patch.MAX_SEARCH_RESULTS && page >= last {
         v.col("cap", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-            say(mut v, "Showing first 1,000 results — refine search to see more", regular(14.0), l.muted)
-            link(mut v, "web", "Continue on GitHub.com", regular(14.0), l.accent, l.accent, .Hug, .Web { url: list_page(repo, pulls, search, last).url() })
+            // GitHub has no page after this one either.
+            let words = "Only the first 1,000 results can be listed. Refine the search to find the others."
+            if wide(mut v, words, regular(14.0)) <= a.full() { say(mut v, words, regular(14.0), l.muted) } else { prose(mut v, "t", words, regular(14.0), l.muted, a.full()) }
+            link(mut v, "web", "Open this search on GitHub", regular(14.0), l.accent, l.accent, .Hug, .Web { url: on_page(list, 1).url() })
         }
     }
 }

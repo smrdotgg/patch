@@ -42,6 +42,8 @@ fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
 fn who(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
 fn label(name: str) -> patch.Label { patch.Label { name: name.clone(), color: 0xd73a4a, about: "" } }
 fn at(pulls: bool, search: str = "is:open", page: u64 = 1) -> patch.Page { .Tickets { repo: repo(), pulls, search: search.clone(), page } }
+/// The list of issues and pull requests together.
+fn both(search: str, page: u64 = 1) -> patch.Page { .Tickets { repo: repo(), pulls: false, mixed: true, search: search.clone(), page } }
 
 fn issue(number: u64) -> patch.Ticket {
     patch.Ticket { number, title: "Issue $number", is_pull: false, state: .Open, author: who("mona"), created: NOW - 7200, closed: 0, labels: [], assignees: [], comments: 0, milestone: "", check: .None, review: "", linked: 0, id: "I_$number" }
@@ -49,16 +51,17 @@ fn issue(number: u64) -> patch.Ticket {
 fn pull(number: u64) -> patch.Ticket { patch.Ticket { is_pull: true, title: "Pull $number", id: "PR_$number", ..issue(number) } }
 
 /// What GitHub has.
-struct World { list: Vec<patch.Ticket>, total: u64 = 3, permission: str = "WRITE", archived: bool = false, types: Vec<patch.IssueType> = [] }
+struct World { list: Vec<patch.Ticket>, total: u64 = 3, permission: str = "WRITE", archived: bool = false, types: Vec<patch.IssueType> = [], active: u64 = 0, pinned: Vec<patch.Ticket> = [], milestone: Option<patch.Milestone> = .None, archived_at: i64 = 0 }
 
 fn World.answer(w: World, q: patch.Query) -> Option<patch.Answer> {
     .Some(match q {
         .Me => .Me { me: who("mona") }
-        .Repo { .. } => .Repo { info: patch.RepoInfo { id: repo(), permission: w.permission.clone(), is_archived: w.archived, issue_types: w.types.clone(), ..patch_gui.press_tests.about() } }
+        .Repo { .. } => .Repo { info: patch.RepoInfo { id: repo(), permission: w.permission.clone(), is_archived: w.archived, archived_at: w.archived_at, issue_types: w.types.clone(), ..patch_gui.press_tests.about() } }
         .IssueMeta { .. } => .IssueMeta { meta: patch.IssueMeta {
             has_issues: true, can_triage: true, labels: [label("bug"), label("good first issue")], assignees: [who("hubot"), who("mona")], milestones: [patch.MilestoneRef { id: "M_7", number: 7, title: "v1 beta" }],
         } }
-        .Tickets { .. } => .Tickets { tickets: w.list.clone(), total: w.total, open: 1_118, closed: 4_900 }
+        .Tickets { .. } => .Tickets { tickets: w.list.clone(), total: w.total, open: 1_118, closed: 4_900, active: w.active, pinned: w.pinned.clone(), milestone: w.milestone.clone() }
+        .Milestone { number, .. } => if w.milestone is .Some(m) && m.number == number { .Milestone { milestone: m.clone() } } else { return .None }
         _ => return .None
     })
 }
@@ -157,12 +160,27 @@ fn Desk.reads(d: Desk, path: str) -> str {
     ""
 }
 
+/// Where a name is in the menu of orders.
+fn Desk.sort_at(d: Desk, name: str) -> Option<u64> {
+    let all = d.a.choices(.Sort)
+    for i in 0..all.len() { if all[i].name == name { return .Some(i) } }
+    .None
+}
+
 /// The row of an open menu that says `words`.
 fn Desk.choose(mut d: Desk, menu: str, words: str) needs { std.r#test.Asserts } {
     let path = "$menu/menu/rows"
     for i in 0..40 {
         if !d.has("$path/$i") { break }
-        if d.reads("$path/$i/t/n") == words { d.click("$path/$i"); return }
+        // A name with a picture in it is drawn in parts.
+        if d.reads("$path/$i/t/n") == words || d.says("$path/$i", words) || words.starts_with("Most ") && d.sort_at(words) == .Some(i) {
+            // A row that is under the edge of the menu is scrolled to first.
+            let (rows, r) = (d.box(path), d.box("$path/$i"))
+            let under = r.y + r.h - rows.y - rows.h
+            if under > 0.0 { d.put(.Wheel { x: rows.x + 20.0, y: rows.y + 20.0, dx: 0.0, dy: under, phase: .None, momentum_phase: .None, precise: true }) }
+            d.click("$path/$i")
+            return
+        }
     }
     need(false, "no $words in $menu")
 }
@@ -261,18 +279,17 @@ test "a search that isn't the usual one can be cleared" {
     assert !d.has("clear")
     let d = open(at(true, "is:closed label:bug sort:created-asc", 3), World { list: [pull(1)], total: 90 })
     d.click("clear")
-    assert d.a.page == at(true) && d.a.search_words == "is:open" && !d.has("clear")
+    assert d.a.page == at(true) && d.a.search_words == "is:pr is:open" && !d.has("clear")
 }
 
 test "the filters that GitHub has ready go to their lists" {
     let cases: Vec<(str, patch.Page)> = [
-        ("Open issues", at(false)), ("Open pull requests", at(true)), ("Your issues", at(false, "is:open author:@me")), ("Your pull requests", at(true, "is:open author:@me")),
-        ("Everything assigned to you", at(false, "is:open assignee:@me")), ("Everything mentioning you", at(false, "is:open mentions:@me")), ("Your review requests", at(true, "is:open review-requested:@me")), ("Closed", at(false, "is:closed")),
+        ("Open issues and pull requests", both("is:open")), ("Open issues", at(false)), ("Open pull requests", at(true)), ("Your issues", at(false, "is:open author:@me")), ("Your pull requests", at(true, "is:open author:@me")),
+        ("Everything assigned to you", both("is:open assignee:@me")), ("Everything mentioning you", both("is:open mentions:@me")), ("Your review requests", at(true, "is:open review-requested:@me")), ("Closed", at(false, "is:closed")),
     ]
     for c in cases {
         let d = open(at(false, "x"), World { list: [issue(1)] })
         d.click("find/Filters/b")
-        assert d.says("find/Filters/menu/rows", "Open issues and pull requests")
         d.choose("find/Filters", c.0)
         need(d.a.page == c.1, c.0)
     }
@@ -313,10 +330,10 @@ test "selecting takes the place of the filters, and ends with Escape or another 
     for w in WIDTHS {
         let d = open(at(true), World { list: [pull(1), pull(2), pull(3)] }, w)
         d.click("list/1/pick")
-        assert d.says("list/head", "1 selected") && !d.has("list/head/Open") && !d.has(d.menus("Author")) && d.has(d.menus("Mark as"))
+        assert d.says("list/head", "1 of 3 selected") && !d.has("list/head/Open") && !d.has(d.menus("Author")) && d.has(d.menus("Mark as"))
         d.has_tidy_head()
         d.click("list/head/all/box")
-        assert d.says("list/head", "3 selected")
+        assert d.says("list/head", "3 of 3 selected")
         d.click("list/head/all/box")
         assert d.a.picked_tickets().is_empty() && d.has("list/head/Open")
         d.click("list/0/pick")
@@ -345,6 +362,30 @@ test "what is selected closes and reopens, but for what is so already" {
     d.choose(p, "Open")
     let sent = d.serve()
     assert sent.len() == 1 && sent[0].contains("reopenIssue") && sent[0].contains("I_2")
+}
+
+test "pull requests that are selected along with issues aren't closed as not planned" {
+    for w in WIDTHS {
+        let d = open(both("is:open"), World { list: [pull(24), issue(2)] }, w)
+        d.click("list/head/all/box")
+        let p = d.menus("Mark as")
+        d.click("$p/b")
+        assert d.says("$p/menu", "Closed as not planned") && d.says("$p/menu", "Pull requests are selected too")
+        d.choose(p, "Closed as not planned")
+        d.a.act(.Bulk { act: .Mark { change: .Close { reason: .NotPlanned } } })
+        d.show()
+        assert d.a.errands.is_empty() && d.a.picked_tickets().len() == 2
+    }
+    // Without the pull request it is there as ever, and both can still be closed.
+    let d = open(both("is:open"), World { list: [pull(24), issue(2)] })
+    d.click("list/1/pick")
+    d.filter("Mark as", "Closed as not planned")
+    let sent = d.serve()
+    assert sent.len() == 1 && sent[0].contains("closeIssue") && sent[0].contains("I_2") && sent[0].contains("NOT_PLANNED")
+    d.click("list/head/all/box")
+    d.filter("Mark as", "Closed")
+    let sent = d.serve()
+    assert sent.len() == 2 && sent[0].contains("closePullRequest") && sent[0].contains("PR_24") && sent[1].contains("closeIssue") && !sent[1].contains("NOT_PLANNED")
 }
 
 test "merged pull requests can't be reopened" {
@@ -539,12 +580,17 @@ test "the pages under a list have numbers, and the one that shows isn't a link" 
 test "the last page that GitHub's search has says so" {
     for w in WIDTHS {
         let d = open(at(true, "is:closed", 40), World { list: [pull(1)], total: 4_900 }, w)
-        assert d.says("cap", "Showing first 1,000 results — refine search to see more") && !d.says("pager", "41") && !d.says("pager", "196")
+        assert d.says("cap", "Only the first 1,000 results can be listed. Refine the search to find the others.") && !d.says("pager", "41") && !d.says("pager", "196")
         d.is_tidy("pager")
         d.click("pager/on")
         assert d.a.page == at(true, "is:closed", 40)
         d.click("cap/web")
-        assert d.a.chores.any { c => c is .Browse { url } && url == "https://github.com/a/b/pulls?q=is%3Apr%20is%3Aclosed&page=40" } || d.a.chores.any { c => c is .Browse { url } && url == "https://github.com/a/b/pulls?q=is%3Apr+is%3Aclosed&page=40" }
+        // GitHub has no page after this one either, so its own list is opened at the start, and nothing says otherwise.
+        d.is_tidy("cap")
+        let to = at(true, "is:closed").url()
+        let web = ""
+        for c in d.a.chores { if c is .Browse { url } { web = url.clone() } }
+        need(web == to && !to.contains("page=40") && d.says("cap", "Open this search on GitHub"), "$web at $w")
         let d = open(at(true, "is:closed", 39), World { list: [pull(1)], total: 4_900 }, w)
         assert !d.has("cap")
     }
@@ -563,9 +609,195 @@ test "a pasted address shows its search in the field" {
     d.a.act(.Type { field: .GoTo, text: "https://github.com/a/b/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22&page=2" })
     d.a.act(.Submit { field: .GoTo })
     d.load()
-    assert d.a.page == at(false, "is:open label:\"good first issue\"", 2) && d.a.search_words == "is:open label:\"good first issue\""
+    assert d.a.page == at(false, "is:open label:\"good first issue\"", 2) && d.a.search_words == "is:issue is:open label:\"good first issue\""
     // A search for pull requests among the issues goes to those.
     d.a.act(.Type { field: .Search, text: "is:pr is:merged" })
     d.a.act(.Submit { field: .Search })
     assert d.a.page == at(true, "is:merged")
+}
+
+// Issues and pull requests together.
+
+test "a search for neither kind lists both, and each row leads to what it is" {
+    let d = open(.Home { search: "" }, World { list: [pull(24), issue(2)], total: 2 })
+    d.a.act(.Type { field: .GoTo, text: "https://github.com/a/b/issues?q=state%3Aopen%20label%3A%22bug%22" })
+    d.a.act(.Submit { field: .GoTo })
+    d.load()
+    assert d.a.page is .Tickets { pulls: false, mixed: true, .. }
+    assert d.says("list/0", patch_gui.Icon.GitPullRequest.text()) && d.says("list/1", patch_gui.Icon.IssueOpened.text())
+    // Neither the field nor the address says anything that wasn't asked for.
+    assert !d.a.search_words.contains("is:issue") && !d.a.search_words.contains("is:pr") && d.a.search_words.contains("label:")
+    let url = d.a.page.url()
+    need(url.contains("/a/b/issues?q=") && !url.contains("is%3Aissue") && !url.contains("is%3Apr"), url)
+    assert patch.Page.typed(url) == .Some(d.a.page.clone())
+    d.click("list/0/t/title")
+    assert d.a.page is .Thread { number: 24, .. }
+    d.a.act(.Back)
+    d.load()
+    d.click("list/1/t/title")
+    assert d.a.page is .Thread { number: 2, .. }
+}
+
+test "a list of both stays one of both, and becomes one of either when its search says so" {
+    let d = open(both("is:open"), World { list: [pull(1), issue(2)], total: 90 })
+    d.filter("Author", "hubot")
+    assert d.a.page == both("is:open author:hubot")
+    d.click("list/head/Closed")
+    assert d.a.page == both("is:closed author:hubot")
+    d.click("pager/p2")
+    assert d.a.page == both("is:closed author:hubot", 2)
+    assert !d.has(d.menus("Reviews"))
+    for x in [("is:open crash", both("is:open crash")), ("is:issue is:open", at(false)), ("is:pr is:open", at(true))] {
+        d.a.act(.Type { field: .Search, text: x.0.clone() })
+        d.a.act(.Submit { field: .Search })
+        need(d.a.page == x.1, x.0)
+    }
+    // The tabs still start with their own kind.
+    let .Some(issues) = patch.Page.typed("https://github.com/a/b/issues") else { assert false; return }
+    let .Some(pulls) = patch.Page.typed("https://github.com/a/b/pulls") else { assert false; return }
+    assert issues == at(false) && pulls == at(true)
+}
+
+// Milestones.
+
+fn milestone() -> patch.Milestone { patch.Milestone { number: 3, title: "Next release", about: "What ships next.", due: NOW - 86_400 * 3, done: 33, open_count: 2, closed_count: 1 } }
+
+test "a milestone is over the list of what is in it, whatever the width" {
+    for w in WIDTHS {
+        let d = open(both("is:open milestone:\"Next release\""), World { list: [pull(1), issue(2)], milestone: .Some(milestone()) }, w)
+        for x in ["Next release", "Open", "33% complete", "2 open", "1 closed"] { need(d.says("milestone", x), "$x at $w") }
+        assert d.says("milestone", patch.due_words(NOW - 86_400 * 3, false, NOW).0) && patch.due_words(NOW - 86_400 * 3, false, NOW).1
+        d.is_tidy("milestone/head")
+        d.is_tidy("milestone/facts")
+        let (bar, done) = (d.box("milestone/bar"), d.box("milestone/bar/done"))
+        need((done.w / bar.w - 0.33).abs() < 0.01, "${done.w} of ${bar.w}")
+        d.click("milestone/head/web")
+        assert d.a.chores.any { c => c is .Browse { url } && url == "https://github.com/a/b/milestone/3" }
+    }
+    let d = open(at(false), World { list: [issue(2)] })
+    assert !d.has("milestone")
+    let d = open(both("is:closed"), World { list: [issue(2)], milestone: .Some(patch.Milestone { closed: true, done: 100, ..milestone() }) })
+    assert d.says("milestone/head", "Closed") && d.says("milestone/facts", "100% complete")
+}
+
+test "a milestone that is known by its number is that one, whatever its title finds" {
+    let exact = patch.Milestone { number: 3, title: "Next \"release\"", done: 71, open_count: 5, closed_count: 12 }
+    let d = open(.Home { search: "" }, World { list: [issue(2)], milestone: .Some(exact) })
+    // The search finds another one with the same words, or none among those that GitHub looked at.
+    for finds in [true, false] {
+        let found: Option<patch.Milestone> = if finds { .Some(patch.Milestone { number: 8, done: 9, ..milestone() }) } else { .None }
+        d.a.act(.Type { field: .GoTo, text: "https://github.com/a/b/milestone/3" })
+        d.a.act(.Submit { field: .GoTo })
+        d.load()
+        assert d.a.page == both("is:open milestone:\"Next release\"")
+        d.a.land(patch.Landed { key: patch.Query.Tickets { repo: repo(), pulls: false, mixed: true, search: "is:open milestone:\"Next release\"", page: 1 }.key(), result: .Ok(.Tickets { tickets: [issue(2)], total: 1, open: 1, closed: 0, milestone: found }) })
+        d.show()
+        assert d.says("milestone", "71% complete") && d.says("milestone", "12 closed") && !d.says("milestone", "9% complete")
+        d.click("milestone/head/web")
+        assert d.a.chores.any { c => c is .Browse { url } && url == "https://github.com/a/b/milestone/3" } && !d.a.chores.any { c => c is .Browse { url } && url.ends_with("/8") }
+    }
+    // Another milestone's list has its own, or none.
+    d.world.milestone = .None
+    d.a.act(.Go { page: both("is:open milestone:\"Other\"") })
+    d.load()
+    assert !d.has("milestone")
+}
+
+test "the address of a milestone becomes the list of what is in it" {
+    for x in [("", "is:open"), ("?closed=1", "is:closed")] {
+        let d = open(.Home { search: "" }, World { list: [issue(2)], milestone: .Some(milestone()) })
+        d.a.act(.Type { field: .GoTo, text: "https://github.com/a/b/milestone/3${x.0}" })
+        d.a.act(.Submit { field: .GoTo })
+        d.load()
+        need(d.a.page == both("${x.1} milestone:\"Next release\""), search(d))
+        assert d.says("milestone", "Next release") && d.a.search_words == search(d)
+        // It took the page's place, so one step back is where the person came from.
+        d.a.act(.Back)
+        assert d.a.page is .Home { .. }
+    }
+}
+
+// Pinned and active issues, and archived repositories.
+
+test "pinned issues are over the usual list, whatever its order, and open on a click" {
+    for w in WIDTHS {
+        let pins: Vec<patch.Ticket> = [patch.Ticket { title: "Read this first", comments: 4, ..issue(3) }, patch.Ticket { title: "A title that goes on for much longer than the card that it is in is wide, whatever the window", state: .Closed, ..issue(5) }]
+        let d = open(at(false, "is:open sort:created-asc"), World { list: [issue(1)], pinned: pins }, w)
+        for x in ["Read this first", "4"] { need(d.says("pinned/pin3", x), "$x at $w") }
+        let (a, b) = (d.box("pinned/pin3"), d.box("pinned/pin5"))
+        assert !overlap(a, b) && b.x + b.w <= w - 23.5 && a.y + a.h <= d.box("list").y + 0.5
+        d.is_tidy("pinned/pin3")
+        d.is_tidy("pinned/pin5")
+        d.click("pinned/pin3")
+        assert d.a.page == .Thread { repo: repo(), number: 3, tab: .Talk }
+    }
+    assert !open(at(false), World { list: [issue(1)] }).has("pinned")
+}
+
+test "the active issues have a count and a list of their own" {
+    for w in WIDTHS {
+        let d = open(at(false), World { list: [issue(1)], active: 13 }, w)
+        assert d.says("list/head/Active", "Active") && d.says("list/head/Active", "13")
+        d.has_tidy_head()
+        d.click("list/head/Active")
+        assert patch.is_active(search(d)) && d.a.page.url().contains("category%3Aplanned") && !patch.has_qualifier(search(d), "is:open")
+        d.click("list/head/Closed")
+        assert d.a.page == at(false, "is:closed")
+    }
+    // Pull requests aren't planned, and a list of both says it only where there is something to say.
+    assert !open(at(true), World { list: [pull(1)] }).has("list/head/Active") && open(at(false), World { list: [] }).has("list/head/Active")
+    assert !open(both("is:open"), World { list: [issue(1)] }).has("list/head/Active") && open(both("is:open"), World { list: [issue(1)], active: 2 }).has("list/head/Active")
+}
+
+test "an archived repository says since when over its lists, and has no button for a new issue" {
+    for pulls in [false, true] {
+        let d = open(at(pulls), World { list: [issue(1)], archived: true, archived_at: NOW - 86_400 * 400 })
+        assert d.has("archived") && d.says("archived", patch.archived_words(NOW - 86_400 * 400)) && !d.has("find/new")
+        let d = open(at(pulls), World { list: [issue(1)] })
+        assert !d.has("archived") && d.has("find/new")
+    }
+}
+
+// What a row says of an issue.
+
+test "a row says what type an issue has, what it waits for, how far it is and what it duplicates" {
+    let bug = patch.Label { name: "Bug", color: 0xd73a4a, about: "" }
+    for w in WIDTHS {
+        let rich = patch.Ticket { issue_type: "Bug", issue_type_color: "RED", labels: [bug.clone()], sub_total: 2, sub_done: 1, blocked_by: 1, linked: 2, status: .Some(patch.IssueStatus { id: "S", name: "In progress", category: "started" }), ..issue(1) }
+        let d = open(at(false), World { list: [rich.clone(), patch.Ticket { state: .Duplicate, closed: NOW - 60, ..issue(8) }, issue(9), patch.Ticket { state: .Closed, closed: NOW - 60, ..rich.clone() }] }, w)
+        for x in ["1/2", "Blocked", "In progress"] { need(d.says("list/0/t/about", x), "$x at $w") }
+        assert d.says("list/1/t/about", "Duplicate") && !d.says("list/2/t/about", "Duplicate") && !d.says("list/2/t/about", "Blocked")
+        // Nothing holds up what is closed.
+        assert !d.says("list/3/t/about", "Blocked") && d.says("list/3/t/about", "1/2")
+        for i in 0..4 { d.is_tidy("list/$i") }
+    }
+    let d = open(at(false), World { list: [patch.Ticket { issue_type: "Bug", issue_type_color: "RED", labels: [bug], ..issue(1) }] })
+    // The type and a label of the same name are two things, and each filters by its own.
+    let (kind, label) = (d.box("list/0/t/line/type"), d.box("list/0/t/line/Bug"))
+    assert !overlap(kind, label) && kind.x < label.x
+    d.click("list/0/t/line/type")
+    need(search(d) == "is:open type:\"Bug\"", search(d))
+}
+
+test "issues without a type can be found" {
+    let d = open(at(false), World { list: [issue(1)], types: [patch.IssueType { id: "IT_1", name: "Bug", color: "RED" }] })
+    d.filter("Type", "No type")
+    assert search(d) == "is:open no:type"
+    d.filter("Type", "Bug")
+    need(search(d) == "is:open type:\"Bug\"", search(d))
+}
+
+test "a list goes by any reaction, and either way around" {
+    let d = open(at(false), World { list: [issue(1)] })
+    for x in [("👍", "+1"), ("👎", "-1"), ("😄", "smile"), ("🎉", "tada"), ("❤️", "heart"), ("🚀", "rocket"), ("👀", "eyes")] {
+        d.filter("Sort", "Most ${x.0}")
+        need(search(d) == "is:open sort:reactions-${x.1}-desc", search(d))
+        d.filter("Sort", "Ascending")
+        need(search(d) == "is:open sort:reactions-${x.1}-asc", search(d))
+        d.filter("Sort", "Descending")
+        need(search(d) == "is:open sort:reactions-${x.1}-desc", search(d))
+    }
+    d.filter("Sort", "Newest")
+    d.filter("Sort", "Ascending")
+    need(search(d) == "is:open sort:created-asc", search(d))
 }
