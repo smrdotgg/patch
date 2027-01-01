@@ -65,7 +65,8 @@ pub enum Query {
     Commit { repo: RepoId, sha: str, page: u64 = 1 }
     Releases { repo: RepoId, page: u64 }
     /// Issues or pull requests that match a search, 25 to a page.
-    Tickets { repo: RepoId, pulls: bool, search: str, page: u64 }
+    Tickets { repo: RepoId, pulls: bool, search: str, page: u64, mixed: bool = false }
+    Milestone { repo: RepoId, number: u64 }
     /// Lightweight index of recent issues and pull requests (open and closed/merged) for `#` autocomplete.
     TicketRefs { repo: RepoId }
     /// What a new issue in the repository can have.
@@ -137,7 +138,10 @@ pub enum Answer {
     Commits { commits: Vec<Commit>, more: bool }
     Commit { commit: Commit, files: Vec<FileDiff>, additions: u64, deletions: u64 }
     Releases { releases: Vec<Release>, more: bool }
-    Tickets { tickets: Vec<Ticket>, total: u64, open: u64, closed: u64 }
+    /// `active` is how many of them are planned or started. `pinned` has what the repository pins when the list is
+    /// unfiltered, and `milestone` the one that the search is about.
+    Tickets { tickets: Vec<Ticket>, total: u64, open: u64, closed: u64, active: u64 = 0, pinned: Vec<Ticket> = [], milestone: Option<Milestone> = .None }
+    Milestone { milestone: Milestone }
     TicketRefs { items: Vec<TicketRef> }
     IssueMeta { meta: IssueMeta }
     Thread { thread: Thread }
@@ -200,7 +204,8 @@ pub fn Query.key(q: Query) -> str {
         .Commits { repo, rev, path, page } => "commits$page ${repo.slug()} $rev:$path"
         .Commit { repo, sha, page } => "commit ${repo.slug()} $sha${if page > 1 { " p$page" } else { "" }}"
         .Releases { repo, page } => "releases$page ${repo.slug()}"
-        .Tickets { repo, pulls, search, page } => "tickets$page ${repo.slug()} $pulls $search"
+        .Tickets { repo, pulls, mixed, search, page } => "tickets$page ${repo.slug()} ${if mixed { "mixed" } else { "$pulls" }} $search"
+        .Milestone { repo, number } => "milestone ${repo.slug()} $number"
         .TicketRefs { repo } => "ticket-refs ${repo.slug()}"
         .IssueMeta { repo } => "issue-meta ${repo.slug()}"
         .FindMeta { repo, kind, words } => "find-meta ${repo.slug()} ${kind.name()} ${std.text.ascii_lower_str(words.trim())}"
@@ -794,16 +799,30 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             let releases = each(v, "") { r => read_release(r) }
             .Releases { more: releases.len() == 20, releases }
         }
-        .Tickets { repo, pulls, search, page } => {
-            let (found, either_state) = repo_search(repo, pulls, search)
-            let r: Request = .Graph {
-                query: tickets_query(page), vars: [("q", found), ("a", "$either_state state:open"), ("b", "$either_state state:closed")],
+        .Tickets { repo, pulls, mixed, search, page } => {
+            let (found, either_state) = repo_search(repo, pulls, mixed, search)
+            let milestone = searched_milestone(search)
+            let asked = ListExtras {
+                active: mixed || !pulls,
+                pinned: page == 1 && is_unfiltered(pulls, mixed, search),
+                milestone: !milestone.is_empty(),
             }
-            let v = ask(r)?
+            let vars: Vec<(str, str)> = [("q", found), ("a", "$either_state state:open"), ("b", "$either_state state:closed")]
+            if asked.active { vars.push(("c", "$either_state $ACTIVE")) }
+            if asked.needs_repo() { vars.push(("o", repo.owner.clone())); vars.push(("n", repo.name.clone())) }
+            if asked.milestone { vars.push(("m", milestone.clone())) }
+            let v = ask(.Graph { query: tickets_query(page, asked), vars })?
             .Tickets {
-                tickets: tickets_of(v, repo), total: count(v, "data.found.issueCount"),
-                open: count(v, "data.open.issueCount"), closed: count(v, "data.closed.issueCount"),
+                tickets: tickets_of(v, "data.found.nodes", repo), total: count(v, "data.found.issueCount"),
+                open: count(v, "data.open.issueCount"), closed: count(v, "data.closed.issueCount"), active: count(v, "data.active.issueCount"),
+                pinned: tickets_of(v, "data.repository.pinnedIssues.nodes", repo), milestone: read_milestone_titled(v, milestone),
             }
+        }
+        .Milestone { repo, number } => {
+            let v = ask(graph(repo, "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){milestone(number:$number){$MILESTONE}}}"))?
+            let .Some(m) = at(v, "data.repository.milestone") else { fail .NotFound }
+            if count(m, "number") == 0 { fail .NotFound }
+            .Milestone { milestone: read_milestone(m) }
         }
         .TicketRefs { repo } => {
             let v = ask(graph(repo, "$TICKET_REFS $ACTOR"))?
@@ -1890,7 +1909,7 @@ priv const ORG_LANG_SAMPLE_NEXT: str = "query($$login:String!,$$cursor:String!){
 priv const REPO: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){name owner{login avatarUrl(size:80)} description homepageUrl isPrivate isArchived archivedAt hasIssuesEnabled isFork isTemplate stargazerCount forkCount parent{nameWithOwner} watchers{totalCount} issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount} licenseInfo{name spdxId} defaultBranchRef{name} repositoryTopics(first:20){nodes{topic{name}}} languages(first:20,orderBy:{field:SIZE,direction:DESC}){totalSize edges{size node{name color}}} releases(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{isDraft}} latestRelease{name tagName publishedAt} branches:refs(refPrefix:\"refs/heads/\"){totalCount} tags:refs(refPrefix:\"refs/tags/\"){totalCount} packages{totalCount} deployments{totalCount} codeOfConduct{name} securityPolicyUrl contributingGuidelines{url} viewerHasStarred viewerSubscription viewerPermission issueTypes(first:50){nodes{id name color isEnabled}}}}"
 priv const REPO_RELEASES_NEXT: str = "query($$o:String!,$$n:String!,$$cursor:String!){repository(owner:$$o,name:$$n){releases(first:100,after:$$cursor){pageInfo{hasNextPage endCursor} nodes{isDraft}}}}"
 priv const MILESTONE: str = "id number title state dueOn openIssueCount closedIssueCount"
-priv const ISSUE_META: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){hasIssuesEnabled viewerPermission labels(first:100,orderBy:{field:NAME,direction:ASC}){nodes{name color description} totalCount} assignableUsers(first:100){nodes{login name avatarUrl(size:80)} totalCount} milestones(first:50,states:OPEN,orderBy:{field:DUE_DATE,direction:ASC}){nodes{$MILESTONE} totalCount pageInfo{hasNextPage}} closedMilestones:milestones(first:20,states:CLOSED,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{$MILESTONE} totalCount pageInfo{hasNextPage}} issueTypes(first:50){nodes{id name color isEnabled}}}}"
+priv const ISSUE_META: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){hasIssuesEnabled viewerPermission labels(first:100,orderBy:{field:NAME,direction:ASC}){nodes{name color description} totalCount} assignableUsers(first:100){nodes{login name avatarUrl(size:80)} totalCount} milestones(first:50,states:OPEN,orderBy:{field:DUE_DATE,direction:ASC}){nodes{$MILESTONE} totalCount pageInfo{hasNextPage}} closedMilestones:milestones(first:20,states:CLOSED,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{$MILESTONE} totalCount pageInfo{hasNextPage}} issueTypes(first:50){nodes{id name color isEnabled}} planningStatuses(first:50){nodes{$STATUS}}}}"
 
 /// Those whose name holds `$q`. GitHub looks through all of them.
 priv fn find_meta_query(kind: MetaKind) -> str {
@@ -1912,18 +1931,38 @@ priv const TICKET_REF_NODE: str = "__typename ...on Issue{number title issueStat
 priv const REFS: str = "query($$o:String!,$$n:String!,$$q:String!){repository(owner:$$o,name:$$n){branches:refs(refPrefix:\"refs/heads/\",query:$$q,first:100,orderBy:{field:ALPHABETICAL,direction:ASC}){nodes{name}} tags:refs(refPrefix:\"refs/tags/\",query:$$q,first:100,orderBy:{field:TAG_COMMIT_DATE,direction:DESC}){nodes{name}}}}"
 priv const BLOB: str = "query($$o:String!,$$n:String!,$$e:String!,$$p:String!){repository(owner:$$o,name:$$n){blob:object(expression:$$e){__typename ...on Blob{byteSize isBinary isTruncated text oid}} tree:object(expression:$$p){...on Tree{entries{name mode}}}}}"
 
-/// A page of a list and the counts of both states. Only the advanced search knows `OR` between qualifiers. The labels
-/// and the people are as many as GitHub allows, since changing several at once goes by what each has.
-priv fn tickets_query(page: u64) -> str {
-    "query($$q:String!,$$a:String!,$$b:String!){found:search(query:$$q,type:ISSUE_ADVANCED,first:$TICKETS_PER_PAGE${page_cursor(page)}){issueCount nodes{__typename ...on Issue{id repository{nameWithOwner} number title issueState:state stateReason author{...A} createdAt closedAt labels(first:100){nodes{name color}} assignees(first:10){nodes{login name avatarUrl(size:80)}} comments{totalCount} milestone{title} closedByPullRequestsReferences(first:1){totalCount}} ...on PullRequest{id repository{nameWithOwner} number title prState:state isDraft author{...A} createdAt closedAt mergedAt reviewDecision labels(first:100){nodes{name color}} assignees(first:10){nodes{login name avatarUrl(size:80)}} totalCommentsCount milestone{title} closingIssuesReferences(first:1){totalCount} stack{size} stackEntry{position} commits(last:1){nodes{commit{statusCheckRollup{state contexts{totalCount checkRunCountsByState{state count} statusContextCountsByState{state count}}}}}}}}} open:search(query:$$a,type:ISSUE_ADVANCED,first:0){issueCount} closed:search(query:$$b,type:ISSUE_ADVANCED,first:0){issueCount}} $ACTOR"
+priv const STATUS: str = "id name category{key state stateReason}"
+priv const MILESTONE_HEAD: str = "number title description state dueOn progressPercentage openIssueCount closedIssueCount"
+
+/// What a list shows of an issue, and of a pull request. The labels and the people are as many as GitHub allows, since changing
+/// several at once goes by what each has.
+priv const LISTED_ISSUE: str = "id repository{nameWithOwner} number title issueState:state stateReason author{...A} createdAt closedAt labels(first:100){nodes{name color}} assignees(first:10){nodes{login name avatarUrl(size:80)}} comments{totalCount} milestone{title} closedByPullRequestsReferences(first:10,includeClosedPrs:true){totalCount} issueType{id name color} subIssuesSummary{total completed percentCompleted} blockedBy(first:1){totalCount} issueDependenciesSummary{blockedBy} status{$STATUS}"
+priv const LISTED_PULL: str = "id repository{nameWithOwner} number title prState:state isDraft author{...A} createdAt closedAt mergedAt reviewDecision labels(first:100){nodes{name color}} assignees(first:10){nodes{login name avatarUrl(size:80)}} totalCommentsCount milestone{title} closingIssuesReferences(first:1){totalCount} stack{size} stackEntry{position} commits(last:1){nodes{commit{statusCheckRollup{state contexts{totalCount checkRunCountsByState{state count} statusContextCountsByState{state count}}}}}}"
+
+/// What is asked for together with a page of a list.
+priv struct ListExtras { active: bool, pinned: bool, milestone: bool }
+
+priv fn ListExtras.needs_repo(x: ListExtras) -> bool { x.pinned || x.milestone }
+
+/// A page of a list and the counts of its states, in one request. Only the advanced search knows `OR` between qualifiers.
+priv fn tickets_query(page: u64, x: ListExtras) -> str {
+    let active = if x.active { " active:search(query:$$c,type:ISSUE_ADVANCED,first:0){issueCount}" } else { "" }
+    let pins = if x.pinned { "pinnedIssues(first:$MAX_PINS){nodes{issue{__typename $LISTED_ISSUE}}}" } else { "" }
+    // `query` finds titles with these words; the one that is just that is picked from them.
+    let milestone = if x.milestone { "milestones(first:20,query:$$m){nodes{$MILESTONE_HEAD}}" } else { "" }
+    let of_repo = if x.needs_repo() { " repository(owner:$$o,name:$$n){$pins$milestone}" } else { "" }
+    let vars = "$$q:String!,$$a:String!,$$b:String!${if x.active { ",$$c:String!" } else { "" }}${if x.needs_repo() { ",$$o:String!,$$n:String!" } else { "" }}${if x.milestone { ",$$m:String!" } else { "" }}"
+    "query($vars){found:search(query:$$q,type:ISSUE_ADVANCED,first:$TICKETS_PER_PAGE${page_cursor(page)}){issueCount nodes{__typename ...on Issue{$LISTED_ISSUE} ...on PullRequest{$LISTED_PULL}}} open:search(query:$$a,type:ISSUE_ADVANCED,first:0){issueCount} closed:search(query:$$b,type:ISSUE_ADVANCED,first:0){issueCount}$active$of_repo} $ACTOR"
 }
 
 priv const ISSUE_REF: str = "number title state stateReason repository{nameWithOwner}"
+/// An issue that another one has to do with, which can be taken out of that again.
+priv const ISSUE_LINK: str = "id $ISSUE_REF"
 priv const PR_REF: str = "number title state isDraft repository{nameWithOwner}"
-priv const EVENT_TYPES: str = "ISSUE_COMMENT,CLOSED_EVENT,REOPENED_EVENT,LABELED_EVENT,UNLABELED_EVENT,ASSIGNED_EVENT,UNASSIGNED_EVENT,CROSS_REFERENCED_EVENT,REFERENCED_EVENT,RENAMED_TITLE_EVENT,MILESTONED_EVENT,DEMILESTONED_EVENT,LOCKED_EVENT,UNLOCKED_EVENT,PINNED_EVENT,UNPINNED_EVENT,CONNECTED_EVENT,DISCONNECTED_EVENT,MARKED_AS_DUPLICATE_EVENT,UNMARKED_AS_DUPLICATE_EVENT,TRANSFERRED_EVENT,SUB_ISSUE_ADDED_EVENT,SUB_ISSUE_REMOVED_EVENT,PARENT_ISSUE_ADDED_EVENT,PARENT_ISSUE_REMOVED_EVENT,BLOCKED_BY_ADDED_EVENT,BLOCKED_BY_REMOVED_EVENT,BLOCKING_ADDED_EVENT,BLOCKING_REMOVED_EVENT"
+priv const EVENT_TYPES: str = "ISSUE_COMMENT,CLOSED_EVENT,REOPENED_EVENT,LABELED_EVENT,UNLABELED_EVENT,ASSIGNED_EVENT,UNASSIGNED_EVENT,CROSS_REFERENCED_EVENT,REFERENCED_EVENT,RENAMED_TITLE_EVENT,MILESTONED_EVENT,DEMILESTONED_EVENT,LOCKED_EVENT,UNLOCKED_EVENT,PINNED_EVENT,UNPINNED_EVENT,CONNECTED_EVENT,DISCONNECTED_EVENT,MARKED_AS_DUPLICATE_EVENT,UNMARKED_AS_DUPLICATE_EVENT,TRANSFERRED_EVENT,SUB_ISSUE_ADDED_EVENT,SUB_ISSUE_REMOVED_EVENT,PARENT_ISSUE_ADDED_EVENT,PARENT_ISSUE_REMOVED_EVENT,BLOCKED_BY_ADDED_EVENT,BLOCKED_BY_REMOVED_EVENT,BLOCKING_ADDED_EVENT,BLOCKING_REMOVED_EVENT,ISSUE_TYPE_ADDED_EVENT,ISSUE_TYPE_REMOVED_EVENT,ISSUE_TYPE_CHANGED_EVENT"
 priv const PULL_EVENT_TYPES: str = "PULL_REQUEST_REVIEW,PULL_REQUEST_COMMIT,MERGED_EVENT,HEAD_REF_FORCE_PUSHED_EVENT,HEAD_REF_DELETED_EVENT,HEAD_REF_RESTORED_EVENT,BASE_REF_CHANGED_EVENT,REVIEW_REQUESTED_EVENT,REVIEW_REQUEST_REMOVED_EVENT,REVIEW_DISMISSED_EVENT,READY_FOR_REVIEW_EVENT,CONVERT_TO_DRAFT_EVENT,AUTO_MERGE_ENABLED_EVENT,AUTO_MERGE_DISABLED_EVENT,DEPLOYED_EVENT,DEPLOYMENT_ENVIRONMENT_CHANGED_EVENT"
 priv fn event_fields() -> str {
-    "...on IssueComment{id databaseId author{...A} authorAssociation createdAt lastEditedAt editor{...A} body bodyHTML isMinimized minimizedReason viewerCanMinimize viewerCanUnminimize viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor $REACTION_GROUPS_FIELDS} ...on ClosedEvent{actor{...A} createdAt stateReason duplicateOf{__typename ...on Issue{$ISSUE_REF} ...on PullRequest{$PR_REF}} closer{__typename ...on PullRequest{$PR_REF} ...on Commit{oid abbreviatedOid repository{nameWithOwner}}}} ...on ReopenedEvent{actor{...A} createdAt} ...on LabeledEvent{actor{...A} createdAt label{name color}} ...on UnlabeledEvent{actor{...A} createdAt label{name color}} ...on AssignedEvent{actor{...A} createdAt assignee{__typename ...on User{login} ...on Bot{login}}} ...on UnassignedEvent{actor{...A} createdAt assignee{__typename ...on User{login} ...on Bot{login}}} ...on CrossReferencedEvent{actor{...A} createdAt source{__typename ...on Issue{$ISSUE_REF} ...on PullRequest{$PR_REF}}} ...on ReferencedEvent{actor{...A} createdAt commitRepository{nameWithOwner} commit{oid abbreviatedOid messageHeadline}} ...on RenamedTitleEvent{actor{...A} createdAt previousTitle currentTitle} ...on MilestonedEvent{actor{...A} createdAt milestoneTitle} ...on DemilestonedEvent{actor{...A} createdAt milestoneTitle} ...on LockedEvent{actor{...A} createdAt lockReason} ...on UnlockedEvent{actor{...A} createdAt} ...on PinnedEvent{actor{...A} createdAt} ...on UnpinnedEvent{actor{...A} createdAt} ...on ConnectedEvent{actor{...A} createdAt subject{__typename ...on Issue{$ISSUE_REF} ...on PullRequest{$PR_REF}}} ...on DisconnectedEvent{actor{...A} createdAt subject{__typename ...on Issue{$ISSUE_REF} ...on PullRequest{$PR_REF}}} ...on MarkedAsDuplicateEvent{actor{...A} createdAt canonical{__typename ...on Issue{$ISSUE_REF} ...on PullRequest{$PR_REF}} duplicate{__typename ...on Issue{$ISSUE_REF} ...on PullRequest{$PR_REF}}} ...on UnmarkedAsDuplicateEvent{actor{...A} createdAt canonical{__typename ...on Issue{$ISSUE_REF} ...on PullRequest{$PR_REF}} duplicate{__typename ...on Issue{$ISSUE_REF} ...on PullRequest{$PR_REF}}} ...on TransferredEvent{actor{...A} createdAt fromRepository{nameWithOwner}} ...on SubIssueAddedEvent{actor{...A} createdAt subIssue{$ISSUE_REF}} ...on SubIssueRemovedEvent{actor{...A} createdAt subIssue{$ISSUE_REF}} ...on ParentIssueAddedEvent{actor{...A} createdAt parent{$ISSUE_REF}} ...on ParentIssueRemovedEvent{actor{...A} createdAt parent{$ISSUE_REF}} ...on BlockedByAddedEvent{actor{...A} createdAt blockingIssue{$ISSUE_REF}} ...on BlockedByRemovedEvent{actor{...A} createdAt blockingIssue{$ISSUE_REF}} ...on BlockingAddedEvent{actor{...A} createdAt blockedIssue{$ISSUE_REF}} ...on BlockingRemovedEvent{actor{...A} createdAt blockedIssue{$ISSUE_REF}}"
+    "...on IssueComment{id databaseId author{...A} authorAssociation createdAt lastEditedAt editor{...A} body bodyHTML isMinimized minimizedReason viewerCanMinimize viewerCanUnminimize viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor $REACTION_GROUPS_FIELDS} ...on ClosedEvent{actor{...A} createdAt stateReason duplicateOf{__typename ...on Issue{$ISSUE_REF} ...on PullRequest{$PR_REF}} closer{__typename ...on PullRequest{$PR_REF} ...on Commit{oid abbreviatedOid repository{nameWithOwner}}}} ...on ReopenedEvent{actor{...A} createdAt} ...on LabeledEvent{actor{...A} createdAt label{name color}} ...on UnlabeledEvent{actor{...A} createdAt label{name color}} ...on AssignedEvent{actor{...A} createdAt assignee{__typename ...on User{login} ...on Bot{login}}} ...on UnassignedEvent{actor{...A} createdAt assignee{__typename ...on User{login} ...on Bot{login}}} ...on CrossReferencedEvent{actor{...A} createdAt source{__typename ...on Issue{$ISSUE_REF} ...on PullRequest{$PR_REF}}} ...on ReferencedEvent{actor{...A} createdAt commitRepository{nameWithOwner} commit{oid abbreviatedOid messageHeadline}} ...on RenamedTitleEvent{actor{...A} createdAt previousTitle currentTitle} ...on MilestonedEvent{actor{...A} createdAt milestoneTitle} ...on DemilestonedEvent{actor{...A} createdAt milestoneTitle} ...on LockedEvent{actor{...A} createdAt lockReason} ...on UnlockedEvent{actor{...A} createdAt} ...on PinnedEvent{actor{...A} createdAt} ...on UnpinnedEvent{actor{...A} createdAt} ...on ConnectedEvent{actor{...A} createdAt subject{__typename ...on Issue{$ISSUE_REF} ...on PullRequest{$PR_REF}}} ...on DisconnectedEvent{actor{...A} createdAt subject{__typename ...on Issue{$ISSUE_REF} ...on PullRequest{$PR_REF}}} ...on MarkedAsDuplicateEvent{actor{...A} createdAt canonical{__typename ...on Issue{$ISSUE_REF} ...on PullRequest{$PR_REF}} duplicate{__typename ...on Issue{$ISSUE_REF} ...on PullRequest{$PR_REF}}} ...on UnmarkedAsDuplicateEvent{actor{...A} createdAt canonical{__typename ...on Issue{$ISSUE_REF} ...on PullRequest{$PR_REF}} duplicate{__typename ...on Issue{$ISSUE_REF} ...on PullRequest{$PR_REF}}} ...on TransferredEvent{actor{...A} createdAt fromRepository{nameWithOwner}} ...on SubIssueAddedEvent{actor{...A} createdAt subIssue{$ISSUE_REF}} ...on SubIssueRemovedEvent{actor{...A} createdAt subIssue{$ISSUE_REF}} ...on ParentIssueAddedEvent{actor{...A} createdAt parent{$ISSUE_REF}} ...on ParentIssueRemovedEvent{actor{...A} createdAt parent{$ISSUE_REF}} ...on BlockedByAddedEvent{actor{...A} createdAt blockingIssue{$ISSUE_REF}} ...on BlockedByRemovedEvent{actor{...A} createdAt blockingIssue{$ISSUE_REF}} ...on BlockingAddedEvent{actor{...A} createdAt blockedIssue{$ISSUE_REF}} ...on BlockingRemovedEvent{actor{...A} createdAt blockedIssue{$ISSUE_REF}} ...on IssueTypeAddedEvent{actor{...A} createdAt issueType{name color}} ...on IssueTypeRemovedEvent{actor{...A} createdAt issueType{name color}} ...on IssueTypeChangedEvent{actor{...A} createdAt issueType{name color} prevIssueType{name color}}"
 }
 priv const PULL_EVENT_FIELDS: str = " ...on PullRequestReview{id databaseId author{...A} authorAssociation state createdAt submittedAt lastEditedAt editor{...A} body bodyHTML isMinimized minimizedReason viewerCanMinimize viewerCanUnminimize viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor $REACTION_GROUPS_FIELDS} ...on PullRequestCommit{commit{...C statusCheckRollup{state contexts{$CHECK_COUNTS}}}} ...on MergedEvent{actor{...A} createdAt mergeRefName commit{oid abbreviatedOid}} ...on HeadRefForcePushedEvent{actor{...A} createdAt ref{name} beforeCommit{oid abbreviatedOid} afterCommit{oid abbreviatedOid}} ...on HeadRefDeletedEvent{actor{...A} createdAt headRefName} ...on HeadRefRestoredEvent{actor{...A} createdAt} ...on BaseRefChangedEvent{actor{...A} createdAt previousRefName currentRefName} ...on ReviewRequestedEvent{actor{...A} createdAt requestedReviewer{__typename ...on User{login} ...on Bot{login} ...on Team{name}}} ...on ReviewRequestRemovedEvent{actor{...A} createdAt requestedReviewer{__typename ...on User{login} ...on Bot{login} ...on Team{name}}} ...on ReviewDismissedEvent{actor{...A} createdAt dismissalMessage previousReviewState pullRequestCommit{commit{oid abbreviatedOid}} review{databaseId author{...A}}} ...on ReadyForReviewEvent{actor{...A} createdAt} ...on ConvertToDraftEvent{actor{...A} createdAt} ...on AutoMergeEnabledEvent{actor{...A} createdAt} ...on AutoMergeDisabledEvent{actor{...A} createdAt reason reasonCode} ...on DeployedEvent{actor{...A} createdAt deployment{environment state latestStatus{state environmentUrl}}} ...on DeploymentEnvironmentChangedEvent{actor{...A} createdAt deploymentStatus{state environmentUrl deployment{environment}}}"
 
@@ -1933,11 +1972,11 @@ priv fn thread_query(number: u64, after: str) -> str {
     let shared = if after.is_empty() {
         "id databaseId number title state locked activeLockReason viewerCanClose viewerCanReopen viewerCanUpdate viewerCanReact viewerDidAuthor viewerCanAssign viewerCanLabel viewerCanSubscribe viewerSubscription author{...A} authorAssociation createdAt lastEditedAt editor{...A} body bodyHTML $REACTION_GROUPS_FIELDS labels(first:100){nodes{name color}} assignees(first:20){nodes{login name avatarUrl(size:80)}} milestone{title progressPercentage dueOn state} participants(first:100){totalCount nodes{login name avatarUrl(size:80)}} comments{totalCount}"
     } else { "number" }
-    let issue = if after.is_empty() { "stateReason isPinned viewerCanType issueType{name color} duplicateOf{$ISSUE_REF} parent{$ISSUE_REF} subIssuesSummary{total completed percentCompleted} subIssues(first:25){nodes{$ISSUE_REF}} blockedBy(first:20){nodes{$ISSUE_REF}} blocking(first:20){nodes{$ISSUE_REF}} linked:closedByPullRequestsReferences(first:10,includeClosedPrs:true){nodes{$PR_REF}}" } else { "" }
+    let issue = if after.is_empty() { "stateReason isPinned viewerCanType issueType{name color} viewerCanSetStatus status{$STATUS} duplicateOf{$ISSUE_REF} parent{$ISSUE_LINK} subIssuesSummary{total completed percentCompleted} subIssues(first:25){nodes{$ISSUE_LINK}} blockedBy(first:20){nodes{$ISSUE_LINK}} blocking(first:20){nodes{$ISSUE_LINK}} linked:closedByPullRequestsReferences(first:10,includeClosedPrs:true){nodes{$PR_REF}}" } else { "" }
     let pull = if after.is_empty() {
         "isDraft totalCommentsCount headRefName baseRefName headRefOid baseRefOid headRepositoryOwner{login} headRepository{nameWithOwner} headRef{name} additions deletions changedFiles commits{totalCount} mergedAt mergedBy{__typename login} reviewDecision mergeable mergeStateStatus viewerCanMergeAsAdmin viewerCanDeleteHeadRef viewerCanUpdateBranch canBeRebased mergeHeadline:viewerMergeHeadlineText(mergeType:MERGE) mergeBody:viewerMergeBodyText(mergeType:MERGE) squashHeadline:viewerMergeHeadlineText(mergeType:SQUASH) squashBody:viewerMergeBodyText(mergeType:SQUASH) baseRef{branchProtectionRule{requiresStatusChecks requiredStatusCheckContexts requiresConversationResolution requiresApprovingReviews requiredApprovingReviewCount} refUpdateRule{requiredStatusCheckContexts requiresConversationResolution requiredApprovingReviewCount} rules(first:100){nodes{type repositoryRuleset{enforcement} parameters{...on RequiredStatusChecksParameters{requiredStatusChecks{context}} ...on PullRequestParameters{requiredApprovingReviewCount requiredReviewThreadResolution}}}}} reviewThreads(first:100){totalCount nodes{isResolved}} linked:closingIssuesReferences(first:10){nodes{$ISSUE_REF}} reviewRequests(first:20){totalCount nodes{requestedReviewer{__typename ...on User{login userName:name userAvatarUrl:avatarUrl(size:80)} ...on Bot{login userAvatarUrl:avatarUrl(size:80)} ...on Mannequin{login userAvatarUrl:avatarUrl(size:80)} ...on Team{teamName:name teamSlug:slug teamAvatarUrl:avatarUrl(size:80)}}}} latestReviews(first:20){nodes{author{...A} state authorCanPushToRepository}} latestOpinionatedReviews(first:50){totalCount nodes{author{...A} state authorCanPushToRepository}} stack{number size baseRefName} stackEntry{position} revertUrl last:commits(last:1){nodes{commit{statusCheckRollup{state contexts{checkRunCount}} deployments(first:30,orderBy:{field:CREATED_AT,direction:DESC}){totalCount nodes{environment state createdAt latestStatus{state environmentUrl description createdAt}}}}}}"
     } else { "" }
-    let rules = if after.is_empty() { "viewerPermission mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed deleteBranchOnMerge viewerDefaultMergeMethod " } else { "" }
+    let rules = if after.is_empty() { "viewerPermission pinnedIssues(first:1){totalCount} mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed deleteBranchOnMerge viewerDefaultMergeMethod " } else { "" }
     let ev_fields = event_fields()
     "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){${rules}issueOrPullRequest(number:$number){__typename ...on Issue{$shared $issue events:timelineItems(first:100$start,itemTypes:[$EVENT_TYPES]){pageInfo{hasNextPage endCursor} nodes{__typename $ev_fields}}} ...on PullRequest{$shared $pull events:timelineItems(first:100$start,itemTypes:[$EVENT_TYPES,$PULL_EVENT_TYPES]){pageInfo{hasNextPage endCursor} nodes{__typename $ev_fields$PULL_EVENT_FIELDS}}}}}} $ACTOR $COMMIT"
 }

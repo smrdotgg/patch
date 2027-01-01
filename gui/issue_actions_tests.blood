@@ -31,6 +31,10 @@ fn said(words: str) -> str {
         ("unminimizeComment(", "{\"unminimizeComment\":{\"unminimizedComment\":$state}}"), ("minimizeComment(", "{\"minimizeComment\":{\"minimizedComment\":$state}}"),
         ("issue(number:3)", "{\"repository\":{\"issue\":{\"id\":\"I_3\"}}}"), ("issue(number:", "{\"repository\":{\"issue\":null}}"),
         ("closeIssue(", "{\"closeIssue\":{\"issue\":{\"state\":\"CLOSED\",\"stateReason\":\"DUPLICATE\",\"viewerCanReopen\":true}}}"),
+        ("setIssueStatus(", "{\"setIssueStatus\":{\"issue\":${moved(words)}}}"),
+        ("addSubIssue(", related(words, "addSubIssue", "subIssue")), ("removeSubIssue(", related(words, "removeSubIssue", "subIssue")),
+        ("addBlockedBy(", related(words, "addBlockedBy", "blockingIssue")), ("removeBlockedBy(", related(words, "removeBlockedBy", "blockingIssue")),
+        ("createIssue(", "{\"createIssue\":{\"issue\":{\"id\":\"I_31\",\"number\":31,\"title\":\"A new part\",\"state\":\"OPEN\",\"repository\":{\"nameWithOwner\":\"a/b\"}}}}"), ("name:$$n){id}", "{\"repository\":{\"id\":\"R_1\"}}"),
         ("search(", "{\"search\":{\"nodes\":[${ref(900, "An ancient zebra")}]}}"),
     ] { if words.contains(x.0) { return "{\"data\":${x.1}}" } }
     "{\"data\":{}}"
@@ -42,13 +46,31 @@ fn typed(words: str) -> str {
     "null"
 }
 
+/// An issue once it has the status that was asked for.
+fn moved(words: str) -> str {
+    for x in [("PS_todo", "Todo", "PLANNED", "OPEN", "null"), ("PS_doing", "In progress", "STARTED", "OPEN", "null"), ("PS_done", "Done", "COMPLETED", "CLOSED", "\"COMPLETED\""), ("PS_not", "Not planned", "NOT_PLANNED", "CLOSED", "\"NOT_PLANNED\"")] {
+        if words.contains("\"statusId\":\"${x.0}\"") {
+            return "{\"state\":\"${x.3}\",\"stateReason\":${x.4},\"viewerCanClose\":${x.3 == "OPEN"},\"viewerCanReopen\":${x.3 == "CLOSED"},\"status\":{\"id\":\"${x.0}\",\"name\":\"${x.1}\",\"category\":{\"key\":\"${x.2}\",\"state\":\"${x.3}\",\"stateReason\":${x.4}}}}"
+        }
+    }
+    "null"
+}
+
+/// The two issues that a mutation named, as GitHub gives them back.
+fn related(words: str, name: str, other: str) -> str {
+    let ids: Vec<str> = []
+    for key in ["\"a\":\"", "\"b\":\""] { let parts = words.split(key); ids.push(if parts.len() > 1 { parts[1].split("\"")[0].clone() } else { "" }) }
+    "{\"$name\":{\"issue\":{\"id\":\"${ids[0]}\"},\"$other\":{\"id\":\"${ids[1]}\"}}}"
+}
+
 fn ref(number: u64, title: str) -> str { "{\"__typename\":\"Issue\",\"number\":$number,\"title\":\"$title\",\"state\":\"OPEN\",\"updatedAt\":\"2026-01-02T00:00:00Z\",\"author\":{\"login\":\"bob\"}}" }
 
 fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
 fn who(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
 fn label(name: str) -> patch.Label { patch.Label { name: name.clone(), color: 0xFF0000, about: "" } }
 fn ticket(number: u64, title: str, is_pull: bool = false) -> patch.TicketRef { patch.TicketRef { number, title: title.clone(), is_pull, state: .Open } }
-fn tickets(search: str, pulls: bool = false) -> patch.Page { .Tickets { repo: repo(), pulls, search: search.clone(), page: 1 } }
+/// What is open with something, issues and pull requests alike.
+fn tickets(search: str) -> patch.Page { .Tickets { repo: repo(), pulls: false, mixed: true, search: search.clone(), page: 1 } }
 
 /// An issue of a repository that the person may write to.
 fn issue() -> patch.Thread {
@@ -325,13 +347,22 @@ test "locking can be left, and says when it failed" {
 test "an issue is pinned and unpinned, and a pull request can't be" {
     let w = open(issue())
     w.click("$SIDE/moderate/pin")
-    assert w.says("Unpin issue") && w.d.a.errands.len() == 1
-    assert w.serve()[0].contains("{pinIssue(") && w.thread().pinned
+    assert w.says("Unpin issue (0/3 pinned)") && w.d.a.errands.len() == 1
+    assert w.serve()[0].contains("{pinIssue(") && w.thread().pinned && w.says("Unpin issue (1/3 pinned)")
     w.click("$SIDE/moderate/pin")
     assert w.serve()[0].contains("unpinIssue(") && !w.thread().pinned
     w.click("$SIDE/moderate/pin")
     let _ = w.serve("pinIssue")
-    assert w.says("Couldn't pin the issue. Not today.") && w.says("Pin issue")
+    assert w.says("Couldn't pin the issue. Not today.") && w.says("Pin issue (0/3 pinned)")
+    // With three there is no room for another one, but one of them can go.
+    let w = open(patch.Thread { pins: 3, ..issue() })
+    assert w.says("Pin issue (3/3 pinned)")
+    w.click("$SIDE/moderate/pin")
+    w.d.a.act(.SetPinned { on: true })
+    assert w.d.a.errands.len() == 0
+    let w = open(patch.Thread { pins: 3, pinned: true, ..issue() })
+    w.click("$SIDE/moderate/pin")
+    assert w.serve()[0].contains("unpinIssue(") && w.says("Pin issue (2/3 pinned)")
     assert open(pull()).has("$SIDE/moderate/lock") && !open(pull()).has("$SIDE/moderate/pin")
     // Nor by those who can only triage or read, or in an archived repository.
     for permission in ["TRIAGE", "READ", ""] { assert !open(patch.Thread { permission: permission.clone(), ..issue() }).has("$SIDE/moderate") }
@@ -408,7 +439,8 @@ test "a label and a milestone lead to what is open with them" {
     assert found && w.d.a.page == tickets("is:open label:\"good first issue\"")
     let w = open(patch.Thread { milestone: "v1", ..pull() })
     w.click("$SIDE/Labels/#0/bug")
-    assert w.d.a.page == tickets("is:open label:bug", true)
+    // From a pull request it is the same list.
+    assert w.d.a.page == tickets("is:open label:bug")
 }
 
 test "the other participants show when they are asked for" {
@@ -418,9 +450,13 @@ test "the other participants show when they are asked for" {
     assert w.says("+48") && w.has("$side/#0/p0") && !w.says("Show fewer")
     w.click("$side/#3/more")
     // GitHub names no more than these.
-    assert !w.says("+48") && w.says("+33") && w.says("Show fewer")
+    assert !w.says("+48") && !w.says("+33") && w.says("Showing first 45 of 78 participants") && w.says("Show fewer")
     w.click("$side/fewer")
-    assert w.says("+48") && !w.says("Show fewer")
+    assert w.says("+48") && !w.says("Show fewer") && !w.texts().contains("Showing first")
+    // All of them are there.
+    let w = open(patch.Thread { participants: all.clone(), participant_count: 45, ..issue() })
+    w.click("$SIDE/45 participants/#3/more")
+    assert w.says("Show fewer") && !w.texts().contains("Showing first")
     // With nobody else there, the number is all there is.
     let w = open(patch.Thread { participants: [x.clone() for x in all[0..30]], participant_count: 78, ..issue() })
     w.click("$side/#3/more")

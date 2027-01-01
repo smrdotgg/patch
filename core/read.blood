@@ -31,6 +31,7 @@ priv fn read_issue_meta(v: std.json.Value) -> IssueMeta {
         types: read_issue_types(v),
         cut: read_meta_cuts(v),
         has_more_closed: has_more(v, "closedMilestones"),
+        statuses: [x.clone() for x in each(v, "planningStatuses.nodes", { s => read_issue_status(s) }) if !x.id.is_empty()],
     }
 }
 
@@ -229,6 +230,36 @@ priv fn read_repo(v: std.json.Value, extra_drafts: u64 = 0) -> RepoInfo {
 /// The types that an organization gives its issues, but for those that it turned off.
 priv fn read_issue_types(v: std.json.Value) -> Vec<IssueType> {
     [x.clone() for x in each(v, "issueTypes.nodes", { t => if has(t, "isEnabled") && !flag(t, "isEnabled") { IssueType { id: "", name: "" } } else { IssueType { id: text(t, "id"), name: text(t, "name"), color: text(t, "color") } } }) if !x.id.is_empty()]
+}
+
+priv fn read_issue_status(v: std.json.Value) -> IssueStatus {
+    let state: TicketState = if text(v, "category.state") != "CLOSED" { .Open } else {
+        match text(v, "category.stateReason") { "NOT_PLANNED" => .NotPlanned, "DUPLICATE" => .Duplicate, _ => .Closed }
+    }
+    IssueStatus { id: text(v, "id"), name: text(v, "name"), category: std.text.ascii_lower_str(text(v, "category.key")), state }
+}
+
+/// The status of an issue, which it may not have.
+priv fn read_status_of(v: std.json.Value) -> Option<IssueStatus> {
+    let .Some(s) = at(v, "status") else { return .None }
+    if text(s, "name").is_empty() { .None } else { .Some(read_issue_status(s)) }
+}
+
+priv fn read_milestone(v: std.json.Value) -> Milestone {
+    Milestone {
+        number: count(v, "number"), title: text(v, "title"), about: text(v, "description"), closed: text(v, "state") == "CLOSED", due: epoch(text(v, "dueOn")),
+        done: whole(v, "progressPercentage"), open_count: count(v, "openIssueCount"), closed_count: count(v, "closedIssueCount"),
+    }
+}
+
+/// The milestone called `title` among those that GitHub found for it. A search has no quotes inside a name.
+priv fn read_milestone_titled(v: std.json.Value, title: str) -> Option<Milestone> {
+    if title.is_empty() { return .None }
+    let want = std.text.ascii_lower_str(title)
+    for m in each(v, "data.repository.milestones.nodes", { m => read_milestone(m) }) {
+        if std.text.ascii_lower_str(m.title.replace("\"", "").trim()) == want { return .Some(m.clone()) }
+    }
+    .None
 }
 
 priv fn read_entry(v: std.json.Value) -> TreeEntry {
@@ -619,11 +650,14 @@ priv fn count_good(v: std.json.Value, path: str) -> u64 {
     n
 }
 
-/// The issues or pull requests that a search found in `repo`. Any from elsewhere are left out: a page of one repository
-/// would take them for its own by their number, and change another with it.
-priv fn tickets_of(v: std.json.Value, repo: RepoId) -> Vec<Ticket> {
+/// The issues or pull requests at `path` that are in `repo`. Any from elsewhere are left out: a page of one repository
+/// would take them for its own by their number, and change another with it. A pinned one is an `issue` in its node.
+priv fn tickets_of(v: std.json.Value, path: str, repo: RepoId) -> Vec<Ticket> {
     let home = std.text.ascii_lower_str(repo.slug())
-    let all = each(v, "data.found.nodes") { t => (std.text.ascii_lower_str(text(t, "repository.nameWithOwner")), read_ticket(t)) }
+    let all = each(v, path) { n =>
+        let t = at(n, "issue") ?? n
+        (std.text.ascii_lower_str(text(t, "repository.nameWithOwner")), read_ticket(t))
+    }
     [x.1.clone() for x in all if x.0 == home]
 }
 
@@ -644,6 +678,10 @@ priv fn read_ticket(v: std.json.Value) -> Ticket {
         comments, milestone: text(v, "milestone.title"), check, review: text(v, "reviewDecision"),
         linked: count(v, "closedByPullRequestsReferences.totalCount") + count(v, "closingIssuesReferences.totalCount"),
         id: text(v, "id"), checks, checks_good: good, stack_at: count(v, "stackEntry.position"), stack_size: count(v, "stack.size"),
+        issue_type: text(v, "issueType.name"), issue_type_color: text(v, "issueType.color"),
+        sub_total: count(v, "subIssuesSummary.total"), sub_done: count(v, "subIssuesSummary.completed"),
+        // An issue that is closed by now blocks nothing, and only the summary leaves those out.
+        blocked_by: count(v, if has(v, "issueDependenciesSummary.blockedBy") { "issueDependenciesSummary.blockedBy" } else { "blockedBy.totalCount" }), status: read_status_of(v),
     }
 }
 
@@ -777,7 +815,7 @@ priv fn read_review_state(s: str) -> ReviewState {
 priv fn read_linked_issue(v: std.json.Value, is_pull: bool) -> Option<Linked> {
     let n = count(v, "number")
     if n == 0 { return .None }
-    .Some(Linked { number: n, title: text(v, "title"), state: read_ticket_state(v), is_pull, repo: text(v, "repository.nameWithOwner") })
+    .Some(Linked { number: n, title: text(v, "title"), state: read_ticket_state(v), is_pull, repo: text(v, "repository.nameWithOwner"), id: text(v, "id") })
 }
 
 priv fn read_linked_list(v: std.json.Value, path: str, is_pull: bool) -> Vec<Linked> {
@@ -812,6 +850,8 @@ priv fn read_thread(v: std.json.Value, repo: RepoId) -> Thread {
         issue_type: if is_pull { "" } else { text(v, "issueType.name") },
         issue_type_color: if is_pull { "" } else { text(v, "issueType.color") },
         can_type: !is_pull && flag(v, "viewerCanType"),
+        status: if is_pull { .None } else { read_status_of(v) },
+        can_set_status: !is_pull && flag(v, "viewerCanSetStatus"),
         pinned: !is_pull && flag(v, "isPinned"),
         duplicate_of: if !is_pull && at(v, "duplicateOf") is .Some(d) { read_linked_issue(d, false) } else { .None },
         milestone_due: epoch(text(v, "milestone.dueOn")),
@@ -841,6 +881,7 @@ priv fn read_subscription(state: str) -> Option<SubscriptionState> {
 /// What the repository of a thread says: the person's role in it, and how it merges pull requests.
 priv fn read_rules(v: std.json.Value, mut t: Thread) {
     t.permission = text(v, "viewerPermission")
+    t.pins = count(v, "pinnedIssues.totalCount")
     let .Some(p) = move std.mem.replace(mut t.pull, .None) else { return }
     if flag(v, "mergeCommitAllowed") { p.merge_methods.push(.Merge) }
     if flag(v, "squashMergeAllowed") { p.merge_methods.push(.Squash) }
@@ -1144,6 +1185,33 @@ priv fn Say.issue_ref(mut s: Say, v: std.json.Value, cur_slug: str, is_pull_defa
     true
 }
 
+/// The kind of issue that a change of it names. One that the organization has since deleted has no name.
+priv fn Say.issue_type(mut s: Say, v: std.json.Value, field: str) {
+    let name = text(v, "$field.name")
+    if name.is_empty() { s.plain("deleted") } else { s.text.push(.Chip { name, color: issue_type_hex(text(v, "$field.color")) }) }
+}
+
+/// What changed between an issue and others: `added #1 Title and #2 Title as sub-issues`.
+fn Say.relation(mut s: Say, add: bool, kind: RelationKind, issues: Vec<Linked>, here: str) {
+    let n = issues.len()
+    let (before, after): (str, str) = match kind {
+        .SubIssue => if add { ("added ", if n == 1 { " as a sub-issue" } else { " as sub-issues" }) } else { (if n == 1 { "removed sub-issue " } else { "removed sub-issues " }, "") }
+        .Parent => if add { ("added ", if n == 1 { " as a parent issue" } else { " as parent issues" }) } else { (if n == 1 { "removed parent issue " } else { "removed parent issues " }, "") }
+        .BlockedBy => if add { ("marked this issue as blocked by ", "") } else { ("removed ", " as blocking this issue") }
+        .Blocking => if add { ("marked this issue as blocking ", "") } else { ("removed ", " as blocked by this issue") }
+    }
+    s.plain(before)
+    for i in 0..n {
+        if i > 0 { s.plain(if i + 1 < n { ", " } else if n > 2 { ", and " } else { " and " }) }
+        let x = issues[i]
+        let slug = either(x.repo, here)
+        let name = if same_repo_slug(slug, here) { "#${x.number}" } else { "$slug#${x.number}" }
+        s.text.push(.State { state: x.state, is_pull: x.is_pull })
+        s.link(if x.title.is_empty() { name } else { "${x.title} $name" }, if slug.is_empty() { "#${x.number}" } else { "https://github.com/$slug/issues/${x.number}" })
+    }
+    if !after.is_empty() { s.plain(after) }
+}
+
 priv fn read_named_actor(v: std.json.Value, field: str) -> Actor {
     let login = text(v, "$field.login")
     let kind: ActorKind = if text(v, "$field.__typename") == "Bot" || login.ends_with("[bot]") { .Bot } else { .Account }
@@ -1339,65 +1407,28 @@ priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull:
             if from_repo.is_empty() { s.plain("transferred this issue") }
             else { s.plain("transferred this issue from "); s.link(from_repo, "https://github.com/$from_repo") }
         }
-        "SubIssueAddedEvent" => {
+        "SubIssueAddedEvent" | "SubIssueRemovedEvent" | "ParentIssueAddedEvent" | "ParentIssueRemovedEvent"
+            | "BlockedByAddedEvent" | "BlockedByRemovedEvent" | "BlockingAddedEvent" | "BlockingRemovedEvent" => {
             sign = .Link
-            let .Some(sub) = at(v, "subIssue") else { return .None }
-            if count(sub, "number") == 0 { return .None }
-            s.plain("added ")
-            let _ = s.issue_ref(sub, cur_slug)
-            s.plain(" as a sub-issue")
+            let name = text(v, "__typename")
+            let (kind, field): (RelationKind, str) = if name.starts_with("SubIssue") { (.SubIssue, "subIssue") }
+                else if name.starts_with("ParentIssue") { (.Parent, "parent") }
+                else if name.starts_with("BlockedBy") { (.BlockedBy, "blockingIssue") }
+                else { (.Blocking, "blockedIssue") }
+            let .Some(node) = at(v, field) else { return .None }
+            let .Some(issue) = read_linked_issue(node, false) else { return .None }
+            let add = name.ends_with("AddedEvent")
+            s.relation(add, kind, [issue.clone()], cur_slug)
+            tally = .Some(.Relation { add, kind, issue: move issue })
         }
-        "SubIssueRemovedEvent" => {
-            sign = .Link
-            let .Some(sub) = at(v, "subIssue") else { return .None }
-            if count(sub, "number") == 0 { return .None }
-            s.plain("removed sub-issue ")
-            let _ = s.issue_ref(sub, cur_slug)
-        }
-        "ParentIssueAddedEvent" => {
-            sign = .Link
-            let .Some(par) = at(v, "parent") else { return .None }
-            if count(par, "number") == 0 { return .None }
-            s.plain("added ")
-            let _ = s.issue_ref(par, cur_slug)
-            s.plain(" as a parent issue")
-        }
-        "ParentIssueRemovedEvent" => {
-            sign = .Link
-            let .Some(par) = at(v, "parent") else { return .None }
-            if count(par, "number") == 0 { return .None }
-            s.plain("removed parent issue ")
-            let _ = s.issue_ref(par, cur_slug)
-        }
-        "BlockedByAddedEvent" => {
-            sign = .Link
-            let .Some(blk) = at(v, "blockingIssue") else { return .None }
-            if count(blk, "number") == 0 { return .None }
-            s.plain("marked this issue as blocked by ")
-            let _ = s.issue_ref(blk, cur_slug)
-        }
-        "BlockedByRemovedEvent" => {
-            sign = .Link
-            let .Some(blk) = at(v, "blockingIssue") else { return .None }
-            if count(blk, "number") == 0 { return .None }
-            s.plain("removed ")
-            let _ = s.issue_ref(blk, cur_slug)
-            s.plain(" as blocking this issue")
-        }
-        "BlockingAddedEvent" => {
-            sign = .Link
-            let .Some(blk) = at(v, "blockedIssue") else { return .None }
-            if count(blk, "number") == 0 { return .None }
-            s.plain("marked this issue as blocking ")
-            let _ = s.issue_ref(blk, cur_slug)
-        }
-        "BlockingRemovedEvent" => {
-            sign = .Link
-            let .Some(blk) = at(v, "blockedIssue") else { return .None }
-            if count(blk, "number") == 0 { return .None }
-            s.plain("removed ")
-            let _ = s.issue_ref(blk, cur_slug)
-            s.plain(" as blocked by this issue")
+        "IssueTypeAddedEvent" => { sign = .Tag; s.plain("added the "); s.issue_type(v, "issueType"); s.plain(" issue type") }
+        "IssueTypeRemovedEvent" => { sign = .Tag; s.plain("removed the "); s.issue_type(v, "issueType"); s.plain(" issue type") }
+        "IssueTypeChangedEvent" => {
+            sign = .Tag
+            s.plain("changed the issue type from ")
+            s.issue_type(v, "prevIssueType")
+            s.plain(" to ")
+            s.issue_type(v, "issueType")
         }
         "MergedEvent" => {
             sign = .Merged
