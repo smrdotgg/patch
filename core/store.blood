@@ -600,6 +600,8 @@ pub fn Store.prefetch_room(s: Store) -> u64 { MAX_PREFETCH_QUEUE - s.prefetch_qu
 /// Whether asking ahead of time would bring anything new: only when there is zero unexpired cache
 /// (neither in memory nor on disk) and nothing is already in flight or cooling off.
 priv fn Store.may_prefetch(s: Store, key: str, now_ms: u64) -> bool {
+    // What only admins may see is never asked for before they want to see it.
+    if key.starts_with("settings ") { return false }
     // Every job is in `inflight` from the moment it is queued.
     if s.active.contains(key) || s.inflight.contains(key) || s.retrying.contains(key) || s.prefetch_inflight.contains(key) { return false }
     if s.prefetch_failed.lookup(key) is .Some(until) && now_ms < until { return false }
@@ -666,8 +668,9 @@ priv fn Store.land_prefetch(mut s: Store, move l: Landed, now_ms: u64) {
             s.answers.insert(key, move answer)
             s.make_room()
         }
-        .Err(_) => {
+        .Err(why) => {
             if move disk is .Some(saved) { s.disk_delete_files.push(move saved.file) }
+            if why is .NotFound | .Refused { .. } | .SignedOut && s.answers.contains(key) { let _ = s.hydrated.insert(key.clone()) }
             s.prefetch_failed.insert(key, now_ms + PREFETCH_FAIL_MS)
         }
     }
@@ -772,7 +775,10 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
                 let _ = s.asked.remove(key)
                 return
             }
-            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, fresh_until_ms: prev_fresh, validated_epoch, unused_since, retries: 0, on_disk: prev_on_disk })
+            let denied = why is .NotFound | .Refused { .. } | .SignedOut
+            if denied && s.answers.contains(key) { let _ = s.hydrated.insert(key.clone()) }
+            let fresh_until_ms: u64 = if denied { 0 } else { prev_fresh }
+            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk: prev_on_disk })
             s.errors.insert(key, move why)
             s.make_room()
         }
@@ -1995,6 +2001,53 @@ pub fn Store.error(s: Store, q: Query) -> Option<view ApiError> {
     s.errors.get_view(key)
 }
 
+/// Whether GitHub itself said so since Patch was opened with this account, rather than the disk, and hasn't refused to since.
+pub fn Store.is_confirmed(s: Store, q: Query) -> bool {
+    let key = q.key()
+    s.answers.contains(key) && !s.hydrated.contains(key) && !(s.errors.get_view(key) is .Some(e) && e is .NotFound | .Refused { .. } | .SignedOut)
+}
+
+/// Has the next `sync` ask GitHub for what only the disk says, however new that is. Once for each visit if that fails.
+pub fn Store.distrust(mut s: Store, q: Query) {
+    let key = q.key()
+    if !s.hydrated.contains(key) || s.errors.contains(key) || s.retrying.contains(key) { return }
+    if s.asked.lookup(key) is .Some(a) && !a.loading { s.asked.insert(key, Asked { fresh_until_ms: 0, validated_epoch: 0, ..a }) }
+}
+
+/// Forgets all that is known of a repository under this name: it has another one now, or is gone.
+pub fn Store.forget_repo(mut s: Store, repo: RepoId) {
+    let slug = repo.slug()
+    // What no worker has taken yet isn't asked at all.
+    for q in s.jobs {
+        let key = q.key()
+        if !is_key_of(key, slug) { continue }
+        let _ = s.inflight.remove(key)
+        let _ = s.asked.remove(key)
+        if s.flying > 0 { s.flying -= 1 }
+    }
+    s.jobs = [q.clone() for q in s.jobs if !is_key_of(q.key(), slug)]
+    let keys: Vec<str> = []
+    s.asked.for_each { key, _ => if is_key_of(key, slug) { keys.push(key.clone()) } }
+    s.answers.for_each { key, _ => if is_key_of(key, slug) && !keys.contains(key) { keys.push(key.clone()) } }
+    s.disk.for_each { key, _ => if is_key_of(key, slug) && !keys.contains(key) { keys.push(key.clone()) } }
+    for key in keys {
+        // First, as it has what is on disk deleted.
+        s.outdate_key(key)
+        let _ = s.retrying.remove(key)
+        let _ = s.active.remove(key)
+        s.forget(key)
+    }
+    s.disk_loads = [q.clone() for q in s.disk_loads if !is_key_of(q.key(), slug)]
+    s.prefetch_queue = [q.clone() for q in s.prefetch_queue if !is_key_of(q.key(), slug)]
+    for key in s.prefetch_inflight.items_view() { if is_key_of(key, slug) { let _ = s.prefetch_stale.insert(key.clone()) } }
+}
+
+/// Whether a key is of a question about a repository. They all have its name second.
+priv fn is_key_of(key: str, slug: str) -> bool {
+    let p = key.split(" ")
+    p.len() > 1 && is_same_key(p[1], slug)
+}
+
 /// Why a question's latest fetch failed, even while a cached answer is still held.
 pub fn Store.refresh_error(s: Store, q: Query) -> Option<view ApiError> { s.errors.get_view(q.key()) }
 
@@ -2637,7 +2690,7 @@ priv fn run_throttled(cache_dir: str, net: NetworkDebug, q: Query, gen: u64) -> 
 priv fn run_cached(cache_dir: str, net: NetworkDebug, q: Query, gen: u64) -> Landed needs { GitHub, std.sys.Fs, std.sys.Clock } {
     let key = q.key()
     let saved: Option<DiskSaved> = .None
-    let result: Result<Answer, ApiError> = if cache_dir.is_empty() || net.cache_disabled() {
+    let result: Result<Answer, ApiError> = if cache_dir.is_empty() || net.cache_disabled() || q.is_secret() {
         try q.run()
     } else {
         match record_run(q) {
