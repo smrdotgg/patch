@@ -1,0 +1,670 @@
+/// Changing what a thread is: its title, who and what it is for, whether the person hears of it, and merging a pull
+/// request. What is here changes the app; `merge_form.blood` and `thread_side.blood` draw it.
+namespace patch_gui
+
+/// Something to change about a thread on GitHub.
+@derive(Eq)
+pub enum ThreadChange {
+    Merge { head: str, method: patch.MergeMethod, title: str, message: str }
+    /// Merges the base branch into the head, which is at `head`.
+    UpdateBranch { head: str }
+    Draft { on: bool }
+    DeleteBranch { repo: patch.RepoId, branch: str }
+    RestoreBranch { repo: patch.RepoId, branch: str, sha: str }
+    Title { is_pull: bool, title: str }
+    /// Only what differs: a thread may have more than was loaded.
+    Assignees { add: Vec<str>, remove: Vec<str> }
+    Labels { add: Vec<str>, remove: Vec<str> }
+    Milestone { to: Option<patch.MilestoneRef> }
+    Reviewers { add: Vec<str>, remove: Vec<str> }
+    Subscribe { on: bool }
+    /// Runs the jobs of a workflow run again.
+    Rerun { run: u64, failed_only: bool }
+}
+
+/// Where on the page a change is made, which is where it says what went wrong. Each makes one at a time.
+@derive(Copy, Eq, Show)
+pub enum ThreadPart { Merge, Title, Reviewers, Assignees, Labels, Milestone, Notifications, Checks }
+
+/// The name of its section beside the conversation, for those that have one.
+pub fn ThreadPart.label(p: ThreadPart) -> str {
+    match p {
+        .Merge => "Merge"
+        .Title => "Title"
+        .Reviewers => "Reviewers"
+        .Assignees => "Assignees"
+        .Labels => "Labels"
+        .Milestone => "Milestone"
+        .Notifications => "Notifications"
+        .Checks => "Checks"
+    }
+}
+
+/// A change that is on its way, by the number of its errand.
+pub struct Changing { pub errand: u64, pub at: Place, pub change: ThreadChange }
+
+/// Why a change failed.
+pub struct ChangeTrouble { pub at: Place, pub part: ThreadPart, pub title: str, pub why: str }
+
+/// What is filled in about a thread but not sent. Like a `Composer` it belongs to one thread, and stays until another
+/// one is opened.
+pub struct ThreadForm {
+    pub repo: Option<patch.RepoId> = .None
+    pub number: u64 = 0
+    /// The title being written.
+    pub renaming: Option<str> = .None
+    /// How the person chose to merge.
+    pub method: Option<patch.MergeMethod> = .None
+    /// Whether the commit is being written.
+    pub merging: bool = false
+    /// Whether to merge without what the branch's rules ask for.
+    pub bypass: bool = false
+    /// The head when the commit was opened for writing, which is the only one that it merges.
+    pub merge_sha: str = ""
+    /// What GitHub suggested for the two that follow.
+    pub suggested_title: str = ""
+    pub suggested_text: str = ""
+    pub title: str = ""
+    pub text: Writing = Writing {}
+    /// Whether the head branch was deleted here, which lets the person bring it back.
+    pub has_deleted: bool = false
+    /// The head that is about to get the base branch's commits.
+    pub old_head: str = ""
+    /// How often the thread was asked for again since something about it was unsettled.
+    pub polls: u64 = 0
+    /// The heads with what their checks came to that the thread was asked for again after.
+    pub settled: Vec<str> = []
+}
+
+/// What was chosen in an open list, and for each whether the thread is to have it. That holds also when the thread
+/// changes meanwhile. It is sent once the list closes.
+pub struct Picks { pub at: Option<Place> = .None, pub menu: Menu = Menu.None, pub wants: Vec<(str, bool)> = [] }
+
+/// After this many looks at an unsettled thread, a few seconds apart, GitHub won't settle it soon.
+pub const MOST_POLLS: u64 = 24
+
+pub fn ThreadChange.part(c: ThreadChange) -> ThreadPart {
+    match c {
+        .Merge { .. } | .UpdateBranch { .. } | .Draft { .. } | .DeleteBranch { .. } | .RestoreBranch { .. } => .Merge
+        .Title { .. } => .Title
+        .Assignees { .. } => .Assignees
+        .Labels { .. } => .Labels
+        .Milestone { .. } => .Milestone
+        .Reviewers { .. } => .Reviewers
+        .Subscribe { .. } => .Notifications
+        .Rerun { .. } => .Checks
+    }
+}
+
+priv fn ThreadChange.failed(c: ThreadChange) -> str {
+    match c {
+        .Merge { .. } => "Couldn't merge the pull request"
+        .UpdateBranch { .. } => "Couldn't update the branch"
+        .Draft { on } => if on { "Couldn't convert this to a draft" } else { "Couldn't mark this as ready for review" }
+        .DeleteBranch { .. } => "Couldn't delete the branch"
+        .RestoreBranch { .. } => "Couldn't restore the branch"
+        .Title { .. } => "Couldn't change the title"
+        .Assignees { .. } => "Couldn't change the assignees"
+        .Labels { .. } => "Couldn't change the labels"
+        .Milestone { .. } => "Couldn't change the milestone"
+        .Reviewers { .. } => "Couldn't change the reviewers"
+        .Subscribe { on } => if on { "Couldn't subscribe" } else { "Couldn't unsubscribe" }
+        .Rerun { .. } => "Couldn't re-run the jobs"
+    }
+}
+
+pub fn run_change(at: Place, subject: str, change: ThreadChange) -> Outcome needs { patch.GitHub } {
+    let result: Result<(), patch.ApiError> = match change {
+        .Merge { head, method, title, message } => try patch.merge_pull(at.repo, at.number, head, method, title, message)
+        .UpdateBranch { head } => try patch.update_pull_branch(subject, head)
+        .Draft { on } => try patch.set_pull_draft(subject, on)
+        .DeleteBranch { repo, branch } => try patch.delete_branch(repo, branch)
+        .RestoreBranch { repo, branch, sha } => try patch.restore_branch(repo, branch, sha)
+        .Title { is_pull, title } => try patch.update_thread_title(is_pull, subject, title)
+        .Assignees { add, remove } => try patch.set_thread_assignees(at.repo, at.number, add, remove)
+        .Labels { add, remove } => try patch.set_thread_labels(at.repo, at.number, add, remove)
+        .Milestone { to } => try patch.set_thread_milestone(at.repo, at.number, if to is .Some(m) { .Some(m.number) } else { .None })
+        .Reviewers { add, remove } => try patch.set_pull_reviewers(at.repo, at.number, add, remove)
+        .Subscribe { on } => try patch.update_subscription(subject, on)
+        .Rerun { run, failed_only } => try patch.rerun_jobs(at.repo, run, failed_only)
+    }
+    .Changed { at: at.clone(), change: change.clone(), result }
+}
+
+/// The thread on this page, on any of its tabs.
+pub fn App.open_thread(a: App) -> Option<Place> {
+    if a.page is .Thread { repo, number, .. } && !a.is_signed_out() { .Some(Place { repo: repo.clone(), number }) } else { .None }
+}
+
+/// What is on its way to change in a part of a thread.
+pub fn App.changing(a: App, repo: patch.RepoId, number: u64, part: ThreadPart) -> Option<ThreadChange> {
+    for c in a.changes { if c.at.number == number && c.at.repo == repo && c.change.part() == part { return .Some(c.change.clone()) } }
+    .None
+}
+
+pub fn App.change_trouble(a: App, repo: patch.RepoId, number: u64, part: ThreadPart) -> Option<(str, str)> {
+    for t in a.change_troubles { if t.at.number == number && t.at.repo == repo && t.part == part { return .Some((t.title.clone(), t.why.clone())) } }
+    .None
+}
+
+/// Has a worker change something, unless that part of the thread is being changed already.
+pub fn App.change(mut a: App, at: Place, move change: ThreadChange) {
+    let part = change.part()
+    if a.changing(at.repo, at.number, part) is .Some(_) { return }
+    let .Some(t) = a.store.thread(at.repo, at.number) else { return }
+    let subject = t.id.clone()
+    a.change_troubles.retain { x => !(x.at == at && x.part == part) }
+    let errand = a.run(.Change { at: at.clone(), subject, change: change.clone() })
+    a.changes.push(Changing { errand, at: at.clone(), change })
+}
+
+/// On a thread: starts over, unless what was filled in is for this one.
+pub fn App.start_form(mut a: App, repo: patch.RepoId, number: u64) {
+    a.form.polls = 0
+    if a.form.repo is .Some(r) && r == repo && a.form.number == number { a.form.text.body.focused = false; return }
+    let text = a.new_writing()
+    a.form = ThreadForm { repo: .Some(repo.clone()), number, text }
+    a.change_troubles.clear()
+}
+
+// The title.
+
+pub fn App.start_renaming(mut a: App) {
+    let .Some(at) = a.open_thread() else { return }
+    let .Some(t) = a.store.thread(at.repo, at.number) else { return }
+    if !t.opening.can_edit || a.changing(at.repo, at.number, .Title) is .Some(_) { return }
+    a.form.renaming = .Some(t.title.clone())
+    a.focus = .At { id: a.thread_id().child("top").child("title").child("edit").child("field") }
+    a.chores.push(.Top { offset: 0.0 })
+}
+
+pub fn App.stop_renaming(mut a: App) {
+    let .Some(at) = a.open_thread() else { return }
+    if a.changing(at.repo, at.number, .Title) is .Some(_) { return }
+    a.form.renaming = .None
+    a.change_troubles.retain { x => x.part != .Title }
+}
+
+pub fn App.is_saving_title(a: App) -> bool { a.open_thread() is .Some(at) && a.changing(at.repo, at.number, .Title) is .Some(_) }
+
+pub fn App.save_title(mut a: App) {
+    let .Some(at) = a.open_thread() else { return }
+    let .Some(typed) = a.form.renaming.clone() else { return }
+    let .Some(t) = a.store.thread(at.repo, at.number) else { return }
+    let title = typed.trim()
+    if title.is_empty() { return }
+    if title == t.title { a.stop_renaming(); return }
+    a.change(at, .Title { is_pull: t.pull is .Some(_), title: title.clone() })
+}
+
+// The lists beside the conversation.
+
+/// Which part of a thread a list is for, if any.
+pub fn Menu.part(m: Menu) -> Option<ThreadPart> {
+    match m { .Reviewers => .Some(.Reviewers), .Assignees => .Some(.Assignees), .Labels => .Some(.Labels), .Milestone => .Some(.Milestone), _ => .None }
+}
+
+/// Whether the person may change a part of a thread. Only those who triage have a say in milestones, as in labels.
+pub fn can_pick(t: patch.Thread, part: ThreadPart) -> bool {
+    match part {
+        .Reviewers => t.can_assign && t.pull is .Some(_) && t.state is .Open | .Draft
+        .Assignees => t.can_assign
+        .Labels | .Milestone => t.can_label
+        _ => false
+    }
+}
+
+/// Whether the open menu, one of those that change a thread, is drawn.
+pub fn App.change_menu_visible(a: App) -> bool {
+    let .Thread { repo, number, tab: .Talk, .. } = a.page else { return false }
+    let .Some(t) = a.store.thread(repo, number) else { return false }
+    if a.menu == .MergeMethod { return a.merge_offer(repo, t) is .Some(o) && o.methods.len() > 1 && !a.form.merging && !o.is_busy }
+    if a.menu.part() is .Some(part) { can_pick(t, part) && a.changing(repo, number, part) is .None } else { false }
+}
+
+/// The people who were asked to review and haven't yet. Teams are left out, as nobody can be picked for them.
+priv fn requested(p: patch.Pull) -> Vec<str> { [r.who.login.clone() for r in p.reviewers if r.state is .None && r.who.kind != .Name] }
+
+/// What a thread has of what a list is for.
+priv fn had(t: patch.Thread, part: ThreadPart) -> Vec<str> {
+    match part {
+        .Reviewers => if t.pull is .Some(p) { requested(p) } else { [] }
+        .Assignees => [x.login.clone() for x in t.assignees]
+        .Labels => [x.name.clone() for x in t.labels]
+        .Milestone => if t.milestone.is_empty() { [] } else { [t.milestone.clone()] }
+        _ => []
+    }
+}
+
+priv fn apply(mut list: Vec<str>, add: Vec<str>, remove: Vec<str>) {
+    list.retain { x => !remove.contains(x) }
+    for x in add { if !list.contains(x) { list.push(x.clone()) } }
+}
+
+/// What the person wants the thread to have, or not to have.
+priv fn wanted(wants: Vec<(str, bool)>, on: bool) -> Vec<str> { [w.0.clone() for w in wants if w.1 == on] }
+
+/// The same as it will be once what was picked has arrived.
+pub fn App.picked(a: App, repo: patch.RepoId, t: patch.Thread, part: ThreadPart) -> Vec<str> {
+    let out = had(t, part)
+    if a.changing(repo, t.number, part) is .Some(c) {
+        match c {
+            .Milestone { to } => return if to is .Some(m) { [m.title.clone()] } else { [] }
+            .Reviewers { add, remove } | .Assignees { add, remove } | .Labels { add, remove } => apply(mut out, add, remove)
+            _ => {}
+        }
+        return out
+    }
+    if a.picks.menu.part() == .Some(part) && a.picks.at is .Some(at) && at.number == t.number && at.repo == repo { apply(mut out, wanted(a.picks.wants, true), wanted(a.picks.wants, false)) }
+    out
+}
+
+/// Starts to pick from the list that was just opened.
+pub fn App.start_picks(mut a: App) {
+    let .Some(at) = a.open_thread() else { return }
+    if a.menu.part() is .Some(_) { a.picks = Picks { at: .Some(at), menu: a.menu } }
+}
+
+/// Turns one of the list around from how it shows.
+pub fn App.pick_item(mut a: App, name: str) {
+    if a.picks.menu == .None || a.picks.menu != a.menu { return }
+    let .Some(part) = a.picks.menu.part() else { return }
+    let .Some(at) = a.picks.at.clone() else { return }
+    let .Some(t) = a.store.thread(at.repo, at.number) else { return }
+    let on = !a.picked(at.repo, t, part).contains(name)
+    a.picks.wants.retain { w => w.0 != name }
+    a.picks.wants.push((name.clone(), on))
+}
+
+/// A thread has one milestone, so choosing it closes the list. The one it has already is taken away.
+pub fn App.pick_milestone(mut a: App, m: patch.MilestoneRef) {
+    if a.picks.menu != .Milestone { return }
+    let .Some(at) = std.mem.replace(mut a.picks, Picks {}).at else { return }
+    a.set_menu(.None)
+    let .Some(t) = a.store.thread(at.repo, at.number) else { return }
+    let is_on = t.milestone == m.title
+    a.change(at, .Milestone { to: if is_on { .None } else { .Some(m.clone()) } })
+}
+
+/// Sends what was picked in a list that closes.
+pub fn App.send_picks(mut a: App) {
+    let Picks { at, menu, wants } = std.mem.replace(mut a.picks, Picks {})
+    if wants.is_empty() { return }
+    let .Some(at) = at else { return }
+    let .Some(part) = menu.part() else { return }
+    let .Some(t) = a.store.thread(at.repo, at.number) else { return }
+    // Somebody else may have done some of it meanwhile.
+    let was = had(t, part)
+    let add = [x.clone() for x in wanted(wants, true) if !was.contains(x)]
+    let remove = [x.clone() for x in wanted(wants, false) if was.contains(x)]
+    if add.is_empty() && remove.is_empty() { return }
+    match part {
+        .Assignees => a.change(at, .Assignees { add, remove })
+        .Labels => a.change(at, .Labels { add, remove })
+        .Reviewers => a.change(at, .Reviewers { add, remove })
+        _ => {}
+    }
+}
+
+/// Who a login is, as far as it is known here.
+pub fn App.actor_of(a: App, repo: patch.RepoId, t: patch.Thread, login: str) -> patch.Actor {
+    for x in t.assignees { if x.login == login { return x.clone() } }
+    if t.pull is .Some(p) { for r in p.reviewers { if r.who.login == login { return r.who.clone() } } }
+    if a.store.issue_meta(repo) is .Some(meta) { for x in meta.assignees { if x.login == login { return x.clone() } } }
+    patch.Actor { login: login.clone(), avatar: "" }
+}
+
+pub fn App.label_of(a: App, repo: patch.RepoId, t: patch.Thread, name: str) -> patch.Label {
+    for x in t.labels { if x.name == name { return x.clone() } }
+    if a.store.issue_meta(repo) is .Some(meta) { for x in meta.labels { if x.name == name { return x.clone() } } }
+    patch.Label { name: name.clone(), color: 0x8B949E, about: "" }
+}
+
+/// The reviewers as they will be. Someone who is asked again shows only as that.
+pub fn App.shown_reviewers(a: App, repo: patch.RepoId, t: patch.Thread) -> Vec<patch.Reviewer> {
+    let .Some(p) = t.pull else { return [] }
+    let asked = a.picked(repo, t, .Reviewers)
+    let out: Vec<patch.Reviewer> = []
+    for r in p.reviewers { if r.who.kind == .Name || r.state is .Some(_) && !asked.contains(r.who.login) { out.push(r.clone()) } }
+    for login in asked { out.push(patch.Reviewer { who: a.actor_of(repo, t, login), state: .None }) }
+    out
+}
+
+pub fn App.set_subscribed(mut a: App, on: bool) { if a.open_thread() is .Some(at) { a.change(at, .Subscribe { on }) } }
+
+pub fn App.rerun(mut a: App, run: u64, failed_only: bool) { if a.open_thread() is .Some(at) { a.change(at, .Rerun { run, failed_only }) } }
+
+// Merging.
+
+/// What the person can do to merge a pull request.
+pub struct MergeOffer {
+    pub methods: Vec<patch.MergeMethod>
+    pub method: patch.MergeMethod
+    /// Whether rules stand in the way that the person may pass over.
+    pub asks: bool
+    pub is_ready: bool
+    /// Whether something about the merge is on its way.
+    pub is_busy: bool
+}
+
+pub fn App.is_archived(a: App, repo: patch.RepoId) -> bool { a.store.repo(repo) is .Some(info) && info.is_archived }
+
+/// None where the person has no say in it, or nothing is left to merge.
+pub fn App.merge_offer(a: App, repo: patch.RepoId, t: patch.Thread) -> Option<MergeOffer> {
+    let .Some(p) = t.pull else { return .None }
+    if !(t.state is .Open | .Draft) || p.merge_methods.len() == 0 || a.is_archived(repo) || !(patch.can_write(t.permission) || p.can_bypass) { return .None }
+    let chosen = a.form.method ?? p.merge_methods[0]
+    let method = if p.merge_methods.contains(chosen) { chosen } else { p.merge_methods[0] }
+    let is_draft = t.state == .Draft || p.merge_state == "DRAFT"
+    let has_conflicts = p.mergeable == "CONFLICTING" || p.merge_state == "DIRTY"
+    let is_held = !is_draft && !has_conflicts && p.merge_state is "BLOCKED" | "BEHIND"
+    let asks = is_held && p.can_bypass
+    let is_open = if is_held { asks && a.form.bypass } else { !is_draft && !has_conflicts && p.merge_state is "CLEAN" | "UNSTABLE" | "HAS_HOOKS" }
+    .Some(MergeOffer {
+        methods: p.merge_methods.clone(), method, asks,
+        is_ready: is_open && (method != .Rebase || p.can_rebase) && !p.head_oid.is_empty(),
+        is_busy: a.changing(repo, t.number, .Merge) is .Some(_),
+    })
+}
+
+/// The open pull request on this page, and what can be done to merge it.
+priv fn App.to_merge(a: App) -> Option<(Place, patch.Thread, patch.Pull)> {
+    let .Some(at) = a.open_thread() else { return .None }
+    let .Some(t) = a.store.thread(at.repo, at.number) else { return .None }
+    let .Some(p) = t.pull else { return .None }
+    let found = t.to_owned()
+    .Some((at, move found, p.clone()))
+}
+
+priv fn commit_words(p: patch.Pull, m: patch.MergeMethod) -> (str, str) {
+    match m {
+        .Merge => (p.merge_title.clone(), p.merge_message.clone())
+        .Squash => (p.squash_title.clone(), p.squash_message.clone())
+        .Rebase => ("", "")
+    }
+}
+
+/// Fills in the commit that GitHub suggests.
+priv fn App.suggest_commit(mut a: App, p: patch.Pull, m: patch.MergeMethod) {
+    let (title, message) = commit_words(p, m)
+    let text = pad_clean(message)
+    a.form.suggested_title = title.clone()
+    a.form.suggested_text = text.clone()
+    a.form.title = title
+    a.form.text = a.new_writing(Pad { text })
+}
+
+pub fn App.pick_method(mut a: App, method: patch.MergeMethod) {
+    a.set_menu(.None)
+    if a.to_merge() is .Some(_) && a.merge_offer_here() is .Some(o) && o.methods.contains(method) { a.form.method = .Some(method) }
+}
+
+priv fn App.merge_offer_here(a: App) -> Option<MergeOffer> {
+    let .Some(x) = a.to_merge() else { return .None }
+    a.merge_offer(x.0.repo, x.1)
+}
+
+/// Opens the commit for writing.
+pub fn App.start_merge(mut a: App) {
+    let .Some(x) = a.to_merge() else { return }
+    let .Some(o) = a.merge_offer(x.0.repo, x.1) else { return }
+    if !o.is_ready || o.is_busy || a.form.merging { return }
+    a.set_menu(.None)
+    a.form.merging = true
+    a.form.merge_sha = x.2.head_oid.clone()
+    a.form.method = .Some(o.method)
+    a.change_troubles.retain { t => t.part != .Merge }
+    a.suggest_commit(x.2, o.method)
+    if o.method != .Rebase { a.focus = .At { id: a.merge_form_id().child("field") } }
+}
+
+pub fn App.cancel_merge(mut a: App) {
+    if a.merge_offer_here() is .Some(o) && o.is_busy { return }
+    a.form.merging = false
+    a.change_troubles.retain { t => t.part != .Merge }
+    a.form.text = a.new_writing()
+}
+
+pub fn App.confirm_merge(mut a: App) {
+    let .Some(x) = a.to_merge() else { return }
+    let .Some(o) = a.merge_offer(x.0.repo, x.1) else { return }
+    if !a.form.merging || !o.is_ready || o.is_busy || a.is_form_outdated(x.2) { return }
+    a.change(x.0, .Merge { head: a.form.merge_sha.clone(), method: o.method, title: a.form.title.trim().clone(), message: a.form.text.body.text.clone() })
+    a.ask()
+}
+
+/// Whether the head isn't the one that the person was about to merge.
+pub fn App.is_form_outdated(a: App, p: patch.Pull) -> bool { a.form.merging && a.form.merge_sha != p.head_oid }
+
+/// Has the commit that is being written merge the head as it is now. What GitHub suggests for that replaces what it
+/// suggested before, but not what the person wrote.
+pub fn App.take_head(mut a: App) {
+    let .Some(x) = a.to_merge() else { return }
+    let .Some(o) = a.merge_offer(x.0.repo, x.1) else { return }
+    if !a.form.merging || o.is_busy { return }
+    a.form.merge_sha = x.2.head_oid.clone()
+    a.change_troubles.retain { t => t.part != .Merge }
+    if a.form.title == a.form.suggested_title && a.form.text.body.text == a.form.suggested_text { a.suggest_commit(x.2, o.method) }
+}
+
+pub fn App.set_draft(mut a: App, on: bool) {
+    let .Some(x) = a.to_merge() else { return }
+    if !x.1.opening.can_edit || (x.1.state == .Draft) == on || !(x.1.state is .Open | .Draft) { return }
+    a.form.merging = false
+    a.change(x.0, .Draft { on })
+}
+
+pub fn App.update_branch(mut a: App) {
+    let .Some(x) = a.to_merge() else { return }
+    if !x.2.can_update_branch || x.2.head_oid.is_empty() { return }
+    a.change(x.0, .UpdateBranch { head: x.2.head_oid.clone() })
+}
+
+/// The repository that the head branch is in. None where GitHub doesn't say, as when a fork is gone: a branch of the
+/// same name may be somebody else's.
+priv fn head_repo(p: patch.Pull) -> Option<patch.RepoId> { if p.head_repo.is_empty() { .None } else { patch.RepoId.parse(p.head_repo) } }
+
+/// What can be done about the head branch of a pull request that is over: delete it, or restore it once it is gone.
+pub fn App.branch_change(a: App, repo: patch.RepoId, t: patch.Thread, p: patch.Pull, is_gone: bool) -> Option<ThreadChange> {
+    let .Some(home) = head_repo(p) else { return .None }
+    if p.head.is_empty() || a.is_archived(repo) { return .None }
+    if !is_gone { return if p.can_delete_head { .Some(.DeleteBranch { repo: home, branch: p.head.clone() }) } else { .None } }
+    let may = a.form.has_deleted || home == repo && patch.can_write(t.permission)
+    if may && !p.head_oid.is_empty() { .Some(.RestoreBranch { repo: home, branch: p.head.clone(), sha: p.head_oid.clone() }) } else { .None }
+}
+
+/// Whether the head branch is gone. The last that the timeline says of it counts too.
+pub fn is_head_gone(p: patch.Pull, deleted_event: bool) -> bool { !p.head_exists || deleted_event }
+
+pub fn App.turn_branch(mut a: App) {
+    let .Some(x) = a.to_merge() else { return }
+    if x.1.state is .Open | .Draft { return }
+    let deleted = a.says_deleted(x.0.repo, x.0.number)
+    if a.branch_change(x.0.repo, x.1, x.2, is_head_gone(x.2, deleted)) is .Some(c) { a.change(x.0, c) }
+}
+
+/// Whether the last that the timeline says of the head branch is that it was deleted.
+pub fn App.says_deleted(a: App, repo: patch.RepoId, number: u64) -> bool {
+    let out = false
+    a.store.each_event(repo, number) { _, e =>
+        if e is .Note { sign: .Branch, text, .. } {
+            let words = patch.plain(text)
+            if words.contains("deleted the") { out = true } else if words.contains("restored the branch") { out = false }
+        }
+    }
+    out
+}
+
+/// Whether GitHub is still working something out about the pull request on this page, so that it is asked again.
+pub fn App.is_unsettled(a: App) -> bool {
+    let .Thread { repo, number, tab: .Talk, .. } = a.page else { return false }
+    if a.form.polls >= MOST_POLLS { return false }
+    let .Some(t) = a.store.thread(repo, number) else { return false }
+    let .Some(p) = t.pull else { return false }
+    t.state is .Open | .Draft && (a.is_updating_branch(p) || t.state == .Open && (p.mergeable == "UNKNOWN" || p.merge_state == "UNKNOWN"))
+}
+
+// What follows from new commits, and from checks that end.
+
+/// The last commit of the pull request on this page.
+pub fn App.head_here(a: App) -> str {
+    if a.page is .Thread { repo, number, .. } && a.store.thread(repo, number) is .Some(t) && t.pull is .Some(p) { p.head_oid.clone() } else { "" }
+}
+
+/// What the checks of the pull request on this page came to, or nothing before they have loaded.
+pub fn App.checks_here(a: App) -> str {
+    let .Thread { repo, number, .. } = a.page else { return "" }
+    let .Some(.Checks { checks, .. }) = a.store.look(.PullChecks { repo: repo.clone(), number }) else { return "" }
+    std.text.join(["${c.name} ${c.run} ${c.job} ${c.check} ${c.ended}" for c in checks], "\n")
+}
+
+/// Asks again for what an answer that just came says is out of date: the checks when there is another head, and whether
+/// the pull request can be merged when its checks have ended. `was_head` and `was_checks` are from before the answer.
+pub fn App.follow_head(mut a: App, was_head: str, was_checks: str) {
+    let .Thread { repo, number, .. } = a.page else { return }
+    let (repo, number) = (repo.clone(), number)
+    let head = a.head_here()
+    if !was_head.is_empty() && head != was_head {
+        a.store.outdate(.PullChecks { repo: repo.clone(), number })
+        a.form.polls = 0
+        return
+    }
+    let now = a.checks_here()
+    if head.is_empty() || now.is_empty() || now == was_checks { return }
+    let .Some(t) = a.store.thread(repo, number) else { return }
+    let .Some(p) = t.pull else { return }
+    if t.state != .Open || !(p.merge_state is "BLOCKED" | "UNKNOWN") { return }
+    let .Some(.Checks { checks, .. }) = a.store.look(.PullChecks { repo: repo.clone(), number }) else { return }
+    let (_, bad, live, _) = patch.tally_checks(checks)
+    if live > 0 { return }
+    // The first that are seen tell something new only if the thread doesn't know of them yet.
+    if was_checks.is_empty() && !p.check.is_live() && p.check != .None && (p.check != .Failed || bad > 0) { return }
+    let seen = "$head\n$now"
+    if a.form.settled.contains(seen) { return }
+    a.form.settled.push(seen)
+    a.store.outdate(.Thread { repo, number })
+}
+
+/// Whether the head is to get the base branch's commits, which GitHub does some time after it said so.
+pub fn App.is_updating_branch(a: App, p: patch.Pull) -> bool { !a.form.old_head.is_empty() && a.form.old_head == p.head_oid && a.form.polls < MOST_POLLS }
+
+/// An event as GitHub will have it, for a timeline that is there to its end.
+priv fn note_branch(mut t: patch.Thread, by: Option<patch.Actor>, now: i64, words: Vec<patch.Inline>) {
+    if t.more.is_empty() && by is .Some(x) { t.events.push(.Note { sign: .Branch, by: x.clone(), at: now, text: words.clone() }) }
+}
+
+priv fn said(words: str, marks: u8 = 0) -> patch.Inline { .Text { text: words.clone(), marks, link: "" } }
+
+/// Takes what came of a change. The page shows it before GitHub has told the rest.
+pub fn App.report_change(mut a: App, id: u64, at: Place, change: ThreadChange, result: Result<(), patch.ApiError>) {
+    a.changes.retain { c => c.errand != id }
+    let is_mine = a.form.number == at.number && a.form.repo is .Some(r) && r == at.repo
+    let turns = change is .Merge { .. } | .Draft { .. }
+    if result is .Err(e) {
+        a.change_troubles.push(ChangeTrouble { at: at.clone(), part: change.part(), title: change.failed(), why: e.message() })
+        if !(change is .Rerun { .. }) { a.doubt(at, turns) }
+        return
+    }
+    let me: Option<patch.Actor> = if a.store.look(.Me) is .Some(.Me { me }) { .Some(me.clone()) } else { .None }
+    let now = a.now
+    match change {
+        .Merge { .. } => {
+            if is_mine { a.form.merging = false; a.form.bypass = false }
+            let _ = a.store.change_thread(at.repo, at.number, true) { mut t =>
+                t.state = .Merged
+                t.can_close = false
+                t.can_reopen = false
+                let .Some(p) = std.mem.replace(mut t.pull, .None) else { return }
+                if me is .Some(x) { p.merged_by = x.login.clone(); p.merged_by_kind = x.kind }
+                p.merged_at = now
+                if p.deletes_branch { p.head_exists = false }
+                t.pull = .Some(move p)
+            }
+        }
+        .Draft { on } => {
+            let _ = a.store.change_thread(at.repo, at.number, true) { mut t =>
+                t.state = if on { .Draft } else { .Open }
+                let .Some(p) = std.mem.replace(mut t.pull, .None) else { return }
+                p.merge_state = if on { "DRAFT" } else { "UNKNOWN" }
+                t.pull = .Some(move p)
+            }
+        }
+        .UpdateBranch { head } => if is_mine { a.form.old_head = head.clone(); a.form.polls = 0 }
+        .DeleteBranch { branch, .. } => {
+            if is_mine { a.form.has_deleted = true }
+            let _ = a.store.change_thread(at.repo, at.number, false) { mut t =>
+                note_branch(mut t, me, now, [said("deleted the "), said(branch, patch.CODE), said(" branch")])
+                let .Some(p) = std.mem.replace(mut t.pull, .None) else { return }
+                p.head_exists = false
+                t.pull = .Some(move p)
+            }
+        }
+        .RestoreBranch { .. } => {
+            let _ = a.store.change_thread(at.repo, at.number, false) { mut t =>
+                note_branch(mut t, me, now, [said("restored the branch")])
+                let .Some(p) = std.mem.replace(mut t.pull, .None) else { return }
+                p.head_exists = true
+                p.can_delete_head = true
+                t.pull = .Some(move p)
+            }
+        }
+        .Title { title, .. } => {
+            if is_mine { a.form.renaming = .None }
+            let _ = a.store.change_thread(at.repo, at.number, false) { mut t => t.title = title.clone() }
+        }
+        .Assignees { add, remove } => if a.store.thread(at.repo, at.number) is .Some(t) {
+            let next = had(t, .Assignees)
+            apply(mut next, add, remove)
+            let people = [a.actor_of(at.repo, t, x) for x in next]
+            let _ = a.store.change_thread(at.repo, at.number, false) { mut t => t.assignees = people.clone() }
+        }
+        .Labels { add, remove } => if a.store.thread(at.repo, at.number) is .Some(t) {
+            let next = had(t, .Labels)
+            apply(mut next, add, remove)
+            let labels = [a.label_of(at.repo, t, x) for x in next]
+            let _ = a.store.change_thread(at.repo, at.number, false) { mut t => t.labels = labels.clone() }
+        }
+        .Milestone { to } => {
+            let _ = a.store.change_thread(at.repo, at.number, false) { mut t =>
+                t.milestone = if to is .Some(m) { m.title.clone() } else { "" }
+                t.milestone_due = if to is .Some(m) { m.due } else { 0 }
+                t.milestone_done = 0
+                t.milestone_closed = false
+            }
+        }
+        .Reviewers { add, remove } => if a.store.thread(at.repo, at.number) is .Some(t) {
+            let asked = [patch.Reviewer { who: a.actor_of(at.repo, t, x), state: .None } for x in add]
+            let _ = a.store.change_thread(at.repo, at.number, false) { mut t =>
+                let .Some(p) = std.mem.replace(mut t.pull, .None) else { return }
+                p.reviewers.retain { r => !(r.state is .None && remove.contains(r.who.login)) }
+                for r in asked { p.reviewers.push(r.clone()) }
+                t.pull = .Some(move p)
+            }
+        }
+        .Subscribe { on } => { let _ = a.store.change_thread(at.repo, at.number, false) { mut t => t.subscription = .Some(if on { .Subscribed } else { .Unsubscribed }) } }
+        .Rerun { run, failed_only } => {
+            // GitHub has them as they were for a moment longer. That they wait now has them asked for again soon.
+            a.store.requeue_checks(at.repo, at.number, run, failed_only)
+            a.ask()
+            return
+        }
+    }
+    a.renew(at, turns)
+}
+
+// The bar that stays when the title has scrolled away.
+
+pub const STICKY_H: f32 = 48.0
+
+/// How far down the page the title and the line under it have gone.
+pub fn App.sticky_from(a: App) -> f32 {
+    let title_h = if a.laid.get_view("title") is .Some(d) { d.h } else { 40.0 }
+    140.0 + std.num.max(title_h - 40.0, 0.0)
+}
+
+pub fn App.is_stuck(a: App) -> bool {
+    a.page is .Thread { repo, number, .. } && !a.is_signed_out() && a.menu != .Shortcuts && a.scrolled > a.sticky_from() && a.store.thread(repo, number) is .Some(_)
+}
+
+/// How much of the page's top that bar covers once the page has scrolled.
+pub fn App.lid(a: App) -> f32 { if a.page is .Thread { .. } { STICKY_H } else { 0.0 } }

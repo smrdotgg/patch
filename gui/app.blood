@@ -134,6 +134,29 @@ pub enum Do {
     /// Change grouping or sort order in the notifications inbox.
     NotifSetGroup { group: patch.NotificationGroupBy }
     NotifSetSort { sort: patch.NotificationSort }
+    /// Write another title for the thread on this page, save it, or leave it as it is.
+    EditTitle
+    SaveTitle
+    CancelTitle
+    /// Scroll the page to its top.
+    ToTop
+    /// Take one of a list beside the conversation, or let it go.
+    PickItem { name: str }
+    PickMilestone { milestone: patch.MilestoneRef }
+    SetSubscribed { on: bool }
+    /// Choose how to merge, write the commit, and merge.
+    PickMethod { method: patch.MergeMethod }
+    Bypass
+    StartMerge
+    /// Merge the commits too that came since the commit was opened for writing.
+    TakeHead
+    CancelMerge
+    ConfirmMerge
+    SetDraft { on: bool }
+    UpdateBranch
+    /// Delete the head branch of a pull request that is over, or restore it.
+    TurnBranch
+    Rerun { run: u64, failed_only: bool }
     /// Load additional pages of notifications beyond the default 300-item cap.
     NotifLoadMore
     /// Triage bar actions when viewing a destination opened from a notification.
@@ -200,10 +223,10 @@ pub enum Do {
 }
 
 @derive(Copy, Eq)
-pub enum Menu { None, Refs, Clone, State, App, Theme, Shortcuts, Assignees, Labels, CloseReason, Comment, React, NotifRepos, NotifReason, RepoType, RepoLanguage, RepoSort }
+pub enum Menu { None, Refs, Clone, State, App, Theme, Shortcuts, Assignees, Labels, Reviewers, Milestone, MergeMethod, CloseReason, Comment, React, NotifRepos, NotifReason, RepoType, RepoLanguage, RepoSort }
 
 @derive(Copy, Eq)
-pub enum Field { GoTo, Ref, File, Search, Title, Pick, DiffFilter }
+pub enum Field { GoTo, Ref, File, Search, Title, Pick, DiffFilter, ThreadTitle, MergeTitle }
 
 /// Something only the main loop can do.
 pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, RestoreScroll { offset: f32 }, Reveal { id: ui.Id }, RevealSpan { id: ui.Id, end: ui.Id }, Hold { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, KeepShortcuts { shortcuts: Keymap }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth, AskAgain { url: str } }
@@ -339,6 +362,11 @@ pub struct App {
     pub deleting: Vec<str>
     pub edits: Vec<Editing>
     pub turns: Vec<Turning>
+    /// What else is on its way to change about threads, and what failed.
+    pub changes: Vec<Changing>
+    pub change_troubles: Vec<ChangeTrouble>
+    pub form: ThreadForm
+    pub picks: Picks
     pub trouble: Trouble
     pub inbox: Inbox
     /// The number of the last editor that was opened.
@@ -435,7 +463,7 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), diff_filter: "", open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
         scroll: 0.0, scrolled: 0.0, long_top: 0.0, long_measured: false, layout_gen: 0, drawn_gen: std.cell.Cell.new(0), laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, auth_scope_refused: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: .None,
-        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, inbox: Inbox.new(), pad_seq: 0, mention: MentionState {}, pad_room: .None, selection: Selection {}, let_go_of: .None, bar: Bar {}, bar_drawn: std.cell.Cell.new(0.0), roll: Roll {}, follows: [], follow_trouble: FollowTrouble {},
+        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], changes: [], change_troubles: [], form: ThreadForm {}, picks: Picks {}, trouble: Trouble {}, inbox: Inbox.new(), pad_seq: 0, mention: MentionState {}, pad_room: .None, selection: Selection {}, let_go_of: .None, bar: Bar {}, bar_drawn: std.cell.Cell.new(0.0), roll: Roll {}, follows: [], follow_trouble: FollowTrouble {},
         repos: [], repos_found: 0, repo_at: .None, repo_held: false, pressed_search: std.cell.Cell.new(false), keymap: Keymap.default(), recording: .None, record_error: .None, pad_behind: .None,
         focused_field: .None, from_notification: .None, from_notification_page: .None, from_notification_scroll: 0.0, pending_target: initial_target, highlighted_comment_id: 0, reveal_pin: .None, user_scrolled: std.cell.Cell.new(false), pending_release_tag: "", highlighted_release_tag: "", pending_file_jump: "", pending_talk_ix: .None,
     }
@@ -464,6 +492,10 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.deleting.clear()
     a.edits.clear()
     a.turns.clear()
+    a.changes.clear()
+    a.change_troubles.clear()
+    a.form = ThreadForm {}
+    a.picks = Picks {}
     a.trouble = Trouble {}
     a.follows.clear()
     a.follow_trouble = FollowTrouble {}
@@ -553,6 +585,7 @@ pub fn App.page_wants(a: App) -> Vec<patch.Query> {
     if !a.file_words.is_empty() && a.page is .Code { repo, rev, .. } | .File { repo, rev, .. } {
         qs.push(.Paths { repo: repo.clone(), rev: rev.clone() })
     }
+    if a.page is .Thread { repo, .. } && a.menu.part() is .Some(_) { qs.push(.IssueMeta { repo: repo.clone() }) }
     // The bell on the top bar is on every page.
     if !a.is_signed_out() { qs.push(.Notifications { all: false, participating: false, repo: "", pages: a.notif_page_limit() }) }
     // On the Notifications view, also request batched subject enrichment for the visible page
@@ -599,7 +632,12 @@ pub fn App.menu_visible(a: App) -> bool {
                 _ => false
             }
         }
-        .Assignees | .Labels => !a.is_signed_out() && !a.draft.sending && a.page is .NewIssue { repo } && a.store.issue_meta(repo) is .Some(meta) && meta.can_triage
+        .Assignees | .Labels => {
+            if a.is_signed_out() { return false }
+            if !(a.page is .NewIssue { .. }) { return a.change_menu_visible() }
+            !a.draft.sending && a.page is .NewIssue { repo } && a.store.issue_meta(repo) is .Some(meta) && meta.can_triage
+        }
+        .Reviewers | .Milestone | .MergeMethod => !a.is_signed_out() && a.change_menu_visible()
         .CloseReason | .Comment | .React => !a.is_signed_out() && a.thread_menu_visible()
         .NotifRepos | .NotifReason => !a.is_signed_out() && a.page is .Notifications { .. } && !a.has_inbox_side()
         .RepoType | .RepoLanguage | .RepoSort => !a.is_signed_out() && a.page is .Profile { tab: .Repositories, .. }
@@ -844,6 +882,7 @@ pub fn App.repin_reveal(mut a: App) {
 pub fn App.set_menu(mut a: App, menu: Menu) {
     if a.menu == .App && menu != .App { a.auth_error = "" }
     if a.menu == .Shortcuts && menu != .Shortcuts { a.stop_recording(); a.pad_behind = .None }
+    if a.picks.menu != .None && a.picks.menu != menu { a.send_picks() }
     a.menu = menu
     // A text behind it that is no longer drawn can't let go of the selection itself.
     if menu != .None { a.unselect(); a.bar.grab = .None; a.stop_roll(); if a.repo_held { a.leave_repos() } }
@@ -1008,6 +1047,7 @@ pub fn App.act(mut a: App, move act: Do) {
             if a.menu == .App { a.chores.push(.RefreshAuth) }
             a.ref_words = ""
             a.draft.find = ""
+            a.start_picks()
             a.ask()
         }
         .Shut => {
@@ -1016,6 +1056,7 @@ pub fn App.act(mut a: App, move act: Do) {
             if a.menu == .Shortcuts { a.close_shortcuts(); return }
             if a.dismiss_mention() { return }
             if a.inbox.confirm_mark_all { a.inbox.confirm_mark_all = false; return }
+            if a.form.renaming is .Some(_) && a.page is .Thread { .. } && !a.is_floating() { a.stop_renaming(); return }
             if a.selection.is_on() && !a.is_floating() { a.unselect(); return }
             if a.page is .Notifications { .. } && !a.inbox.selected.is_empty() && !a.is_floating() {
                 a.inbox.clear_selection()
@@ -1100,6 +1141,9 @@ pub fn App.act(mut a: App, move act: Do) {
             .Title => if !a.draft.sending { a.draft.title = text }
             .Pick => a.draft.find = text
             .DiffFilter => a.diff_filter = text
+            // What is typed once it was sent would be lost.
+            .ThreadTitle => if a.form.renaming is .Some(_) && !a.is_saving_title() { a.form.renaming = .Some(text) }
+            .MergeTitle => if !a.is_locked(.Merge) { a.form.title = text }
         } }
         .Submit { field } => a.submit(field)
         .Tags { on } => { a.tags = on; a.ref_words = ""; a.ask() }
@@ -1147,7 +1191,15 @@ pub fn App.act(mut a: App, move act: Do) {
         }
         .Window { w, h, focused } => a.window_changed(w, h, focused)
         .Tick => {}
-        .Poll => { for q in move a.page.live() { a.store.poll(move q, a.now_ms) } }
+        .Poll => {
+            if a.is_unsettled() && a.page is .Thread { repo, number, .. } {
+                let q = patch.Query.Thread { repo: repo.clone(), number }
+                a.form.polls += 1
+                a.store.poll(move q, a.now_ms)
+                if !a.store.is_live(a.page) { return }
+            }
+            for q in move a.page.live() { a.store.poll(move q, a.now_ms) }
+        }
         .SwitchAccount { login } => a.switch_account(login)
         .CheckUpdate => if !a.update.is_busy() {
             a.update = .Checking { manual: true }
@@ -1179,6 +1231,23 @@ pub fn App.act(mut a: App, move act: Do) {
         .AskDelete => a.confirm = true
         .DeleteComment { target, id } => a.delete_comment(target, id)
         .React { id, kind } => a.react(id, kind)
+        .EditTitle => a.start_renaming()
+        .ToTop => a.chores.push(.Top { offset: 0.0 })
+        .SaveTitle => a.save_title()
+        .CancelTitle => a.stop_renaming()
+        .PickItem { name } => a.pick_item(name)
+        .PickMilestone { milestone } => a.pick_milestone(milestone)
+        .SetSubscribed { on } => a.set_subscribed(on)
+        .PickMethod { method } => a.pick_method(method)
+        .Bypass => if !a.is_locked(.Merge) { a.form.bypass = !a.form.bypass; a.form.merging = false }
+        .StartMerge => a.start_merge()
+        .TakeHead => a.take_head()
+        .CancelMerge => a.cancel_merge()
+        .ConfirmMerge => a.confirm_merge()
+        .SetDraft { on } => a.set_draft(on)
+        .UpdateBranch => a.update_branch()
+        .TurnBranch => a.turn_branch()
+        .Rerun { run, failed_only } => a.rerun(run, failed_only)
         .MoveMention { down } => a.move_mention(down)
         .TakeMention => a.take_mention()
         .PickMention { target, login } => a.pick_mention(target, login)
@@ -1341,6 +1410,8 @@ priv fn App.submit(mut a: App, field: Field) {
                 }
             }
         }
+        .ThreadTitle => a.save_title()
+        .MergeTitle => a.confirm_merge()
         .Ref | .Title | .Pick => {}
     }
 }
@@ -1415,7 +1486,9 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
     let landed_key = l.key.clone()
     let landed_err = l.result is .Err(_)
     let was_pinned = a.reveal_pin is .Some(_)
+    let (was_head, was_checks) = (a.head_here(), a.checks_here())
     a.restock(move l)
+    a.follow_head(was_head, was_checks)
     let _ = a.settle_resolved_ref(landed_key, landed_err)
     if was_ok { a.mark_layout_dirty() }
     a.drop_hidden_focus()
@@ -1431,7 +1504,7 @@ pub fn App.hear(mut a: App, move u: patch.UpdateStatus) {
 }
 
 /// Whether something on the page is still running.
-pub fn App.is_live(a: App) -> bool { a.store.is_live(a.page) }
+pub fn App.is_live(a: App) -> bool { a.store.is_live(a.page) || a.is_unsettled() }
 
 /// Lays out again whatever shows pictures, as their sizes are known now.
 pub fn App.show(mut a: App, url: str, move p: Picture) {
