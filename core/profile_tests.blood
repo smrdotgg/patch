@@ -706,7 +706,7 @@ test "a page of stars comes in the order of starring" {
     let (reqs, ans) = run_query(q.clone(), stars_json([star("a/one", "Rust", 5, "2026-05-01T10:00:00Z"), star("b/two", "Go", 9, "2026-06-01T10:00:00Z")], 61, "C1"))
     assert reqs.len() == 1 && reqs[0].contains("user(login:$$login){starredRepositories(first:30,orderBy:{field:STARRED_AT,direction:DESC}){totalCount pageInfo{hasNextPage hasPreviousPage startCursor endCursor}") && reqs[0].contains("login=Octo")
     // GitHub takes long to count what is open, and doesn't show it there either.
-    assert !reqs[0].contains("issues(") && !reqs[0].contains("pullRequests(") && reqs[0].contains("repositoryTopics(first:7)")
+    assert !reqs[0].contains("issues(") && !reqs[0].contains("pullRequests(") && reqs[0].contains("repositoryTopics(first:20)")
     assert ans is .Ok(.ProfileStars { repos, total: 61, more: true, is_capped: false, end_cursor: "C1", has_previous: false, .. }) && [r.id.slug() for r in repos] == ["a/one", "b/two"]
     // Others are after or before a star, which also leads on from there.
     let (reqs2, ans2) = run_query(.ProfileStars { login: "Octo", after: "C1" }, stars_json([star("a/r$i", "Rust", i, "2026-05-01T10:00:00Z") for i in 30..32u64], 32, "C3", "C2"))
@@ -891,11 +891,13 @@ fn star_with(slug: str, more: str, topics: Vec<str> = []) -> str {
 
 test "stars are found by their topics" {
     let q = patch.Query.ProfileStars { login: "octo", search: "patch" }
-    let (reqs, ans) = run_seq(q.clone(), [.Ok(stars_json([star_with("smrdotgg/patch", ""), star_with("smrdotgg/bdiff", "", ["diff", "Patch"]), star_with("a/other", "", ["web"])], 3))])
-    assert reqs.len() == 1 && reqs[0].contains("first:100,") && reqs[0].contains("repositoryTopics(first:7){nodes{topic{name}}}") && reqs[0].contains("isMirror")
+    let (reqs, ans) = run_seq(q.clone(), [.Ok(stars_json([star_with("smrdotgg/patch", ""), star_with("smrdotgg/bdiff", "", ["diff", "Patch"]), star_with("a/other", "", ["web"]), star_with("a/many", "", ["topic$i" for i in 1..21u64])], 4))])
+    assert reqs.len() == 1 && reqs[0].contains("first:100,") && reqs[0].contains("repositoryTopics(first:20){nodes{topic{name}}}") && reqs[0].contains("isMirror")
     let .Ok(a) = ans else { assert false; return }
     let s = knowing(q, move a)
     assert names(s, "patch", "", .RecentlyStarred) == ["patch", "bdiff"] && names(s, "PATCH", "", .Default) == ["patch", "bdiff"]
+    // Also by the last of as many as GitHub allows.
+    assert names(s, "topic20", "", .Default) == ["many"] && names(s, "topic8", "", .Default) == ["many"]
     // Each word can be somewhere else.
     assert names(s, "bdiff patch", "", .Default) == ["bdiff"] && names(s, "web patch", "", .Default) == []
 }
@@ -1001,4 +1003,75 @@ test "what someone did on a day is asked for by itself, with the repositories it
     assert patch.long_day(patch.epoch("2026-01-19T00:00:00Z")) == "January 19, 2026"
     let (_, nobody) = run_query(.ProfileDayActivity { login: "x", date: "2026-01-19" }, NOBODY)
     assert nobody is .Err(.NotFound)
+}
+
+test "a list of people that breaks off isn't taken for everyone" {
+    let nowhere = people_named(["zed"], 3, "C1").replace("\"endCursor\":\"C1\"", "\"endCursor\":null")
+    for q in [patch.Query.OrgPeople { login: "cli" }, .OrgPeople { login: "cli", search: "a" }] {
+        // GitHub says that there are more, and not where.
+        let (one, at_first) = run_seq(q.clone(), [.Ok(nowhere.clone())])
+        assert one.len() == 1 && at_first is .Err(.Refused { .. })
+        let (two, later) = run_seq(q.clone(), [.Ok(people_named(["zed"], 3, "C1")), .Ok(nowhere.clone())])
+        assert two.len() == 2 && later is .Err(.Refused { .. })
+        // Or it leads back to where it was.
+        let (again, circle) = run_seq(q.clone(), [.Ok(people_named(["zed"], 3, "C1")), .Ok(people_named(["amy"], 3, "C1")), .Ok(people_named(["bo"], 3))])
+        assert again.len() == 2 && circle is .Err(.Refused { .. })
+        let (_, whole) = run_seq(q, [.Ok(people_named(["zed"], 3, "C1")), .Ok(people_named(["amy"], 3, "C2")), .Ok(people_named(["bo"], 3))])
+        assert whole is .Ok(.OrgPeople { members, is_complete: true, .. }) && members.len() == 3
+    }
+    // The same on the way to a later page of too many.
+    let (_, far) = run_seq(.OrgPeople { login: "big", page: 9 }, [.Ok(people_named(["zed"], 5_000, "C1")), .Ok(people_named([], 5_000, "C1"))])
+    assert far is .Err(.Refused { .. })
+}
+
+test "whoever is on their way to everyone in an organization is waited for" {
+    let page = patch.Page.Profile { login: "cli", tab: .People }
+    let found = patch.Page.Profile { login: "cli", tab: .People, search: "ba" }
+    let s = patch.Store.new()
+    s.sync(page.wants(s), 1, 1_000)
+    let gen = s.account_gen
+    assert [q.key() for q in s.take_jobs() if q is .OrgPeople { .. }] == ["org-people1 cli"]
+    // A search while that is out, and a later page.
+    s.sync(found.wants(s), 2, 1_100)
+    assert !s.take_jobs().any({ q => q is .OrgPeople { .. } }) && s.org_people("cli", "ba", 1) is .None
+    s.sync(patch.Page.Profile { login: "cli", tab: .People, page: 2 }.wants(s), 3, 1_200)
+    assert !s.take_jobs().any({ q => q is .OrgPeople { .. } })
+    s.sync(found.wants(s), 4, 1_300)
+    let (_, ans) = run_seq(.OrgPeople { login: "cli" }, [.Ok(people_named(["mxie", "babakks"], 2))])
+    s.land(patch.Landed { key: "org-people1 cli", result: move ans, gen }, 1_400)
+    s.sync(found.wants(s), 4, 1_400)
+    assert s.org_people("cli", "ba", 1) is .Some((x, false)) && x.total == 1 && !s.take_jobs().any({ q => q is .OrgPeople { .. } })
+    // The other way around: the page is waiting for a search.
+    let t = patch.Store.new()
+    t.sync(found.wants(t), 1, 1_000)
+    assert [q.key() for q in t.take_jobs() if q is .OrgPeople { .. }] == ["org-people-all cli"]
+    t.sync(page.wants(t), 2, 1_100)
+    assert !t.take_jobs().any({ q => q is .OrgPeople { .. } })
+    // When that turns out not to be everyone, the page is asked for after all.
+    let (_, some) = run_seq(.OrgPeople { login: "cli", search: "ba" }, [.Ok(people_named(["p$k"], 5_000, "C$k")) for k in 0..10u64])
+    t.land(patch.Landed { key: "org-people-all cli", result: move some, gen: t.account_gen }, 1_200)
+    t.sync(page.wants(t), 2, 1_200)
+    assert [q.key() for q in t.take_jobs() if q is .OrgPeople { .. }] == ["org-people1 cli"]
+}
+
+test "following someone outdates a profile that isn't here yet" {
+    let q = patch.Query.Profile { login: "Mxie" }
+    // On disk, from before.
+    let s = patch.Store.new()
+    s.seed_disk([(q.key(), 9_000)], 1_000, 10_000)
+    assert !s.apply_follow("mxie", true)
+    assert s.take_disk_deletes().contains("profile mxie")
+    s.sync([q.clone()], 1, 1_100)
+    assert s.take_disk_loads().len() == 0 && [x.key() for x in s.take_jobs()] == ["profile mxie"]
+    // On its way: what comes was asked for too early, so it isn't shown, and it is asked for again.
+    let gen = s.account_gen
+    assert !s.apply_follow("MXIE", true)
+    let (_, ans) = run_query(q.clone(), sample_user_json(false, false, false))
+    s.land(patch.Landed { key: q.key(), result: move ans, gen }, 1_200)
+    assert s.profile("mxie") is .None
+    s.sync([q.clone()], 1, 1_300)
+    assert [x.key() for x in s.take_jobs()] == ["profile mxie"]
+    let (_, fresh) = run_query(q.clone(), sample_user_json(false, false, false))
+    s.land(patch.Landed { key: q.key(), result: move fresh, gen }, 1_400)
+    assert s.profile("mxie") is .Some(_)
 }
