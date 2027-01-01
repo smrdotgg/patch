@@ -523,16 +523,20 @@ pub fn set_issue_type(id: str, type_id: Option<str>) needs { GitHub } fails { Ap
 }
 
 /// Moves an issue to another step of its workflow. Some of them close it and others open it again, so this returns what it is
-/// now and what the person may do with it.
-pub fn set_issue_status(id: str, status_id: str) -> (Option<IssueStatus>, ThreadStateUpdate) needs { GitHub } fails { ApiError } {
+/// now and what the person may do with it. One that says it is a duplicate needs the issue that it duplicates, by its node ID.
+pub fn set_issue_status(id: str, to: IssueStatus, duplicate_id: str = "") -> StatusUpdate needs { GitHub } fails { ApiError } {
     if id.trim().is_empty() { fail .Refused { why: "Missing issue ID." } }
-    if status_id.trim().is_empty() { fail .Refused { why: "Choose a status." } }
+    if to.id.trim().is_empty() { fail .Refused { why: "Choose a status." } }
+    let is_duplicate = to.state == .Duplicate
+    if is_duplicate && duplicate_id.trim().is_empty() { fail .Refused { why: "Choose the issue that this one duplicates." } }
+    if is_duplicate && duplicate_id == id { fail .Refused { why: "An issue can't be a duplicate of itself." } }
+    let (head, input, vars): (str, str, str) = if is_duplicate { (",$$duplicateIssueId:ID!", ",duplicateIssueId:$$duplicateIssueId", ",\"duplicateIssueId\":${quoted(duplicate_id)}") } else { ("", "", "") }
     let v = mutate_raw(
-        "mutation($$issueId:ID!,$$statusId:ID!){setIssueStatus(input:{issueId:$$issueId,statusId:$$statusId}){issue{state stateReason viewerCanClose viewerCanReopen status{$STATUS}}}}",
-        "{\"issueId\":${quoted(id)},\"statusId\":${quoted(status_id)}}",
+        "mutation($$issueId:ID!,$$statusId:ID!$head){setIssueStatus(input:{issueId:$$issueId,statusId:$$statusId$input}){issue{state stateReason viewerCanClose viewerCanReopen viewerCanSetStatus status{$STATUS}}}}",
+        "{\"issueId\":${quoted(id)},\"statusId\":${quoted(to.id)}$vars}",
     )?
-    if at(v, "data.setIssueStatus.issue") is .Some(node) && read_thread_state_update(node) is .Some(upd) && text(node, "status.id") == status_id {
-        return (read_status_of(node), upd)
+    if at(v, "data.setIssueStatus.issue") is .Some(node) && read_thread_state_update(node) is .Some(state) && text(node, "status.id") == to.id {
+        return StatusUpdate { status: read_status_of(node) ?? to.clone(), state, can_set_status: if at(node, "viewerCanSetStatus") is .Some(x) { x.as_bool() } else { .None } }
     }
     fail fail_mutation(v, "GitHub didn't confirm the new status.")
 }
@@ -690,6 +694,11 @@ pub fn change_all(repo: RepoId, steps: Vec<BulkStep>) -> BulkReport needs { GitH
     let stop: Option<ApiError> = .None
     for x in steps {
         if stop is .Some(e) { out.failed.push((x.number, e.clone())); continue }
+        // A pull request would just be closed, which isn't what was asked for.
+        if x.is_pull && x.change is .Close { reason } && reason != .Completed {
+            out.failed.push((x.number, .Refused { why: "A pull request can't be closed as ${if reason == .NotPlanned { "not planned" } else { "a duplicate" }}." }))
+            continue
+        }
         match try change_one(repo, x) {
             .Ok(_) => out.done.push(x.number)
             .Err(e) => {
