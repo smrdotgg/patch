@@ -161,6 +161,11 @@ pub enum Do {
     PickItem { name: str }
     PickMilestone { milestone: patch.MilestoneRef }
     PickType { kind: patch.IssueType }
+    /// Ask someone for a review again, or take the thread on.
+    AskReview { key: str }
+    AssignSelf
+    /// Choose another branch for the pull request to go into, which is saved with its title.
+    PickBase { name: str }
     /// Choose why to lock the conversation, lock it, or unlock it.
     PickLock { reason: patch.LockReason }
     SetLocked { on: bool }
@@ -275,10 +280,10 @@ pub enum Do {
 }
 
 @derive(Copy, Eq)
-pub enum Menu { None, Refs, Clone, State, App, Theme, Network, Shortcuts, Assignees, Labels, Reviewers, Milestone, Type, Lock, MergeMethod, CloseReason, Duplicate, Comment, Hide, React, Review, PullCommits, CommitChecks, PullBaseRepo, PullBase, PullHeadRepo, PullHead, PullKind, NotifRepos, NotifReason, RepoType, RepoLanguage, RepoSort, Year, List { part: ListMenu } }
+pub enum Menu { None, Refs, Clone, State, App, Theme, Network, Shortcuts, Assignees, Labels, Reviewers, Milestone, Type, Lock, MergeMethod, CloseReason, Duplicate, Comment, Hide, React, Review, PullCommits, CommitChecks, CheckCommits, EditBase, PullBaseRepo, PullBase, PullHeadRepo, PullHead, PullKind, NotifRepos, NotifReason, RepoType, RepoLanguage, RepoSort, Year, List { part: ListMenu } }
 
 @derive(Copy, Eq)
-pub enum Field { GoTo, Ref, File, Search, Title, Pick, DiffFilter, ThreadTitle, MergeTitle, PullTitle }
+pub enum Field { GoTo, Ref, File, Search, Title, Pick, DiffFilter, ThreadTitle, MergeTitle, PullTitle, LogFind }
 
 /// Something only the main loop can do.
 pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, RestoreScroll { offset: f32 }, Reveal { id: ui.Id }, RevealSpan { id: ui.Id, end: ui.Id }, Hold { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, SyncNetworkDebug { cache_disabled: bool, throttle: patch.ThrottleMode }, DropPictures, KeepScale { scale: Scale }, KeepShortcuts { shortcuts: Keymap }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth, AskAgain { url: str } }
@@ -353,6 +358,10 @@ pub struct App {
     pub search_words: str
     /// Filter typed in the Files Changed tree sidebar.
     pub diff_filter: str
+    /// What is looked for in the log of a job.
+    pub log_find: str = ""
+    /// How the person chose to merge, by repository.
+    pub methods: Map<str, patch.MergeMethod>
     /// The keys of whatever is not as it starts: a fold that is open, a file that is closed.
     pub open: Set<str>
     pub split: bool
@@ -543,7 +552,7 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         store: patch.Store.new(), page: page.clone(), back: [], forward: [], back_scroll: [], forward_scroll: [], swipe: Swipe {}, crossed: std.cell.Cell.new(false), theme_mode: .Auto, system_dark, dark: system_dark,
         scale: Scale.default(), prefetch_mode: .Viewport, prefetcher: Prefetcher.new(),
         now, now_ms, visit_epoch: 1, window_focused: false, has_focused: false, last_focus_refetch_ms: .None, menu: .None, tags: false,
-        go_words: "", ref_words: "", file_words: "", search_words: words_of(page), diff_filter: "", open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
+        go_words: "", ref_words: "", file_words: "", search_words: words_of(page), diff_filter: "", methods: Map.new(), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
         scroll: 0.0, scrolled: 0.0, long_top: 0.0, long_measured: false, layout_gen: 0, drawn_gen: std.cell.Cell.new(0), laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, auth_scope_refused: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, pull: PullForm {}, pull_notice: .None, errands: [], running: 0, errand: 0, focus: .None,
         compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], hiding: [], dup: TicketSearch {}, react_pointed: "", edits: [], turns: [], changes: [], change_troubles: [], form: ThreadForm {}, notes: Notes {}, resolving: [], viewing: [], review_trouble: ReviewTrouble {}, picks: Picks {}, trouble: Trouble {}, inbox: Inbox.new(), pad_seq: 0, mention: MentionState {}, pad_room: .None, selection: Selection {}, let_go_of: .None, bar: Bar {}, bar_drawn: std.cell.Cell.new(0.0), roll: Roll {}, follows: [], follow_trouble: FollowTrouble {}, day_pointed: "", day_kept: "",
@@ -609,6 +618,8 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.pending_file_jump = ""
     a.pending_talk_ix = .None
     a.diff_filter = ""
+    a.log_find = ""
+    a.methods.clear()
     a.focused_field = .None
     a.auth_token_refused = false
     a.auth_scope_refused = false
@@ -686,6 +697,8 @@ pub fn App.page_wants(a: App) -> Vec<patch.Query> {
     }
     a.push_review_wants(mut qs)
     a.push_pull_wants(mut qs)
+    a.push_checks_wants(mut qs)
+    a.push_change_wants(mut qs)
     // Without a cache the colors of labels are only there for as long as they are wanted, and saving them needs those.
     if a.page is .Thread { repo, number, .. } && (a.menu.part() is .Some(_) || a.cache_disabled && a.is_recasting(repo, number)) { qs.push(.IssueMeta { repo: repo.clone() }) }
     if a.page is .Thread { repo, .. } && a.menu == .Duplicate { qs.push(.TicketRefs { repo: repo.clone() }) }
@@ -747,6 +760,8 @@ pub fn App.menu_visible(a: App) -> bool {
         .PullBaseRepo | .PullBase | .PullHeadRepo | .PullHead | .PullKind => a.pull_menu_visible()
         .CloseReason | .Duplicate | .Comment | .Hide | .React => !a.is_signed_out() && a.thread_menu_visible()
         .Review | .PullCommits | .CommitChecks => !a.is_signed_out() && a.review_menu_visible()
+        .CheckCommits => !a.is_signed_out() && a.page is .Thread { repo, number, tab: .Checks, .. } && a.store.thread(repo, number) is .Some(_)
+        .EditBase => a.is_editing_base()
         .NotifRepos | .NotifReason => !a.is_signed_out() && a.page is .Notifications { .. } && !a.has_inbox_side()
         .RepoType | .RepoLanguage | .RepoSort => !a.is_signed_out() && (a.has_repo_controls() || a.profile_tab() == .Some(.Stars))
         .Year => !a.is_signed_out() && a.has_year_menu()
@@ -1039,6 +1054,7 @@ pub fn App.arrive(mut a: App, keep_notif: bool = false, clear_target: bool = fal
     a.ref_words = ""
     a.file_words = ""
     a.diff_filter = ""
+    a.log_find = ""
     a.copied = ""
     a.focused_field = .None
     a.search_words = words_of(a.page)
@@ -1277,10 +1293,15 @@ pub fn App.act(mut a: App, move act: Do) {
             .Pick => {
                 a.draft.find = text
                 if a.menu == .Duplicate { a.look_for_duplicate() }
-                if a.page is .NewPull { .. } { a.ask() }
+                if a.page is .NewPull { .. } | .Thread { .. } { a.ask() }
             }
             .PullTitle => a.type_pull_title(text)
             .DiffFilter => a.diff_filter = text
+            .LogFind => {
+                a.log_find = text
+                let _ = a.rows.remove("log")
+                a.mark_layout_dirty()
+            }
             // What is typed once it was sent would be lost.
             .ThreadTitle => if a.form.renaming is .Some(_) && !a.is_saving_title() { a.form.renaming = .Some(text) }
             .MergeTitle => if !a.is_locked(.Merge) { a.form.title = text }
@@ -1352,7 +1373,7 @@ pub fn App.act(mut a: App, move act: Do) {
                 a.store.poll(move q, a.now_ms)
                 if !a.store.is_live(a.page) { return }
             }
-            for q in move a.page.live() { a.store.poll(move q, a.now_ms) }
+            for q in a.store.live_queries(a.page) { a.store.poll(q.clone(), a.now_ms) }
         }
         .SwitchAccount { login } => a.switch_account(login)
         .CheckUpdate => if !a.update.is_busy() {
@@ -1368,7 +1389,7 @@ pub fn App.act(mut a: App, move act: Do) {
         .Format { target, what } => { a.write(target, .Format { what }); a.focus = .Pad { target } }
         .Preview { target, on } => a.preview(target, on)
         .Label { name } => if !a.draft.sending { toggle(mut a.draft.labels, name) }
-        .Assign { login } => if !a.draft.sending { toggle(mut a.draft.assignees, login) }
+        .Assign { login } => if !a.draft.sending && (a.draft.assignees.contains(login) || a.draft.assignees.len() < patch.MAX_ASSIGNEES) { toggle(mut a.draft.assignees, login) }
         .Create => a.create()
         .Pull { act } => a.pull_act(move act)
         .Discard => if !a.draft.sending { a.discard() }
@@ -1400,11 +1421,14 @@ pub fn App.act(mut a: App, move act: Do) {
         .PickMilestone { milestone } => a.pick_milestone(milestone)
         .SetSubscribed { on } => a.set_subscribed(on)
         .PickType { kind } => a.pick_type(kind)
+        .AskReview { key } => a.ask_review(key)
+        .AssignSelf => a.assign_self()
+        .PickBase { name } => a.pick_base(name)
         .PickLock { reason } => a.form.lock_reason = reason
         .SetLocked { on } => a.set_locked(on)
         .SetPinned { on } => a.set_pinned(on)
         .PickMethod { method } => a.pick_method(method)
-        .Bypass => if !a.is_locked(.Merge) { a.form.bypass = !a.form.bypass; a.form.merging = false }
+        .Bypass => a.turn_bypass()
         .StartMerge => a.start_merge()
         .TakeHead => a.take_head()
         .CancelMerge => a.cancel_merge()
@@ -1605,7 +1629,7 @@ priv fn App.submit(mut a: App, field: Field) {
         .ThreadTitle => a.save_title()
         .MergeTitle => a.confirm_merge()
         .Pick => a.take_choice()
-        .Ref | .Title | .PullTitle => {}
+        .Ref | .Title | .PullTitle | .LogFind => {}
     }
 }
 
@@ -1679,9 +1703,9 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
     let landed_key = l.key.clone()
     let landed_err = l.result is .Err(_)
     let was_pinned = a.reveal_pin is .Some(_)
-    let (was_head, was_checks) = (a.head_here(), a.checks_here())
+    let (was_head, was_base, was_checks) = (a.head_here(), a.base_here(), a.checks_here())
     a.restock(move l)
-    a.follow_head(was_head, was_checks)
+    a.follow_head(was_head, was_base, was_checks)
     if was_ok && landed_key.starts_with("pull-viewed ") { a.unfold_changed() }
     let _ = a.settle_resolved_ref(landed_key, landed_err)
     if was_ok { a.mark_layout_dirty() }

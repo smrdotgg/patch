@@ -26,6 +26,12 @@ layer Hub(sent: std.sync.Channel<str>, not: str): patch.GitHub {
             let now = if r is .Post { body, .. } && (try std.json.Value.parse(body)) is .Ok(v) { patch.each(v, "assignees") { x => "{\"login\":\"${x.as_str() ?? ""}\"}" } } else { [] }
             return std.bytes.of_str("{\"assignees\":[${std.text.join(now, ",")}]}")
         }
+        // So is who is asked for a review. Nobody was before.
+        if words.contains("/requested_reviewers ") {
+            let v = if r is .Post { body, .. } { try std.json.Value.parse(body) } else { try std.json.Value.parse("{}") }
+            let (people, teams): (Vec<str>, Vec<str>) = if v is .Ok(x) { (patch.each(x, "reviewers") { y => y.as_str() ?? "" }, patch.each(x, "team_reviewers") { y => y.as_str() ?? "" }) } else { ([], []) }
+            return std.bytes.of_str(patch.thread_actions_tests.asked(people, teams))
+        }
         if r is .Patch { body, .. } && body.starts_with("{\"milestone\":") {
             let to = body[13..(body.len() - 1)].clone()
             return std.bytes.of_str("{\"milestone\":${if to == "null" { to } else { "{\"number\":$to}" }}}")
@@ -60,10 +66,10 @@ struct Win { d: patch_gui.thread_actions_tests.Desk }
 
 fn open(t: patch.Thread, w: f32 = 1280.0) -> Win { Win { d: patch_gui.thread_actions_tests.open(t, w) } }
 
-/// The id of something in the thread.
+/// The id of something in the thread, where `#2` is the third row of a list.
 fn Win.id(x: Win, path: str) -> ui.Id {
     let id = x.d.a.thread_id()
-    for n in path.split("/") { id = id.child(n) }
+    for n in path.split("/") { id = if n.starts_with("#") && (try std.num.parse_u64(n[1..n.len()])).ok() is .Some(i) { id.index(i) } else { id.child(n) } }
     id
 }
 fn Win.has(x: Win, path: str) -> bool { x.d.w.rect_of(x.id(path)) is .Some(_) }
@@ -326,7 +332,7 @@ test "people and labels are picked from a list, and sent when it closes" {
         w.act(.PickItem { name: "mona" })
         assert w.d.a.errands.is_empty()
         w.act(.Shut)
-        assert !w.has("cols/side/Assignees/list") && w.serve() == ["POST repos/a/b/issues/7/assignees {\"assignees\":[\"hubot\"]}", "DELETE repos/a/b/issues/7/assignees {\"assignees\":[\"mona\"]}"]
+        assert !w.has("cols/side/Assignees/list") && w.serve() == ["DELETE repos/a/b/issues/7/assignees {\"assignees\":[\"mona\"]}", "POST repos/a/b/issues/7/assignees {\"assignees\":[\"hubot\"]}"]
         assert [x.login.clone() for x in w.d.thread().assignees] == ["hubot"]
 
         // What is picked and let go again changes nothing.
@@ -443,17 +449,17 @@ test "where the head is deployed is in the merge box" {
     assert !open(pull(head("CLEAN"))).says("Deployments")
 }
 
-fn job(name: str, run: u64, check: patch.Check) -> patch.CheckRun { patch.CheckRun { name: name.clone(), group: "CI", event: "push", check, about: "", started: 0, ended: 0, run, job: 1, url: "" } }
+fn job(name: str, run: u64, check: patch.Check, id: u64 = 1) -> patch.CheckRun { patch.CheckRun { name: name.clone(), group: "CI", event: "push", check, about: "", started: 0, ended: 0, run, job: id, url: "" } }
 
 test "jobs run again once they are all over" {
     let w = open(pull(head("CLEAN")))
     w.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Checks } })
-    w.checks([job("a", 9, .Failed), job("b", 9, .Passed)])
+    w.checks([job("a", 9, .Failed), job("b", 9, .Passed, 2)])
     assert w.says("Re-run failed jobs") && w.says("Re-run all jobs")
     w.act(.Rerun { run: 9, failed_only: true })
     assert w.says("Re-running…") && w.serve() == ["POST repos/a/b/actions/runs/9/rerun-failed-jobs "]
     assert w.d.a.is_live() && !w.says("Re-run all jobs")
-    w.checks([job("a", 9, .Passed), job("b", 9, .Passed)])
+    w.checks([job("a", 9, .Passed), job("b", 9, .Passed, 2)])
     assert !w.says("Re-run failed jobs")
     w.act(.Rerun { run: 9, failed_only: false })
     let _ = w.serve("rerun")
@@ -605,16 +611,16 @@ test "checks of an earlier head are asked for again" {
 test "a pull request that waits for its checks can be merged once they have passed" {
     for state in ["BLOCKED", "UNKNOWN"] {
         let w = open(pull(patch.Pull { check: .Running, ..head(state) }))
-        w.checks([job("a", 1, .Running), job("b", 1, .Passed)])
+        w.checks([job("a", 1, .Running), job("b", 1, .Passed, 2)])
         assert !w.d.a.store.take_jobs().any { q => q is .Thread { .. } }
-        w.checks([job("a", 1, .Passed), job("b", 1, .Passed)])
+        w.checks([job("a", 1, .Passed), job("b", 1, .Passed, 2)])
         assert w.d.a.store.take_jobs().any { q => q is .Thread { number: 7, .. } }
         // It is asked once for the same checks, whatever it says.
         w.load(pull(head(state)))
         for _ in 0..3 {
-            w.checks([job("a", 1, .Passed), job("b", 1, .Passed)])
-            w.checks([job("a", 1, .Running), job("b", 1, .Passed)])
-            w.checks([job("a", 1, .Passed), job("b", 1, .Passed)])
+            w.checks([job("a", 1, .Passed), job("b", 1, .Passed, 2)])
+            w.checks([job("a", 1, .Running), job("b", 1, .Passed, 2)])
+            w.checks([job("a", 1, .Passed), job("b", 1, .Passed, 2)])
             assert !w.d.a.store.take_jobs().any { q => q is .Thread { .. } }
         }
         w.load(pull(head("CLEAN")))

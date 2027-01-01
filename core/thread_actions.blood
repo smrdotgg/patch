@@ -332,6 +332,15 @@ pub fn update_thread_title(is_pull: bool, id: str, title: str) needs { GitHub } 
     fail fail_mutation(v, "GitHub didn't return the updated title.")
 }
 
+/// Has a pull request go into another branch of its repository.
+pub fn update_pull_base(id: str, base: str) needs { GitHub } fails { ApiError } {
+    if id.trim().is_empty() { fail .Refused { why: "Missing pull request ID." } }
+    if base.trim().is_empty() { fail .Refused { why: "Missing branch name." } }
+    let v = mutate_raw("mutation($$id:ID!,$$base:String!){updatePullRequest(input:{pullRequestId:$$id,baseRefName:$$base}){pullRequest{baseRefName}}}", "{\"id\":${quoted(id)},\"base\":${quoted(base)}}")?
+    if at(v, "data.updatePullRequest.pullRequest") is .Some(node) && text(node, "baseRefName") == base { return }
+    fail fail_mutation(v, "GitHub didn't confirm the new base branch.")
+}
+
 /// The issue that GitHub answers a change with.
 priv fn changed_issue(r: Request) -> std.json.Value needs { GitHub } fails { ApiError } {
     std.json.Value.parse_bytes(change(r)?) catch { _ => fail .Refused { why: "GitHub's answer couldn't be read." } }
@@ -355,10 +364,11 @@ priv fn expect_assignees(v: std.json.Value, logins: Vec<str>, assigned: bool) fa
 }
 
 /// Assigns people to an issue or a pull request, and takes others off it. Everybody else stays.
+/// Removals run before additions so replacing one of ten assignees never temporarily asks for eleven.
 pub fn set_thread_assignees(repo: RepoId, number: u64, add: Vec<str>, remove: Vec<str>) needs { GitHub } fails { ApiError } {
     let path = "repos/${repo.slug()}/issues/$number/assignees"
-    if add.len() > 0 { expect_assignees(changed_issue(.Post { path: path.clone(), body: "{\"assignees\":${names_json(add)}}", accept: "" })?, add, true)? }
-    if remove.len() > 0 { expect_assignees(changed_issue(.Delete { path, accept: "", body: "{\"assignees\":${names_json(remove)}}" })?, remove, false)? }
+    if remove.len() > 0 { expect_assignees(changed_issue(.Delete { path: path.clone(), accept: "", body: "{\"assignees\":${names_json(remove)}}" })?, remove, false)? }
+    if add.len() > 0 { expect_assignees(changed_issue(.Post { path, body: "{\"assignees\":${names_json(add)}}", accept: "" })?, add, true)? }
 }
 
 /// Puts labels on an issue or a pull request, and takes others off. All others stay, also those that were never loaded.
@@ -384,11 +394,52 @@ pub fn set_thread_milestone(repo: RepoId, number: u64, milestone_number: Option<
     if !is_set { fail .Refused { why: "GitHub didn't change the milestone. You may not have permission." } }
 }
 
-/// Asks people to review a pull request, and takes back what was asked of others.
-pub fn set_pull_reviewers(repo: RepoId, number: u64, add: Vec<str>, remove: Vec<str>) needs { GitHub } fails { ApiError } {
+/// Asks people to review a pull request, and takes back what was asked of others. Teams are by their slug. Returns the keys
+/// of everyone who is asked now: a team may have GitHub ask some of its members instead. `had` has the keys from before.
+pub fn set_pull_reviewers(repo: RepoId, number: u64, add: Vec<str>, remove: Vec<str>, add_teams: Vec<str> = [], remove_teams: Vec<str> = [], had: Vec<str> = []) -> Vec<str> needs { GitHub } fails { ApiError } {
     let path = "repos/${repo.slug()}/pulls/$number/requested_reviewers"
-    if add.len() > 0 { let _ = change(.Post { path: path.clone(), body: "{\"reviewers\":${names_json(add)}}", accept: "" })? }
-    if remove.len() > 0 { let _ = change(.Delete { path, accept: "", body: "{\"reviewers\":${names_json(remove)}}" })? }
+    let now: Vec<str> = []
+    if add.len() + add_teams.len() > 0 {
+        now = asked_now(change(.Post { path: path.clone(), body: reviewers_json(add, add_teams), accept: "" })?)?
+        let asked = reviewer_keys(add, add_teams)
+        let gone = [x.clone() for x in asked if !is_among(x, now)]
+        // GitHub says that all went well also when it left out a team that can't see the repository.
+        if gone.len() > 0 && !now.any({ x => !is_among(x, had) && !is_among(x, asked) }) {
+            let who = std.text.join([reviewer_name(x) for x in gone], ", ")
+            fail .Refused { why: "GitHub didn't ask $who. They may not have access to this repository, or already be asked in another way." }
+        }
+    }
+    if remove.len() + remove_teams.len() > 0 {
+        now = asked_now(change(.Delete { path, accept: "", body: reviewers_json(remove, remove_teams) })?)?
+        let left = [reviewer_name(x) for x in reviewer_keys(remove, remove_teams) if is_among(x, now)]
+        if left.len() > 0 { fail .Refused { why: "GitHub didn't take back the request for ${std.text.join(left, ", ")}. You may not have permission." } }
+    }
+    now
+}
+
+priv fn reviewer_keys(people: Vec<str>, teams: Vec<str>) -> Vec<str> {
+    let out = people.clone()
+    for t in teams { out.push(team_key(t)) }
+    out
+}
+
+priv fn reviewer_name(key: str) -> str { let head = team_key(""); if key.starts_with(head) { key[head.len()..key.len()].clone() } else { key.clone() } }
+
+priv fn is_among(key: str, list: Vec<str>) -> bool { let low = plain_login(key); list.any { x => plain_login(x) == low } }
+
+/// Who is asked, by the pull request that GitHub answers with.
+priv fn asked_now(body: [u8]) -> Vec<str> fails { ApiError } {
+    let v = std.json.Value.parse_bytes(body) catch { _ => fail .Refused { why: "GitHub's answer couldn't be read." } }
+    if !(at(v, "requested_reviewers") is .Some(list) && list.is_array()) { fail .Refused { why: "GitHub didn't confirm who is asked to review." } }
+    let out = each(v, "requested_reviewers") { x => text(x, "login") }
+    for slug in each(v, "requested_teams", { x => text(x, "slug") }) { out.push(team_key(slug)) }
+    out
+}
+
+/// GitHub's page for taking people back wants `reviewers` even when there are only teams.
+priv fn reviewers_json(people: Vec<str>, teams: Vec<str>) -> str {
+    if teams.is_empty() { return "{\"reviewers\":${names_json(people)}}" }
+    "{\"reviewers\":${names_json(people)},\"team_reviewers\":${names_json(teams)}}"
 }
 
 /// Has GitHub tell the person what happens in a thread, or not anymore.

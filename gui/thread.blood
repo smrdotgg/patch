@@ -58,7 +58,7 @@ pub fn thread(a: App, l: Look, repo: patch.RepoId, number: u64, tab: patch.Threa
                     }
                 }
             }
-            .Checks => checks(a, l, repo, number, mut v)
+            .Checks => checks(a, l, repo, number, t.pull, mut v)
             .Files => {
                 let commit = if a.page is .Thread { commit, .. } { commit.clone() } else { "" }
                 // Where the lines of one commit are in the whole change isn't known, so it comes without the conversations.
@@ -323,18 +323,73 @@ priv fn title_buttons(l: Look, repo: patch.RepoId, can_new: bool, can_edit: bool
     if can_new { button(mut v, l, "new_issue", .None, "New issue", .None, .SmallPrimary, .Link { to: .Page { page: .NewIssue { repo: repo.clone() } } }) }
 }
 
-/// Another title being written, in the place of the one there is.
+/// Another title being written, in the place of the one there is, and for a pull request the branch it goes into.
 priv fn rename_form(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let typed = a.form.renaming ?? ""
-    let is_sent = a.changing(repo, t.number, .Title) is .Some(_)
-    v.col("edit", ui.Box { gap: 8.0 }) { mut v =>
+    let is_sent = a.is_saving_title()
+    let next: Option<str> = if t.pull is .Some(p) { a.next_base(p) } else { .None }
+    let asks = a.form.asks_base && next is .Some(_)
+    v.col("edit", ui.Box { gap: 8.0, style: raised(mut v, a.is_editing_base()) }) { mut v =>
         // `start_renaming` looks for it here.
         edit_field(mut v, l, "field", "Title", typed, .ThreadTitle, !is_sent, 16.0)
+        if t.pull is .Some(p) && a.can_pick_base(repo, t) { base_row(a, l, repo, p, is_sent, mut v) }
+        if asks && !is_sent && t.pull is .Some(p) && next is .Some(to) {
+            let st = v.style(ui.Style { border: .Some(l.warn), border_w: 1.0, radius: 6.0 })
+            v.row("sure", ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+                v.row("sign", ui.Box { w: .Fixed(16.0), h: .Fixed(20.0), align: .Center }) { mut v => icon(mut v, .Alert, 16.0, l.warn) }
+                prose(mut v, "why", "Change the base branch from ${p.base} to $to? Some commits may disappear from this pull request, and review comments may become outdated.", regular(14.0), l.fg, a.full() - 50.0)
+            }
+        }
         v.row("end", ui.Box { gap: 8.0 }) { mut v =>
-            act_button(mut v, l, "save", .None, if is_sent { "Saving…" } else { "Save" }, .Primary, !is_sent && !typed.trim().is_empty(), .SaveTitle)
+            act_button(mut v, l, "save", .None, if is_sent { "Saving…" } else if asks { "Change base and save" } else { "Save" }, .Primary, !is_sent && !typed.trim().is_empty(), .SaveTitle)
             act_button(mut v, l, "cancel", .None, "Cancel", .Plain, !is_sent, .CancelTitle)
         }
         if a.change_trouble(repo, t.number, .Title) is .Some(x) { banner(mut v, l, x.0, x.1) }
+        if a.change_trouble(repo, t.number, .Base) is .Some(x) { v.col("base-trouble", ui.Box {}) { mut v => banner(mut v, l, x.0, x.1) } }
+    }
+}
+
+/// The button with the base branch, and the list of the others under it.
+priv fn base_row(a: App, l: Look, repo: patch.RepoId, p: patch.Pull, is_sent: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let base = a.form.base ?? p.base
+    let label = "base: $base"
+    let is_open = a.is_editing_base()
+    v.row("base", ui.Box { gap: 8.0, align: .Center, style: raised(mut v, is_open) }) { mut v =>
+        // No wider than the button, so that the menu moves nothing.
+        v.col("pick", ui.Box { w: .Fixed(std.num.min(button_w(mut v, .Some(.GitBranch), label, .Some(.TriangleDown), .Plain), a.full())), h: .Fixed(32.0), style: raised(mut v, is_open) }) { mut v =>
+            if is_sent { button_face(mut v, l, "open", .Some(.GitBranch), label, .Some(.TriangleDown), .Plain, false) } else {
+                button(mut v, l, "open", .Some(.GitBranch), label, .Some(.TriangleDown), .Plain, .Plain { act: .Pop { menu: .EditBase } })
+                v.describe_click_label("Choose the base branch")
+            }
+            if !is_open { return }
+            v.col("menu", ui.Box { w: .Fixed(std.num.min(320.0, a.full())), style: menu_style(mut v, l) }) { mut v => base_menu(a, l, repo, base, mut v) }
+        }
+        line(mut v, "from", "← ${p.head}", mono(12.0), l.muted, .Fill)
+    }
+}
+
+priv fn base_menu(a: App, l: Look, repo: patch.RepoId, base: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.col("head", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        say(mut v, "Choose a base branch", bold(14.0), l.fg)
+        search_field(mut v, l, "q", "Find a branch…", a.draft.find, 0.0, .Pick)
+    }
+    rule(mut v, "r", l.border)
+    v.scroll("list", ui.Box { h: .Fixed(260.0), pad: ui.Insets.all(8.0) }) { mut v =>
+        let first = patch.Query.Refs { repo: repo.clone(), find: "" }
+        // What is here already shows until GitHub has looked further.
+        let found = a.store.look(.Refs { repo: repo.clone(), find: a.pull_ref_find(repo) })
+        let .Some(.Refs { branches, .. }) = (if found is .Some(_) { found } else { a.store.look(first) }) else {
+            prose(mut v, "wait", if a.store.error(first) is .Some(e) { e.message() } else { "Loading…" }, regular(14.0), l.muted)
+            return
+        }
+        let low = std.text.ascii_lower_str(a.draft.find.trim())
+        let n: u64 = 0
+        for name in branches {
+            if !std.text.ascii_lower_str(name.clone()).contains(low) { continue }
+            pick_row(mut v, l, n, name == base, .PickBase { name: name.clone() }) { mut v => line(mut v, "n", name, regular(12.0), l.fg, .Fill) }
+            n += 1
+        }
+        if n == 0 { say(mut v, "Nothing to show", regular(14.0), l.muted) }
     }
 }
 
@@ -355,10 +410,18 @@ pub fn sticky_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Pict
                     link_face(mut v, "title", t.title, bold(14.0), l.fg, l.accent, .Fill)
                     on_act(mut v, .ToTop)
                     say(mut v, "#$number", regular(14.0), l.muted)
-                    if t.pull is .Some(p) && w >= 760.0 {
-                        let ends = "${p.base} ← ${p.head}"
-                        line(mut v, "ends", ends, mono(12.0), l.muted, .Fixed(std.num.min(wide(mut v, ends, mono(12.0)) + 2.0, w * 0.35)))
+                    let .Some(p) = t.pull else { return }
+                    if w >= 1000.0 {
+                        let n = patch.plural(p.commits, "commit", "commits")
+                        let who = t.opening.by.login
+                        line(mut v, "who", who, bold(12.0), l.muted, .Fixed(std.num.min(wide(mut v, who, bold(12.0)) + 2.0, 140.0)))
+                        say(mut v, if t.state == .Merged { "had $n merged" } else { "wants to merge $n" }, regular(12.0), l.muted)
                     }
+                    if w >= 760.0 {
+                        let ends = "${p.base} ← ${p.head}"
+                        line(mut v, "ends", ends, mono(12.0), l.muted, .Fixed(std.num.min(wide(mut v, ends, mono(12.0)) + 2.0, w * if w >= 1000.0 { 0.25 } else { 0.35 })))
+                    }
+                    if !p.head.is_empty() { copy_branch(a, l, p.head, mut v) }
                 }
                 rule(mut v, "r", l.border)
             }
@@ -398,14 +461,17 @@ priv fn merge_head(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patc
         branch_muted(mut v, l, "head", head_label, chip_max)
     }
     if !p.head.is_empty() {
-        let copy_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
-        v.row("copy-head", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: copy_st }) { mut v =>
-            icon(mut v, if a.copied == p.head { .Check } else { .Copy }, 14.0, if a.copied == p.head { l.success } else { l.muted })
-        }
-        on_act(mut v, .Copy { text: p.head.clone() })
-        v.describe_click_label("Copy branch name")
+        copy_branch(a, l, p.head, mut v)
     }
     if t.state == .Merged { say(mut v, patch.when(p.merged_at, l.now), regular(14.0), l.muted) }
+}
+
+priv fn copy_branch(a: App, l: Look, head: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+    let is_done = a.copied == head
+    v.row("copy-head", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, if is_done { .Check } else { .Copy }, 14.0, if is_done { l.success } else { l.muted }) }
+    on_act(mut v, .Copy { text: head.clone() })
+    v.describe_click_label("Copy branch name")
 }
 
 /// A branch chip that links to `rev` in `repo` while displaying `label` (which may include `owner:` on forks).
@@ -580,6 +646,7 @@ priv fn merged_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patc
         v.col("box", ui.Box { style: frame(mut v, l) }) { mut v =>
             merge_row(mut v, l, "m", .GitMerge, l.done, "Pull request successfully merged and closed", about)
             branch_acts(a, l, repo, t, p, head_gone, mut v)
+            past_state(a, l, repo, t, p, mut v)
         }
     }
 }
@@ -601,6 +668,7 @@ priv fn closed_pull_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p:
         v.col("box", ui.Box { style: frame(mut v, l) }) { mut v =>
             merge_row(mut v, l, "m", .GitPullRequestClosed, l.danger, "Closed with unmerged commits", about)
             branch_acts(a, l, repo, t, p, head_gone, mut v)
+            past_state(a, l, repo, t, p, mut v)
         }
     }
 }
@@ -681,6 +749,7 @@ priv fn note_sign(l: Look, s: patch.Sign) -> (Icon, ui.Color, ui.Color) {
         .Transfer => (.ArrowRight, l.muted, gray)
         .Dot => (.DotFill, l.muted, gray)
         .AutoMerge => (.GitMerge, l.muted, gray)
+        .Deploy => (.Server, l.muted, gray)
     }
 }
 
@@ -840,9 +909,11 @@ priv fn commit_event(a: App, l: Look, repo: patch.RepoId, i: u64, c: patch.Commi
             v.describe_click_label(if body_open { "Hide commit description" } else { "Show commit description" })
             v.space()
         }
+        if !a.is_narrow() { signature_pill(mut v, l, c) }
         if c.check != .None {
             let (sign, ink) = check_sign(l, c.check)
             icon(mut v, sign, 14.0, ink)
+            if !check_ratio(c).is_empty() && !a.is_narrow() { line(mut v, "ratio", check_ratio(c), regular(12.0), l.muted, .Hug) }
         }
         link(mut v, "sha", patch.short_sha(c.sha), mono(12.0), l.muted, l.accent, .Hug, .Page { page: to })
     }
@@ -857,13 +928,19 @@ priv fn commit_event(a: App, l: Look, repo: patch.RepoId, i: u64, c: patch.Commi
 priv fn merge_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch.Pull, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let (number, state) = (t.number, t.state)
     let list: Vec<patch.CheckRun> = []
+    // What GitHub makes of all checks. Nothing that is left out or found here makes that better.
+    let state_of_all = p.check
+    // With the attempts that others came after.
+    let n_loaded: u64 = 0
     let checks_cut = false
     // A commit without a status has no checks, so there is nothing to wait for before saying what is missing.
     let loaded = false
     let known = p.check == .None
     let checks_q = patch.Query.PullChecks { repo: repo.clone(), number }
     if a.store.look(checks_q) is .Some(.Checks { checks: found, is_cut }) {
-        list = found.clone()
+        state_of_all = patch.checks_state(found, p.check)
+        list = patch.counted_checks(found, state_of_all)
+        n_loaded = found.len()
         checks_cut = is_cut
         loaded = true
         known = true
@@ -878,8 +955,9 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch
     }
     let expected = if known { p.expected_checks(list, checks_cut) } else { [] }
     let (good, bad, live, other) = patch.tally_checks(list)
-    let rollup_bad = p.check == .Failed
-    let rollup_live = p.check.is_live()
+    let rollup_bad = state_of_all == .Failed
+    let rollup_live = state_of_all.is_live()
+    let is_explained = patch.has_why(list, state_of_all)
     let is_draft = state == .Draft || p.merge_state == "DRAFT"
     let is_conflicting = p.mergeable == "CONFLICTING" || p.merge_state == "DIRTY"
     let is_behind = !is_draft && !is_conflicting && p.merge_state == "BEHIND"
@@ -888,15 +966,15 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch
     let is_unstable = !is_draft && !is_conflicting && p.merge_state == "UNSTABLE"
     let gray = if l.dark { rgb(0x656C76) } else { rgb(0x59636E) }
     v.row("merge", ui.Box { gap: 16.0, align: .Start }) { mut v =>
-        let is_bad = if loaded { bad > 0 || (checks_cut && rollup_bad) } else { rollup_bad }
-        let is_waiting = if loaded { live > 0 || expected.len() > 0 || (checks_cut && rollup_live) } else { rollup_live || expected.len() > 0 }
+        let is_bad = bad > 0 || rollup_bad
+        let is_waiting = live > 0 || rollup_live || expected.len() > 0
         let fill = if is_draft {
             gray
         } else if is_bad {
             l.danger_fill
         } else if is_waiting || is_behind {
             l.warn
-        } else if is_conflicting || is_blocked {
+        } else if is_conflicting || is_blocked || p.stack is .Some(_) {
             gray
         } else if is_clean || is_unstable || (p.mergeable == "MERGEABLE" && p.merge_state.is_empty()) {
             l.success_fill
@@ -905,37 +983,7 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch
         }
         v.row("sign", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(fill), radius: 6.0 }) }) { mut v => icon(mut v, .GitMerge, 24.0, rgb(0xFFFFFF)) }
         v.col("box", ui.Box { style: frame(mut v, l) }) { mut v =>
-            let has_top = false
-            match p.decision {
-                "APPROVED" => {
-                    merge_row(mut v, l, "d", .CheckCircleFill, l.success, "Changes approved", "")
-                    has_top = true
-                }
-                "CHANGES_REQUESTED" => {
-                    let cr_n: u64 = 0
-                    for r in p.reviewers { if r.state == .Some(.ChangesRequested) { cr_n += 1 } }
-                    let cr_about = if cr_n == 1 {
-                        "1 change requested by reviewers with write access."
-                    } else if cr_n > 1 {
-                        "$cr_n changes requested by reviewers with write access."
-                    } else {
-                        "Someone with write access asked for changes."
-                    }
-                    if is_clean {
-                        merge_row(mut v, l, "d", .Comment, l.muted, "Changes reviewed", cr_about)
-                    } else {
-                        merge_row(mut v, l, "d", .XCircleFill, l.danger, "Changes requested", cr_about)
-                    }
-                    has_top = true
-                }
-                "REVIEW_REQUIRED" => {
-                    let req = if p.required_approving_reviews > 1 { p.required_approving_reviews } else { 1 }
-                    let about = "At least ${patch.plural(req, "approving review", "approving reviews")} is required by reviewers with write access."
-                    merge_row(mut v, l, "d", if is_blocked { .XCircleFill } else { .Alert }, if is_blocked { l.danger } else { l.warn }, "Review required", about)
-                    has_top = true
-                }
-                _ => {}
-            }
+            let has_top = review_part(a, l, repo, t, p, is_clean, is_blocked, mut v)
             if !loaded && checks_err is .Some(err) && (p.check != .None || p.check_runs > 0 || expected.len() > 0) {
                 let (sign, ink, title): (Icon, ui.Color, str) = match p.check {
                     .Failed => (.XCircleFill, l.danger, "Some checks were not successful")
@@ -978,28 +1026,32 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch
                     (.DotFill, l.warn, "Some checks haven’t completed yet")
                 } else if checks_cut {
                     if list.len() > 0 && other == 0 {
-                        (.Info, l.muted, "First ${list.len()} ${if list.len() == 1 { "check" } else { "checks" }} passed (more checks on GitHub)")
+                        (.Info, l.muted, "First $n_loaded ${if n_loaded == 1 { "check" } else { "checks" }} passed (more checks on GitHub)")
                     } else if list.len() > 0 {
-                        (.Info, l.muted, "Showing first ${list.len()} checks (more checks on GitHub)")
+                        (.Info, l.muted, "Showing first $n_loaded checks (more checks on GitHub)")
                     } else {
                         (.Info, l.muted, "Check results incomplete")
                     }
                 } else {
                     (.CheckCircleFill, l.success, "All checks have passed")
                 }
-                let tally = patch.checks_words(good, bad, live, other, expected.len())
+                let tally = patch.checks_words(good, bad, live, other, expected.len(), patch.count_cancelled(list))
                 let about = if checks_cut {
                     if list.len() == 0 {
                         if rollup_bad { "GitHub reports failing checks, but check details are incomplete." }
                         else if rollup_live { "GitHub reports checks still in progress, and check details are incomplete." }
                         else { "Only a partial list of checks was loaded." }
-                    } else if rollup_bad && bad == 0 {
-                        "GitHub reports failing checks beyond the first ${list.len()} loaded ($tally)."
-                    } else if rollup_live && live == 0 {
-                        "GitHub reports pending checks beyond the first ${list.len()} loaded ($tally)."
+                    } else if rollup_bad && !is_explained {
+                        "GitHub reports failing checks beyond the first $n_loaded loaded ($tally)."
+                    } else if rollup_live && !is_explained {
+                        "GitHub reports pending checks beyond the first $n_loaded loaded ($tally)."
                     } else {
-                        "First ${list.len()} loaded: $tally"
+                        "First $n_loaded loaded: $tally"
                     }
+                } else if rollup_bad && !is_explained {
+                    "GitHub reports failing checks that aren’t listed here ($tally)."
+                } else if rollup_live && !is_explained {
+                    "GitHub reports pending checks that aren’t listed here ($tally)."
                 } else {
                     tally
                 }
@@ -1018,7 +1070,7 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch
                 }
                 if checks_cut {
                     rule(mut v, "r-cut", l.border)
-                    let cut_msg = if list.len() > 0 { "Showing the first ${list.len()} checks." } else { "Only a partial list of checks was loaded." }
+                    let cut_msg = if list.len() > 0 { "Showing the first $n_loaded checks." } else { "Only a partial list of checks was loaded." }
                     v.row("checks-cut", ui.Box { h: .Fixed(38.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.inset) }) }) { mut v =>
                         say(mut v, cut_msg, regular(12.0), l.muted)
                         v.space()
@@ -1028,7 +1080,8 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch
                 has_top = true
             }
             if has_top { rule(mut v, "r2", l.border) }
-            deployments(l, p, mut v)
+            stack_part(a, l, repo, t, p, mut v)
+            deployments(l, repo, number, p, mut v)
             if is_draft {
                 let draft_about = if is_conflicting { "This branch also has conflicts that must be resolved." } else { "Draft pull requests cannot be merged." }
                 merge_row(mut v, l, "m", .GitPullRequestDraft, l.muted, "This pull request is still a work in progress", draft_about)
@@ -1075,12 +1128,9 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch
                 }
             } else if is_behind {
                 merge_row(mut v, l, "m", .Alert, l.warn, "This branch is out-of-date with the base branch", "Update the branch with the latest changes from ${p.base} before merging.")
-            } else if is_unstable {
-                merge_row(mut v, l, "m", .Alert, l.warn, "No conflicts with the base branch", "Some non-required checks did not pass, but merging can still be performed.")
-            } else if p.merge_state == "HAS_HOOKS" {
-                merge_row(mut v, l, "m", .CheckCircleFill, l.success, "No conflicts with the base branch", "Pre-receive hooks will run when merging.")
-            } else if is_clean || p.mergeable == "MERGEABLE" && p.merge_state != "UNKNOWN" {
-                merge_row(mut v, l, "m", .CheckCircleFill, l.success, "No conflicts with the base branch", "Merging can be performed automatically.")
+            } else if is_unstable || is_clean || p.mergeable == "MERGEABLE" && p.merge_state != "UNKNOWN" {
+                let words = ready_words(p, if bad == 0 && rollup_bad { 1 } else { bad }, if live == 0 && rollup_live { 1 } else { live })
+                merge_row(mut v, l, "m", if is_unstable { .Alert } else { .CheckCircleFill }, if is_unstable { l.warn } else { l.success }, "No conflicts with the base branch", words)
             } else {
                 merge_row(mut v, l, "m", .DotFill, l.muted, "GitHub is still checking whether this can merge", "")
             }
@@ -1109,7 +1159,7 @@ priv fn merge_checks(a: App, l: Look, repo: patch.RepoId, number: u64, p: patch.
         let c = sorted[i]
         let (sign, ink) = check_sign(l, c.check)
         merge_check(a, l, "q$i", sign, ink, c.name, merge_check_about(c), patch.is_check_required(c, p.required_checks), c.run != 0 || !c.url.is_empty(), mut v)
-        on_link(mut v, check_link(repo, c))
+        on_link(mut v, check_link(repo, number, "", c))
     }
     if is_long {
         rule(mut v, "r-all", l.border)
@@ -1162,12 +1212,7 @@ priv fn merge_check(a: App, l: Look, key: str, sign: Icon, ink: ui.Color, name: 
     }
 }
 
-priv fn check_about(c: patch.CheckRun) -> str { if c.about.is_empty() { c.check.word() } else { c.about.clone() } }
-
-/// A check from Actions opens its job here, and any other the page it gives.
-priv fn check_link(repo: patch.RepoId, c: patch.CheckRun) -> Link {
-    if c.run != 0 { .Page { page: .Run { repo: repo.clone(), id: c.run, job: c.job } } } else { .Web { url: c.url.clone() } }
-}
+pub fn check_about(c: patch.CheckRun) -> str { if c.about.is_empty() { c.check.word() } else { c.about.clone() } }
 
 /// `more` is something else about it, on a line of its own.
 priv fn merge_row(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, ink: ui.Color, title: str, about: str, more: str = "") needs { Pictures, Targets } {
@@ -1186,11 +1231,19 @@ priv fn thread_side(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, side_w
     if t.pull is .Some(_) {
         side_pick(a, l, repo, t, .Reviewers, "Find someone…", false, mut v) { mut v =>
             let list = a.shown_reviewers(repo, t)
-            if list.len() == 0 { say(mut v, "No reviews", regular(12.0), l.muted) }
+            let named: u64 = 0
+            for r in list { if r.state is .None { named += 1 } }
+            let hidden = if t.pull is .Some(p) { p.hidden_words(named) } else { "" }
+            if list.len() == 0 && hidden.is_empty() { say(mut v, "No reviews", regular(12.0), l.muted) }
+            let can_ask = can_pick(t, .Reviewers) && !a.is_archived(repo) && a.changing(repo, t.number, .Reviewers) is .None
             for r in list {
-                v.row(r.who.login, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.row(if r.team.is_empty() { r.who.login } else { r.key() }, ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     person(mut v, l, r.who)
                     v.space()
+                    if r.state is .Some(_) && r.who.kind == .Account && r.who.login != t.opening.by.login && can_ask {
+                        round_small(mut v, l, "again", .Sync, .AskReview { key: r.key() })
+                        v.describe_click_label("Re-request review from ${r.who.login}")
+                    }
                     let (sign, ink): (Icon, ui.Color) = match r.state {
                         .Some(.Approved) => (.Check, l.success)
                         .Some(.ChangesRequested) => (.FileDiff, l.danger)
@@ -1200,11 +1253,26 @@ priv fn thread_side(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, side_w
                     icon(mut v, sign, 16.0, ink)
                 }
             }
+            if !hidden.is_empty() {
+                v.row("hidden", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    icon(mut v, .Person, 16.0, l.muted)
+                    line(mut v, "n", hidden, regular(12.0), l.muted, .Fill)
+                    icon(mut v, .DotFill, 16.0, l.warn)
+                }
+            }
         }
     }
     side_pick(a, l, repo, t, .Assignees, "Find someone…", t.pull is .Some(_), mut v) { mut v =>
         let list = a.picked(repo, t, .Assignees)
-        if list.len() == 0 { say(mut v, "No one assigned", regular(12.0), l.muted) }
+        if list.len() == 0 {
+            if can_pick(t, .Assignees) && !a.is_archived(repo) && !a.my_login().is_empty() && a.changing(repo, t.number, .Assignees) is .None {
+                v.row("self", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                    say(mut v, "No one —", regular(12.0), l.muted)
+                    link_face(mut v, "me", "assign yourself", regular(12.0), l.accent, l.fg, .Hug)
+                    on_act(mut v, .AssignSelf)
+                }
+            } else { say(mut v, "No one assigned", regular(12.0), l.muted) }
+        }
         for x in list { v.row(x, ui.Box { gap: 8.0, align: .Center }) { mut v => person(mut v, l, a.actor_of(repo, t, x)) } }
     }
     side_pick(a, l, repo, t, .Labels, "Find a label…", true, mut v) { mut v =>
@@ -1330,18 +1398,36 @@ priv fn side_pick(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, menu: Me
     }
 }
 
+/// A small button that is only a sign.
+priv fn round_small(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, move act: Do) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+    v.row(key, ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, sign, 14.0, l.muted) }
+    on_act(mut v, move act)
+}
+
+/// A name in a list to pick from, and under it what there is to say of it.
+priv fn pick_words(mut v: ui.View<Do>, l: Look, name: str, about: str, ink: ui.Color) needs { Pictures, Targets } {
+    if about.is_empty() { line(mut v, "n", name, medium(12.0), l.fg, .Fill); return }
+    v.col("w", ui.Box { gap: 2.0 }) { mut v =>
+        line(mut v, "n", name, medium(12.0), l.fg, .Fill)
+        line(mut v, "a", about, regular(12.0), ink, .Fill)
+    }
+}
+
 /// What there is to pick from, what the thread has first. Returns how many rows it drew.
 priv fn pick_rows(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, part: ThreadPart, mut v: ui.View<Do>) -> u64 needs { Pictures, Targets } {
-    let .Some(meta) = a.store.issue_meta(repo) else {
+    if a.store.issue_meta(repo) is .None {
         if a.store.error(.IssueMeta { repo: repo.clone() }) is .Some(e) { prose(mut v, "failed", "Couldn't load these. ${e.message()}", regular(12.0), l.muted) } else { bones(mut v, l, "bones", 4) }
         return 1
     }
+    let meta = a.known_meta(repo)
     let low = std.text.ascii_lower_str(a.draft.find.trim())
     let on = a.picked(repo, t, part)
     let n: u64 = 0
     match part {
         .Reviewers | .Assignees => {
             let first = if part == .Assignees { t.assignees.clone() } else if t.pull is .Some(p) { [r.who.clone() for r in p.reviewers if r.state is .None && r.who.kind != .Name] } else { [] }
+            if part == .Assignees && on.len() >= patch.MAX_ASSIGNEES { prose(mut v, "full", "GitHub assigns up to ${patch.MAX_ASSIGNEES} people. Remove someone to add another.", regular(12.0), l.muted) }
             let all = first.clone()
             for x in meta.assignees { if !first.any({ y => y.login == x.login }) { all.push(x.clone()) } }
             for x in all {
@@ -1354,28 +1440,59 @@ priv fn pick_rows(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, part: Th
                 }
                 n += 1
             }
+            if part == .Reviewers {
+                let teams = meta.teams.clone()
+                // One that was asked but isn't listed can still be taken back.
+                if t.pull is .Some(p) { for r in p.reviewers { if !r.team.is_empty() && !teams.any({ x => x.slug == r.team }) { teams.push(patch.Team { slug: r.team.clone(), name: r.who.login.clone(), avatar: r.who.avatar.clone() }) } } }
+                for x in teams {
+                    if !std.text.ascii_lower_str("${x.slug} ${x.name}").contains(low) { continue }
+                    let key = patch.team_key(x.slug)
+                    pick_row(mut v, l, n, on.contains(key), .PickItem { name: key }) { mut v =>
+                        icon(mut v, .Organization, 20.0, l.muted)
+                        pick_words(mut v, l, x.name, if x.about.is_empty() { "Team" } else { x.about }, l.muted)
+                    }
+                    n += 1
+                }
+                let teams_q = patch.Query.FindMeta { repo: repo.clone(), kind: .Teams, words: "" }
+                // GitHub says of a repository whose teams the person may not see that it isn't there.
+                let why = if a.store.error(teams_q) is .Some(e) { "Couldn’t load teams. ${if e is .NotFound { "You may not have permission to see this repository’s teams." } else { e.message() }}" }
+                    else if meta.cut.contains(.Teams) { "Only the first ${meta.teams.len()} teams are listed." } else { "" }
+                if !why.is_empty() { prose(mut v, "no-teams", why, regular(12.0), l.muted); n += 1 }
+            }
         }
         .Labels => {
             let all = t.labels.clone()
             for x in meta.labels { if !t.labels.any({ y => y.name == x.name }) { all.push(x.clone()) } }
             for x in all {
-                if !std.text.ascii_lower_str(x.name).contains(low) { continue }
+                let about = if x.about.is_empty() { a.label_about(repo, x.name) } else { x.about.clone() }
+                if !std.text.ascii_lower_str("${x.name} $about").contains(low) { continue }
                 pick_row(mut v, l, n, on.contains(x.name), .PickItem { name: x.name.clone() }) { mut v =>
                     v.rect("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(rgb(x.color)), radius: 6.0 }) })
-                    line(mut v, "n", x.name, medium(12.0), l.fg, .Fill)
+                    pick_words(mut v, l, x.name, about, l.muted)
                 }
                 n += 1
             }
         }
         .Milestone => {
-            let all: Vec<patch.MilestoneRef> = []
-            // One that is closed isn't among the repository's open ones.
-            if !t.milestone.is_empty() && !meta.milestones.any({ m => m.title == t.milestone }) { all.push(patch.MilestoneRef { id: "", number: 0, title: t.milestone.clone(), due: t.milestone_due }) }
-            for m in meta.milestones { all.push(m.clone()) }
-            for m in all {
-                if !std.text.ascii_lower_str(m.title).contains(low) { continue }
-                pick_row(mut v, l, n, on.contains(m.title), .PickMilestone { milestone: m.clone() }) { mut v => line(mut v, "n", m.title, medium(12.0), l.fg, .Fill) }
-                n += 1
+            let open: Vec<patch.MilestoneRef> = []
+            let has = meta.milestones.any({ m => m.title == t.milestone }) || meta.closed_milestones.any({ m => m.title == t.milestone })
+            if !t.milestone.is_empty() && !has { open.push(patch.MilestoneRef { id: "", number: 0, title: t.milestone.clone(), due: t.milestone_due, is_closed: t.milestone_closed }) }
+            for m in meta.milestones { open.push(m.clone()) }
+            for list in [open, meta.closed_milestones.clone()] {
+                let has_head = false
+                for m in list {
+                    if !std.text.ascii_lower_str(m.title).contains(low) { continue }
+                    if m.is_closed && !has_head {
+                        has_head = true
+                        v.row("closed", ui.Box { h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => say(mut v, "Closed", bold(12.0), l.muted) }
+                    }
+                    let (about, late) = milestone_about(m, l.now)
+                    pick_row(mut v, l, n, on.contains(m.title), .PickMilestone { milestone: m.clone() }) { mut v =>
+                        icon(mut v, .Milestone, 16.0, l.muted)
+                        pick_words(mut v, l, m.title, about, if late { l.danger } else { l.muted })
+                    }
+                    n += 1
+                }
             }
         }
         .Type => {
@@ -1394,7 +1511,20 @@ priv fn pick_rows(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, part: Th
         }
         _ => {}
     }
+    for q in a.finds(repo) {
+        if a.store.look(q) is .Some(_) { continue }
+        v.row("more-wait", ui.Box { h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => say(mut v, if a.store.error(q) is .Some(_) { "Couldn’t search GitHub" } else { "Searching GitHub…" }, regular(12.0), l.muted) }
+        n += 1
+        break
+    }
     n
+}
+
+/// When a milestone is due and how much of it is open, and whether it is late.
+priv fn milestone_about(m: patch.MilestoneRef, now: i64) -> (str, bool) {
+    let total = m.open + m.closed
+    let (when, late) = patch.milestone_summary(if total == 0 { 0 } else { m.closed * 100 / total }, m.due, m.is_closed, now)
+    (if total == 0 { when } else { "$when · ${m.open} open, ${m.closed} closed" }, late)
 }
 
 priv fn side_relationships_part(mut v: ui.View<Do>, l: Look, repo: patch.RepoId, t: patch.Thread) needs { Pictures, Targets } {
@@ -1524,91 +1654,6 @@ priv fn side_part(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, body: (mu
     defer v.end(move g)
     say(mut v, name, bold(12.0), l.muted)
     body(mut v)
-}
-
-/// Runs the jobs of a group again, for those who can write to the repository. GitHub takes that once they are all over.
-priv fn rerun_buttons(a: App, l: Look, repo: patch.RepoId, number: u64, jobs: Vec<patch.CheckRun>, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    if !(a.store.thread(repo, number) is .Some(t) && patch.can_write(t.permission)) || a.is_archived(repo) { return }
-    let out = a.changing(repo, number, .Checks)
-    // The same workflow may have run more than once: the last one is meant.
-    let run: u64 = 0
-    for c in jobs { run = std.num.max(run, c.run) }
-    if run == 0 { return }
-    let has_failed = false
-    for c in jobs {
-        if c.run != run { continue }
-        if c.check.is_live() { return }
-        if c.check == .Failed { has_failed = true }
-    }
-    v.space()
-    if out is .Some(.Rerun { run: r, .. }) && r == run { say(mut v, "Re-running…", regular(12.0), l.muted); return }
-    if has_failed { act_button(mut v, l, "rerun-failed", .None, "Re-run failed jobs", .Small, out is .None, .Rerun { run, failed_only: true }) }
-    act_button(mut v, l, "rerun-all", .Some(.Sync), "Re-run all jobs", .Small, out is .None, .Rerun { run, failed_only: false })
-}
-
-/// The Checks tab: every check run, by workflow and trigger event. Commit statuses are only in the merge box, as on GitHub.
-priv fn checks(a: App, l: Look, repo: patch.RepoId, number: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    let q = patch.Query.PullChecks { repo: repo.clone(), number }
-    let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q, 8); return }
-    let .Checks { checks: found, is_cut } = answer else { return }
-    let list = patch.check_runs_only(found)
-    if list.len() == 0 {
-        if is_cut {
-            let body = if found.len() > 0 {
-                "No check runs found in the first ${found.len()} check contexts. More checks may exist on GitHub."
-            } else {
-                "Check results are incomplete. More checks may exist on GitHub."
-            }
-            blank(mut v, l, "none", .Checklist, "No check runs in loaded results", body)
-            let cut_msg = if found.len() > 0 { "Showing the first ${found.len()} check contexts (0 check runs)." } else { "Check results are incomplete." }
-            truncation_notice(mut v, l, "checks-cut", cut_msg, "View all checks on GitHub", "https://github.com/${repo.slug()}/pull/$number/checks")
-            return
-        }
-        blank(mut v, l, "none", .Checklist, "No checks", "No check runs on the latest commit.")
-        return
-    }
-    let (good, bad, live, other) = patch.tally_checks(list)
-    say(mut v, patch.checks_words(good, bad, live, other), regular(14.0), l.muted)
-    if a.change_trouble(repo, number, .Checks) is .Some(x) { banner(mut v, l, x.0, x.1) }
-    let groups: Vec<(str, str)> = []
-    for c in list {
-        let key = (c.group.clone(), c.event.clone())
-        let seen = false
-        for g in groups { if g.0 == key.0 && g.1 == key.1 { seen = true; break } }
-        if !seen { groups.push(key) }
-    }
-    for g in groups {
-        let box_key = if g.1.is_empty() { "g-${g.0}" } else { "g-${g.0}-${g.1}" }
-        v.col(box_key, ui.Box { style: frame(mut v, l) }) { mut v =>
-            v.row("head", ui.Box { h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
-                say(mut v, if g.0.is_empty() { "Other checks" } else { g.0 }, bold(14.0), l.fg)
-                if !g.1.is_empty() { say(mut v, "on: ${g.1}", regular(12.0), l.muted) }
-                rerun_buttons(a, l, repo, number, [c.clone() for c in list if c.group == g.0 && c.event == g.1], mut v)
-            }
-            for i in 0..list.len() {
-                let c = list[i]
-                if c.group != g.0 || c.event != g.1 { continue }
-                rule(mut v, "r$i", l.border)
-                v.row_ix(i, ui.Box { h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.subtle) }) }) { mut v =>
-                    let (sign, ink) = check_sign(l, c.check)
-                    icon(mut v, sign, 16.0, ink)
-                    say(mut v, c.name, bold(14.0), l.fg)
-                    line(mut v, "a", check_about(c), regular(14.0), l.muted, .Fill)
-                    if c.ended > c.started && c.started > 0 { say(mut v, patch.duration(c.ended - c.started), regular(12.0), l.muted) }
-                    icon(mut v, if c.run != 0 { .ChevronRight } else { .LinkExternal }, 16.0, l.muted)
-                }
-                on_link(mut v, check_link(repo, c))
-            }
-        }
-    }
-    if is_cut {
-        let cut_msg = if found.len() > list.len() {
-            "Showing ${list.len()} check runs from the first ${found.len()} check contexts."
-        } else {
-            "Showing the first ${list.len()} check runs."
-        }
-        truncation_notice(mut v, l, "checks-cut", cut_msg, "View all checks on GitHub", "https://github.com/${repo.slug()}/pull/$number/checks")
-    }
 }
 
 /// Says when not all files of a commit are shown.

@@ -1388,28 +1388,71 @@ pub fn Store.apply_viewed(mut s: Store, repo: RepoId, number: u64, path: str, vi
 
 /// Has an answer load again with the next `sync`. What is there stays until then, and an answer that is on its way was
 /// asked for too early to count.
-pub fn Store.outdate(mut s: Store, q: Query) {
-    let key = q.key()
+pub fn Store.outdate(mut s: Store, q: Query) { s.outdate_key(q.key()) }
+
+/// The same with what else is known of a pull request that only its answers lead to: the checks after the first, and the
+/// stacks it is or was in.
+pub fn Store.outdate_later(mut s: Store, repo: RepoId, number: u64) {
+    let keys: Vec<str> = []
+    s.asked.for_each { key, _ => if key.starts_with(more_checks_head(repo, number)) || key.starts_with("stack ${repo.slug()} $number ") { keys.push(key.clone()) } }
+    s.disk.for_each { key, _ => if (key.starts_with(more_checks_head(repo, number)) || key.starts_with("stack ${repo.slug()} $number ")) && !keys.contains(key) { keys.push(key.clone()) } }
+    for key in keys { s.outdate_key(key) }
+}
+
+/// What the keys of all `Query.MoreChecks` of a pull request start with.
+priv fn more_checks_head(repo: RepoId, number: u64) -> str { "more-checks ${repo.slug()} $number " }
+
+priv fn Store.outdate_key(mut s: Store, key: str) {
     s.cancel_disk_saves_if { k => k == key }
     if s.disk.remove(key) is .Some(_) { s.disk_deletes.push(key.clone()) }
     let .Some(a) = s.asked.lookup(key) else { return }
-    if a.loading { s.asked.insert(key, Asked { stale: true, invalidated: true, on_disk: false, ..a }) }
-    else { s.asked.insert(key, Asked { loading: false, used: a.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since: a.unused_since, retries: 0, on_disk: false }) }
+    if a.loading { s.asked.insert(key.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..a }) }
+    else { s.asked.insert(key.clone(), Asked { loading: false, used: a.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since: a.unused_since, retries: 0, on_disk: false }) }
 }
 
 /// Shows the checks of a workflow run as waiting to run again: all of them, or only those that failed. They stay so until
-/// GitHub is asked again, which is soon, as such checks are live.
+/// GitHub is asked again, which is soon, as such checks are live. The run may also be among those after the first checks.
 pub fn Store.requeue_checks(mut s: Store, repo: RepoId, number: u64, run: u64, failed_only: bool) {
-    let key = Query.PullChecks { repo: repo.clone(), number }.key()
-    let .Some(ans) = s.answers.remove(key) else { return }
-    let next: Answer = match move ans {
-        .Checks { checks, is_cut } => {
-            for c in mut checks { if c.run == run && (!failed_only || c.check is .Failed | .Cancelled) { c.check = .Queued; c.about = ""; c.started = 0; c.ended = 0 } }
-            .Checks { checks: move checks, is_cut }
+    let keys: Vec<str> = [Query.PullChecks { repo: repo.clone(), number }.key()]
+    s.answers.for_each { key, _ => if key.starts_with(more_checks_head(repo, number)) { keys.push(key.clone()) } }
+    let n: u64 = 0
+    // What they were counted as.
+    let was = Rollup {}
+    for key in keys {
+        let .Some(ans) = s.answers.remove(key) else { continue }
+        let next: Answer = match move ans {
+            .Checks { checks, is_cut } => {
+                for c in mut checks {
+                    if c.run != run || c.check.is_live() || failed_only && !(c.check is .Failed | .Cancelled) { continue }
+                    n += 1
+                    match c.check { .Passed => was.good += 1, .Failed => was.bad += 1, _ => was.other += 1 }
+                    c.check = .Queued; c.about = ""; c.started = 0; c.ended = 0
+                }
+                .Checks { checks: move checks, is_cut }
+            }
+            other => move other
         }
-        other => move other
+        s.answers.insert(key.clone(), move next)
     }
-    s.answers.insert(key, move next)
+    // None of it is here anymore, so GitHub has to say what came of it.
+    if n == 0 { for key in keys { s.outdate_key(key) }; return }
+    // What GitHub counted is from before that. It can't say that something failed which waits now.
+    for key in keys {
+        let .Some(ans) = s.answers.remove(key) else { continue }
+        let next: Answer = match move ans {
+            .Checks { checks, is_cut } => {
+                for c in mut checks {
+                    let .Some(o) = std.mem.replace(mut c.onward, .None) else { continue }
+                    let (good, bad, other) = (o.rollup.good - std.num.min(o.rollup.good, was.good), o.rollup.bad - std.num.min(o.rollup.bad, was.bad), o.rollup.other - std.num.min(o.rollup.other, was.other))
+                    let rollup = Rollup { good, bad, live: o.rollup.total() - good - bad - other, other }
+                    c.onward = .Some(Onward { sha: o.sha.clone(), after: o.after.clone(), rollup, state: if bad > 0 { .Failed } else { .Queued } })
+                }
+                .Checks { checks: move checks, is_cut }
+            }
+            other => move other
+        }
+        s.answers.insert(key.clone(), move next)
+    }
 }
 
 /// Invalidates all cached `Notifications` queries (disk, prefetch, in-flight, and in-memory
@@ -2157,6 +2200,17 @@ pub fn Store.issue_meta(s: Store, repo: RepoId) -> Option<view IssueMeta> {
     if a is .IssueMeta { meta } { .Some(meta) } else { .None }
 }
 
+/// What GitHub found of one kind, or nothing until it did.
+pub fn Store.found_meta(s: Store, repo: RepoId, kind: MetaKind, words: str) -> Option<view IssueMeta> {
+    let .Some(a) = s.look(.FindMeta { repo: repo.clone(), kind, words: words.clone() }) else { return .None }
+    if a is .IssueMeta { meta } { .Some(meta) } else { .None }
+}
+
+pub fn Store.stack(s: Store, repo: RepoId, number: u64, stack: u64) -> Option<view Vec<StackEntry>> {
+    let .Some(a) = s.look(.Stack { repo: repo.clone(), number, stack }) else { return .None }
+    if a is .Stack { entries } { .Some(entries) } else { .None }
+}
+
 pub fn Store.ticket_refs(s: Store, repo: RepoId) -> Option<view Vec<TicketRef>> {
     let .Some(a) = s.look(.TicketRefs { repo: repo.clone() }) else { return .None }
     if a is .TicketRefs { items } { .Some(items) } else { .None }
@@ -2170,6 +2224,12 @@ pub fn Store.thread(s: Store, repo: RepoId, number: u64) -> Option<view Thread> 
 pub fn Store.run(s: Store, repo: RepoId, id: u64) -> Option<view Run> {
     let .Some(a) = s.look(.Run { repo: repo.clone(), id }) else { return .None }
     if a is .Run { run } { .Some(run) } else { .None }
+}
+
+/// A job that was asked for by itself.
+pub fn Store.lone_job(s: Store, repo: RepoId, id: u64) -> Option<view Job> {
+    let .Some(a) = s.look(.Job { repo: repo.clone(), id }) else { return .None }
+    if a is .RunJobs { jobs } && jobs.len() > 0 { .Some(jobs[0]) } else { .None }
 }
 
 pub fn Store.run_jobs(s: Store, repo: RepoId, id: u64) -> Option<view Vec<Job>> {
@@ -2588,10 +2648,80 @@ pub fn Store.each_file(s: Store, page: Page, f: FileDiff -> () from { f }) {
     }
 }
 
+/// Everything that is known of a commit's checks: the answer to `q`, and those to the questions after it as far as they
+/// were asked. `rollup` is how GitHub counts all of them, and `state` what it makes of them. `is_cut` is whether some
+/// aren't here, and `next` the question for those. Without one the pages don't add up to what GitHub counts, as checks
+/// came or ended between them, and only asking for all again helps.
+pub struct CheckList { pub checks: Vec<CheckRun>, pub is_cut: bool, pub rollup: Option<Rollup>, pub next: Option<Query>, pub state: Check = Check.None, pub is_torn: bool = false }
+
+/// The question for the checks after those that answer `q`, if there are any.
+pub fn Store.checks_after(s: Store, repo: RepoId, number: u64, q: Query) -> Option<Query> {
+    let .Some(.Checks { checks, is_cut: true }) = s.look(q) else { return .None }
+    if checks.is_empty() { return .None }
+    let .Some(o) = checks[checks.len() - 1].onward else { return .None }
+    if o.after.is_empty() { .None } else { .Some(.MoreChecks { repo: repo.clone(), number, sha: o.sha.clone(), after: o.after.clone() }) }
+}
+
+pub fn Store.check_list(s: Store, number: u64, q: Query) -> Option<CheckList> {
+    let repo = match q { .PullChecks { repo, .. } | .CommitStatus { repo, .. } => repo.clone(), _ => return .None }
+    if !(s.look(q) is .Some(.Checks { .. })) { return .None }
+    let out = CheckList { checks: [], is_cut: false, rollup: .None, next: .None }
+    let at = q.clone()
+    let seen: Set<str> = Set.new()
+    while seen.insert(at.key()) {
+        let .Some(.Checks { checks, is_cut }) = s.look(at) else { out.next = .Some(at); break }
+        join_checks(mut out.checks, checks)
+        out.is_cut = is_cut
+        if !checks.is_empty() && checks[checks.len() - 1].onward is .Some(o) { out.rollup = .Some(o.rollup); out.state = o.state }
+        let .Some(next) = s.checks_after(repo, number, at) else { break }
+        at = next
+    }
+    if out.next is .None && out.rollup is .Some(r) {
+        let (good, bad, live, other) = tally_checks(out.checks)
+        out.is_torn = r.total() > out.checks.len() || r.good > good || r.bad > bad || r.live > live || r.other > other || (out.state == .Failed && bad == 0 && count_cancelled(out.checks) == 0) || (out.state.is_live() && live == 0)
+        if out.is_torn { out.is_cut = true }
+    }
+    .Some(out)
+}
+
+/// What the page shows that changes by itself, like `Page.live`, and what it only found out it has.
+pub fn Store.live_queries(s: Store, p: Page) -> Vec<Query> {
+    let out = p.live()
+    if p is .Run { repo, job, .. } && s.lone_job(repo, job) is .Some(_) { out.push(.Job { repo: repo.clone(), id: job }) }
+    let .Thread { repo, number, tab: .Checks, job, .. } = p else { return out }
+    for i in 0..out.len() {
+        let at = out[i].clone()
+        let seen: Set<str> = Set.new()
+        while seen.insert(at.key()) && s.checks_after(repo, number, at) is .Some(next) {
+            at = next
+            if s.look(at) is .Some(_) { out.push(at.clone()) }
+        }
+    }
+    if job > 0 && s.check_of(p) is .Some(c) && c.run > 0 { out.push(.RunJobs { repo: repo.clone(), id: c.run }) }
+    if job > 0 && s.lone_job(repo, job) is .Some(_) { out.push(.Job { repo: repo.clone(), id: job }) }
+    out
+}
+
+/// The checks that the Checks tab of a pull request shows: those of its last commit, or of another one.
+pub fn Page.checks_query(p: Page) -> Option<Query> {
+    let .Thread { repo, number, commit, .. } = p else { return .None }
+    if commit.is_empty() { .Some(.PullChecks { repo: repo.clone(), number }) } else { .Some(.CommitStatus { repo: repo.clone(), sha: commit.clone() }) }
+}
+
+/// The check that the Checks tab has open, if it is among those that are here.
+pub fn Store.check_of(s: Store, p: Page) -> Option<CheckRun> {
+    let .Thread { number, job, .. } = p else { return .None }
+    let .Some(q) = p.checks_query() else { return .None }
+    if job == 0 { return .None }
+    let .Some(list) = s.check_list(number, q) else { return .None }
+    for c in list.checks { if c.job == job { return .Some(c.clone()) } }
+    .None
+}
+
 /// Whether something on the page is still running, so its answer goes stale. An answer that the page
 /// doesn't show, like one that was prefetched for another tab, isn't followed.
 pub fn Store.is_live(s: Store, p: Page) -> bool {
-    for q in p.live() {
+    for q in s.live_queries(p) {
         let key = q.key()
         if !s.active.contains(key) || s.errors.contains(key) { continue }
         let .Some(answer) = s.look(q) else { continue }
@@ -2609,7 +2739,9 @@ pub fn Store.is_live(s: Store, p: Page) -> bool {
             }
             .Checks { checks, .. } => {
                 let any = false
-                for c in checks { if c.check.is_live() { any = true; break } }
+                for c in checks {
+                    if c.check.is_live() || (c.onward is .Some(o) && (o.state.is_live() || o.rollup.live > 0)) { any = true; break }
+                }
                 any
             }
             _ => false

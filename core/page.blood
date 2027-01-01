@@ -55,8 +55,9 @@ pub enum Page {
     /// Comparing two branches, to open a pull request. An empty one is the default branch, and `head` may be in a fork: see
     /// `HeadRef`. `expand` is whether the pull request is being written.
     NewPull { repo: RepoId, base: str = "", head: str = "", expand: bool = false }
-    /// `commit` narrows the changed files to those of one commit; empty means all of them.
-    Thread { repo: RepoId, number: u64, tab: ThreadTab, target: NotificationTarget = .None, commit: str = "" }
+    /// `commit` narrows the changed files to those of one commit, and the checks to those on it. Empty means all of the
+    /// files, and the checks of the last commit. `job` is the one that is open on the Checks tab, or 0.
+    Thread { repo: RepoId, number: u64, tab: ThreadTab, target: NotificationTarget = .None, commit: str = "", job: u64 = 0 }
     Actions { repo: RepoId, workflow: u64, page: u64 }
     /// A run; `job` 0 is its summary.
     Run { repo: RepoId, id: u64, job: u64 }
@@ -142,7 +143,7 @@ pub fn Page.url(p: Page) -> str {
         }
         .NewIssue { repo } => "$site/${repo.slug()}/issues/new"
         .NewPull { repo, base, head, expand } => compare_url(repo, base, head, expand)
-        .Thread { repo, number, tab, target, commit } => {
+        .Thread { repo, number, tab, target, commit, job } => {
             let anchor = match target {
                 .IssueComment { id } => "#issuecomment-$id"
                 .PullReview { id } => "#pullrequestreview-$id"
@@ -153,7 +154,12 @@ pub fn Page.url(p: Page) -> str {
             let sub = match tab {
                 .Talk => return "$site/${repo.slug()}/issues/$number$anchor"
                 .Commits => "commits"
-                .Checks => "checks"
+                .Checks => {
+                    let asks: Vec<str> = []
+                    if job > 0 { asks.push("check_run_id=$job") }
+                    if !commit.is_empty() { asks.push("sha=$commit") }
+                    if asks.is_empty() { "checks" } else { "checks?${std.text.join(asks, "&")}" }
+                }
                 .Files => if commit.is_empty() { "files" } else { "files/$commit" }
             }
             "$site/${repo.slug()}/pull/$number/$sub$anchor"
@@ -881,7 +887,14 @@ priv fn read_address(tail: str) -> Option<Page> {
             } else { return .None }
             // A link to a comment leads to where it is, which may not be in that commit.
             let commit = if tab == .Files && p.len() == 6 && target == .None { p[5].clone() } else { "" }
-            .Some(.Thread { repo, number, tab, target, commit })
+            let job: u64 = 0
+            if tab == .Checks {
+                for one in query_of(tail).split("&") {
+                    if one.starts_with("check_run_id=") { job = std.num.parse_u64(one[13..one.len()]) ?? 0 }
+                    if one.starts_with("sha=") && is_commit_sha(one[4..one.len()]) { commit = one[4..one.len()].clone() }
+                }
+            }
+            .Some(.Thread { repo, number, tab, target, commit, job })
         }
         "actions" => {
             if p.len() == 3 { return .Some(.Actions { repo, workflow: 0, page: 1 }) }
@@ -1024,11 +1037,13 @@ priv fn push_wave1_wants(p: Page, s: Store, mut out: Vec<Query>) {
                 .Talk => {
                     if s.known_pull(repo, number) is .Some(state) {
                         out.push(.ReviewThreads { repo: repo.clone(), number })
-                        if state == .Open || state == .Draft { out.push(.PullChecks { repo: repo.clone(), number }) }
+                        // One that is over says how many passed, if it had any.
+                        let has = state is .Open | .Draft || s.thread(repo, number) is .Some(t) && t.pull is .Some(x) && x.check != .None
+                        if has { out.push(.PullChecks { repo: repo.clone(), number }) }
                     }
                 }
                 .Commits => out.push(.PullCommits { repo: repo.clone(), number })
-                .Checks => out.push(.PullChecks { repo: repo.clone(), number })
+                .Checks => if p.checks_query() is .Some(q) { out.push(move q) }
                 .Files => {
                     if !commit.is_empty() { out.push(.Commit { repo: repo.clone(), sha: commit.clone() }); return }
                     out.push(.PullFiles { repo: repo.clone(), number, page: 1 })
@@ -1042,22 +1057,35 @@ priv fn push_wave1_wants(p: Page, s: Store, mut out: Vec<Query>) {
         }
         .Run { repo, id, job } => {
             out.push(.Run { repo: repo.clone(), id })
-            out.push(.RunJobs { repo: repo.clone(), id })
             if job == 0 {
+                out.push(.RunJobs { repo: repo.clone(), id })
                 out.push(.RunArtifacts { repo: repo.clone(), id })
-            } else {
-                let skip_log = if s.run_jobs(repo, id) is .Some(jobs) {
-                    let skip = false
-                    for j in jobs {
-                        if j.id == job && (j.check.is_live() || j.check == .Skipped) { skip = true }
-                    }
-                    skip
-                } else { false }
-                if !skip_log { out.push(.Log { repo: repo.clone(), job }) }
-            }
+            } else { push_job(s, repo, id, job, "", mut out) }
         }
         .Broken { .. } => {}
     }
+}
+
+/// The steps of a job and its log, which GitHub only has once it is over. Its annotations too when `name` says whose they are.
+priv fn push_job(s: Store, repo: RepoId, run: u64, job: u64, name: str, mut out: Vec<Query>) {
+    out.push(.RunJobs { repo: repo.clone(), id: run })
+    if s.run_jobs(repo, run) is .Some(jobs) {
+        let found = false
+        for j in jobs { if j.id == job { found = true; if j.check.is_live() || j.check == .Skipped { return } } }
+        // A run may have more jobs than its list has here, and the list only has those of its last attempt.
+        if !found { push_lone_job(s, repo, job, mut out); return }
+    }
+    out.push(.Log { repo: repo.clone(), job })
+    if !name.is_empty() { out.push(.Annotations { repo: repo.clone(), job, name: name.clone() }) }
+}
+
+/// A job that isn't in any list that is here, and what it left once GitHub has said that there is one.
+priv fn push_lone_job(s: Store, repo: RepoId, job: u64, mut out: Vec<Query>) {
+    out.push(.Job { repo: repo.clone(), id: job })
+    let .Some(j) = s.lone_job(repo, job) else { return }
+    if j.check.is_live() || j.check == .Skipped { return }
+    out.push(.Log { repo: repo.clone(), job })
+    out.push(.Annotations { repo: repo.clone(), job, name: j.name.clone() })
 }
 
 /// The ref-disambiguation query for `/blob/`, `/tree/`, and `/commits/` pages whose `rev` might
@@ -1130,8 +1158,14 @@ pub fn Page.wants(p: Page, s: Store) -> Vec<Query> {
             }
         }
         .Commit { repo, sha } => push_commit_pages(s, repo, sha, mut out)
-        .Thread { repo, number, tab, commit, .. } => {
+        .Thread { repo, number, tab, commit, job, .. } => {
             if tab == .Files && !commit.is_empty() { push_commit_pages(s, repo, commit, mut out) }
+            // A job by its run, which the address doesn't have but its check does.
+            if tab == .Checks && job > 0 {
+                if s.check_of(p) is .Some(c) && c.run > 0 { push_job(s, repo, c.run, c.job, c.name, mut out) }
+                // Not before it is known that none of the checks here is that job.
+                else if p.checks_query() is .Some(q) && (s.look(q) is .Some(_) || s.error(q) is .Some(_)) { push_lone_job(s, repo, job, mut out) }
+            }
             let .Some(t) = s.thread(repo, number) else { return out }
             let after = t.more.clone()
             let seen: Set<str> = Set.new()
@@ -1222,6 +1256,7 @@ pub fn Page.live(p: Page) -> Vec<Query> {
             [.Run { repo: repo.clone(), id }, .RunJobs { repo: repo.clone(), id }]
         }
         .Actions { repo, workflow, page } => [.Runs { repo: repo.clone(), workflow, page }]
+        .Thread { repo, number, tab: .Checks, .. } => if p.checks_query() is .Some(q) { [move q] } else { [.PullChecks { repo: repo.clone(), number }] }
         .Thread { repo, number, .. } => [.PullChecks { repo: repo.clone(), number }]
         _ => []
     }

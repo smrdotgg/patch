@@ -1,0 +1,681 @@
+/// Round 3 of pull request parity: what the merge box says of a stack, which method it starts with, what is left once a
+/// pull request is over, its base branch, the lists beside it, and the jobs inside its Checks tab.
+namespace patch_gui.pr_round3_tests
+
+const NOW: i64 = 1_800_000_000
+const SHA: str = "abcdef0123abcdef0123abcdef0123abcdef0123"
+const BOX: str = "cols/main/merge/box"
+const PAST: str = "cols/main/pr-status/box"
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+fn who(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
+fn head(merge_state: str) -> patch.Pull { patch_gui.thread_change_tests.head(merge_state) }
+fn open(p: patch.Pull, state: patch.TicketState = .Open, w: f32 = 1280.0) -> patch_gui.thread_change_tests.Win { patch_gui.thread_change_tests.open(patch_gui.thread_change_tests.pull(p, state), w) }
+fn stacked(merge_state: str, position: u64 = 3) -> patch.Pull { patch.Pull { base: "below", stack: .Some(patch.StackPlace { number: 12, size: 4, position, base: "main" }), ..head(merge_state) } }
+
+fn has(w: patch_gui.thread_change_tests.Win, words: str) -> bool { w.texts().any { x => x.contains(words) } }
+
+fn land(mut w: patch_gui.thread_change_tests.Win, q: patch.Query, move x: patch.Answer) {
+    w.d.a.land(patch.Landed { key: q.key(), result: .Ok(move x) })
+    w.d.show()
+}
+
+fn asks(mut w: patch_gui.thread_change_tests.Win) -> Vec<patch.Query> { w.d.a.store.take_jobs() }
+
+fn check(name: str, state: patch.Check, run: u64 = 5, job: u64 = 0, event: str = "push") -> patch.CheckRun {
+    patch.CheckRun { name: name.clone(), group: "CI", check: state, about: "", started: NOW - 100, ended: NOW - 40, run, job, url: "https://example.com/x", event: event.clone(), workflow: 1 }
+}
+
+fn entry(position: u64, state: patch.TicketState, merge_state: str) -> patch.StackEntry { patch.StackEntry { position, number: position + 4, title: "Part $position", state, merge_state: merge_state.clone() } }
+
+fn stack_q() -> patch.Query { .Stack { repo: repo(), number: 7, stack: 12 } }
+
+/// Whether this window has a way to merge by itself, now or after any press.
+fn merges_here(w: patch_gui.thread_change_tests.Win) -> bool { w.can_merge() || w.has("$BOX/act/go/merge") || w.has("$BOX/act/form") || w.has("$BOX/act/bypass") }
+
+test "H1: a CLEAN pull request in a stack doesn't promise an automatic merge" {
+    let w = open(stacked("CLEAN"))
+    assert w.says("Part of stack #12 (position 3 of 4)") && w.says("No conflicts with the base branch")
+    assert !has(w, "Merging can be performed automatically") && has(w, "It is part of a stack, which is merged on GitHub.")
+    assert !merges_here(w) && w.has("$BOX/stack/acts/gh") && w.has("$BOX/act/go/merge-away")
+    // The others cost a question, so they are only looked at when asked for.
+    assert !asks(mut w).any { q => q is .Stack { .. } }
+    w.click("$BOX/stack/acts/check")
+    assert asks(mut w).any { q => q == stack_q() } && w.says("Checking the stack…")
+    land(mut w, stack_q(), .Stack { entries: [entry(1, .Merged, ""), entry(2, .Open, "BLOCKED"), entry(3, .Open, "CLEAN"), entry(4, .Open, "DIRTY")] })
+    assert w.says("#6 has to be merged first, and it isn’t ready.") && w.says("Blocked") && w.says("Conflicts") && w.says("Ready")
+    // Ready below isn't merged below.
+    land(mut w, stack_q(), .Stack { entries: [entry(1, .Merged, ""), entry(2, .Open, "CLEAN"), entry(3, .Open, "CLEAN")] })
+    assert has(w, "1 pull request below this one has to be merged first.")
+    // One of those below is hidden from this account.
+    land(mut w, stack_q(), .Stack { entries: [entry(1, .Merged, ""), entry(3, .Open, "CLEAN")] })
+    assert w.says("GitHub doesn’t say how all pull requests below this one are.")
+    // Also with nothing below it, only GitHub's own page can merge it.
+    land(mut w, stack_q(), .Stack { entries: [entry(1, .Merged, ""), entry(2, .Merged, ""), entry(3, .Open, "CLEAN")] })
+    assert w.says("Nothing below this one is left to merge.") && !has(w, "Merging can be performed automatically") && !merges_here(w)
+}
+
+test "H2: no pull request of a stack is merged with GitHub's synchronous question, the lowest neither" {
+    for position in [1u64, 2, 3] {
+        for state in ["CLEAN", "UNSTABLE", "HAS_HOOKS", "BLOCKED"] {
+            let w = open(patch.Pull { base: "main", can_bypass: true, ..stacked(state, position) })
+            assert !merges_here(w) && w.has("$BOX/act/go/merge-away") && !has(w, "can be performed") && !has(w, "can still be performed")
+            // Nor by a key or what was left open.
+            w.d.a.form.merging = true
+            w.d.a.form.merge_sha = "abc123"
+            w.d.a.form.merge_base = "main"
+            for act in [patch_gui.Do.StartMerge, .ConfirmMerge, .Submit { field: .MergeTitle }, .Bypass] { w.act(act.clone()) }
+            assert w.d.a.errands.is_empty() && !merges_here(w)
+        }
+    }
+    assert open(patch.Pull { base: "main", ..stacked("CLEAN", 1) }).says("It is the first of its stack to be merged.")
+    // Who may not merge isn't sent there either.
+    let t = patch_gui.thread_change_tests.pull(stacked("CLEAN"))
+    assert !patch_gui.thread_change_tests.open(patch.Thread { permission: "READ", ..t }).has("$BOX/act/go/merge-away")
+}
+
+test "H2: a pull request into another branch that is in no stack is merged here" {
+    let w = open(patch.Pull { base: "preview", ..head("CLEAN") })
+    assert w.can_merge() && !w.has("$BOX/act/go/merge-away") && !w.says("Check the stack") && w.says("Merging can be performed automatically.")
+    w.click("$BOX/act/go/merge/go")
+    w.click("$BOX/act/form/end/confirm")
+    let sent = w.serve()
+    assert sent.len() == 1 && sent[0].starts_with("PUT repos/a/b/pulls/7/merge ")
+}
+
+test "H1: a stack that doesn't load says so and can be asked for again" {
+    let w = open(stacked("CLEAN"))
+    w.click("$BOX/stack/acts/check")
+    let _ = asks(mut w)
+    w.d.a.land(patch.Landed { key: stack_q().key(), result: .Err(.Refused { why: "No stacks today." }) })
+    w.d.show()
+    assert has(w, "Couldn’t load the stack.") && w.has("$BOX/stack/wait/retry") && !merges_here(w)
+}
+
+/// Picks another base and saves it, which asks first.
+fn rebase(mut w: patch_gui.thread_change_tests.Win, to: str) {
+    w.act(.EditTitle)
+    w.act(.Pop { menu: .EditBase })
+    w.act(.PickBase { name: to.clone() })
+    w.act(.SaveTitle)
+    w.act(.SaveTitle)
+}
+
+test "H1: another base takes back that the rules are passed over, and closes the commit" {
+    let p = patch.Pull { can_bypass: true, ..head("BLOCKED") }
+    let w = open(p)
+    w.click("$BOX/act/bypass/box")
+    w.click("$BOX/act/go/merge/go")
+    assert w.d.a.form.merging && w.has("$BOX/act/form/end/confirm")
+    rebase(mut w, "release")
+    // Already before GitHub has answered.
+    assert !w.d.a.form.merging && !w.d.a.form.bypass && !w.can_merge() && w.d.a.changes.len() == 1
+    for act in [patch_gui.Do.Bypass, .StartMerge, .ConfirmMerge] { w.act(act.clone()) }
+    assert !w.d.a.form.merging && !w.d.a.form.bypass && w.d.a.errands.len() == 1
+    let errand = w.d.a.changes[0].errand
+    w.d.a.errands.clear()
+    w.d.a.report_change(errand, patch_gui.Place { repo: repo(), number: 7 }, .Base { to: "release" }, .Ok(()))
+    w.load(patch_gui.thread_change_tests.pull(patch.Pull { base: "release", ..p }))
+    assert !w.d.a.form.merging && !w.can_merge() && w.has("$BOX/act/bypass/box")
+}
+
+test "H1: a base that somebody else changed needs another yes, and the rules another pass" {
+    let w = open(head("CLEAN"))
+    w.click("$BOX/act/go/merge/go")
+    w.load(patch_gui.thread_change_tests.pull(patch.Pull { base: "release", ..head("CLEAN") }))
+    assert w.says("The base branch changed from main to release since you opened this form.")
+    w.click("$BOX/act/form/end/confirm")
+    w.act(.ConfirmMerge)
+    assert w.d.a.errands.is_empty() && w.d.a.form.merging
+    w.click("$BOX/act/form/outdated/w/go/take")
+    w.click("$BOX/act/form/end/confirm")
+    assert w.serve().len() == 1
+    // Whoever passed over the rules of main didn't pass over those of release.
+    let p = patch.Pull { can_bypass: true, ..head("BLOCKED") }
+    let w = open(p)
+    w.click("$BOX/act/bypass/box")
+    assert w.can_merge()
+    w.load(patch_gui.thread_change_tests.pull(patch.Pull { base: "release", ..p }))
+    assert !w.can_merge()
+    w.click("$BOX/act/bypass/box")
+    assert w.can_merge()
+}
+
+test "H1: a merge and another base are never on their way together" {
+    let w = open(head("CLEAN"))
+    w.click("$BOX/act/go/merge/go")
+    w.click("$BOX/act/form/end/confirm")
+    assert w.d.a.errands.len() == 1
+    rebase(mut w, "release")
+    assert w.d.a.errands.len() == 1 && w.d.a.changes.len() == 1 && w.d.a.changes[0].change is .Merge { .. }
+    let w = open(head("CLEAN"))
+    rebase(mut w, "release")
+    w.click("$BOX/act/go/merge/go")
+    assert w.d.a.errands.len() == 1 && !w.d.a.form.merging
+}
+
+test "M6: the merge button starts with the person's default, and keeps what they chose" {
+    let all = patch.Pull { default_method: .Some(.Squash), ..head("CLEAN") }
+    let w = open(all)
+    assert w.says("Squash and merge") && !w.says("Merge pull request")
+    w.act(.Pop { menu: .MergeMethod })
+    w.click("$BOX/act/methods/rebase")
+    assert w.says("Rebase and merge")
+    // Also on another pull request of the repository, but not in place of a method that one doesn't have.
+    w.act(.Go { page: .Thread { repo: repo(), number: 8, tab: .Talk } })
+    w.d.load()
+    assert w.says("Rebase and merge")
+    assert open(patch.Pull { merge_methods: [patch.MergeMethod.Merge, .Rebase], ..all }).says("Merge pull request")
+    assert open(head("CLEAN")).says("Merge pull request")
+}
+
+test "M7: a pull request that is over says where it is deployed, and how many checks passed" {
+    let deployments: Vec<patch.DeploymentInfo> = [patch.DeploymentInfo { environment: "preview", state: "SUCCESS", url: "https://p.example.com", at: NOW - 60 }, patch.DeploymentInfo { environment: "old", state: "INACTIVE" }]
+    for state in [patch.TicketState.Merged, .Closed] {
+        let w = open(patch.Pull { deployments: deployments.clone(), revert_url: "https://github.com/a/b/pull/7/revert", ..head("") }, state)
+        assert w.says("This branch was successfully deployed") && w.says("1 active deployment") && w.has("$PAST/deploys/acts/view") && !w.has("$PAST/deploys/d0")
+        w.click("$PAST/deploys/acts/fold")
+        assert w.has("$PAST/deploys/d0/view") && w.says("old") && w.says("Inactive") && w.says("Hide environments")
+        w.checks([check("build", .Failed, 1), check("build", .Passed, 2), check("lint", .Passed, 2)])
+        assert w.says("2 checks passed")
+        // Only what was merged can be taken back.
+        assert w.has("$PAST/act/go/revert") == (state == .Merged)
+        w.click("$PAST/past-checks/details")
+        assert w.d.a.page == .Thread { repo: repo(), number: 7, tab: .Checks }
+    }
+    let t = patch_gui.thread_change_tests.pull(patch.Pull { revert_url: "https://github.com/a/b/pull/7/revert", ..head("") }, .Merged)
+    assert !patch_gui.thread_change_tests.open(patch.Thread { permission: "READ", ..t }).says("Revert")
+}
+
+test "M8: the merge box counts the last attempts, and the tab everything that ran" {
+    let w = open(head("CLEAN"))
+    w.checks([check("build", .Failed, 1), check("build", .Passed, 2), check("test", .Passed, 2, 1), check("test", .Passed, 2, 2)])
+    assert w.says("All checks have passed") && w.says("3 successful checks")
+    assert patch_gui.pr_parity_tests.tab_badge(w.d.a, w.d.w, "Checks") == "4"
+}
+
+test "M9: the review section counts approvals, and sets apart what doesn't count" {
+    let opinions: Vec<patch.Reviewer> = [patch.Reviewer { who: who("ann"), state: .Some(.Approved), is_writer: .Some(true) }, patch.Reviewer { who: who("bob"), state: .Some(.Approved), is_writer: .Some(true) }, patch.Reviewer { who: who("fan"), state: .Some(.ChangesRequested), is_writer: .Some(false) }]
+    let w = open(patch.Pull { decision: "APPROVED", opinions, reviewers: [patch.Reviewer { who: who("zed"), state: .None }], ..head("CLEAN") })
+    for x in ["Changes approved", "2 approving reviews by reviewers with write access.", "2 approvals", "1 advisory review", "1 pending review"] { assert w.says(x) }
+    assert !w.says("Changes requested") && !w.has("$BOX/reviews/who-yes")
+    w.click("$BOX/reviews/yes")
+    assert w.has("$BOX/reviews/who-yes/p1") && !w.has("$BOX/reviews/who-advice")
+    w.click("$BOX/reviews/advice")
+    assert w.says("requested changes, without write access")
+    // Without a rule that asks for reviews, one that is asked for is still waited for.
+    assert open(patch.Pull { reviewers: [patch.Reviewer { who: who("zed"), state: .None }], ..head("CLEAN") }).says("Review requested")
+    assert !open(head("CLEAN")).has("$BOX/d")
+}
+
+fn refs(mut w: patch_gui.thread_change_tests.Win) { land(mut w, .Refs { repo: repo(), find: "" }, .Refs { branches: ["dev", "main", "release"], tags: [] }) }
+
+test "M10: another base is chosen with the title, asked about, and sent" {
+    let w = open(head("CLEAN"))
+    w.act(.EditTitle)
+    w.click("top/title/edit/base/pick/open")
+    assert w.d.a.menu == .EditBase && asks(mut w).any { q => q is .Refs { .. } }
+    refs(mut w)
+    w.act(.Type { field: .Pick, text: "de" })
+    assert w.has("top/title/edit/base/pick/menu/list/#0") && !w.has("top/title/edit/base/pick/menu/list/#1")
+    w.click("top/title/edit/base/pick/menu/list/#0")
+    assert w.says("base: dev") && w.d.a.menu == .None && w.d.a.errands.is_empty()
+    w.click("top/title/edit/end/save")
+    // It asks first, and sends nothing.
+    assert w.has("top/title/edit/sure") && w.d.a.errands.is_empty() && w.says("Change base and save")
+    w.click("top/title/edit/end/save")
+    assert w.says("Saving…")
+    let sent = w.serve("updatePullRequest(")
+    assert sent.len() == 1 && sent[0].contains("\"base\":\"dev\"")
+    // It was refused: the form stays, with what was chosen.
+    assert w.says("Couldn't change the base branch") && w.says("base: dev") && w.d.a.form.renaming is .Some(_)
+    w.act(.CancelTitle)
+    assert w.d.a.form.renaming is .None && w.d.thread().pull is .Some(p) && p.base == "main"
+}
+
+test "M10: the base arrives, and what depends on it is asked for again" {
+    let w = open(head("CLEAN"))
+    w.act(.EditTitle)
+    w.act(.Pop { menu: .EditBase })
+    w.act(.PickBase { name: "dev" })
+    w.act(.SaveTitle)
+    w.act(.SaveTitle)
+    let at = patch_gui.Place { repo: repo(), number: 7 }
+    assert w.d.a.changes.len() == 1
+    w.d.a.errands.clear()
+    let errand = w.d.a.changes[0].errand
+    w.d.a.report_change(errand, at, .Base { to: "dev" }, .Ok(()))
+    w.d.show()
+    assert w.d.a.form.renaming is .None && w.d.thread().pull is .Some(p) && p.base == "dev" && p.merge_state == "UNKNOWN"
+    assert w.says("GitHub is still checking whether this can merge")
+    // An issue has none, and neither has somebody who can't edit it.
+    let w = patch_gui.thread_change_tests.open(patch_gui.thread_change_tests.issue())
+    w.act(.EditTitle)
+    assert w.has("top/title/edit/field") && !w.has("top/title/edit/base")
+}
+
+test "M10: teams are picked beside people, and someone is asked again with one press" {
+    let w = open(patch.Pull { reviewers: [patch.Reviewer { who: who("octocat"), state: .Some(.ChangesRequested) }], ..head("CLEAN") })
+    w.click("cols/side/Reviewers/octocat/again")
+    assert w.serve() == ["POST repos/a/b/pulls/7/requested_reviewers {\"reviewers\":[\"octocat\"]}"]
+    w.meta()
+    w.act(.Pop { menu: .Reviewers })
+    assert asks(mut w).any { q => q == .FindMeta { repo: repo(), kind: .Teams, words: "" } }
+    land(mut w, .FindMeta { repo: repo(), kind: .Teams, words: "" }, .IssueMeta { meta: patch.IssueMeta { has_issues: false, can_triage: false, labels: [], assignees: [], teams: [patch.Team { slug: "core", name: "Core", about: "Owns the parser" }] } })
+    assert w.says("Core") && w.says("Owns the parser")
+    w.act(.PickItem { name: "team/core" })
+    w.act(.Shut)
+    assert w.says("Core") && w.serve() == ["POST repos/a/b/pulls/7/requested_reviewers {\"reviewers\":[],\"team_reviewers\":[\"core\"]}"]
+    assert w.d.thread().pull is .Some(p) && p.reviewers.any { r => r.team == "core" && r.state is .None }
+}
+
+test "M10: nobody has it yet, so the person takes it" {
+    let t = patch.Thread { assignees: [], ..patch_gui.thread_change_tests.pull(head("CLEAN")) }
+    let w = patch_gui.thread_change_tests.open(t)
+    w.click("cols/side/Assignees/self/me")
+    assert w.serve().len() == 1 && [x.login.clone() for x in w.d.thread().assignees] == ["mona"] && !w.has("cols/side/Assignees/self")
+    assert patch_gui.thread_change_tests.open(patch.Thread { can_assign: false, ..t }).says("No one assigned")
+}
+
+test "M10: the lists say what things are for, and GitHub finds what isn't in them" {
+    let w = open(head("CLEAN"))
+    let meta = patch.IssueMeta {
+        has_issues: true, can_triage: true, labels: [patch.Label { name: "bug", color: 1, about: "It breaks" }], assignees: [], cut: [patch.MetaKind.Labels],
+        milestones: [patch.MilestoneRef { id: "M1", number: 1, title: "v1", due: NOW - 86_400 * 3, open: 1, closed: 3 }], closed_milestones: [patch.MilestoneRef { id: "M0", number: 2, title: "v0", is_closed: true, closed: 9 }],
+    }
+    land(mut w, .IssueMeta { repo: repo() }, .IssueMeta { meta })
+    w.act(.Pop { menu: .Labels })
+    assert w.says("It breaks")
+    w.act(.Type { field: .Pick, text: "zz" })
+    let q = patch.Query.FindMeta { repo: repo(), kind: .Labels, words: "zz" }
+    assert w.says("Searching GitHub…") && asks(mut w).any { x => x == q }
+    land(mut w, q, .IssueMeta { meta: patch.IssueMeta { has_issues: false, can_triage: false, labels: [patch.Label { name: "zzz", color: 0x123456, about: "Sleeps" }], assignees: [] } })
+    assert w.says("zzz") && w.says("Sleeps") && !w.says("Searching GitHub…")
+    w.act(.PickItem { name: "zzz" })
+    w.act(.Shut)
+    // It keeps its colour once the list is closed.
+    assert w.d.a.label_of(repo(), w.d.thread(), "zzz").color == 0x123456
+    let _ = w.serve()
+    w.act(.Pop { menu: .Milestone })
+    assert has(w, "Past due") && has(w, "1 open, 3 closed") && w.says("Closed") && w.says("v0")
+}
+
+fn commit(sha: str, title: str) -> patch.Commit {
+    patch.Commit { sha: sha.clone(), title: title.clone(), body: "", author: who("mona"), at: NOW - 3600, check: .Passed, parents: [], is_verified: true, rollup: patch.Rollup { good: 11, bad: 1, other: 4 } }
+}
+
+test "M11: commits are verified and have a ratio, in the timeline and in the list" {
+    let t = patch_gui.thread_change_tests.pull(head("CLEAN"))
+    t.events = [.Commit { commit: commit(SHA, "Count twice") }]
+    let w = patch_gui.thread_change_tests.open(t)
+    assert w.says("Verified") && w.says("11 / 16")
+    w.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Commits } })
+    w.d.load()
+    let q = patch.Query.PullCommits { repo: repo(), number: 7 }
+    land(mut w, q, .Commits { commits: [patch.Commit { is_own: false, committer: "zed", ..commit(SHA, "Count twice") }], more: false })
+    assert w.says("Verified") && w.says("11 / 16") && has(w, "authored and zed committed 1 hour ago")
+    land(mut w, q, .Commits { commits: [patch.Commit { is_own: false, ..commit(SHA, "Count twice") }], more: false })
+    assert has(w, "authored 1 hour ago") && !has(w, "committed 1 hour ago")
+    w.act(.PopOn { menu: .CommitChecks, mark: SHA })
+    land(mut w, .CommitStatus { repo: repo(), sha: SHA }, .Checks { checks: [check("build", .Passed, 5, 66, "pull_request")] })
+    // What started it, and how long it took.
+    assert w.says("CI / build") && w.says("pull_request") && w.says("1m") || has(w, "1m 0s")
+}
+
+fn on_checks(list: Vec<patch.CheckRun>, is_cut: bool = false, w: f32 = 1280.0) -> patch_gui.thread_change_tests.Win {
+    let x = open(head("CLEAN"), .Open, w)
+    x.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Checks } })
+    x.d.load()
+    land(mut x, .PullChecks { repo: repo(), number: 7 }, .Checks { checks: list.clone(), is_cut })
+    x
+}
+
+test "M12: workflows fold, and say how many annotations their jobs have" {
+    let w = on_checks([patch.CheckRun { notes: 2, ..check("build", .Passed, 5, 66) }, check("lint", .Failed, 5, 67), check("build", .Passed, 6, 68, "pull_request")])
+    assert w.has("g-CI-push/#0") && w.has("g-CI-pull_request/#2") && w.says("2 annotations")
+    w.click("g-CI-push/head/fold")
+    assert !w.has("g-CI-push/#0") && w.has("g-CI-pull_request/#2") && w.says("1 failing, 1 successful checks")
+    w.click("g-CI-push/head/fold")
+    assert w.has("g-CI-push/#0")
+}
+
+test "M12: the checks of another commit are chosen in the tab" {
+    let w = on_checks([check("build", .Passed, 5, 66)])
+    w.click("which/commits/pick")
+    assert w.d.a.menu == .CheckCommits && asks(mut w).any { q => q is .PullCommits { .. } }
+    land(mut w, .PullCommits { repo: repo(), number: 7 }, .Commits { commits: [commit(SHA, "First try"), commit("abc123", "Second")], more: false })
+    w.click("which/commits/menu/list/$SHA")
+    assert w.d.a.page == .Thread { repo: repo(), number: 7, tab: .Checks, commit: SHA } && w.d.a.menu == .None
+    assert asks(mut w).any { q => q == .CommitStatus { repo: repo(), sha: SHA } }
+    land(mut w, .CommitStatus { repo: repo(), sha: SHA }, .Checks { checks: [check("old build", .Failed, 4, 60)] })
+    assert w.says("old build") && !w.says("build") && w.says("Commit abcdef0") && w.says("First try")
+}
+
+test "M12: a job opens inside the Checks tab, with its log and a search in it" {
+    let list: Vec<patch.CheckRun> = [check("build", .Passed, 5, 66), check("lint", .Failed, 5, 67)]
+    let w = on_checks(list)
+    w.click("g-CI-push/#0")
+    assert w.d.a.page == .Thread { repo: repo(), number: 7, tab: .Checks, job: 66 }
+    // The tabs are still there.
+    assert w.has("top/tabs/b/Checks") && w.has("back") && w.has("cols/side/j1")
+    let q = asks(mut w)
+    assert q.any { x => x == .RunJobs { repo: repo(), id: 5 } } && q.any { x => x == .Log { repo: repo(), job: 66 } } && q.any { x => x == .Annotations { repo: repo(), job: 66, name: "build" } }
+    land(mut w, .RunJobs { repo: repo(), id: 5 }, .RunJobs { jobs: [patch.Job { id: 66, name: "build", check: .Passed, started: NOW - 100, ended: NOW - 40, steps: [patch.Step { number: 1, name: "Compile", check: .Passed, started: NOW - 100, ended: NOW - 40 }], runner: "" }] })
+    assert w.says("Compile")
+    land(mut w, .Log { repo: repo(), job: 66 }, .Log { lines: [line("one apple", NOW - 99), line("two pears", NOW - 98), line("Three Apples", NOW - 97)] })
+    land(mut w, .Annotations { repo: repo(), job: 66, name: "build" }, .Annotations { notes: [patch.Annotation { is_error: false, is_warning: true, job: "build", path: "a.rs", line: 3, title: "Unused", text: "Never read" }] })
+    assert w.says("Annotations") && w.has("cols/main/box/head/log-find")
+    let r = patch_gui.Ruler.new()
+    w.act(.Type { field: .LogFind, text: "APPLE" })
+    provide { ui.WindowHost } { let _ = w.d.a.prepare(mut r, ui.Window.headless(.Dark)) }
+    w.d.show()
+    assert w.says("2 matching lines") && w.d.a.rows.get_view("log") is .Some(x) && x.total() == 2
+    w.act(.Type { field: .LogFind, text: "plum" })
+    provide { ui.WindowHost } { let _ = w.d.a.prepare(mut r, ui.Window.headless(.Dark)) }
+    w.d.show()
+    assert w.says("No matches") && w.d.a.rows.get_view("log") is .Some(x) && x.total() == 0
+    w.click("cols/side/j1")
+    assert w.d.a.page is .Thread { job: 67, .. } && w.d.a.log_find.is_empty()
+    w.click("back")
+    assert w.d.a.page == .Thread { repo: repo(), number: 7, tab: .Checks }
+}
+
+fn line(text: str, at: i64) -> patch.LogLine { patch.LogLine { text: text.clone(), at, tone: .Plain, group: 0 } }
+
+test "M12: a job that isn't among the checks says so" {
+    let w = on_checks([check("build", .Passed, 5, 66)])
+    w.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Checks, job: 99 } })
+    w.d.a.land(patch.Landed { key: patch.Query.Job { repo: repo(), id: 99 }.key(), result: .Err(.NotFound) })
+    w.d.show()
+    assert w.says("Job not found") && w.has("back")
+}
+
+test "M13: more than 500 checks are announced above them, with what failed in all, and loaded on demand" {
+    let list: Vec<patch.CheckRun> = [check("job $n", .Passed, 5, n + 1) for n in 0..500]
+    let all = patch.Rollup { good: 500, bad: 2 }
+    list[499].onward = .Some(patch.Onward { sha: SHA, after: "C5", rollup: all, state: .Failed })
+    let w = on_checks(list, true)
+    assert w.says("Showing first 500 of 502 checks") && has(w, "2 failing")
+    let (cut_at, first_at) = (w.d.w.rect_of(w.id("checks-cut")), w.d.w.rect_of(w.id("g-CI-push")))
+    assert cut_at is .Some(a) && first_at is .Some(b) && a.y + a.h <= b.y
+    let q = patch.Query.MoreChecks { repo: repo(), number: 7, sha: SHA, after: "C5" }
+    assert !asks(mut w).any { x => x == q }
+    w.click("checks-cut/acts/more")
+    assert w.says("Loading more checks…") && asks(mut w).any { x => x == q }
+    w.d.a.land(patch.Landed { key: q.key(), result: .Err(.Refused { why: "Too many." }) })
+    w.d.show()
+    assert has(w, "Couldn’t load more checks.") && w.has("checks-cut/acts/again")
+    // One of the two is missing. What is here isn't all, and doesn't hide that two failed.
+    let late = check("the last", .Failed, 5, 900)
+    late.onward = .Some(patch.Onward { sha: SHA, after: "", rollup: all, state: .Failed })
+    land(mut w, q, .Checks { checks: [late.clone()] })
+    assert w.says("the last") && w.says("Showing first 501 of 502 checks") && has(w, "2 failing") && !w.has("checks-cut/acts/more")
+    let _ = asks(mut w)
+    w.click("checks-cut/acts/again")
+    // Everything is asked for again, also what was asked for on top.
+    let again = asks(mut w)
+    assert again.any({ x => x == q }) && again.any({ x => x == .PullChecks { repo: repo(), number: 7 } })
+    land(mut w, q, .Checks { checks: [check("another", .Failed, 5, 901), late] })
+    assert !w.has("checks-cut") && w.says("2 failing, 500 successful checks")
+}
+
+test "L1: the bar that stays says who wants to merge how much, and copies the branch" {
+    let w = open(head("CLEAN"))
+    w.d.a.scrolled = 1_000.0
+    w.d.show()
+    let bar = ui.key("root").child("sticky").child("at").child("bar").child("in")
+    assert w.d.w.rect_of(bar.child("copy-head")) is .Some(_) && w.d.w.rect_of(bar.child("who")) is .Some(_) && w.says("wants to merge 2 commits")
+    w.press(bar.child("copy-head"))
+    assert w.d.a.copied == "twice"
+    let thin = open(head("CLEAN"), .Open, 700.0)
+    thin.d.a.scrolled = 1_000.0
+    thin.d.show()
+    assert thin.d.w.rect_of(bar.child("copy-head")) is .Some(_) && thin.d.w.rect_of(bar.child("who")) is .None
+}
+
+test "L6: checks that still run didn't fail, and passing over the rules is in red" {
+    let w = open(head("UNSTABLE"))
+    w.checks([check("build", .Running)])
+    assert w.says("Some checks haven’t completed yet, but merging can still be performed.") && !has(w, "did not pass")
+    w.checks([check("build", .Failed)])
+    assert w.says("Some non-required checks did not pass, but merging can still be performed.")
+    let w = open(patch.Pull { can_bypass: true, ..head("BLOCKED") })
+    let .Some(i) = w.d.w.slab.v.decl.find(w.id("$BOX/act/bypass/w/n")) else { assert false; return }
+    let look = w.d.w.slab.v.decl.styles[w.d.w.slab.v.decl.style[i.to_u64()].to_u64()]
+    assert look.color == .Some(patch_gui.Look.of(true, NOW).danger)
+}
+
+/// The same list as GitHub gives it, with what it makes of all of them.
+fn judged(list: Vec<patch.CheckRun>, state: patch.Check, rollup: patch.Rollup = patch.Rollup {}) -> patch.Answer {
+    let checks = list.clone()
+    let n = checks.len()
+    if n > 0 { checks[n - 1].onward = .Some(patch.Onward { sha: SHA, after: "", rollup, state }) }
+    .Checks { checks, is_cut: false }
+}
+
+test "H3: no list of checks reads as passed while GitHub says that they failed or run" {
+    let first = patch.Query.PullChecks { repo: repo(), number: 7 }
+    for (state, title, word) in [(patch.Check.Failed, "Some checks were not successful", "failing"), (.Queued, "Some checks haven’t completed yet", "pending")] {
+        // An attempt that another came after is why.
+        let old = if state == .Failed { patch.Check.Failed } else { patch.Check.Running }
+        for p in [patch.Pull { check: state, ..head("UNSTABLE") }, head("UNSTABLE")] {
+            let w = open(p)
+            land(mut w, first, judged([check("build", old, 1), check("build", .Passed, 2)], state))
+            assert w.says(title) && !w.says("All checks have passed") && w.has("$BOX/q0") && w.has("$BOX/q1")
+            // Nothing that is here is why, which is said too.
+            land(mut w, first, judged([check("build", .Passed, 2)], state))
+            assert w.says(title) && !w.says("All checks have passed") && has(w, "GitHub reports $word checks that aren’t listed here")
+        }
+        for over in [patch.TicketState.Merged, .Closed] {
+            let w = open(head(""), over)
+            land(mut w, first, judged([check("build", .Passed, 2)], state))
+            assert has(w, "GitHub reports $word checks") && !w.says("1 check passed")
+            land(mut w, first, judged([check("build", old, 1), check("build", .Passed, 2)], state))
+            assert !w.says("1 check passed") && has(w, if state == .Failed { "1 failing" } else { "1 in progress" })
+        }
+    }
+    // One that was cancelled is why, and isn't taken for one that is missing.
+    for over in [false, true] {
+        let w = if over { open(head(""), .Merged) } else { open(head("UNSTABLE")) }
+        land(mut w, first, judged([check("build", .Cancelled, 1), check("lint", .Passed, 2)], .Failed))
+        assert has(w, "1 cancelled, 1 successful checks") && !has(w, "GitHub reports") && (over || w.says("Some checks were not successful"))
+    }
+    // The thread's own word holds where the checks come without one.
+    let w = open(patch.Pull { check: .Failed, ..head("UNSTABLE") })
+    w.checks([check("build", .Failed, 1), check("build", .Passed, 2)])
+    assert w.says("Some checks were not successful")
+    // It is older than one that came with the checks.
+    land(mut w, first, judged([check("build", .Failed, 1), check("build", .Passed, 2)], .Passed))
+    assert w.says("All checks have passed")
+}
+
+test "H3: a required check that failed shows beside the optional one that passed after it" {
+    let w = open(head("BLOCKED"))
+    w.checks([patch.CheckRun { required: true, required_known: true, ..check("build", .Failed, 1) }, patch.CheckRun { required_known: true, ..check("build", .Passed, 2) }])
+    assert w.says("Some checks were not successful") && w.says("1 failing, 1 successful checks") && w.says("Required")
+}
+
+test "M3: a workflow that only the later checks have runs again, and the page keeps asking" {
+    let list: Vec<patch.CheckRun> = [check("early", .Passed, 5, 1)]
+    let all = patch.Rollup { good: 1, bad: 1 }
+    list[0].onward = .Some(patch.Onward { sha: SHA, after: "C5", rollup: all, state: .Failed })
+    let w = on_checks(list, true)
+    w.click("checks-cut/acts/more")
+    let q = patch.Query.MoreChecks { repo: repo(), number: 7, sha: SHA, after: "C5" }
+    let _ = asks(mut w)
+    land(mut w, q, judged([patch.CheckRun { workflow: 2, ..check("late", .Failed, 9, 900, "schedule") }], .Failed, all))
+    assert !w.d.a.is_live() && !w.has("checks-cut")
+    w.click("g-CI-schedule/head/rerun-failed")
+    assert w.serve() == ["POST repos/a/b/actions/runs/9/rerun-failed-jobs "]
+    assert w.d.a.is_live() && has(w, "1 in progress") && !w.has("g-CI-schedule/head/rerun-failed")
+    let _ = asks(mut w)
+    w.act(.Poll)
+    assert asks(mut w).any { x => x == q }
+}
+
+test "M4: another base has the checks, the seen files and the stack asked for again, whoever changed it" {
+    let p = stacked("CLEAN")
+    let w = open(p)
+    w.click("$BOX/stack/acts/check")
+    let _ = asks(mut w)
+    land(mut w, stack_q(), .Stack { entries: [entry(3, .Open, "CLEAN")] })
+    w.checks([check("build", .Passed)])
+    let _ = asks(mut w)
+    // The head stays, so only the base says that they are out of date.
+    w.load(patch_gui.thread_change_tests.pull(patch.Pull { base: "release", ..p.clone() }))
+    let again = asks(mut w)
+    assert again.any({ q => q == .PullChecks { repo: repo(), number: 7 } }) && again.any({ q => q == stack_q() })
+    // In another stack it is another question.
+    w.load(patch_gui.thread_change_tests.pull(patch.Pull { base: "release", stack: .Some(patch.StackPlace { number: 13, size: 2, position: 2, base: "main" }), ..p }))
+    assert w.says("Checking the stack…") && asks(mut w).any { q => q == .Stack { repo: repo(), number: 7, stack: 13 } }
+    let w = open(head("CLEAN"))
+    w.checks([check("build", .Passed)])
+    let _ = asks(mut w)
+    rebase(mut w, "release")
+    let errand = w.d.a.changes[0].errand
+    w.d.a.errands.clear()
+    w.d.a.report_change(errand, patch_gui.Place { repo: repo(), number: 7 }, .Base { to: "release" }, .Ok(()))
+    w.d.show()
+    assert asks(mut w).any { q => q == .PullChecks { repo: repo(), number: 7 } }
+}
+
+test "M5: a reviewer that GitHub doesn't name is waited for, and shows" {
+    let w = open(patch.Pull { hidden_requests: 1, ..head("CLEAN") })
+    assert w.says("Review requested") && w.says("1 pending review") && w.says("1 pending reviewer") && !w.says("No reviews") && w.has("cols/side/Reviewers/hidden")
+    w.click("$BOX/reviews/waiting")
+    assert w.has("$BOX/reviews/who-waiting")
+    let w = open(patch.Pull { hidden_requests: 11, reviewers: [patch.Reviewer { who: who("zed"), state: .None }], ..head("CLEAN") })
+    assert w.says("12 pending reviews") && w.says("11 more pending reviewers")
+    assert open(head("CLEAN")).says("No reviews")
+    // Of what is unknown nothing is claimed.
+    let w = open(patch.Pull { opinions: [patch.Reviewer { who: who("eve"), state: .Some(.Approved) }], has_more_opinions: true, ..head("CLEAN") })
+    assert w.says("GitHub doesn’t say whether these reviews count.") && w.says("At least 1 advisory review") && !has(w, "without write access") && !w.says("Changes approved")
+    w.click("$BOX/reviews/advice")
+    assert w.says("approved, write access unknown")
+}
+
+test "M6: teams that can't be listed say why, and a team whose members were asked instead shows them" {
+    let w = open(head("CLEAN"))
+    w.meta()
+    w.act(.Pop { menu: .Reviewers })
+    let q = patch.Query.FindMeta { repo: repo(), kind: .Teams, words: "" }
+    let _ = asks(mut w)
+    w.d.a.land(patch.Landed { key: q.key(), result: .Err(.NotFound) })
+    w.d.show()
+    // People can be asked all the same.
+    assert has(w, "Couldn’t load teams. You may not have permission") && w.says("octocat")
+    w.act(.Dismiss)
+    w.act(.AskReview { key: "team/core" })
+    let (at, errand) = (patch_gui.Place { repo: repo(), number: 7 }, w.d.a.changes[0].errand)
+    w.d.a.errands.clear()
+    w.d.a.report_change(errand, at, .Reviewers { add: ["zed"], remove: [] }, .Ok(()))
+    w.d.show()
+    assert w.d.thread().pull is .Some(p) && [r.key() for r in p.reviewers] == ["zed"]
+}
+
+/// GitHub that lets a team have its members asked instead.
+layer Assigns: patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } { std.bytes.of_str(patch.thread_actions_tests.asked(["old", "zed"])) }
+}
+
+test "M6: what comes of asking for reviews is what GitHub says" {
+    let at = patch_gui.Place { repo: repo(), number: 7 }
+    let out = provide { Assigns } { patch_gui.run_change(at, "PR_7", .Reviewers { add: ["team/core"], remove: [], had: ["old"] }) }
+    assert out is .Changed { change, result: .Ok(_), .. } && change == .Reviewers { add: ["zed"], remove: [], had: ["old"] }
+    let out = provide { Assigns } { patch_gui.run_change(at, "PR_7", .Reviewers { add: ["team/core"], remove: [], had: ["old", "zed"] }) }
+    assert out is .Changed { result: .Err(_), .. }
+}
+
+test "M6: no more than ten people are assigned" {
+    let t = patch.Thread { assignees: [who("p$n") for n in 0..9], ..patch_gui.thread_change_tests.pull(head("CLEAN")) }
+    let w = patch_gui.thread_change_tests.open(t)
+    w.meta()
+    w.act(.Pop { menu: .Assignees })
+    assert !has(w, "GitHub assigns up to 10 people")
+    w.act(.PickItem { name: "octocat" })
+    assert has(w, "GitHub assigns up to 10 people")
+    w.act(.PickItem { name: "zed" })
+    assert w.d.a.picked(repo(), w.d.thread(), .Assignees).len() == 10
+    // One that is let go makes room.
+    w.act(.PickItem { name: "p0" })
+    w.act(.PickItem { name: "zed" })
+    w.act(.Shut)
+    let sent = w.serve()
+    assert sent.len() == 2 && sent[0].starts_with("DELETE ") && sent[0].contains("p0") && sent[1].starts_with("POST ") && sent[1].contains("octocat") && sent[1].contains("zed")
+}
+
+fn job(id: u64, run: u64, sha: str = SHA) -> patch.Job { patch.Job { id, name: "late", check: .Failed, started: NOW - 100, ended: NOW - 40, steps: [patch.Step { number: 1, name: "Compile", check: .Failed, started: NOW - 100, ended: NOW - 40 }], runner: "", run, workflow: "Nightly", sha: sha.clone() } }
+
+test "M7: a job past the checks that are here opens all the same, and is only gone when GitHub says so" {
+    let list: Vec<patch.CheckRun> = [check("early", .Passed, 5, 1)]
+    list[0].onward = .Some(patch.Onward { sha: SHA, after: "C5", rollup: patch.Rollup { good: 1, bad: 1 }, state: .Failed })
+    let q = patch.Query.Job { repo: repo(), id: 900 }
+    for is_there in [true, false] {
+        let w = on_checks(list, true)
+        w.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Checks, job: 900 } })
+        assert !w.says("Job not found") && asks(mut w).any { x => x == q }
+        if is_there {
+            land(mut w, q, .RunJobs { jobs: [job(900, 9)] })
+            assert w.says("Compile") && w.says("Nightly") && w.has("cols/main/about/run") && asks(mut w).any { x => x == .Log { repo: repo(), job: 900 } }
+            // The pull request's head is another commit.
+            assert has(w, "This job ran on commit abcdef0")
+            continue
+        }
+        w.d.a.land(patch.Landed { key: q.key(), result: .Err(.NotFound) })
+        w.d.show()
+        assert w.says("Job not found") && w.has("cols/main/checks-cut/acts/more")
+        w.click("cols/main/checks-cut/acts/more")
+        assert asks(mut w).any { x => x is .MoreChecks { .. } }
+    }
+}
+
+test "M7: a job that its run's list doesn't have is asked for before it is called gone" {
+    let w = on_checks([check("late", .Failed, 9, 900)])
+    w.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Checks, job: 900 } })
+    let _ = asks(mut w)
+    land(mut w, .RunJobs { repo: repo(), id: 9 }, .RunJobs { jobs: [job(1, 9)] })
+    let q = patch.Query.Job { repo: repo(), id: 900 }
+    assert !w.says("Job not found") && asks(mut w).any { x => x == q }
+    land(mut w, q, .RunJobs { jobs: [job(900, 9)] })
+    assert w.says("Compile") && !w.says("Job not found")
+}
+
+test "L1: a signature that GitHub doesn't confirm is told from none" {
+    let t = patch_gui.thread_change_tests.pull(head("CLEAN"))
+    for (verified, signed) in [(true, true), (false, true), (false, false)] {
+        t.events = [.Commit { commit: patch.Commit { is_verified: verified, is_signed: signed, ..commit(SHA, "Count twice") } }]
+        let w = patch_gui.thread_change_tests.open(t)
+        assert w.says("Verified") == verified && w.says("Unverified") == (signed && !verified)
+        w.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Commits } })
+        w.d.load()
+        land(mut w, .PullCommits { repo: repo(), number: 7 }, .Commits { commits: [patch.Commit { is_verified: verified, is_signed: signed, ..commit(SHA, "Count twice") }], more: false })
+        assert w.says("Verified") == verified && w.says("Unverified") == (signed && !verified)
+    }
+}
+
+test "L2: closed milestones are searched for when only they are cut, and older deployments are told of" {
+    let w = open(patch.Pull { deployments: [patch.DeploymentInfo { environment: "preview", state: "SUCCESS", at: NOW - 60 }], older_deployments: 12, ..head("CLEAN") })
+    assert w.says("12 older deployments aren’t shown")
+    land(mut w, .IssueMeta { repo: repo() }, .IssueMeta { meta: patch.IssueMeta { has_issues: true, can_triage: true, labels: [], assignees: [], has_more_closed: true } })
+    w.act(.Pop { menu: .Milestone })
+    w.act(.Type { field: .Pick, text: "v0" })
+    assert asks(mut w).any { q => q == .FindMeta { repo: repo(), kind: .Milestones, words: "v0" } }
+    let w = open(patch.Pull { deployments: [patch.DeploymentInfo { environment: "old", state: "INACTIVE" }], older_deployments: 12, ..head("") }, .Merged)
+    assert w.says("No active deployments among the newest")
+}
+
+test "L3: two workflows of one name are two groups, and each runs only itself again" {
+    let other = patch.CheckRun { workflow: 2, ..check("lint", .Failed, 8, 80) }
+    // An app that is called like them is neither.
+    let app = patch.CheckRun { workflow: 0, ..check("scan", .Passed, 0, 0) }
+    let w = on_checks([check("build", .Failed, 5, 50), other, app, check("build", .Failed, 6, 60)])
+    assert w.has("g-CI-push/#0") && w.has("g-CI-push/#3") && w.has("g-CI-push-workflow/#1") == false
+    let second = w.d.a.thread_id().child("g-CI-push-workflow/2")
+    let third = w.d.a.thread_id().child("g-CI-push-app/CI")
+    assert !w.has("g-CI-push/#1") && w.d.w.rect_of(second.index(1)) is .Some(_) && w.d.w.rect_of(third.index(2)) is .Some(_)
+    // They fold by themselves too.
+    w.press(second.child("head").child("fold"))
+    assert w.has("g-CI-push/#0") && w.d.w.rect_of(second.index(1)) is .None
+    w.press(second.child("head").child("rerun-failed"))
+    assert w.serve() == ["POST repos/a/b/actions/runs/8/rerun-failed-jobs "]
+}

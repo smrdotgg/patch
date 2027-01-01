@@ -106,9 +106,27 @@ pub struct IssueMeta {
     pub assignees: Vec<Actor>
     /// The open ones, those due first first.
     pub milestones: Vec<MilestoneRef> = []
+    /// Those that were closed last.
+    pub closed_milestones: Vec<MilestoneRef> = []
     /// What kinds of issues there are. Most repositories of a person have none.
     pub types: Vec<IssueType> = []
+    /// The teams that can be asked for a review, as far as the person may see them.
+    pub teams: Vec<Team> = []
+    /// Of which of these there are more than are here. `Query.FindMeta` finds the others. `.Milestones` is about the open ones.
+    pub cut: Vec<MetaKind> = []
+    /// Whether more milestones are closed than are here.
+    pub has_more_closed: bool = false
 }
+
+/// A list of what a thread can have.
+@derive(Copy, Eq, Hash, Show)
+pub enum MetaKind { Labels, People, Milestones, Teams }
+
+pub fn MetaKind.name(k: MetaKind) -> str { match k { .Labels => "labels", .People => "people", .Milestones => "milestones", .Teams => "teams" } }
+
+/// A team of the organization that has the repository.
+@derive(Eq, Show)
+pub struct Team { pub slug: str, pub name: str, pub avatar: str = "", pub about: str = "" }
 
 /// A kind of issue. `color` is GitHub's name for it, as `RED`.
 @derive(Eq, Show)
@@ -122,6 +140,10 @@ pub struct MilestoneRef {
     pub title: str
     /// Seconds since 1970, or 0 without a due date.
     pub due: i64 = 0
+    pub is_closed: bool = false
+    /// How many issues and pull requests in it are open, and how many closed.
+    pub open: u64 = 0
+    pub closed: u64 = 0
 }
 
 /// An issue to create. `labels` are names and `assignees` are logins.
@@ -209,9 +231,23 @@ pub struct Commit {
     pub at: i64
     pub check: Check
     pub parents: Vec<str>
-    /// Whether GitHub vouches for its signature. Only a comparison says so.
+    /// Whether GitHub vouches for its signature. One that is signed and not verified has a signature that GitHub
+    /// can't or doesn't confirm.
     pub is_verified: bool = false
+    pub is_signed: bool = false
+    /// Who committed what the author wrote, where that is somebody else. Empty when it is the author, or GitHub itself.
+    pub committer: str = ""
+    /// Whether the author committed it too, as far as GitHub says.
+    pub is_own: bool = true
+    /// What checked it, counted by GitHub.
+    pub rollup: Rollup = Rollup {}
 }
+
+/// How many checks went how, without the checks themselves.
+@derive(Copy, Eq, Show)
+pub struct Rollup { pub good: u64 = 0, pub bad: u64 = 0, pub live: u64 = 0, pub other: u64 = 0 }
+
+pub fn Rollup.total(r: Rollup) -> u64 { r.good + r.bad + r.live + r.other }
 
 /// All unique authors of this commit in order, falling back to `[c.author]` when `c.authors` was not populated.
 pub fn Commit.all_authors(c: Commit) -> Vec<Actor> {
@@ -441,7 +477,7 @@ pub enum ReviewState { Commented, Approved, ChangesRequested, Dismissed, Pending
 
 /// The sign beside a one-line event.
 @derive(Copy, Eq, Show)
-pub enum Sign { Closed, PullClosed, NotPlanned, Reopened, Merged, Tag, Person, Link, Pencil, Milestone, Push, Branch, Eye, Draft, Lock, Unlock, Pin, Transfer, Dot, AutoMerge }
+pub enum Sign { Closed, PullClosed, NotPlanned, Reopened, Merged, Tag, Person, Link, Pencil, Milestone, Push, Branch, Eye, Draft, Lock, Unlock, Pin, Transfer, Dot, AutoMerge, Deploy }
 
 pub enum Event {
     Comment { comment: Comment }
@@ -456,6 +492,9 @@ pub enum Event {
 pub enum Tally {
     Label { add: bool, name: str, color: u32 }
     Assignee { add: bool, who: Actor }
+    Reviewer { add: bool, who: Actor }
+    /// A force-push of `branch`, which was at `before` and is at `after`.
+    Push { branch: str, before: str, after: str }
 }
 
 /// A review that no longer counts, and what it said while it did.
@@ -581,7 +620,29 @@ pub struct Pull {
     pub squash_message: str = ""
     /// What the head commit was deployed to, the latest first and each environment once.
     pub deployments: Vec<DeploymentInfo> = []
+    /// What the person merges with unless they choose another one.
+    pub default_method: Option<MergeMethod> = .None
+    /// Its place among pull requests that build on each other, if it has one.
+    pub stack: Option<StackPlace> = .None
+    /// The last approval or request for changes of everyone who gave one. `reviewers` has the last review of any kind.
+    pub opinions: Vec<Reviewer> = []
+    /// Whether there are more of those than are here.
+    pub has_more_opinions: bool = false
+    /// How many are asked for a review beside those in `reviewers`: GitHub doesn't say who, or there are too many.
+    pub hidden_requests: u64 = 0
+    /// How many deployments of the last commit there are beside those that `deployments` was made of.
+    pub older_deployments: u64 = 0
+    /// Where github.com makes a pull request that takes this one back, or empty.
+    pub revert_url: str = ""
 }
+
+/// Where a pull request is in a stack. `position` counts from the one that is merged first, which goes into `base`.
+@derive(Eq, Show)
+pub struct StackPlace { pub number: u64, pub size: u64, pub position: u64, pub base: str = "" }
+
+/// A pull request of a stack.
+@derive(Eq, Show)
+pub struct StackEntry { pub position: u64, pub number: u64, pub title: str, pub state: TicketState, pub head: str = "", pub merge_state: str = "", pub decision: str = "" }
 
 /// The latest deployment of a commit to one environment.
 @derive(Eq, Show)
@@ -607,7 +668,13 @@ pub fn DeploymentInfo.status(d: DeploymentInfo) -> (str, Check) {
 }
 
 /// `state` is none while the review is only requested.
-pub struct Reviewer { pub who: Actor, pub state: Option<ReviewState> }
+/// `is_writer` is whether what they say counts for the rules of the branch, as far as GitHub says, and `team` the slug of
+/// a team.
+pub struct Reviewer { pub who: Actor, pub state: Option<ReviewState>, pub is_writer: Option<bool> = .None, pub team: str = "" }
+
+/// What a list of reviewers calls them. No login has a slash.
+pub fn Reviewer.key(r: Reviewer) -> str { if r.team.is_empty() { r.who.login.clone() } else { team_key(r.team) } }
+pub fn team_key(slug: str) -> str { "team/$slug" }
 
 /// A conversation on a line of a diff.
 pub struct ReviewThread {
@@ -674,7 +741,20 @@ pub struct CheckRun {
     pub is_status: bool = false
     /// Trigger event of the associated workflow run (e.g. `"push"`, `"pull_request"`), or empty.
     pub event: str = ""
+    /// The workflow, which keeps its id when its name changes, or 0.
+    pub workflow: u64 = 0
+    /// How many annotations it has.
+    pub notes: u64 = 0
+    /// GitHub's own id of it, or empty.
+    pub id: str = ""
+    /// Only on the last of a list: what GitHub counts, and how to get those after it.
+    pub onward: Option<Onward> = .None
 }
+
+/// Where a list of checks goes on. `rollup` counts all of the commit's, also those that aren't here, and `state` is what
+/// GitHub makes of them. `after` is empty at the end.
+@derive(Eq, Show)
+pub struct Onward { pub sha: str, pub after: str, pub rollup: Rollup, pub state: Check = Check.None }
 
 pub struct Workflow { pub id: u64, pub name: str, pub path: str, pub is_on: bool }
 
@@ -706,6 +786,10 @@ pub struct Job {
     pub ended: i64
     pub steps: Vec<Step>
     pub runner: str
+    /// The run it is of, the name of the workflow and the commit, or 0 and empty.
+    pub run: u64 = 0
+    pub workflow: str = ""
+    pub sha: str = ""
 }
 
 pub struct Step { pub number: u64, pub name: str, pub check: Check, pub started: i64, pub ended: i64 }
