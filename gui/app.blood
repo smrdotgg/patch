@@ -157,6 +157,24 @@ pub enum Do {
     /// Delete the head branch of a pull request that is over, or restore it.
     TurnBranch
     Rerun { run: u64, failed_only: bool }
+    /// Answer a conversation on the diff. `in_panel` is whether that was asked for in the list of them.
+    ReplyTo { thread: str, in_panel: bool }
+    /// Write a comment on a line of the diff.
+    CommentOn { line: LineAt }
+    /// Send the answer or the comment that is written there, or leave it.
+    SendNote { target: PadTarget }
+    CancelNote { target: PadTarget }
+    /// Resolve a conversation, or open it again.
+    ResolveTalk { thread: str, on: bool, in_panel: bool }
+    /// Choose what the review says about the pull request, and send it.
+    PickEvent { event: patch.ReviewEvent }
+    SubmitReview
+    /// Has the review be of the commits that are there now.
+    ReviewLatest
+    /// Mark a file as seen, or as not seen.
+    SetViewed { path: str, on: bool }
+    /// Put away why something about a conversation or a file failed.
+    HushReview
     /// Load additional pages of notifications beyond the default 300-item cap.
     NotifLoadMore
     /// Triage bar actions when viewing a destination opened from a notification.
@@ -229,7 +247,7 @@ pub enum Do {
 }
 
 @derive(Copy, Eq)
-pub enum Menu { None, Refs, Clone, State, App, Theme, Shortcuts, Assignees, Labels, Reviewers, Milestone, MergeMethod, CloseReason, Comment, React, NotifRepos, NotifReason, RepoType, RepoLanguage, RepoSort }
+pub enum Menu { None, Refs, Clone, State, App, Theme, Shortcuts, Assignees, Labels, Reviewers, Milestone, MergeMethod, CloseReason, Comment, React, Review, PullCommits, CommitChecks, NotifRepos, NotifReason, RepoType, RepoLanguage, RepoSort }
 
 @derive(Copy, Eq)
 pub enum Field { GoTo, Ref, File, Search, Title, Pick, DiffFilter, ThreadTitle, MergeTitle }
@@ -372,6 +390,12 @@ pub struct App {
     pub changes: Vec<Changing>
     pub change_troubles: Vec<ChangeTrouble>
     pub form: ThreadForm
+    /// What is written for the review of the pull request that was opened last, what about one is on its way, and what
+    /// failed last.
+    pub notes: Notes
+    pub resolving: Vec<Resolving>
+    pub viewing: Vec<Viewing>
+    pub review_trouble: ReviewTrouble
     pub picks: Picks
     pub trouble: Trouble
     pub inbox: Inbox
@@ -474,7 +498,7 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), diff_filter: "", open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
         scroll: 0.0, scrolled: 0.0, long_top: 0.0, long_measured: false, layout_gen: 0, drawn_gen: std.cell.Cell.new(0), laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, auth_scope_refused: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: .None,
-        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], changes: [], change_troubles: [], form: ThreadForm {}, picks: Picks {}, trouble: Trouble {}, inbox: Inbox.new(), pad_seq: 0, mention: MentionState {}, pad_room: .None, selection: Selection {}, let_go_of: .None, bar: Bar {}, bar_drawn: std.cell.Cell.new(0.0), roll: Roll {}, follows: [], follow_trouble: FollowTrouble {}, contribution_year: 0, day_pointed: "", day_kept: "",
+        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], changes: [], change_troubles: [], form: ThreadForm {}, notes: Notes {}, resolving: [], viewing: [], review_trouble: ReviewTrouble {}, picks: Picks {}, trouble: Trouble {}, inbox: Inbox.new(), pad_seq: 0, mention: MentionState {}, pad_room: .None, selection: Selection {}, let_go_of: .None, bar: Bar {}, bar_drawn: std.cell.Cell.new(0.0), roll: Roll {}, follows: [], follow_trouble: FollowTrouble {}, contribution_year: 0, day_pointed: "", day_kept: "",
         repos: [], repos_found: 0, repo_at: .None, repo_held: false, pressed_search: std.cell.Cell.new(false), keymap: Keymap.default(), recording: .None, record_error: .None, pad_behind: .None,
         focused_field: .None, from_notification: .None, from_notification_page: .None, from_notification_scroll: 0.0, pending_target: initial_target, highlighted_comment_id: 0, reveal_pin: .None, user_scrolled: std.cell.Cell.new(false), pending_release_tag: "", highlighted_release_tag: "", pending_file_jump: "", pending_talk_ix: .None,
     }
@@ -506,6 +530,10 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.changes.clear()
     a.change_troubles.clear()
     a.form = ThreadForm {}
+    a.notes = Notes {}
+    a.resolving.clear()
+    a.viewing.clear()
+    a.review_trouble = ReviewTrouble {}
     a.picks = Picks {}
     a.trouble = Trouble {}
     a.follows.clear()
@@ -600,6 +628,7 @@ pub fn App.page_wants(a: App) -> Vec<patch.Query> {
     if !a.file_words.is_empty() && a.page is .Code { repo, rev, .. } | .File { repo, rev, .. } {
         qs.push(.Paths { repo: repo.clone(), rev: rev.clone() })
     }
+    a.push_review_wants(mut qs)
     if a.page is .Thread { repo, .. } && a.menu.part() is .Some(_) { qs.push(.IssueMeta { repo: repo.clone() }) }
     // The bell on the top bar is on every page.
     if !a.is_signed_out() { qs.push(.Notifications { all: false, participating: false, repo: "", pages: a.notif_page_limit() }) }
@@ -654,6 +683,7 @@ pub fn App.menu_visible(a: App) -> bool {
         }
         .Reviewers | .Milestone | .MergeMethod => !a.is_signed_out() && a.change_menu_visible()
         .CloseReason | .Comment | .React => !a.is_signed_out() && a.thread_menu_visible()
+        .Review | .PullCommits | .CommitChecks => !a.is_signed_out() && a.review_menu_visible()
         .NotifRepos | .NotifReason => !a.is_signed_out() && a.page is .Notifications { .. } && !a.has_inbox_side()
         .RepoType => !a.is_signed_out() && a.has_repo_controls()
         .RepoLanguage | .RepoSort => !a.is_signed_out() && (a.has_repo_controls() || a.profile_tab() == .Some(.Stars))
@@ -1071,6 +1101,7 @@ pub fn App.act(mut a: App, move act: Do) {
             a.ref_words = ""
             a.draft.find = ""
             a.start_picks()
+            if a.menu == .Review { a.start_review() }
             a.ask()
         }
         .Shut => {
@@ -1139,6 +1170,8 @@ pub fn App.act(mut a: App, move act: Do) {
             if !is_already_files {
                 a.go(.Thread { repo: repo.clone(), number, tab: .Files })
             }
+            // Somebody who asks for a file wants to see it, also when they have before.
+            let _ = a.open.insert("seen/${repo.slug()}/$number/$path")
             a.pending_file_jump = path.clone()
             a.try_reveal_target()
         }
@@ -1243,6 +1276,7 @@ pub fn App.act(mut a: App, move act: Do) {
             a.set_menu(if a.menu == menu && a.menu_on == mark { .None } else { menu })
             a.menu_on = mark
             a.confirm = false
+            if a.menu == .CommitChecks { a.ask() }
         }
         .Comment => a.comment()
         .TurnThread => a.turn_thread()
@@ -1271,6 +1305,16 @@ pub fn App.act(mut a: App, move act: Do) {
         .UpdateBranch => a.update_branch()
         .TurnBranch => a.turn_branch()
         .Rerun { run, failed_only } => a.rerun(run, failed_only)
+        .ReplyTo { thread, in_panel } => a.reply_to(thread, in_panel)
+        .CommentOn { line } => a.comment_on(line)
+        .SendNote { target } => a.send_note(target)
+        .CancelNote { target } => a.cancel_note(target)
+        .ResolveTalk { thread, on, in_panel } => a.resolve_talk(thread, on, in_panel)
+        .PickEvent { event } => a.pick_event(event)
+        .SubmitReview => a.submit_review()
+        .ReviewLatest => a.review_latest()
+        .SetViewed { path, on } => a.set_viewed(path, on)
+        .HushReview => a.hush_review()
         .MoveMention { down } => a.move_mention(down)
         .TakeMention => a.take_mention()
         .PickMention { target, login } => a.pick_mention(target, login)
@@ -1525,6 +1569,7 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
     let (was_head, was_checks) = (a.head_here(), a.checks_here())
     a.restock(move l)
     a.follow_head(was_head, was_checks)
+    if was_ok && landed_key.starts_with("pull-viewed ") { a.unfold_changed() }
     let _ = a.settle_resolved_ref(landed_key, landed_err)
     if was_ok { a.mark_layout_dirty() }
     a.drop_hidden_focus()

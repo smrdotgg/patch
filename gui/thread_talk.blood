@@ -71,15 +71,15 @@ pub enum ComposeState { Hidden, Archived, Locked, Open }
 @derive(Copy, Eq, Show)
 pub enum Spot { None, Opening, Event { i: u64 }, Inner { k: u64, i: u64 } }
 
-priv const PADS: [PadTarget; 4] = [PadTarget.NewIssue, .Reply, .Edit, .Merge]
+priv const PADS: [PadTarget; 7] = [PadTarget.NewIssue, .Reply, .Edit, .Merge, .TalkReply, .LineNote, .Review]
 
 /// The names of a pad in the window, and of its text as it was laid out.
-pub fn PadTarget.label(t: PadTarget) -> str { match t { .NewIssue => "Description", .Reply => "Comment", .Edit => "Edit comment", .Merge => "Commit message" } }
-pub fn PadTarget.paper(t: PadTarget) -> str { match t { .NewIssue => "preview", .Reply => "reply-preview", .Edit => "edit-preview", .Merge => "merge-preview" } }
+pub fn PadTarget.label(t: PadTarget) -> str { match t { .NewIssue => "Description", .Reply => "Comment", .Edit => "Edit comment", .Merge => "Commit message", .TalkReply => "Reply", .LineNote => "Line comment", .Review => "Review" } }
+pub fn PadTarget.paper(t: PadTarget) -> str { match t { .NewIssue => "preview", .Reply => "reply-preview", .Edit => "edit-preview", .Merge => "merge-preview", .TalkReply => "talk-preview", .LineNote => "line-preview", .Review => "review-preview" } }
 
 /// What a pad writes to.
 pub fn App.writing(a: App, target: PadTarget) -> view Writing {
-    match target { .NewIssue => a.draft.text, .Reply => a.compose.text, .Edit => a.edit.text, .Merge => a.form.text }
+    match target { .NewIssue => a.draft.text, .Reply => a.compose.text, .Edit => a.edit.text, .Merge => a.form.text, .TalkReply | .LineNote | .Review => a.note(target).text }
 }
 
 /// The size of a pad.
@@ -87,11 +87,12 @@ pub fn App.sheet(a: App, target: PadTarget = .NewIssue) -> Sheet {
     match target {
         .NewIssue => Sheet.of(a.main_w() - 2.0, a.adv)
         .Reply => Sheet.of(a.reply_w() - 2.0, a.adv, PAD_SHORT_H)
-        .Edit => {
+        .Edit | .TalkReply | .LineNote => {
             let w = if a.page is .Thread { tab: .Files, .. } { std.num.max(80.0, a.inline_w() - 34.0) } else { a.comment_w() }
             Sheet.of(w - 2.0, a.adv, PAD_SHORT_H)
         }
         .Merge => Sheet.of(a.merge_w() - 2.0, a.adv, PAD_SHORT_H)
+        .Review => Sheet.of(a.review_w() - 34.0, a.adv, PAD_SHORT_H)
     }
 }
 
@@ -100,6 +101,12 @@ pub fn App.settle_pads(mut a: App) {
     let (issue, reply, edit, merge) = (a.sheet(.NewIssue), a.sheet(.Reply), a.sheet(.Edit), a.sheet(.Merge))
     // The caret of the one that is written in stays in sight.
     let on = a.focused_pad()
+    for target in [PadTarget.TalkReply, .LineNote, .Review] {
+        let g = a.sheet(target)
+        let w = a.swap_writing(target, Writing {})
+        w.body.settle(g, on == .Some(target))
+        let _ = a.swap_writing(target, move w)
+    }
     a.draft.text.body.settle(issue, on == .Some(.NewIssue))
     a.compose.text.body.settle(reply, on == .Some(.Reply))
     a.edit.text.body.settle(edit, on == .Some(.Edit))
@@ -119,6 +126,9 @@ pub fn App.write_id(a: App, target: PadTarget) -> ui.Id {
         .NewIssue => return a.in_form("write")
         .Reply => main_.child("compose").child("box")
         .Merge => a.merge_form_id()
+        .TalkReply => return a.reply_id()
+        .LineNote => return a.line_note_id()
+        .Review => a.review_panel_id()
         .Edit => match a.spot(a.edit.id) {
             .None => return ui.Id.none()
             .Opening => main_.child("row-c0").child("box").child("body").child("edit")
@@ -153,6 +163,7 @@ pub fn App.is_pad_drawn(a: App, target: PadTarget) -> bool {
         .Reply => a.here() is .Some(at) && a.compose_state(at.repo, at.number) == .Open
         .Edit => a.spot(a.edit.id) != .None
         .Merge => a.is_writing_commit()
+        .TalkReply | .LineNote | .Review => a.is_note_open(target)
     }
 }
 
@@ -164,7 +175,7 @@ pub fn App.focused_pad(a: App) -> Option<PadTarget> {
 
 /// Whether what is written in a pad is on its way, and stays as it is.
 pub fn App.is_locked(a: App, target: PadTarget) -> bool {
-    match target { .NewIssue => a.draft.sending, .Reply => a.compose.sending != .None, .Edit => a.edit.sending, .Merge => a.form.repo is .Some(repo) && a.changing(repo, a.form.number, .Merge) is .Some(_) }
+    match target { .NewIssue => a.draft.sending, .Reply => a.compose.sending != .None, .Edit => a.edit.sending, .Merge => a.form.repo is .Some(repo) && a.changing(repo, a.form.number, .Merge) is .Some(_), .TalkReply | .LineNote | .Review => a.note(target).out != 0 }
 }
 
 /// Takes the keyboard from a pad.
@@ -209,7 +220,7 @@ pub fn App.paste(mut a: App, target: PadTarget, seq: u64, move text: str) -> boo
 }
 
 pub fn App.write(mut a: App, target: PadTarget, move stroke: Stroke) {
-    if target == .Edit && a.edit.id.is_empty() { return }
+    if target == .Edit && a.edit.id.is_empty() || target is .TalkReply | .LineNote | .Review && a.note(target).key.is_empty() { return }
     if stroke is .Press { .. } | .Focus { on: true } { a.unselect() }
     // Only one has the keyboard. The window doesn't always say that a press gave it.
     if stroke is .Press { .. } && !a.writing(target).body.focused { a.write(target, .Focus { on: true }) }
@@ -232,7 +243,12 @@ pub fn App.write(mut a: App, target: PadTarget, move stroke: Stroke) {
         .Reply => a.compose.text.body.take(move stroke, g, locked)
         .Edit => a.edit.text.body.take(move stroke, g, locked)
         .Merge => a.form.text.body.take(move stroke, g, locked)
+        .TalkReply => a.notes.reply.text.body.take(move stroke, g, locked)
+        .LineNote => a.notes.line.text.body.take(move stroke, g, locked)
+        .Review => a.notes.review.text.body.take(move stroke, g, locked)
     }
+    // The diff makes room for what is written in it.
+    if changed && target is .Edit | .TalkReply | .LineNote { a.mark_layout_dirty() }
     // Nobody names anything by opening a comment that ends in a name or number.
     if turned && target == .Edit && a.edit.text.body.focused && a.edit.text.body.text == a.edit.was { a.hush_mention(.Edit) }
     a.follow_mention(target, was, typed, changed)
@@ -251,14 +267,19 @@ pub fn App.swap_writing(mut a: App, target: PadTarget, move w: Writing) -> Writi
         .Reply => std.mem.replace(mut a.compose.text, move w)
         .Edit => std.mem.replace(mut a.edit.text, move w)
         .Merge => std.mem.replace(mut a.form.text, move w)
+        .TalkReply => std.mem.replace(mut a.notes.reply.text, move w)
+        .LineNote => std.mem.replace(mut a.notes.line.text, move w)
+        .Review => std.mem.replace(mut a.notes.review.text, move w)
     }
 }
 
 /// Turns a text over. It is drawn here at once. GitHub draws it again only when something in it needs
 /// that, as a mention does, and only once.
 pub fn App.preview(mut a: App, target: PadTarget, on: bool) {
-    if target == .Edit && a.edit.id.is_empty() { return }
+    if target == .Edit && a.edit.id.is_empty() || target is .TalkReply | .LineNote | .Review && a.note(target).key.is_empty() { return }
     if on { a.let_go(target) }
+    if target is .Edit | .TalkReply | .LineNote { a.mark_layout_dirty() }
+    if target is .TalkReply | .LineNote | .Review { a.notes.shown = if on { .Some(target) } else { .None } }
     let repo = a.writing_repo(target)
     let w = a.swap_writing(target, Writing {})
     w.preview = on
@@ -316,6 +337,8 @@ pub fn App.start_thread(mut a: App) {
     let repo = repo.clone()
     let number = number
     a.start_form(repo, number)
+    a.start_notes(repo, number)
+    a.unfold_changed()
     if a.compose.repo is .Some(r) && r == repo && a.compose.number == number { return }
     let text = a.new_writing()
     a.compose = Composer { repo: .Some(repo), number, text }
@@ -328,7 +351,7 @@ priv fn App.here(a: App) -> Option<Place> {
 }
 
 /// The thread shown on either Conversation or Files changed (where inline review comments live).
-priv fn App.thread_place(a: App) -> Option<Place> {
+pub fn App.thread_place(a: App) -> Option<Place> {
     if a.page is .Thread { repo, number, tab, .. } && (tab is .Talk | .Files) && !a.is_signed_out() {
         .Some(Place { repo: repo.clone(), number })
     } else { .None }
@@ -385,7 +408,9 @@ pub fn App.each_drawn(a: App, f: (Spot, patch.Comment) -> () from { f }) {
 priv fn App.each_placed_typed(a: App, f: (Spot, patch.CommentTarget, patch.Comment) -> () from { f }) {
     let .Some(at) = a.thread_place() else { return }
     let .Some(t) = a.store.thread(at.repo, at.number) else { return }
-    if a.page is .Thread { tab: .Files, .. } {
+    if a.page is .Thread { tab: .Files, commit, .. } {
+        // Where the lines of one commit are in the whole change isn't known, so nothing hangs from them.
+        if !commit.is_empty() { return }
         let .Some(answer) = a.store.look(.ReviewThreads { repo: at.repo.clone(), number: at.number }) else { return }
         let .ReviewThreads { threads, .. } = answer else { return }
         let panel_open = a.open.contains("files-talks/${at.repo.slug()}/${at.number}")
@@ -789,6 +814,7 @@ pub fn App.report_thread(mut a: App, id: u64, move outcome: Outcome) {
             }
         }
         .Changed { at, change, result } => a.report_change(id, at, change, result)
+        .Reviewed { at, act, result } => a.report_review(id, at, act, move result)
         .Created { .. } | .Drawn { .. } | .Followed { .. } | .NotificationRead { .. } | .NotificationDone { .. } | .AllNotificationsRead { .. } | .RepoNotificationsRead { .. } | .NotificationUnsubscribed { .. } | .NotificationResubscribed { .. } | .ClipboardImage { .. } | .ImageUploaded { .. } | .FoundTicketRefs { .. } => {}
     }
 }

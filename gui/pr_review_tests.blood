@@ -1,0 +1,1030 @@
+/// Reviewing a pull request: answering and resolving conversations, commenting on a line, the review itself, the files
+/// that were seen, and the changes and checks of one commit.
+namespace patch_gui.pr_review_tests
+
+const NOW: i64 = 1_800_000_000
+const HEAD: str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555"
+const SHAS: [str; 3] = ["1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "aaaa1111bbbb2222cccc3333dddd4444eeee5555"]
+const BAR: str = "diffs/review-bar"
+const PANEL: str = "diffs/review-bar/review/panel"
+const INLINE: str = "diffs/long/one.rs/talk0/w/talk/end"
+const IN_PANEL: str = "diffs/talks-panel/item0/body/card/end"
+const ON_TALK: str = "main/t0/open/end"
+const NEWER: str = "bbbb1111cccc2222dddd3333eeee4444ffff5555"
+const PUSHED: str = "New commits were pushed since you started this review"
+const CMD: ui.Mods = ui.Mods { cmd: true }
+const NOTE: str = "diffs/long/one.rs/note/w/card/in/reply"
+
+/// GitHub: confirms what it is asked and writes that down, and refuses whatever has `not` in it.
+layer Hub(sent: std.sync.Channel<str>, not: str): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let .Post { body, .. } = r else { fail .NotFound }
+        let _ = sent.try_send(body.clone())
+        if !not.is_empty() && body.contains(not) { fail .Refused { why: "Not today." } }
+        let node = "{\"id\":\"RC_new\",\"author\":{\"__typename\":\"User\",\"login\":\"mona\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-01-02T03:04:05Z\",\"body\":\"As you say\",\"bodyHTML\":\"<p>As you say</p>\",\"viewerCanUpdate\":true,\"viewerCanDelete\":true,\"viewerCanReact\":true}"
+        for x in [
+            ("addPullRequestReviewThreadReply", "\"comment\":$node"), ("unresolveReviewThread", "\"thread\":{\"isResolved\":false}"), ("resolveReviewThread", "\"thread\":{\"isResolved\":true}"),
+            ("addPullRequestReview", "\"pullRequestReview\":{\"id\":\"PRR_9\",\"state\":\"COMMENTED\"}"), ("unmarkFileAsViewed", "\"pullRequest\":{\"id\":\"PR_7\"}"), ("markFileAsViewed", "\"pullRequest\":{\"id\":\"PR_7\"}"),
+        ] { if body.contains("${x.0}(") { return std.bytes.of_str("{\"data\":{\"${x.0}\":{${x.1}}}}") } }
+        std.bytes.of_str("<p>drawn</p>")
+    }
+}
+
+/// Nothing, or what was wrong.
+fn unless(ok: bool, why: str) -> str { if ok { "" } else { why.clone() } }
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+fn who(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
+
+/// Someone else's pull request, of two files and three commits.
+fn pull(state: patch.TicketState = .Open) -> patch.Thread {
+    let t = patch_gui.thread_actions_tests.pull(state)
+    t.opening.is_mine = false
+    if t.pull is .Some(p) { t.pull = .Some(patch.Pull { head_oid: HEAD, base_oid: "0000", head_repo: "a/b", head_exists: true, files: 2, commits: 3, review_thread_count: 1, unresolved_threads: 1, requires_conversation_resolution: true, merge_state: "BLOCKED", ..p.clone() }) }
+    t
+}
+
+fn talk() -> patch.ReviewThread { patch.ReviewThread { id: "RT_1", can_reply: true, can_resolve: true, can_unresolve: true, ..patch_gui.thread_actions_tests.talk() } }
+fn done() -> patch.ReviewThread { patch.ReviewThread { is_resolved: true, resolved_by: "hubot", ..talk() } }
+
+/// The same with nothing left to resolve, and one whose head nobody knows.
+fn quiet() -> patch.Thread { let t = pull(); if t.pull is .Some(p) { t.pull = .Some(patch.Pull { unresolved_threads: 0, ..p.clone() }) }; t }
+fn headless() -> patch.Thread { let t = pull(); if t.pull is .Some(p) { t.pull = .Some(patch.Pull { head_oid: "", ..p.clone() }) }; t }
+
+fn file(path: str, rows: str) -> patch.FileDiff { patch.FileDiff { path: path.clone(), old_path: "", status: .Modified, additions: 1, deletions: 1, rows: patch.read_patch(rows, path), note: "" } }
+fn files() -> Vec<patch.FileDiff> {
+    [file("one.rs", "@@ -1,3 +1,3 @@\n-let count = 1\n+let count = 2\n let same = 3\n let last = 4"), file("two.rs", "@@ -8,2 +8,2 @@\n fn a() {}\n-fn b() {}\n+fn c() {}")]
+}
+
+fn commits() -> Vec<patch.Commit> {
+    let out: Vec<patch.Commit> = []
+    for i in 0..3 { out.push(patch.Commit { sha: SHAS[i], title: "Step ${i + 1}", body: "", author: who("mona"), at: NOW - 600 + i.to_i64(), check: if i == 0 { .Failed } else if i == 1 { .Passed } else { .None }, parents: ["0000"] }) }
+    out
+}
+
+/// The app in a window that isn't there, on `tab`. What GitHub has is in `d` and beside it. With `big`, every commit has
+/// that many files.
+struct Bench { d: patch_gui.thread_actions_tests.Desk, seen: Map<str, patch.ViewedState>, asked: Vec<str>, deaf: str, big: u64 }
+
+/// What a test starts from, where that isn't the usual.
+struct Want { tab: patch.ThreadTab = .Files, t: Option<patch.Thread> = .None, talks: Option<Vec<patch.ReviewThread>> = .None, w: f32 = 1400.0, archived: bool = false, commit: str = "", split: bool = false }
+
+fn open(want: Want = Want {}) -> Bench needs { ui.WindowHost } {
+    let Want { tab, t, talks, w, archived, commit, split } = want.clone()
+    let a = patch_gui.App.new(.Thread { repo: repo(), number: 7, tab, commit: commit.clone() }, true, NOW)
+    a.w = w
+    a.h = 2400.0
+    a.split = split
+    let d = patch_gui.thread_actions_tests.Desk { a, w: ui.Scene.open<patch_gui.Do>(8192, w, 2400.0), sh: ui.FakeShell {}, t: t ?? pull(), talks: talks ?? [talk()], archived, time: 1 }
+    d.w.prefer(.Instant)
+    let b = Bench { d, seen: Map.new(), asked: [], deaf: "", big: 0 }
+    b.load()
+    b
+}
+
+fn Bench.answer(b: Bench, q: patch.Query) -> Option<patch.Answer> {
+    if !b.deaf.is_empty() && q.key().starts_with(b.deaf) { return .None }
+    .Some(match q {
+        .PullFiles { .. } => .Files { files: files() }
+        .PullViewed { .. } => .Viewed { files: b.seen.clone() }
+        .PullCommits { .. } => .Commits { commits: commits(), more: false }
+        .Commit { page, .. } if b.big > 0 => .Commit { commit: commits()[1].clone(), files: [file("f$i.rs", "@@ -1 +1 @@\n-a\n+b") for i in (page - 1) * 100..std.num.min(page * 100, b.big)], additions: 1, deletions: 1 }
+        .Commit { .. } => .Commit { commit: commits()[1].clone(), files: [files()[1].clone()], additions: 1, deletions: 1 }
+        .CommitStatus { .. } => .Checks { checks: [
+            patch.CheckRun { name: "build", group: "CI", check: .Passed, about: "Took 3m", started: 0, ended: 0, run: 0, job: 0, url: "https://ci.test/1" },
+            patch.CheckRun { name: "deploy/preview", group: "", check: .Failed, about: "It broke", started: 0, ended: 0, run: 0, job: 0, url: "https://ci.test/2" },
+        ] }
+        _ => return b.d.answer(q)
+    })
+}
+
+/// Answers what the app asks for, until it asks for no more.
+fn Bench.load(mut b: Bench) needs { ui.WindowHost } {
+    for _ in 0..6 {
+        b.draw()
+        b.d.a.ask()
+        for q in b.d.a.store.take_jobs() {
+            b.asked.push(q.key())
+            if b.answer(q) is .Some(x) { b.d.a.land(patch.Landed { key: q.key(), result: .Ok(move x), gen: b.d.a.store.account_gen }) }
+        }
+    }
+    b.draw()
+}
+
+/// Somebody pushes, and the pull request loads with that as its last commit.
+fn Bench.push(mut b: Bench, oid: str) needs { ui.WindowHost } {
+    if b.d.t.pull is .Some(p) { b.d.t.pull = .Some(patch.Pull { head_oid: oid.clone(), ..p.clone() }) }
+    b.reload(b.d.t.clone())
+}
+/// The pull request loads, as `t`.
+fn Bench.reload(mut b: Bench, t: patch.Thread) needs { ui.WindowHost } {
+    b.d.a.land(patch.Landed { key: patch.Query.Thread { repo: repo(), number: 7 }.key(), result: .Ok(.Thread { thread: t.clone() }), gen: b.d.a.store.account_gen })
+    b.draw()
+}
+/// Which files were seen loads, as `seen`.
+fn Bench.look_again(mut b: Bench, path: str, state: patch.ViewedState) needs { ui.WindowHost } {
+    b.seen.insert(path.clone(), state)
+    b.d.a.land(patch.Landed { key: patch.Query.PullViewed { repo: repo(), number: 7 }.key(), result: .Ok(.Viewed { files: b.seen.clone() }), gen: b.d.a.store.account_gen })
+    b.draw()
+}
+
+/// Draws the page as it is once its texts are laid out.
+fn Bench.draw(mut b: Bench) needs { ui.WindowHost } {
+    let r = patch_gui.Ruler.new()
+    let _ = b.d.a.prepare(mut r, ui.Window.headless(.Dark))
+    b.d.show()
+}
+
+fn Bench.id(b: Bench, path: str) -> ui.Id {
+    let id = b.d.a.thread_id().child("cols")
+    for n in path.split("/") { id = id.child(n) }
+    id
+}
+fn Bench.find(b: Bench, path: str) -> Option<ui.Rect> { b.d.w.rect_of(b.id(path)) }
+fn Bench.has(b: Bench, path: str) -> bool { b.find(path) is .Some(_) }
+fn Bench.says(b: Bench, words: str) -> bool { b.d.says(words) }
+fn Bench.box(b: Bench, path: str) -> ui.Rect needs { std.r#test.Asserts } {
+    let r = b.find(path)
+    assert unless(r is .Some(_), path) == ""
+    r ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+fn Bench.click(mut b: Bench, path: str) needs { ui.WindowHost, std.r#test.Asserts } {
+    let r = b.box(path)
+    b.d.press(r.x + r.w / 2.0, r.y + r.h / 2.0)
+    b.draw()
+}
+fn Bench.act(mut b: Bench, move act: patch_gui.Do) needs { ui.WindowHost } { b.d.a.act(move act); b.draw() }
+fn Bench.write(mut b: Bench, target: patch_gui.PadTarget, words: str) needs { ui.WindowHost } { b.act(.Write { target, stroke: .Insert { text: words.clone() } }) }
+fn Bench.words(b: Bench, target: patch_gui.PadTarget) -> str { b.d.a.note(target).text.body.text.clone() }
+
+/// Has GitHub do what is asked of it, and gives back what that was.
+fn Bench.serve(mut b: Bench, not: str = "") -> Vec<str> needs { ui.WindowHost } {
+    b.asked.clear()
+    let errands = std.mem.take(mut b.d.a.errands)
+    b.finish(move errands, not)
+}
+fn Bench.finish(mut b: Bench, move errands: Vec<patch_gui.Errand>, not: str = "") -> Vec<str> needs { ui.WindowHost } {
+    let sent = std.sync.Channel.new<str>(16)
+    let done: Vec<patch_gui.Report> = []
+    for e in errands { provide { Hub(sent, not), patch_gui.upload_tests.Holding(.Empty) } { done.push(e.run()) } }
+    for r in move done { b.d.a.report(move r) }
+    b.draw()
+    std.sync.Channel.into_vec(move sent)
+}
+
+/// Whether something is asked for again.
+fn Bench.asks(mut b: Bench, name: str) -> bool {
+    for q in b.d.a.store.take_jobs() { b.asked.push(q.key()) }
+    b.asked.any { k => k.starts_with(name) }
+}
+
+fn Bench.talk(b: Bench) -> patch.ReviewThread {
+    if b.d.a.store.look(.ReviewThreads { repo: repo(), number: 7 }) is .Some(.ReviewThreads { threads, .. }) { return threads[0].clone() }
+    patch.ReviewThread { id: "gone", ..talk() }
+}
+fn Bench.unresolved(b: Bench) -> u64 { if b.d.a.store.thread(repo(), 7) is .Some(t) && t.pull is .Some(p) { p.unresolved_threads } else { 99 } }
+fn Bench.is_open(b: Bench, path: str) -> bool { b.has("diffs/long/$path/r") }
+
+fn sent(body: str, path: str) -> str { patch_gui.thread_actions_tests.sent(body, "variables.$path") }
+
+/// The places that a conversation is at, as the tab, where its end is, and whether the list of them is what shows it.
+fn places() -> Vec<(patch.ThreadTab, str, bool)> { [(.Talk, ON_TALK, false), (.Files, INLINE, false), (.Files, IN_PANEL, true)] }
+
+fn at_talk(place: (patch.ThreadTab, str, bool), t: Option<patch.ReviewThread> = .None, th: Option<patch.Thread> = .None, archived: bool = false) -> Bench needs { ui.WindowHost } {
+    let t = t ?? talk()
+    let b = open(Want { tab: place.0, t: th.clone(), talks: .Some([t.clone()]), archived: archived })
+    if place.2 {
+        b.act(.Flip { key: "files-talks/a/b/7" })
+        b.act(.Flip { key: "files-talk-item/0" })
+    } else if t.is_resolved { b.act(.Flip { key: "talk/0" }) }
+    b
+}
+
+test "a conversation is answered wherever it is" {
+    provide { ui.WindowHost } {
+        for p in places() {
+            let b = at_talk(p)
+            let end = p.1
+            b.click("$end/acts/Reply")
+            assert b.d.a.focused_pad() == .Some(.TalkReply) && b.has("$end/reply/write") && !b.has("$end/acts/Reply") && b.d.w.rect_of(b.d.a.write_id(.TalkReply)) == b.find("$end/reply/write")
+            // Nothing is sent that says nothing.
+            b.d.type_in("  ")
+            b.click("$end/reply/end/Send")
+            assert b.d.a.errands.len() == 0
+            b.click("$end/reply/write/Reply")
+            b.d.type_in("As you say")
+            b.click("$end/reply/end/Send")
+            assert b.d.a.errands.len() == 1 && b.says("Commenting…")
+            // Once is enough, and it can't be changed or left any more.
+            b.click("$end/reply/end/Send")
+            b.click("$end/reply/end/Cancel")
+            b.write(.TalkReply, "zzz")
+            assert b.d.a.errands.len() == 1 && b.words(.TalkReply) == "  As you say"
+            let all = b.serve()
+            assert all.len() == 1 && all[0].contains("addPullRequestReviewThreadReply(") && sent(all[0], "threadId") == "RT_1" && sent(all[0], "body") == "  As you say"
+            assert b.talk().comments.len() == 3 && b.talk().comments[2].id == "RC_new" && !b.has("$end/reply") && b.has("$end/acts/Reply")
+            assert b.asks("review-threads") && b.asked.any { k => k.starts_with("thread ") }
+        }
+    }
+}
+
+test "an answer that can't be added stays to be sent again" {
+    provide { ui.WindowHost } {
+        for p in places() {
+            let b = at_talk(p)
+            b.click("${p.1}/acts/Reply")
+            b.d.type_in("As you say")
+            b.click("${p.1}/reply/end/Send")
+            let _ = b.serve("addPullRequestReviewThreadReply")
+            assert b.says("Couldn't add your reply") && b.says("Not today.") && b.words(.TalkReply) == "As you say" && b.talk().comments.len() == 2
+            b.click("${p.1}/reply/end/Send")
+            assert !b.says("Couldn't add your reply")
+            let _ = b.serve()
+            assert b.talk().comments.len() == 3 && b.words(.TalkReply) == ""
+        }
+    }
+}
+
+test "an answer is left, and one that was put aside comes back" {
+    provide { ui.WindowHost } {
+        let other = patch.ReviewThread { id: "RT_2", path: "two.rs", line: 8, ..talk() }
+        let b = open(Want { talks: .Some([talk(), other]) })
+        b.click("$INLINE/acts/Reply")
+        b.d.type_in("first")
+        b.click("diffs/long/two.rs/talk1/w/talk/end/acts/Reply")
+        assert b.words(.TalkReply) == "" && !b.has("$INLINE/reply") && b.has("diffs/long/two.rs/talk1/w/talk/end/reply")
+        b.click("$INLINE/acts/Reply")
+        assert b.words(.TalkReply) == "first"
+        b.click("$INLINE/reply/end/Cancel")
+        assert !b.has("$INLINE/reply") && b.has("$INLINE/acts/Reply")
+        b.click("$INLINE/acts/Reply")
+        assert b.words(.TalkReply) == ""
+    }
+}
+
+test "only who may answers and resolves" {
+    provide { ui.WindowHost } {
+        for p in places() {
+            for x in [(patch.ReviewThread { can_reply: false, ..talk() }, false, true), (patch.ReviewThread { can_resolve: false, ..talk() }, true, false), (patch.ReviewThread { can_reply: false, can_resolve: false, ..talk() }, false, false), (patch.ReviewThread { id: "", ..talk() }, false, false)] {
+                let b = at_talk(p, .Some(x.0.clone()))
+                assert b.has("${p.1}/acts/Reply") == x.1 && b.has("${p.1}/acts/Resolve") == x.2
+            }
+            // Nobody writes in what is archived, and only collaborators in what is locked.
+            let b = at_talk(p, .None, .None, true)
+            assert !b.has("${p.1}/acts/Reply") && !b.has("${p.1}/acts/Resolve")
+            b.act(.ReplyTo { thread: "RT_1", in_panel: p.2 })
+            b.act(.ResolveTalk { thread: "RT_1", on: true, in_panel: p.2 })
+            assert b.d.a.notes.reply.key == "" && b.d.a.errands.len() == 0
+            let b = at_talk(p, .None, .Some(patch.Thread { locked: true, can_close: false, opening: patch.Comment { can_edit: false, ..pull().opening }, ..pull() }))
+            assert !b.has("${p.1}/acts/Reply")
+        }
+    }
+}
+
+test "a conversation is resolved at once, and opened again" {
+    provide { ui.WindowHost } {
+        for p in places() {
+            let b = at_talk(p)
+            assert b.unresolved() == 1 && b.says("Resolve conversation") && !b.says("Unresolve conversation")
+            b.click("${p.1}/acts/Resolve")
+            assert b.talk().is_resolved && b.talk().resolved_by == "mona" && b.unresolved() == 0 && b.d.a.errands.len() == 1
+            // It folds away.
+            assert !b.has(p.1)
+            b.act(.ResolveTalk { thread: "RT_1", on: false, in_panel: p.2 })
+            assert b.d.a.errands.len() == 1
+            let all = b.serve()
+            assert all.len() == 1 && all[0].contains("{resolveReviewThread(") && sent(all[0], "threadId") == "RT_1"
+            assert b.talk().is_resolved && b.asks("review-threads") && b.asked.any { k => k.starts_with("thread ") }
+
+            let b = at_talk(p, .Some(done()), .Some(quiet()))
+            assert b.says("Unresolve conversation") && b.says("hubot marked this conversation as resolved")
+            b.click("${p.1}/acts/Resolve")
+            assert !b.talk().is_resolved && b.talk().resolved_by == "" && b.unresolved() == 1 && b.has(p.1)
+            let all = b.serve()
+            assert all.len() == 1 && all[0].contains("unresolveReviewThread(") && !b.talk().is_resolved
+        }
+    }
+}
+
+test "the merge box counts what is resolved" {
+    provide { ui.WindowHost } {
+        let b = open(Want { tab: .Talk })
+        assert b.says("All comments must be resolved.")
+        b.click("$ON_TALK/acts/Resolve")
+        assert !b.says("All comments must be resolved.")
+        let _ = b.serve("resolveReviewThread")
+        assert b.says("All comments must be resolved.")
+    }
+}
+
+test "a conversation that can't be resolved is as before, and says why" {
+    provide { ui.WindowHost } {
+        for p in places() {
+            let b = at_talk(p)
+            b.click("${p.1}/acts/Resolve")
+            let _ = b.serve("resolveReviewThread")
+            assert !b.talk().is_resolved && b.talk().resolved_by == "" && b.unresolved() == 1 && b.has("${p.1}/trouble") && b.says("Couldn't resolve the conversation") && b.says("Not today.")
+            b.act(.HushReview)
+            assert !b.has("${p.1}/trouble")
+
+            let b = at_talk(p, .Some(done()))
+            b.click("${p.1}/acts/Resolve")
+            let _ = b.serve("unresolveReviewThread")
+            assert b.talk().is_resolved && b.talk().resolved_by == "hubot" && b.says("Couldn't unresolve the conversation") && b.has("${p.1}/trouble")
+        }
+    }
+}
+
+test "a review says what it is, and is sent" {
+    provide { ui.WindowHost } {
+        for x in [(patch.ReviewEvent.Comment, "Comment", "COMMENT"), (.Approve, "Approve", "APPROVE"), (.RequestChanges, "Request changes", "REQUEST_CHANGES")] {
+            let b = open()
+            let before = (b.box("diffs/long"), b.box("$BAR/review"))
+            b.click("$BAR/review/Review changes")
+            // It floats: nothing moves for it.
+            assert b.d.a.menu == .Review && b.d.a.is_floating() && (b.box("diffs/long"), b.box("$BAR/review")) == before
+            assert b.says("Submit general feedback without explicit approval.") && b.says("Submit feedback and approve merging these changes.") && b.says("Submit feedback that must be addressed before merging.")
+            let panel = b.box(PANEL)
+            let col = b.box("diffs")
+            assert panel.x >= col.x && panel.x + panel.w <= col.x + col.w + 0.5 && b.d.a.focused_pad() == .Some(.Review)
+            b.click("$PANEL/events/${x.1}")
+            assert b.d.a.notes.event == x.0
+            b.click("$PANEL/end/Submit")
+            // Only an approval goes without words.
+            assert b.d.a.errands.len() == if x.0 == .Approve { 1 } else { 0 }
+            if x.0 != .Approve {
+                b.write(.Review, "I looked")
+                b.click("$PANEL/end/Submit")
+            }
+            assert b.d.a.errands.len() == 1 && b.says("Submitting…")
+            b.click("$PANEL/end/Submit")
+            assert b.d.a.errands.len() == 1
+            let all = b.serve()
+            assert all.len() == 1 && all[0].contains("addPullRequestReview(") && sent(all[0], "event") == x.2 && sent(all[0], "pullRequestId") == "PR_7" && sent(all[0], "commitOID") == HEAD
+            assert sent(all[0], "body") == if x.0 == .Approve { "" } else { "I looked" }
+            assert b.d.a.menu == .None && b.words(.Review) == "" && b.d.a.notes.event == .Comment && !b.has(PANEL) && b.asks("review-threads") && b.asked.any { k => k.starts_with("thread ") }
+        }
+    }
+}
+
+/// How a review is begun: with words, with what it says of the pull request, or with one that GitHub refused.
+enum Begun { Words, Event, Refused }
+
+fn Begun.start(x: Begun, mut b: Bench) needs { ui.WindowHost, std.r#test.Asserts } {
+    b.click("$BAR/review/Review changes")
+    match x {
+        .Words => b.write(.Review, "I looked")
+        .Event => b.click("$PANEL/events/Approve")
+        .Refused => { b.click("$PANEL/events/Approve"); b.click("$PANEL/end/Submit"); let _ = b.serve("addPullRequestReview"); assert b.has("$PANEL/trouble") }
+    }
+}
+
+test "a review stays of the commits it was begun on until the person takes the new ones" {
+    provide { ui.WindowHost } {
+        for x in [Begun.Words, .Event, .Refused] {
+            for away in [false, true] {
+                let b = open()
+                x.start(mut b)
+                let (words, event) = (b.words(.Review), b.d.a.notes.event)
+                b.act(.Pop { menu: .Review })
+                b.push(NEWER)
+                if away {
+                    b.act(.Go { page: .Code { repo: repo(), rev: "", path: "" } })
+                    b.act(.Back)
+                    b.load()
+                }
+                b.click("$BAR/review/Review changes")
+                assert b.d.a.notes.review.oid == HEAD && b.has("$PANEL/old") && b.says(PUSHED)
+                // Opening it once more doesn't take them either.
+                b.act(.Pop { menu: .Review })
+                b.click("$BAR/review/Review changes")
+                b.click("$PANEL/end/Submit")
+                b.act(.SubmitReview)
+                b.d.key(.Enter, CMD)
+                assert b.d.a.errands.len() == 0 && b.d.a.notes.review.oid == HEAD && b.has("$PANEL/old")
+                b.click("$PANEL/old/latest")
+                assert b.d.a.notes.review.oid == NEWER && !b.has("$PANEL/old") && !b.says(PUSHED) && b.words(.Review) == words && b.d.a.notes.event == event
+                b.click("$PANEL/end/Submit")
+                let all = b.serve()
+                assert all.len() == 1 && sent(all[0], "commitOID") == NEWER && sent(all[0], "body") == words
+            }
+        }
+    }
+}
+
+test "a review with nothing in it yet is of the newest commits when it opens" {
+    provide { ui.WindowHost } {
+        let b = open()
+        b.click("$BAR/review/Review changes")
+        b.act(.Pop { menu: .Review })
+        b.push(NEWER)
+        b.click("$BAR/review/Review changes")
+        assert b.d.a.notes.review.oid == NEWER && !b.has("$PANEL/old")
+        // While it is open, nothing changes behind the person's back.
+        b.push(HEAD)
+        assert b.d.a.notes.review.oid == NEWER && b.has("$PANEL/old")
+        b.push(NEWER)
+        assert !b.has("$PANEL/old")
+        b.write(.Review, "I looked")
+        b.push(HEAD)
+        b.click("$PANEL/end/Cancel")
+        b.click("$BAR/review/Review changes")
+        assert b.d.a.notes.review.oid == HEAD && !b.has("$PANEL/old")
+    }
+}
+
+test "a review that is refused after a push is still of the commits it was begun on" {
+    provide { ui.WindowHost } {
+        let b = open()
+        b.click("$BAR/review/Review changes")
+        b.write(.Review, "I looked")
+        b.click("$PANEL/end/Submit")
+        b.push(NEWER)
+        assert !b.has("$PANEL/old") && b.says("Submitting…")
+        assert sent(b.serve("addPullRequestReview")[0], "commitOID") == HEAD
+        assert b.has("$PANEL/trouble") && b.has("$PANEL/old") && b.d.a.notes.review.oid == HEAD && b.words(.Review) == "I looked"
+    }
+}
+
+test "what is written is sent from its preview as it is from the text" {
+    provide { ui.WindowHost } {
+        // What is written in, where its box is, its button, and what GitHub is asked.
+        let all: Vec<(patch_gui.PadTarget, patch.ThreadTab, str, str, str)> = [
+            (.TalkReply, .Talk, "$ON_TALK/reply", "Send", "addPullRequestReviewThreadReply("), (.TalkReply, .Files, "$INLINE/reply", "Send", "addPullRequestReviewThreadReply("), (.TalkReply, .Files, "$IN_PANEL/reply", "Send", "addPullRequestReviewThreadReply("),
+            (.LineNote, .Files, NOTE, "Send", "addPullRequestReview("), (.Review, .Files, PANEL, "Submit", "addPullRequestReview("),
+        ]
+        for x in all {
+            for is_shown in [false, true] {
+                for is_drawn in [false, true] {
+                    for by_key in [false, true] {
+                        let in_panel = x.2.starts_with(IN_PANEL)
+                        let b = at_talk((x.1, "", in_panel))
+                        match x.0 {
+                            .TalkReply => b.click("${if x.1 == .Talk { ON_TALK } else if in_panel { IN_PANEL } else { INLINE }}/acts/Reply")
+                            .LineNote => { b.act(.CommentOn { line: patch_gui.LineAt { path: "one.rs", line: 2, is_old: false } }); b.click("$NOTE/write/Line comment") }
+                            _ => b.click("$BAR/review/Review changes")
+                        }
+                        b.write(x.0, "As you say")
+                        if is_shown {
+                            b.click("${x.2}/write/tabs/Preview")
+                            assert unless(b.d.a.note(x.0).text.preview && b.d.a.focused_pad() is .None, "${x.2} ${b.d.a.note(x.0).text.preview} ${b.d.a.focused_pad()}") == ""
+                            if is_drawn { let _ = b.serve(); assert b.d.a.note(x.0).text.drawn is .Ready { doc } && !doc.is_empty() }
+                        }
+                        if by_key { b.d.key(.Enter, CMD) } else { b.click("${x.2}/end/${x.3}") }
+                        let why = "${x.2} shown $is_shown drawn $is_drawn key $by_key"
+                        let asked = [body.clone() for body in b.serve() if body.contains(x.4)]
+                        assert unless(asked.len() == 1 && asked[0].contains("As you say"), why) == ""
+                        assert unless(b.words(x.0) == "" && !b.has(x.2), why) == ""
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the keys send no preview that isn't there any more" {
+    provide { ui.WindowHost } {
+        let b = open()
+        b.click("$BAR/review/Review changes")
+        b.write(.Review, "I looked")
+        b.act(.Preview { target: .Review, on: true })
+        let _ = b.serve()
+        b.act(.Pop { menu: .Review })
+        b.d.key(.Enter, CMD)
+        b.act(.SubmitReview)
+        assert b.d.a.errands.len() == 0
+        b.act(.CommentOn { line: patch_gui.LineAt { path: "one.rs", line: 2, is_old: false } })
+        b.write(.LineNote, "Why?")
+        b.act(.Preview { target: .LineNote, on: true })
+        let _ = b.serve()
+        // Not in the changes of one commit, nor on another tab.
+        b.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Files, commit: SHAS[1] } })
+        b.load()
+        b.d.key(.Enter, CMD)
+        b.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Talk } })
+        b.load()
+        b.d.key(.Enter, CMD)
+        b.act(.SendNote { target: .LineNote })
+        assert b.d.a.errands.len() == 0
+    }
+}
+
+test "a refusal leaves the count right, whatever loaded while it was on its way" {
+    provide { ui.WindowHost } {
+        for p in places() {
+            // GitHub may have counted it by then, or not.
+            for t in [quiet(), pull()] {
+                let b = at_talk(p)
+                b.click("${p.1}/acts/Resolve")
+                assert b.unresolved() == 0
+                b.reload(t)
+                let _ = b.serve("resolveReviewThread")
+                assert !b.talk().is_resolved && b.unresolved() == 1
+
+                let b = at_talk(p, .Some(done()), .Some(quiet()))
+                b.click("${p.1}/acts/Resolve")
+                assert b.unresolved() == 1
+                b.reload(t)
+                let _ = b.serve("unresolveReviewThread")
+                assert b.talk().is_resolved && b.unresolved() == 0
+            }
+        }
+    }
+}
+
+test "a file that changes after it was seen opens, and can be closed again" {
+    provide { ui.WindowHost } {
+        for was in [patch.ViewedState.Unviewed, .Viewed] {
+            let b = open()
+            // It was closed by hand, seen and looked at again, or only seen.
+            b.click("diffs/long/one.rs/head/Hide file")
+            assert !b.is_open("one.rs")
+            if was == .Viewed {
+                b.look_again("one.rs", .Viewed)
+                assert !b.is_open("one.rs")
+                b.click("diffs/long/one.rs/head/Show file")
+                assert b.is_open("one.rs")
+                b.click("diffs/long/one.rs/head/Hide file")
+            }
+            b.click("diffs/long/two.rs/head/Hide file")
+            b.look_again("one.rs", .Dismissed)
+            assert b.is_open("one.rs") && b.says("Changed since last view") && !b.is_open("two.rs")
+            // Once: it isn't opened again for the same change.
+            b.click("diffs/long/one.rs/head/Hide file")
+            b.look_again("one.rs", .Dismissed)
+            b.act(.Refresh)
+            b.load()
+            assert !b.is_open("one.rs")
+            b.look_again("one.rs", .Viewed)
+            assert !b.is_open("one.rs")
+            b.look_again("one.rs", .Dismissed)
+            assert b.is_open("one.rs")
+            // Also when it was marked here in between.
+            b.click("diffs/long/one.rs/head/viewed")
+            let _ = b.serve()
+            assert !b.is_open("one.rs")
+            b.look_again("one.rs", .Dismissed)
+            assert b.is_open("one.rs")
+        }
+    }
+}
+
+test "a file that changed while the page was away is open when it is back" {
+    provide { ui.WindowHost } {
+        let b = open()
+        b.click("diffs/long/one.rs/head/Hide file")
+        b.act(.Go { page: .Code { repo: repo(), rev: "", path: "" } })
+        b.look_again("one.rs", .Dismissed)
+        b.act(.Back)
+        b.load()
+        assert b.is_open("one.rs") && b.says("Changed since last view")
+    }
+}
+
+test "new commits have the files and what was seen of them load again" {
+    provide { ui.WindowHost } {
+        let b = open()
+        b.asked.clear()
+        b.push(HEAD)
+        b.load()
+        assert !b.asked.any { k => k.starts_with("pull-viewed") }
+        b.push(NEWER)
+        b.load()
+        assert b.asked.any { k => k.starts_with("pull-viewed") } && b.asked.any { k => k == patch.Query.PullFiles { repo: repo(), number: 7, page: 1 }.key() }
+    }
+}
+
+/// The `n`th page of the files of a commit loads, or doesn't.
+fn Bench.land_page(mut b: Bench, n: u64, fails_: bool = false) {
+    let q = patch.Query.Commit { repo: repo(), sha: SHAS[1], page: n }
+    let result: Result<patch.Answer, patch.ApiError> = if !fails_ && b.answer(q) is .Some(x) { .Ok(move x) } else { .Err(.Refused { why: "Not today." }) }
+    b.d.a.land(patch.Landed { key: q.key(), result: move result, gen: b.d.a.store.account_gen })
+}
+fn cut(n: u64) -> str { "Showing the first ${patch.commas(n)} changed files. GitHub lists no more of a commit." }
+fn Bench.file_count(b: Bench) -> u64 {
+    let n: u64 = 0
+    b.d.a.store.each_file(b.d.a.page) { _ => n += 1 }
+    n
+}
+
+test "a commit of many files has them all, and says when some are missing" {
+    provide { ui.WindowHost } {
+        for page in [patch.Page.Commit { repo: repo(), sha: SHAS[1] }, .Thread { repo: repo(), number: 7, tab: .Files, commit: SHAS[1] }] {
+            let b = open()
+            b.big = 250
+            b.act(.Go { page: page.clone() })
+            b.load()
+            assert b.file_count() == 250 && b.says("250 files changed") && b.asked.any { k => k.ends_with(" p3") } && !b.asked.any { k => k.ends_with(" p4") }
+            assert !b.says(cut(250)) && !b.says("Couldn’t load all changed files")
+
+            // One page that can't load doesn't take the others away, and is asked for again.
+            let b = open()
+            b.big = 250
+            b.deaf = patch.Query.Commit { repo: repo(), sha: SHAS[1], page: 2 }.key()
+            b.act(.Go { page: page.clone() })
+            b.load()
+            b.land_page(2, true)
+            b.draw()
+            assert b.file_count() == 100 && b.says("100 files changed") && b.says("Couldn’t load all changed files") && b.says("Not today.") && b.says("Retry")
+            b.deaf = ""
+            b.act(.Refresh)
+            b.load()
+            assert b.file_count() == 250 && !b.says("Couldn’t load all changed files")
+        }
+    }
+}
+
+test "a commit of more files than GitHub lists says so" {
+    provide { ui.WindowHost } {
+        for page in [patch.Page.Commit { repo: repo(), sha: SHAS[1] }, .Thread { repo: repo(), number: 7, tab: .Files, commit: SHAS[1] }] {
+            let b = open()
+            b.big = 3500
+            b.act(.Go { page: page.clone() })
+            b.load()
+            for n in 1..=30 { b.land_page(n) }
+            b.load()
+            assert b.file_count() == 3000 && b.says(cut(3000)) && b.says("3,000 files changed") && b.says("View commit on GitHub")
+            assert !b.asked.any { k => k.ends_with(" p31") }
+        }
+    }
+}
+
+test "nobody approves their own pull request" {
+    provide { ui.WindowHost } {
+        let t = pull()
+        t.opening.is_mine = true
+        let b = open(Want { t: .Some(t) })
+        b.click("$BAR/review/Review changes")
+        assert b.says("Pull request authors can't approve their own pull request")
+        b.click("$PANEL/events/Approve")
+        b.click("$PANEL/events/Request changes")
+        b.act(.PickEvent { event: .Approve })
+        assert b.d.a.notes.event == .Comment
+        b.write(.Review, "A note")
+        b.click("$PANEL/end/Submit")
+        assert sent(b.serve()[0], "event") == "COMMENT"
+    }
+}
+
+test "a review that can't be sent stays, and one that is left doesn't" {
+    provide { ui.WindowHost } {
+        let b = open()
+        b.click("$BAR/review/Review changes")
+        b.click("$PANEL/events/Request changes")
+        b.write(.Review, "I looked")
+        b.click("$PANEL/end/Submit")
+        let _ = b.serve("addPullRequestReview")
+        assert b.d.a.menu == .Review && b.has("$PANEL/trouble") && b.says("Couldn't submit your review") && b.says("Not today.") && b.words(.Review) == "I looked" && b.d.a.notes.event == .RequestChanges
+        // Clicking beside it only closes it.
+        b.act(.Pop { menu: .Review })
+        assert !b.has(PANEL)
+        b.click("$BAR/review/Review changes")
+        assert b.words(.Review) == "I looked" && b.d.a.notes.event == .RequestChanges
+        b.click("$PANEL/end/Cancel")
+        assert b.d.a.menu == .None && b.words(.Review) == ""
+        b.click("$BAR/review/Review changes")
+        assert b.words(.Review) == "" && b.d.a.notes.event == .Comment
+    }
+}
+
+test "only an open pull request that can be written in is reviewed" {
+    provide { ui.WindowHost } {
+        for state in [patch.TicketState.Open, .Draft, .Closed, .Merged] {
+            let b = open(Want { t: .Some(pull(state)) })
+            assert b.has("$BAR/review") == (state is .Open | .Draft)
+        }
+        assert !open(Want { archived: true }).has("$BAR/review") && !open(Want { t: .Some(patch.Thread { locked: true, can_close: false, opening: patch.Comment { can_edit: false, ..pull().opening }, ..pull() }) }).has("$BAR/review")
+        let b = open(Want { t: .Some(pull(.Merged)) })
+        b.act(.Pop { menu: .Review })
+        b.act(.SubmitReview)
+        assert b.d.a.menu == .None && b.d.a.errands.len() == 0
+    }
+}
+
+test "the review has room in every window" {
+    provide { ui.WindowHost } {
+        for w in [360.0f32, 500.0, 700.0, 900.0, 1100.0, 1400.0, 2000.0] {
+            let b = open(Want { w: w })
+            let bar = if b.has("$BAR/b") { "$BAR/b" } else { BAR }
+            b.click("$bar/review/Review changes")
+            let (panel, col) = (b.box("$bar/review/panel"), b.box("diffs"))
+            assert unless(panel.x >= col.x - 0.5 && panel.x + panel.w <= col.x + col.w + 0.5 && panel.y + panel.h <= col.y + col.h, "$w") == ""
+            assert unless(b.d.w.rect_of(b.d.a.write_id(.Review)) == b.find("$bar/review/panel/write"), "$w") == ""
+            for part in ["write", "events", "end"] {
+                let r = b.box("$bar/review/panel/$part")
+                assert unless(r.x >= panel.x && r.x + r.w <= panel.x + panel.w + 0.5 && r.y + r.h <= panel.y + panel.h, "$w $part") == ""
+            }
+            // Nor is there less when it has to say that there are new commits.
+            b.push(NEWER)
+            let (panel, old, end) = (b.box("$bar/review/panel"), b.box("$bar/review/panel/old"), b.box("$bar/review/panel/end"))
+            let col = b.box("diffs")
+            assert unless(old.x >= panel.x && old.x + old.w <= panel.x + panel.w + 0.5 && end.y + end.h <= panel.y + panel.h && panel.y + panel.h <= col.y + col.h && old.y + old.h <= b.box("$bar/review/panel/write").y, "$w old") == ""
+            // What is beside each other in the bar doesn't overlap.
+            let review = b.box("$bar/review")
+            if b.find("$bar/progress") is .Some(r) { assert unless(r.x + r.w <= review.x + 0.5 && r.x >= col.x - 0.5, "$w") == "" }
+        }
+    }
+}
+
+test "a line is commented on" {
+    provide { ui.WindowHost } {
+        for split in [false, true] {
+            // The line that was taken away, the one that came instead, and one that is as it was.
+            let second: u64 = if split { 1 } else { 2 }
+            let places_: Vec<(u64, str, str, str, u64)> = [(1, "l", "L1", "LEFT", 1), (second, "r", "R1", "RIGHT", 1), (second + 1, "r", "R2", "RIGHT", 2)]
+            for x in places_ {
+                let b = open(Want { talks: .Some([]), split: split })
+                let button = b.id("diffs/long/one.rs/part0/adds").index(x.0)
+                let add = if split { button.child(x.1).child("add") } else { button.child("add") }
+                let r = b.d.w.rect_of(add)
+                assert r is .Some(_)
+                if r is .Some(at) { b.d.press(at.x + at.w / 2.0, at.y + at.h / 2.0) }
+                b.draw()
+                assert b.says("Comment on line ${x.2}") && b.d.a.focused_pad() == .Some(.LineNote) && b.d.w.rect_of(b.d.a.write_id(.LineNote)) == b.find("$NOTE/write")
+                b.click("$NOTE/end/Send")
+                assert b.d.a.errands.len() == 0
+                b.click("$NOTE/write/Line comment")
+                b.d.type_in("Why?")
+                b.click("$NOTE/end/Send")
+                let all = b.serve()
+                assert all.len() == 1 && all[0].contains("addPullRequestReview(") && sent(all[0], "commitOID") == HEAD && sent(all[0], "event") == "COMMENT"
+                assert all[0].contains("\"threads\":[{\"path\":\"one.rs\",\"line\":${x.4},\"side\":\"${x.3}\",\"body\":\"Why?\"}]")
+                assert !b.has("diffs/long/one.rs/note") && b.asks("review-threads")
+            }
+        }
+    }
+}
+
+test "one line is commented on at a time" {
+    provide { ui.WindowHost } {
+        let b = open()
+        let one = patch_gui.LineAt { path: "one.rs", line: 2, is_old: false }
+        let two = patch_gui.LineAt { path: "two.rs", line: 9, is_old: true }
+        b.act(.CommentOn { line: one.clone() })
+        b.write(.LineNote, "first")
+        b.act(.CommentOn { line: two.clone() })
+        assert !b.has("diffs/long/one.rs/note") && b.has("diffs/long/two.rs/note") && b.words(.LineNote) == "" && b.d.w.rect_of(b.d.a.write_id(.LineNote)) is .Some(_)
+        b.write(.LineNote, "second")
+        b.act(.CommentOn { line: one.clone() })
+        assert b.words(.LineNote) == "first" && !b.has("diffs/long/two.rs/note")
+        b.click("$NOTE/end/Send")
+        // It is on its way while the other one is written.
+        b.act(.CommentOn { line: two.clone() })
+        assert b.words(.LineNote) == "second"
+        let _ = b.serve("addPullRequestReview")
+        assert b.words(.LineNote) == "second" && !b.says("Couldn't add your comment")
+        b.act(.CommentOn { line: one.clone() })
+        assert b.words(.LineNote) == "first" && b.says("Couldn't add your comment") && b.says("Not today.")
+        b.click("$NOTE/end/Cancel")
+        assert !b.has("diffs/long/one.rs/note")
+        b.act(.CommentOn { line: one.clone() })
+        assert b.words(.LineNote) == ""
+    }
+}
+
+test "no line is commented on where nobody can" {
+    provide { ui.WindowHost } {
+        let shut: Vec<Bench> = [open(Want { archived: true }), open(Want { t: .Some(patch.Thread { locked: true, can_close: false, opening: patch.Comment { can_edit: false, ..pull().opening }, ..pull() }) }), open(Want { t: .Some(pull(.Merged)) }), open(Want { t: .Some(pull(.Closed)) }), open(Want { commit: SHAS[1] }), open(Want { t: .Some(headless()) })]
+        for b in move shut {
+            let b = move b
+            assert b.has("diffs/long/two.rs") && !b.has("diffs/long/two.rs/part0/adds")
+            b.act(.CommentOn { line: patch_gui.LineAt { path: "two.rs", line: 8, is_old: false } })
+            assert b.d.a.notes.line.key == ""
+        }
+        // Nor one that isn't in the diff, nor the head of a hunk.
+        let b = open()
+        b.act(.CommentOn { line: patch_gui.LineAt { path: "one.rs", line: 99, is_old: false } })
+        b.act(.CommentOn { line: patch_gui.LineAt { path: "none.rs", line: 1, is_old: false } })
+        assert b.d.a.notes.line.key == "" && !b.has("diffs/long/two.rs/part0/adds/0/add")
+    }
+}
+
+test "the text of a diff is still selected under the buttons" {
+    provide { ui.WindowHost } {
+        for split in [false, true] {
+            let b = open(Want { talks: .Some([]), split: split })
+            let part = b.box("diffs/long/one.rs/part0")
+            let x = part.x + if split { part.w / 2.0 + 80.0 } else { 140.0 }
+            let y = part.y + 20.0 * if split { 2.5 } else { 3.5 }
+            b.d.put(.Move { x, y })
+            b.d.put(.Down { x, y })
+            b.d.put(.Move { x: x + 60.0, y })
+            b.d.put(.Up { x: x + 60.0, y })
+            b.draw()
+            assert !b.d.a.selected().is_empty() && b.d.a.notes.line.key == ""
+        }
+    }
+}
+
+test "a file is marked as viewed" {
+    provide { ui.WindowHost } {
+        let b = open()
+        assert b.says("0 / 2 files viewed") && b.is_open("one.rs") && b.is_open("two.rs")
+        b.click("diffs/long/one.rs/head/viewed")
+        // At once: it closes, and counts.
+        assert b.says("1 / 2 files viewed") && !b.is_open("one.rs") && b.is_open("two.rs") && b.d.a.errands.len() == 1
+        b.click("diffs/long/one.rs/head/viewed")
+        assert b.d.a.errands.len() == 1
+        let all = b.serve()
+        assert all.len() == 1 && all[0].contains("{markFileAsViewed(") && sent(all[0], "path") == "one.rs" && sent(all[0], "pullRequestId") == "PR_7"
+        assert b.says("1 / 2 files viewed") && !b.is_open("one.rs")
+        // Looking again doesn't take the mark away.
+        b.click("diffs/long/one.rs/head/Show file")
+        assert b.is_open("one.rs") && b.says("1 / 2 files viewed")
+        b.seen.insert("one.rs", .Viewed)
+        b.act(.Refresh)
+        b.load()
+        assert b.is_open("one.rs") && b.says("1 / 2 files viewed")
+        b.click("diffs/long/one.rs/head/Hide file")
+        assert !b.is_open("one.rs")
+        b.click("diffs/long/one.rs/head/viewed")
+        assert b.is_open("one.rs") && b.says("0 / 2 files viewed")
+        let all = b.serve()
+        assert all.len() == 1 && all[0].contains("unmarkFileAsViewed(") && b.says("0 / 2 files viewed") && b.is_open("one.rs")
+    }
+}
+
+test "a file that changed since it was viewed says so, and is open" {
+    provide { ui.WindowHost } {
+        let b = open()
+        b.seen.insert("one.rs", .Dismissed)
+        b.seen.insert("two.rs", .Viewed)
+        b.act(.Refresh)
+        b.load()
+        assert b.says("Changed since last view") && b.is_open("one.rs") && !b.is_open("two.rs") && b.says("1 / 2 files viewed")
+        b.click("diffs/long/one.rs/head/viewed")
+        assert !b.says("Changed since last view") && b.says("2 / 2 files viewed") && !b.is_open("one.rs")
+    }
+}
+
+test "the mark stays on the head of a file, however long its name is" {
+    provide { ui.WindowHost } {
+        let long = "a/very/long/way/down/to/a/file/whose/name/is/longer/than/any/window/is/wide/enough/for/one.rs"
+        for w in [360.0f32, 420.0, 800.0, 1400.0] {
+            let b = open(Want { w: w, talks: .Some([]) })
+            b.seen.insert(long.clone(), .Dismissed)
+            b.d.a.land(patch.Landed { key: patch.Query.PullFiles { repo: repo(), number: 7, page: 1 }.key(), result: .Ok(.Files { files: [patch.FileDiff { path: long.clone(), status: .Renamed, ..files()[0].clone() }] }) })
+            b.d.a.land(patch.Landed { key: patch.Query.PullViewed { repo: repo(), number: 7 }.key(), result: .Ok(.Viewed { files: b.seen.clone() }) })
+            b.draw()
+            let col = b.box("diffs")
+            let root = b.id("diffs/long").child(long).child("head")
+            let pill = b.d.w.rect_of(root.child("viewed"))
+            assert pill is .Some(_)
+            if pill is .Some(r) { assert unless(r.x >= col.x && r.x + r.w <= col.x + col.w && r.w > 60.0, "$w: ${r.x} ${r.w}") == "" }
+        }
+    }
+}
+
+test "a file that can't be marked is as before, and says why" {
+    provide { ui.WindowHost } {
+        let b = open()
+        b.click("diffs/long/one.rs/head/viewed")
+        let _ = b.serve("markFileAsViewed")
+        assert b.says("0 / 2 files viewed") && b.is_open("one.rs") && b.says("Couldn't mark this file as viewed") && b.says("Not today.") && b.has("diffs/long/one.rs/why")
+        assert b.box("diffs/long/one.rs").h > b.box("diffs/long/two.rs").h
+        b.act(.HushReview)
+        assert !b.has("diffs/long/one.rs/why")
+        b.seen.insert("one.rs", .Viewed)
+        b.act(.Refresh)
+        b.load()
+        b.click("diffs/long/one.rs/head/viewed")
+        let _ = b.serve("unmarkFileAsViewed")
+        assert b.says("1 / 2 files viewed") && !b.is_open("one.rs") && b.says("Couldn't mark this file as not viewed")
+    }
+}
+
+test "the changes of one commit" {
+    provide { ui.WindowHost } {
+        let b = open()
+        // The commits are only asked for once they are wanted.
+        assert !b.asks("pull-commits") && !b.asked.any { k => k.starts_with("pull-commits") || k.contains("/commits") }
+        assert b.says("Changes from all commits")
+        b.click("$BAR/commits/pick")
+        b.load()
+        assert b.d.a.menu == .PullCommits && b.says("All commits (3)") && b.says("Step 1") && b.says("Step 2") && b.says("Step 3") && b.says("1111111")
+        b.click("$BAR/commits/menu/list/${SHAS[1]}")
+        assert b.d.a.page == .Thread { repo: repo(), number: 7, tab: .Files, commit: SHAS[1] } && b.d.a.menu == .None
+        b.load()
+        assert b.says("Showing changes from 1 commit (2222222) ·") && b.says("Changes from 2222222") && b.has("diffs/long/two.rs") && !b.has("diffs/long/one.rs")
+        // What is about the whole change isn't there, but a review is.
+        assert !b.has("$BAR/progress") && !b.has("diffs/long/two.rs/head/viewed") && !b.has("diffs/long/two.rs/part0/adds") && b.has("$BAR/review")
+        b.click("$BAR/Previous commit")
+        assert b.d.a.page is .Thread { commit, .. } && commit == SHAS[0]
+        b.load()
+        b.click("$BAR/Previous commit")
+        assert b.d.a.page is .Thread { commit, .. } && commit == SHAS[0]
+        b.click("$BAR/Next commit")
+        b.load()
+        b.click("$BAR/Next commit")
+        b.load()
+        assert b.d.a.page is .Thread { commit, .. } && commit == SHAS[2]
+        b.click("diffs/scope/all")
+        b.load()
+        assert b.d.a.page == .Thread { repo: repo(), number: 7, tab: .Files } && !b.has("diffs/scope") && b.has("diffs/long/one.rs") && b.has("$BAR/progress") && !b.has("$BAR/Next commit")
+    }
+}
+
+test "how a commit's checks stand opens the list of them" {
+    provide { ui.WindowHost } {
+        let b = open(Want { tab: .Commits })
+        assert !b.asked.any { k => k.starts_with("commit-status") }
+        b.deaf = "commit-status"
+        let sign = b.d.w.rect_of(b.d.a.thread_id().child("list0").index(0).child("t").child("by").child("check"))
+        assert sign is .Some(_)
+        if sign is .Some(r) { b.d.press(r.x + r.w / 2.0, r.y + r.h / 2.0) }
+        b.draw()
+        assert b.d.a.menu == .CommitChecks && b.d.a.menu_on == SHAS[0]
+        assert b.d.a.is_floating() && b.says("Loading checks…") && b.asks("commit-status")
+        b.deaf = ""
+        b.d.a.land(patch.Landed { key: patch.Query.CommitStatus { repo: repo(), sha: SHAS[0] }.key(), result: .Ok(b.answer(.CommitStatus { repo: repo(), sha: SHAS[0] }) ?? .Checks { checks: [] }) })
+        b.draw()
+        assert !b.says("Loading checks…") && b.says("CI / build") && b.says("deploy/preview") && b.says("Took 3m") && b.says("It broke") && b.says("Details")
+        // One without checks has nothing to open, and the next press closes the list.
+        b.act(.PopOn { menu: .CommitChecks, mark: SHAS[0] })
+        assert b.d.a.menu == .None && !b.says("CI / build")
+        b.act(.PopOn { menu: .CommitChecks, mark: SHAS[2] })
+        assert !b.d.a.menu_visible() && !b.d.a.is_floating()
+    }
+}
+
+/// What can be on its way.
+enum Errand { Reply, Resolve, Submit, Line, View }
+
+fn Errand.start(e: Errand, mut b: Bench) needs { ui.WindowHost } {
+    match e {
+        .Reply => { b.act(.ReplyTo { thread: "RT_1", in_panel: false }); b.write(.TalkReply, "words"); b.act(.SendNote { target: .TalkReply }) }
+        .Resolve => b.act(.ResolveTalk { thread: "RT_1", on: true, in_panel: false })
+        .Submit => { b.act(.Pop { menu: .Review }); b.write(.Review, "words"); b.act(.SubmitReview) }
+        .Line => { b.act(.CommentOn { line: patch_gui.LineAt { path: "one.rs", line: 2, is_old: false } }); b.write(.LineNote, "words"); b.act(.SendNote { target: .LineNote }) }
+        .View => b.act(.SetViewed { path: "one.rs", on: true })
+    }
+}
+
+test "what is on its way while the page or the account changes" {
+    provide { ui.WindowHost } {
+        for e in [Errand.Reply, .Resolve, .Submit, .Line, .View] {
+            for not in ["", "mutation"] {
+                // Another page, and back.
+                let b = open()
+                e.start(mut b)
+                assert b.d.a.errands.len() == 1
+                let late = std.mem.take(mut b.d.a.errands)
+                b.act(.Go { page: .Code { repo: repo(), rev: "", path: "" } })
+                let _ = b.finish(move late, not)
+                assert b.d.a.page == .Code { repo: repo(), rev: "", path: "" } && b.d.a.menu == .None && b.d.a.review_trouble.key == "" && b.d.a.resolving.len() == 0 && b.d.a.viewing.len() == 0
+                b.act(.Back)
+                b.load()
+                assert b.has("diffs/long/one.rs") && b.d.a.notes.reply.out == 0 && b.d.a.notes.line.out == 0 && b.d.a.notes.review.out == 0
+                // What failed is still there to be sent again.
+                let left = match e { .Reply => b.words(.TalkReply), .Submit => b.words(.Review), .Line => b.words(.LineNote), _ => "" }
+                let writes = match e { .Reply | .Submit | .Line => true, _ => false }
+                let want = if writes && !not.is_empty() { "words" } else { "" }
+                assert left == want
+
+                // Another account: nothing of it is left, and what comes late changes nothing.
+                let b = open()
+                e.start(mut b)
+                let late = std.mem.take(mut b.d.a.errands)
+                b.d.a.reset_for_account_switch(.Some(.Me { me: who("other") }))
+                b.load()
+                assert b.d.a.notes.reply.key == "" && b.d.a.notes.line.key == "" && b.d.a.notes.review.key == "" && b.d.a.resolving.len() == 0 && b.d.a.viewing.len() == 0
+                let was = (b.talk().is_resolved, b.talk().comments.len())
+                let _ = b.finish(move late, not)
+                assert (b.talk().is_resolved, b.talk().comments.len()) == was && b.d.a.review_trouble.key == "" && b.d.a.notes.review.key == ""
+                assert b.says("0 / 2 files viewed")
+            }
+        }
+    }
+}
+
+test "what is drawn in a diff is as tall as the diff takes it to be" {
+    provide { ui.WindowHost } {
+        let long = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl"
+        for w in [420.0f32, 900.0, 1400.0] {
+            for step_ in 0..6 {
+                let b = open(Want { w: w })
+                let line = patch_gui.LineAt { path: "one.rs", line: 2, is_old: false }
+                b.act(.ReplyTo { thread: "RT_1", in_panel: false })
+                b.act(.CommentOn { line: line.clone() })
+                if step_ >= 1 { b.write(.TalkReply, long); b.write(.LineNote, long) }
+                if step_ == 2 { for t in [patch_gui.PadTarget.TalkReply, .LineNote] { b.act(.Preview { target: t, on: true }) }; let _ = b.serve() }
+                if step_ == 3 { for t in [patch_gui.PadTarget.TalkReply, .LineNote] { b.act(.SendNote { target: t }) }; let _ = b.serve("mutation") }
+                if step_ == 4 { b.act(.CancelNote { target: .TalkReply }); b.act(.ResolveTalk { thread: "RT_1", on: true, in_panel: false }); let _ = b.serve("mutation") }
+                if step_ == 5 { b.act(.SetViewed { path: "one.rs", on: true }); let _ = b.serve("mutation") }
+                let note = b.box("diffs/long/one.rs/note")
+                let card = b.box("diffs/long/one.rs/note/w/card")
+                assert unless(std.f32.abs(note.y + note.h - 8.0 - card.y - card.h) < 1.0, "the comment at $w, $step_: ${note.h} ${card.h}") == ""
+                let talk_ = b.box("diffs/long/one.rs/talk0")
+                let inner = b.box("diffs/long/one.rs/talk0/w/talk")
+                let room = talk_.h - 16.0 - inner.h
+                assert unless(room > -1.0 && room < 8.0, "the conversation at $w, $step_: $room") == ""
+                let end = b.box(INLINE)
+                let last = if b.has("$INLINE/acts") { b.box("$INLINE/acts") } else { b.box("$INLINE/reply") }
+                assert unless(std.f32.abs(end.y + end.h - 12.0 - last.y - last.h) < 1.0, "the end at $w, $step_: ${end.h}") == ""
+                // The lines go on right after.
+                let next = b.box("diffs/long/one.rs/part4")
+                assert std.f32.abs(note.y + note.h - next.y) + 0.0 < 1.0 || next.y > note.y
+            }
+        }
+    }
+}
