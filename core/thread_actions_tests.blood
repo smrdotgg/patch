@@ -1017,17 +1017,18 @@ test "update_thread_title renames issues and pull requests, but not to nothing" 
 
 test "assignees, labels, milestone and reviewers go to GitHub's REST API" {
     let hub = line()
-    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_thread_assignees(repo(), 7, ["mona", "hubot"]) }
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_thread_assignees(repo(), 7, ["mona", "hubot"], ["zed"]) }
     let (sent, _) = told(move hub, got_back)
-    assert sent == ["PATCH repos/a/b/issues/7 {\"assignees\":[\"mona\",\"hubot\"]}"]
+    assert sent == ["POST repos/a/b/issues/7/assignees {\"assignees\":[\"mona\",\"hubot\"]}", "DELETE repos/a/b/issues/7/assignees {\"assignees\":[\"zed\"]}"]
     let hub = line()
-    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_thread_assignees(repo(), 7, []) }
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_thread_assignees(repo(), 7, [], []) }
     let (sent, _) = told(move hub, got_back)
-    assert sent == ["PATCH repos/a/b/issues/7 {\"assignees\":[]}"]
+    assert sent.is_empty()
     let hub = line()
-    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_thread_labels(repo(), 7, ["good \"first\" issue"]) }
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_thread_labels(repo(), 7, ["good \"first\" issue"], ["area/ui", "c#"]) }
     let (sent, _) = told(move hub, got_back)
-    assert sent == ["PATCH repos/a/b/issues/7 {\"labels\":[\"good \\\"first\\\" issue\"]}"]
+    // Only these: a thread may have labels that were never loaded. A name is one part of the path.
+    assert sent == ["POST repos/a/b/issues/7/labels {\"labels\":[\"good \\\"first\\\" issue\"]}", "DELETE repos/a/b/issues/7/labels/area%2Fui ", "DELETE repos/a/b/issues/7/labels/c%23 "]
     let hub = line()
     let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_thread_milestone(repo(), 7, .Some(3)) }
     let (sent, _) = told(move hub, got_back)
@@ -1046,7 +1047,7 @@ test "assignees, labels, milestone and reviewers go to GitHub's REST API" {
     let (sent, _) = told(move hub, got_back)
     assert sent == ["DELETE $path {\"reviewers\":[\"hubot\"]}"]
     let hub = line()
-    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Err(.Refused { why: "Validation Failed (HTTP 422)" })) } { try patch.set_thread_labels(repo(), 7, ["x"]) }
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Err(.Refused { why: "Validation Failed (HTTP 422)" })) } { try patch.set_thread_labels(repo(), 7, ["x"], []) }
     let (_, got) = told(move hub, got_back)
     assert got == "Validation Failed"
     // A body makes gh read it from where nobody else can see it.
@@ -1099,4 +1100,36 @@ test "a changed thread shows at once and loads again; checks that run again wait
     assert s.look(qc) is .Some(.Checks { checks, .. }) && [c.check for c in checks] == [patch.Check.Queued, .Passed, .Failed]
     s.requeue_checks(repo(), 7, 1, false)
     assert s.look(qc) is .Some(.Checks { checks, .. }) && [c.check for c in checks] == [patch.Check.Queued, .Queued, .Failed]
+}
+
+test "a label that is gone already counts as taken off, but other refusals don't" {
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Err(.NotFound)) } { try patch.set_thread_labels(repo(), 7, [], ["a", "b"]) }
+    let (sent, got) = told(move hub, got_back)
+    assert got == "ok" && sent.len() == 2
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Err(.Refused { why: "Must have triage rights (HTTP 403)" })) } { try patch.set_thread_labels(repo(), 7, [], ["a", "b"]) }
+    let (sent, got) = told(move hub, got_back)
+    assert got == "Must have triage rights" && sent.len() == 1
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Err(.NotFound)) } { try patch.set_thread_labels(repo(), 7, ["a"], []) }
+    let (sent, got) = told(move hub, got_back)
+    assert got != "ok" && sent.len() == 1
+}
+
+test "an answer that was asked for before it was outdated doesn't count" {
+    let s = patch.Store.new()
+    let q = patch.Query.PullChecks { repo: repo(), number: 7 }
+    s.sync([q.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q.key(), result: .Ok(.Checks { checks: [job("first", 1, .Passed)] }) }, 1_000)
+    s.poll(q.clone(), 2_000)
+    assert s.take_jobs().len() == 1
+    s.outdate(q)
+    s.land(patch.Landed { key: q.key(), result: .Ok(.Checks { checks: [job("old", 1, .Passed)] }) }, 2_000)
+    assert s.look(q) is .Some(.Checks { checks, .. }) && checks[0].name == "first"
+    s.sync([q.clone()], 1, 2_000)
+    assert s.take_jobs().len() == 1
+    s.land(patch.Landed { key: q.key(), result: .Ok(.Checks { checks: [job("new", 1, .Passed)] }) }, 3_000)
+    assert s.look(q) is .Some(.Checks { checks, .. }) && checks[0].name == "new"
 }
