@@ -1,0 +1,448 @@
+/// The filters of a list of issues or pull requests, and changing several of them at once.
+namespace patch_gui
+
+/// The menus of such a list. Those from `MarkAs` on are for what is selected.
+@derive(Copy, Eq)
+pub enum ListMenu { Presets, Author, Label, Milestone, Assignee, Review, Type, Sort, MarkAs, SetLabels, Assign, SetMilestone }
+
+priv fn ListMenu.title(m: ListMenu) -> str {
+    match m {
+        .Presets => "Filters"
+        .Author => "Author"
+        .Label => "Label"
+        .Milestone => "Milestones"
+        .Assignee => "Assignee"
+        .Review => "Reviews"
+        .Type => "Type"
+        .Sort => "Sort"
+        .MarkAs => "Mark as"
+        .SetLabels => "Label"
+        .Assign => "Assign"
+        .SetMilestone => "Milestone"
+    }
+}
+
+/// What the field over its choices says. Empty for a menu that has too few to search.
+priv fn ListMenu.hint(m: ListMenu) -> str {
+    match m {
+        .Author | .Assignee | .Assign => "Find someone…"
+        .Label | .SetLabels => "Find a label…"
+        .Milestone | .SetMilestone => "Find a milestone…"
+        _ => ""
+    }
+}
+
+priv fn ListMenu.is_bulk(m: ListMenu) -> bool { m is .MarkAs | .SetLabels | .Assign | .SetMilestone }
+
+/// Something to do to the selected issues and pull requests, or to what is selected.
+@derive(Eq)
+pub enum BulkAct {
+    Select { number: u64 }
+    SelectAll
+    Mark { change: patch.BulkChange }
+    /// Give all of them a label or an assignee, or take it from them. It is sent when the menu closes.
+    Want { name: str }
+    /// An empty title is no milestone.
+    Milestone { to: Option<patch.MilestoneRef> }
+    /// Put away why some of it failed.
+    Hush
+}
+
+/// What is selected in the list, and what is on its way for it.
+pub struct Bulk {
+    pub picked: Vec<u64> = []
+    /// What was chosen in the open menu, of `rows` in `repo`, and for each whether they are to have it.
+    pub wants: Vec<(str, bool)> = []
+    pub menu: Menu = Menu.None
+    pub repo: Option<patch.RepoId> = .None
+    pub rows: Vec<patch.Ticket> = []
+    /// The errand that changes them, and how many that are. 0 without one.
+    pub errand: u64 = 0
+    pub count: u64 = 0
+    /// What failed in `trouble_in`, and why.
+    pub trouble: str = ""
+    pub why: str = ""
+    pub trouble_in: Option<patch.RepoId> = .None
+}
+
+/// Whether the person may change what others wrote here.
+pub fn App.can_bulk(a: App, repo: patch.RepoId) -> bool {
+    !a.is_signed_out() && a.store.repo(repo) is .Some(info) && !info.is_archived && patch.can_triage(info.permission)
+}
+
+/// The issues or pull requests on the page.
+priv fn App.listed_tickets(a: App) -> Vec<patch.Ticket> {
+    let .Tickets { repo, pulls, search, page } = a.page else { return [] }
+    if a.store.look(.Tickets { repo: repo.clone(), pulls, search: search.clone(), page }) is .Some(.Tickets { tickets: list, .. }) { list.clone() } else { [] }
+}
+
+/// Those of them that are selected.
+pub fn App.picked_tickets(a: App) -> Vec<patch.Ticket> {
+    if a.bulk.picked.is_empty() { return [] }
+    let .Tickets { repo, .. } = a.page else { return [] }
+    if !a.can_bulk(repo) { return [] }
+    [t.clone() for t in a.listed_tickets() if a.bulk.picked.contains(t.number)]
+}
+
+pub fn App.list_menu_visible(a: App, m: ListMenu) -> bool {
+    let .Tickets { repo, pulls, .. } = a.page else { return false }
+    if m == .Presets { return true }
+    let picked = a.picked_tickets()
+    if m.is_bulk() { return picked.len() > 0 && a.bulk.errand == 0 }
+    if picked.len() > 0 { return false }
+    match m { .Review => pulls, .Type => !pulls && a.store.repo(repo) is .Some(info) && info.issue_types.len() > 0, _ => true }
+}
+
+/// What the open menu of a list needs: the people, labels and milestones of the repository.
+pub fn App.push_list_wants(a: App, mut qs: Vec<patch.Query>) {
+    if a.menu is .List { part } && !part.hint().is_empty() && a.page is .Tickets { repo, .. } && !a.is_signed_out() { qs.push(.IssueMeta { repo: repo.clone() }) }
+}
+
+/// What the list would show if what is typed had been searched for, which the filters take along.
+pub fn App.typed_list(a: App) -> patch.Page {
+    let .Tickets { repo, pulls, .. } = a.page else { return a.page.clone() }
+    patch.tickets_page(repo, pulls, a.search_words, 1)
+}
+
+priv fn with_search(p: patch.Page, move search: str) -> patch.Page {
+    if p is .Tickets { repo, pulls, .. } { .Tickets { repo: repo.clone(), pulls, search, page: 1 } } else { p.clone() }
+}
+
+priv fn search_of(p: patch.Page) -> str { if p is .Tickets { search, .. } { search.clone() } else { "" } }
+
+/// The list with one thing about its search turned around. It waits to be clicked before it loads, as there are
+/// too many like it to load them all.
+pub fn App.filter_link(a: App, word: str) -> Link {
+    let p = a.typed_list()
+    let to = with_search(p, patch.pick_qualifier(search_of(p), word))
+    .Page { page: to, prefetch: .Force { mode: .None } }
+}
+
+pub fn App.label_link(a: App, name: str) -> Link {
+    let p = a.typed_list()
+    let to = with_search(p, patch.toggle_label(search_of(p), name))
+    .Page { page: to, prefetch: .Force { mode: .None } }
+}
+
+/// A row of a menu. `state` is 1 where it holds, and 2 where it does for some of what is selected.
+pub struct Choice {
+    pub name: str
+    pub about: str = ""
+    pub who: Option<patch.Actor> = .None
+    pub color: Option<u32> = .None
+    pub state: u8 = 0
+    pub press: Press
+    /// What starts a part of the menu has a line over it.
+    pub ruled: bool = false
+}
+
+/// Everything a menu of the list offers for what is typed in it. `a.draft.find` is what that is.
+pub fn App.choices(a: App, m: ListMenu) -> Vec<Choice> {
+    let .Tickets { repo, pulls, .. } = a.page else { return [] }
+    if m.is_bulk() { return a.bulk_choices(m, repo) }
+    let typed = a.draft.find.trim()
+    let low = std.text.ascii_lower_str(typed)
+    let here = a.typed_list()
+    let search = search_of(here)
+    let out: Vec<Choice> = []
+    match m {
+        .Presets => {
+            let list: Vec<(str, bool, str, bool)> = [
+                ("Open issues", false, "is:open", false), ("Open pull requests", true, "is:open", false), ("Your issues", false, "is:open author:@me", true), ("Your pull requests", true, "is:open author:@me", false),
+                ("Everything assigned to you", pulls, "is:open assignee:@me", false), ("Everything mentioning you", pulls, "is:open mentions:@me", false), ("Your review requests", true, "is:open review-requested:@me", false),
+                ("Closed", pulls, "is:closed", false),
+            ]
+            out.push(Choice { name: "Open issues and pull requests", about: "On GitHub", press: .Link { to: .Web { url: "https://github.com/${repo.slug()}/issues?q=is%3Aopen" } } })
+            for x in list {
+                let to = patch.Page.Tickets { repo: repo.clone(), pulls: x.1, search: x.2.clone(), page: 1 }
+                out.push(Choice { name: x.0.clone(), state: if with_search(a.page, search_of(a.page)) == to { 1 } else { 0 }, press: .Link { to: .Page { page: to, prefetch: .Force { mode: .None } } }, ruled: x.3 })
+            }
+        }
+        .Author | .Assignee => {
+            let key = if m == .Author { "author" } else { "assignee" }
+            if m == .Assignee && low.is_empty() { out.push(a.filter_choice(search, "Assigned to nobody", "no:assignee")) }
+            let seen: Vec<str> = []
+            let people: Vec<patch.Actor> = []
+            // Who wrote what is listed may have no part in the repository.
+            if m == .Author { for t in a.listed_tickets() { if can_filter(t.author) { people.push(t.author.clone()) } } }
+            if a.store.issue_meta(repo) is .Some(meta) { for x in meta.assignees { people.push(x.clone()) } }
+            for x in people {
+                let word = if m == .Author { patch.author_qualifier(x) } else { "assignee:${x.login}" }
+                if seen.contains(word) { continue }
+                seen.push(word.clone())
+                if !std.text.ascii_lower_str("${x.login} ${x.name}").contains(low) { continue }
+                out.push(Choice { who: .Some(x.clone()), about: if x.name == x.login { "" } else { x.name.clone() }, ..a.filter_choice(search, x.login, word) })
+            }
+            // The repository may have more people than are listed.
+            if !typed.is_empty() && !typed.contains(" ") && !(seen.any { w => std.text.ascii_lower_str(w) == "$key:$low" }) { out.push(a.filter_choice(search, "$key:$typed", "$key:$typed")) }
+        }
+        .Label => {
+            if low.is_empty() { out.push(a.filter_choice(search, "Unlabeled", "no:label")) }
+            let is_known = false
+            if a.store.issue_meta(repo) is .Some(meta) { for x in meta.labels {
+                if std.text.ascii_lower_str(x.name) == low { is_known = true }
+                if std.text.ascii_lower_str("${x.name} ${x.about}").contains(low) { out.push(Choice { name: x.name.clone(), about: x.about.clone(), color: .Some(x.color), state: if patch.has_qualifier(search, patch.quoted_qualifier("label", x.name)) { 1 } else { 0 }, press: .Link { to: a.label_link(x.name) } }) }
+            } }
+            if !typed.is_empty() && !is_known { let word = patch.quoted_qualifier("label", typed); out.push(Choice { name: word.clone(), state: if patch.has_qualifier(search, word) { 1 } else { 0 }, press: .Link { to: a.label_link(typed) } }) }
+        }
+        .Milestone => {
+            if low.is_empty() { out.push(a.filter_choice(search, "No milestone", "no:milestone")) }
+            let is_known = false
+            if a.store.issue_meta(repo) is .Some(meta) { for x in meta.milestones {
+                if std.text.ascii_lower_str(x.title) == low { is_known = true }
+                if std.text.ascii_lower_str(x.title).contains(low) { out.push(a.filter_choice(search, x.title, patch.quoted_qualifier("milestone", x.title))) }
+            } }
+            // Those that are closed aren't listed.
+            if !typed.is_empty() && !is_known { let word = patch.quoted_qualifier("milestone", typed); out.push(a.filter_choice(search, word, word)) }
+        }
+        .Review => {
+            for x in [("No reviews", "review:none"), ("Review required", "review:required"), ("Approved review", "review:approved"), ("Changes requested", "review:changes_requested"), ("Reviewed by you", "reviewed-by:@me"), ("Awaiting review from you", "review-requested:@me")] {
+                out.push(a.filter_choice(search, x.0, x.1))
+            }
+        }
+        .Type => if a.store.repo(repo) is .Some(info) {
+            for x in info.issue_types { out.push(Choice { color: .Some(issue_type_hex(x.color)), ..a.filter_choice(search, x.name, patch.quoted_qualifier("type", x.name)) }) }
+        }
+        .Sort => {
+            let now = patch.ticket_sort(search)
+            let all: Vec<(str, str)> = [
+                ("Newest", "created-desc"), ("Oldest", "created-asc"), ("Most commented", "comments-desc"), ("Least commented", "comments-asc"), ("Recently updated", "updated-desc"),
+                ("Least recently updated", "updated-asc"), ("Most thumbs up", "reactions-+1-desc"),
+            ]
+            if patch.has_free_text(search) { all.push(("Best match", "relevance-desc")) }
+            for x in all {
+                // The newest are first without being asked for.
+                let to = if x.1 == now { here.clone() } else { with_search(here, patch.pick_qualifier(search, "sort:${x.1}")) }
+                out.push(Choice { name: x.0.clone(), state: if x.1 == now { 1 } else { 0 }, press: .Link { to: .Page { page: to, prefetch: .Force { mode: .None } } } })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn App.filter_choice(a: App, search: str, name: str, word: str) -> Choice {
+    Choice { name: name.clone(), state: if patch.has_qualifier(search, word) { 1 } else { 0 }, press: .Link { to: a.filter_link(word) } }
+}
+
+/// Whether someone's issues can be searched for: not those of an account that is gone.
+pub fn can_filter(who: patch.Actor) -> bool { !who.login.is_empty() && who.login != "ghost" && who.kind != .Name }
+
+/// What of it holds for all of them, or for some.
+priv fn share(n: u64, all: u64) -> u8 { if n == 0 { 0 } else if n == all { 1 } else { 2 } }
+
+priv fn App.bulk_choices(a: App, m: ListMenu, repo: patch.RepoId) -> Vec<Choice> {
+    let rows = a.picked_tickets()
+    let low = std.text.ascii_lower_str(a.draft.find.trim())
+    let out: Vec<Choice> = []
+    if m == .MarkAs {
+        // Nobody can reopen what is merged.
+        if (rows.any { t => is_shut(t) }) { out.push(Choice { name: "Open", press: .Plain { act: .Bulk { act: .Mark { change: .Reopen } } } }) }
+        if (rows.any { t => is_open(t) }) {
+            out.push(Choice { name: "Closed", about: if (rows.any { t => is_open(t) && !t.is_pull }) { "Done, closed, fixed, resolved" } else { "" }, press: .Plain { act: .Bulk { act: .Mark { change: .Close { reason: .Completed } } } } })
+            if (rows.any { t => is_open(t) && !t.is_pull }) { out.push(Choice { name: "Closed as not planned", about: "Won't fix, can't repro, stale", press: .Plain { act: .Bulk { act: .Mark { change: .Close { reason: .NotPlanned } } } } }) }
+        }
+        return out
+    }
+    let .Some(meta) = a.store.issue_meta(repo) else { return out }
+    match m {
+        .SetLabels => for x in meta.labels {
+            if !std.text.ascii_lower_str("${x.name} ${x.about}").contains(low) { continue }
+            out.push(Choice { name: x.name.clone(), about: x.about.clone(), color: .Some(x.color), state: a.wanted_state(rows, x.name), press: .Plain { act: .Bulk { act: .Want { name: x.name.clone() } } } })
+        }
+        .Assign => for x in meta.assignees {
+            if !std.text.ascii_lower_str("${x.login} ${x.name}").contains(low) { continue }
+            out.push(Choice { name: x.login.clone(), about: if x.name == x.login { "" } else { x.name.clone() }, who: .Some(x.clone()), state: a.wanted_state(rows, x.login), press: .Plain { act: .Bulk { act: .Want { name: x.login.clone() } } } })
+        }
+        .SetMilestone => {
+            if low.is_empty() { out.push(Choice { name: "No milestone", state: if (rows.all { t => t.milestone.is_empty() }) { 1 } else { 0 }, press: .Plain { act: .Bulk { act: .Milestone { to: .None } } } }) }
+            for x in meta.milestones {
+                if !std.text.ascii_lower_str(x.title).contains(low) { continue }
+                let n: u64 = 0
+                for t in rows { if t.milestone == x.title { n += 1 } }
+                out.push(Choice { name: x.title.clone(), state: share(n, rows.len()), press: .Plain { act: .Bulk { act: .Milestone { to: .Some(x.clone()) } } } })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn is_open(t: patch.Ticket) -> bool { t.state is .Open | .Draft }
+priv fn is_shut(t: patch.Ticket) -> bool { t.state is .Closed | .NotPlanned | .Duplicate }
+
+/// Whether an issue has a label, or someone is assigned to it, as the open menu is for one or the other.
+priv fn has_part(t: patch.Ticket, m: Menu, name: str) -> bool {
+    if m is .List { part: .SetLabels } { t.labels.any { x => x.name == name } } else { t.assignees.any { x => x.login == name } }
+}
+
+/// How one of the labels or people shows for what is selected: as it was chosen, or else as it is.
+priv fn App.wanted_state(a: App, rows: Vec<patch.Ticket>, name: str) -> u8 {
+    if a.bulk.menu == a.menu { for w in a.bulk.wants { if w.0 == name { return if w.1 { 1 } else { 0 } } } }
+    let n: u64 = 0
+    for t in rows { if has_part(t, a.menu, name) { n += 1 } }
+    share(n, rows.len())
+}
+
+pub fn App.bulk_act(mut a: App, move act: BulkAct) {
+    if act is .Hush { a.hush_bulk(); return }
+    let .Tickets { repo, .. } = a.page else { return }
+    let repo = repo.clone()
+    if a.bulk.errand != 0 || !a.can_bulk(repo) { return }
+    match move act {
+        .Select { number } => {
+            let n = a.bulk.picked.len()
+            a.bulk.picked.retain { x => x != number }
+            if a.bulk.picked.len() == n { a.bulk.picked.push(number) }
+            a.set_menu(.None)
+        }
+        .SelectAll => {
+            let all = a.listed_tickets()
+            a.bulk.picked = if a.picked_tickets().len() == all.len() { [] } else { [t.number for t in all] }
+            a.set_menu(.None)
+        }
+        .Mark { change } => {
+            let is_close = change is .Close { .. }
+            let rows = [t.clone() for t in a.picked_tickets() if if is_close { is_open(t) } else { is_shut(t) }]
+            a.set_menu(.None)
+            a.start_bulk(repo, [step(t, change.clone()) for t in rows], true)
+        }
+        .Want { name } => {
+            let rows = a.picked_tickets()
+            let on = a.wanted_state(rows, name) != 1
+            a.bulk.menu = a.menu
+            a.bulk.repo = .Some(repo)
+            a.bulk.rows = rows
+            a.bulk.wants.retain { w => w.0 != name }
+            a.bulk.wants.push((name, on))
+        }
+        .Milestone { to } => {
+            let title = if to is .Some(m) { m.title.clone() } else { "" }
+            let rows = [t.clone() for t in a.picked_tickets() if t.milestone != title]
+            a.set_menu(.None)
+            a.start_bulk(repo, [step(t, .Milestone { to: to.clone() }) for t in rows], false)
+        }
+        .Hush => {}
+    }
+}
+
+priv fn step(t: patch.Ticket, change: patch.BulkChange) -> patch.BulkStep { patch.BulkStep { number: t.number, id: t.id.clone(), is_pull: t.is_pull, change: change.clone() } }
+
+/// Sends what was chosen in a menu that closes, to each only what it lacks.
+pub fn App.send_bulk_wants(mut a: App) {
+    let wants = std.mem.take(mut a.bulk.wants)
+    let rows = std.mem.take(mut a.bulk.rows)
+    let menu = std.mem.replace(mut a.bulk.menu, .None)
+    let .Some(repo) = std.mem.replace(mut a.bulk.repo, .None) else { return }
+    let steps: Vec<patch.BulkStep> = []
+    for t in rows {
+        let add = [w.0.clone() for w in wants if w.1 && !has_part(t, menu, w.0)]
+        let remove = [w.0.clone() for w in wants if !w.1 && has_part(t, menu, w.0)]
+        if add.is_empty() && remove.is_empty() { continue }
+        steps.push(step(t, if menu is .List { part: .SetLabels } { .Labels { add, remove } } else { .Assignees { add, remove } }))
+    }
+    a.start_bulk(repo, steps, false)
+}
+
+priv fn App.start_bulk(mut a: App, repo: patch.RepoId, move steps: Vec<patch.BulkStep>, turns: bool) {
+    if steps.is_empty() || a.bulk.errand != 0 { return }
+    a.hush_bulk()
+    a.bulk.count = steps.len()
+    let id = a.run(.ChangeAll { repo: repo.clone(), steps, turns })
+    a.bulk.errand = id
+}
+
+priv fn App.hush_bulk(mut a: App) { a.bulk.trouble = ""; a.bulk.why = ""; a.bulk.trouble_in = .None }
+
+/// Lets go of what is selected, as another page shows. What is on its way goes on.
+pub fn App.drop_picked(mut a: App) { a.bulk.picked = [] }
+
+/// Takes what came of it. Those that failed stay selected, to try again, and are asked for again like the others:
+/// part of what was asked may have been done.
+pub fn App.report_bulk(mut a: App, id: u64, repo: patch.RepoId, turned: bool, r: patch.BulkReport) {
+    for n in r.done { a.store.invalidate_thread(repo, n, turned) }
+    for n in r.tried { a.store.invalidate_thread(repo, n, turned) }
+    if id == a.bulk.errand {
+        a.bulk.errand = 0
+        let all = r.done.len() + r.failed.len()
+        a.bulk.picked.retain { n => r.failed.any { x => x.0 == n } }
+        if r.failed.len() > 0 {
+            a.bulk.trouble = if all == 1 { "Couldn't change #${r.failed[0].0}" } else { "Couldn't change ${r.failed.len()} of $all" }
+            a.bulk.why = failures(r.failed)
+            a.bulk.trouble_in = .Some(repo.clone())
+        }
+    }
+    a.ask()
+}
+
+/// Why each failed, with those that did for the same reason together.
+pub fn failures(failed: Vec<(u64, patch.ApiError)>) -> str {
+    let whys: Vec<(str, str)> = []
+    for x in failed {
+        let why = x.1.message()
+        let is_new = true
+        for i in 0..whys.len() { if whys[i].1 == why { whys[i].0 = "${whys[i].0}, #${x.0}"; is_new = false; break } }
+        if is_new { whys.push(("#${x.0}", why)) }
+    }
+    std.text.join(["${w.0}: ${w.1}" for w in whys], "\n")
+}
+
+/// Goes where the first choice of the open menu leads, for Enter in its field.
+pub fn App.take_choice(mut a: App) {
+    let .List { part } = a.menu else { return }
+    if a.draft.find.trim().is_empty() || part.is_bulk() || !a.list_menu_visible(part) { return }
+    let list = a.choices(part)
+    if list.len() > 0 && list[0].press is .Link { to: .Page { page, .. } } { let page = page.clone(); a.go(page) }
+}
+
+/// How wide a button that opens a menu is.
+pub fn list_menu_w(mut v: ui.View<Do>, m: ListMenu, kind: ButtonKind) -> f32 needs { Pictures } { std.f32.ceil(button_w(mut v, .None, m.title(), .Some(.TriangleDown), kind)) }
+
+/// A button and, when it is open, its menu. `x` is where the button starts in a row that is `room` wide: the menu
+/// grows to whichever side has more of it.
+pub fn list_menu(a: App, l: Look, m: ListMenu, kind: ButtonKind, x: f32, room: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let w = list_menu_w(mut v, m, kind)
+    let is_open = a.menu == .List { part: m } && a.list_menu_visible(m)
+    let (to_right, to_left) = (room - x, x + w)
+    let want: f32 = if m.hint().is_empty() { 260.0 } else { 300.0 }
+    let menu_w = std.num.min(want, std.num.max(to_right, to_left))
+    v.col(m.title(), ui.Box { w: .Fixed(w), h: .Fixed(32.0), align: if menu_w <= to_right { .Start } else { .End } }) { mut v =>
+        if m.is_bulk() && a.bulk.errand != 0 { button_face(mut v, l, "b", .None, m.title(), .Some(.TriangleDown), kind, false) } else {
+            button(mut v, l, "b", .None, m.title(), .Some(.TriangleDown), kind, .Plain { act: .Pop { menu: .List { part: m } } })
+        }
+        if is_open { v.col("menu", ui.Box { w: .Fixed(menu_w), style: menu_style(mut v, l) }) { mut v => menu_rows(a, l, m, mut v) } }
+    }
+}
+
+priv fn menu_rows(a: App, l: Look, m: ListMenu, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    if !m.hint().is_empty() {
+        v.col("find", ui.Box { pad: ui.Insets.all(8.0) }) { mut v => search_field(mut v, l, "q", m.hint(), a.draft.find, 0.0, .Pick) }
+        rule(mut v, "r", l.border)
+    }
+    let list = a.choices(m)
+    v.scroll("rows", ui.Box { pad: ui.Insets.all(6.0), max_h: if m.hint().is_empty() { 420.0 } else { 320.0 } }) { mut v =>
+        for i in 0..list.len() {
+            if list[i].ruled { v.col("r$i", ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v => rule(mut v, "r", l.border) } }
+            choice_row(mut v, l, i, list[i], m.is_bulk())
+        }
+        if !m.hint().is_empty() && a.page is .Tickets { repo, .. } && a.store.issue_meta(repo) is .None {
+            if a.store.error(.IssueMeta { repo: repo.clone() }) is .Some(e) { prose(mut v, "failed", "Couldn't load them. ${e.message()}", regular(12.0), l.muted) } else { bones(mut v, l, "bones", 3) }
+        } else if list.len() == 0 { v.row("none", ui.Box { pad: ui.Insets.all(8.0) }) { mut v => say(mut v, if m == .MarkAs { "Merged pull requests can't be reopened" } else { "Nothing to show" }, regular(12.0), l.muted) } }
+    }
+}
+
+priv fn choice_row(mut v: ui.View<Do>, l: Look, i: u64, x: Choice, is_bulk: bool) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+    v.row_ix(i, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0), style: st }) { mut v =>
+        v.col("tick", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v => if x.state == 1 { icon(mut v, .Check, 16.0, l.fg) } else if x.state == 2 { icon(mut v, .Dash, 16.0, l.muted) } }
+        if x.who is .Some(who) { avatar(mut v, l, "p", who, 20.0) }
+        if x.color is .Some(c) { v.rect("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(rgb(c)), radius: 6.0 }) }) }
+        v.col("t", ui.Box {}) { mut v =>
+            line(mut v, "n", x.name, regular(13.0), l.fg, .Fill)
+            if !x.about.is_empty() { line(mut v, "a", x.about, regular(12.0), l.muted, .Fill) }
+        }
+    }
+    on_press(mut v, x.press.clone())
+    v.describe_label(x.name)
+    if !is_bulk { v.describe_radio(x.state == 1) }
+}

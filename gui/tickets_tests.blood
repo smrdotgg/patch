@@ -1,0 +1,571 @@
+/// The lists of issues and pull requests: their filters, rows, pages, and changing several at once.
+namespace patch_gui.tickets_tests
+
+const NOW: i64 = 1_800_000_000
+const WIDTHS: [f32; 4] = [400.0, 680.0, 980.0, 1280.0]
+
+layer NoPictures: patch_gui.Pictures {
+    fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+    fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
+}
+
+/// GitHub: writes down what it is asked, and refuses whatever has `not` in it.
+layer Hub(sent: std.sync.Channel<str>, not: str): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let words = match r {
+            .Post { path, body, .. } => "POST $path $body"
+            .Patch { path, body, .. } => "PATCH $path $body"
+            .Delete { path, body, .. } => "DELETE $path $body"
+            _ => fail .NotFound
+        }
+        let _ = sent.try_send(words.clone())
+        if !not.is_empty() && words.contains(not) { fail .Refused { why: "Not today." } }
+        for x in [("closeIssue", "issue", "CLOSED"), ("reopenIssue", "issue", "OPEN"), ("closePullRequest", "pullRequest", "CLOSED"), ("reopenPullRequest", "pullRequest", "OPEN")] {
+            if words.contains("${x.0}(") { return std.bytes.of_str("{\"data\":{\"${x.0}\":{\"${x.1}\":{\"id\":\"x\",\"state\":\"${x.2}\",\"stateReason\":null,\"closedAt\":null,\"closed\":true}}}}") }
+        }
+        // An issue as it is after the change.
+        if words.contains("/assignees ") {
+            let now = if r is .Post { body, .. } && (try std.json.Value.parse(body)) is .Ok(v) { patch.each(v, "assignees") { x => "{\"login\":\"${x.as_str() ?? ""}\"}" } } else { [] }
+            return std.bytes.of_str("{\"assignees\":[${std.text.join(now, ",")}]}")
+        }
+        if r is .Patch { body, .. } && body.starts_with("{\"milestone\":") {
+            let to = body[13..(body.len() - 1)].clone()
+            return std.bytes.of_str("{\"milestone\":${if to == "null" { to } else { "{\"number\":$to}" }}}")
+        }
+        std.bytes.of_str("{}")
+    }
+}
+
+fn need(ok: bool, what: str) needs { std.r#test.Asserts } { if !ok { std.r#test.fail_msg(what) } }
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+fn who(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
+fn label(name: str) -> patch.Label { patch.Label { name: name.clone(), color: 0xd73a4a, about: "" } }
+fn at(pulls: bool, search: str = "is:open", page: u64 = 1) -> patch.Page { .Tickets { repo: repo(), pulls, search: search.clone(), page } }
+
+fn issue(number: u64) -> patch.Ticket {
+    patch.Ticket { number, title: "Issue $number", is_pull: false, state: .Open, author: who("mona"), created: NOW - 7200, closed: 0, labels: [], assignees: [], comments: 0, milestone: "", check: .None, review: "", linked: 0, id: "I_$number" }
+}
+fn pull(number: u64) -> patch.Ticket { patch.Ticket { is_pull: true, title: "Pull $number", id: "PR_$number", ..issue(number) } }
+
+/// What GitHub has.
+struct World { list: Vec<patch.Ticket>, total: u64 = 3, permission: str = "WRITE", archived: bool = false, types: Vec<patch.IssueType> = [] }
+
+fn World.answer(w: World, q: patch.Query) -> Option<patch.Answer> {
+    .Some(match q {
+        .Me => .Me { me: who("mona") }
+        .Repo { .. } => .Repo { info: patch.RepoInfo { id: repo(), permission: w.permission.clone(), is_archived: w.archived, issue_types: w.types.clone(), ..patch_gui.press_tests.about() } }
+        .IssueMeta { .. } => .IssueMeta { meta: patch.IssueMeta {
+            has_issues: true, can_triage: true, labels: [label("bug"), label("good first issue")], assignees: [who("hubot"), who("mona")], milestones: [patch.MilestoneRef { id: "M_7", number: 7, title: "v1 beta" }],
+        } }
+        .Tickets { .. } => .Tickets { tickets: w.list.clone(), total: w.total, open: 1_118, closed: 4_900 }
+        _ => return .None
+    })
+}
+
+/// The whole app in a window that isn't there.
+struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, world: World, time: u64 }
+
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
+fn step(mut a: patch_gui.App, move act: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.step(move act, mut c); c }
+
+fn open(page: patch.Page, move world: World, w: f32 = 1280.0) -> Desk {
+    let a = patch_gui.App.new(page, true, NOW)
+    a.w = w
+    a.h = 2400.0
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(8192, w, 2400.0), sh: ui.FakeShell {}, world, time: 1 }
+    d.w.prefer(.Instant)
+    d.load()
+    d
+}
+
+fn Desk.load(mut d: Desk) {
+    for _ in 0..4 { for q in d.a.store.take_jobs() { if d.world.answer(q) is .Some(x) { d.a.land(patch.Landed { key: q.key(), result: .Ok(x) }) } } }
+    d.show()
+}
+
+fn Desk.show(mut d: Desk) {
+    d.w.invalidate()
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
+}
+
+fn Desk.put(mut d: Desk, ev: ui.Input) {
+    d.time += 1_000_000
+    let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut d.w, ev, 0, ui.engine.InputMeta { button: .Left, time_ns: d.time })
+    let pump = first
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { draw(d.a, mut d.w.draft); pump = drv.after_draw(mut d.w) }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut d.w)
+                ui.dispatch_enqueue(mut d.w, step(mut d.a, move msg, move sink))
+                pump = drv.after_on(mut d.w)
+            }
+        }
+    }
+    d.load()
+}
+
+/// The id at a path under the page. A number is a row of a list.
+fn Desk.id(d: Desk, path: str) -> ui.Id {
+    let id = ui.key("root").child("page${d.a.visit}").child("in").child("tickets")
+    for n in path.split("/") { id = if (try std.num.parse_u64(n)).ok() is .Some(i) { ui.Id.index(id, i) } else { id.child(n) } }
+    id
+}
+fn Desk.has(d: Desk, path: str) -> bool { d.w.rect_of(d.id(path)) is .Some(_) }
+fn Desk.box(d: Desk, path: str) -> ui.Rect needs { std.r#test.Asserts } {
+    let r = d.w.rect_of(d.id(path))
+    need(r is .Some(_), "$path at ${d.a.w}")
+    r ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+fn Desk.click(mut d: Desk, path: str) needs { std.r#test.Asserts } {
+    let r = d.box(path)
+    d.time += 1_000_000_000
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    d.put(.Move { x, y })
+    d.put(.Down { x, y })
+    d.put(.Up { x, y })
+}
+fn Desk.key(mut d: Desk, key: ui.KeyIn) { d.put(.Key { key, mods: ui.Mods {} }) }
+
+/// Everything written in a box, from top to bottom and left to right.
+fn Desk.texts(d: Desk, path: str) -> Vec<(str, ui.Rect)> needs { std.r#test.Asserts } {
+    let box = d.box(path)
+    let t = d.w.slab.v.decl
+    let out: Vec<(str, ui.Rect)> = []
+    for i in 0..t.len() {
+        let r = d.w.slab.laid.target[i]
+        let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+        if t.text_len[i] == 0 || x < box.x || x > box.x + box.w || y < box.y || y > box.y + box.h { continue }
+        let from = t.text_at[i].to_u64()
+        out.push((std.text.from_utf8_lossy(t.bytes.slice(from, from + t.text_len[i].to_u64())), r))
+    }
+    out
+}
+fn Desk.says(d: Desk, path: str, words: str) -> bool needs { std.r#test.Asserts } { d.texts(path).any { x => x.0 == words } }
+
+fn search(d: Desk) -> str { if d.a.page is .Tickets { search, .. } { search.clone() } else { "elsewhere" } }
+
+fn bare(s: str) -> str { s.replace(" ", "").clone().replace("`", "").clone().replace("🎉", "").clone() }
+
+/// What a text at a path says, whatever else is under it.
+fn Desk.reads(d: Desk, path: str) -> str {
+    let t = d.w.slab.v.decl
+    let id = d.id(path)
+    for i in 0..t.len() { if t.id[i] == id { let from = t.text_at[i].to_u64(); return std.text.from_utf8_lossy(t.bytes.slice(from, from + t.text_len[i].to_u64())) } }
+    ""
+}
+
+/// The row of an open menu that says `words`.
+fn Desk.choose(mut d: Desk, menu: str, words: str) needs { std.r#test.Asserts } {
+    let path = "$menu/menu/rows"
+    for i in 0..40 {
+        if !d.has("$path/$i") { break }
+        if d.reads("$path/$i/t/n") == words { d.click("$path/$i"); return }
+    }
+    need(false, "no $words in $menu")
+}
+
+/// Where the menus of the list's header are, which depends on the room.
+fn Desk.menus(d: Desk, m: str) -> str {
+    for p in ["list/head/menus/$m", "list/menus0/$m", "list/menus1/$m", "list/menus2/$m", "list/menus3/$m"] { if d.has(p) { return p.clone() } }
+    "no $m"
+}
+fn Desk.filter(mut d: Desk, m: str, words: str) needs { std.r#test.Asserts } {
+    let p = d.menus(m)
+    d.click("$p/b")
+    d.choose(p, words)
+}
+
+/// Has GitHub do what is asked of it, and gives back what that was.
+fn Desk.serve(mut d: Desk, not: str = "") -> Vec<str> {
+    let sent = std.sync.Channel.new<str>(64)
+    let done: Vec<patch_gui.Report> = []
+    for e in std.mem.take(mut d.a.errands) { provide { Hub(sent, not), patch_gui.upload_tests.Holding(.Empty) } { done.push(e.run()) } }
+    for r in move done { d.a.report(move r) }
+    d.load()
+    std.sync.Channel.into_vec(move sent)
+}
+
+fn overlap(a: ui.Rect, b: ui.Rect) -> bool { a.x + a.w > b.x + 0.5 && b.x + b.w > a.x + 0.5 && a.y + a.h > b.y + 0.5 && b.y + b.h > a.y + 0.5 }
+
+/// Nothing written in a box leaves it, or is on anything else in it.
+fn Desk.is_tidy(d: Desk, path: str) needs { std.r#test.Asserts } {
+    let box = d.box(path)
+    let all = d.texts(path)
+    for i in 0..all.len() {
+        let r = all[i].1
+        need(r.x >= box.x - 0.5 && r.x + r.w <= box.x + box.w + 0.5 && r.y >= box.y - 0.5 && r.y + r.h <= box.y + box.h + 0.5, "${all[i].0} leaves $path at ${d.a.w}")
+        for k in (i + 1)..all.len() { need(!overlap(r, all[k].1), "${all[i].0} is on ${all[k].0} in $path at ${d.a.w}") }
+    }
+}
+
+fn Desk.has_tidy_head(d: Desk) needs { std.r#test.Asserts } { for p in ["list/head", "list/menus0", "list/menus1", "list/menus2", "list/menus3"] { if d.has(p) { d.is_tidy(p) } } }
+
+test "a filter keeps what was typed, and takes the place of its own kind" {
+    let d = open(at(true, "is:open crash label:\"bug\" author:x"), World { list: [pull(1)] })
+    d.filter("Author", "hubot")
+    need(search(d) == "is:open crash label:\"bug\" author:hubot", search(d))
+    d.filter("Label", "good first issue")
+    need(search(d) == "is:open crash label:\"bug\" author:hubot label:\"good first issue\"", search(d))
+    d.filter("Label", "bug")
+    d.filter("Milestones", "v1 beta")
+    d.filter("Assignee", "Assigned to nobody")
+    d.filter("Reviews", "Changes requested")
+    d.filter("Sort", "Least recently updated")
+    need(search(d) == "is:open crash author:hubot label:\"good first issue\" milestone:\"v1 beta\" no:assignee review:changes_requested sort:updated-asc", search(d))
+    d.filter("Reviews", "Awaiting review from you")
+    d.filter("Sort", "Best match")
+    need(search(d).ends_with("no:assignee review-requested:@me sort:relevance-desc"), search(d))
+    // The one that is on comes off.
+    d.filter("Author", "hubot")
+    need(!search(d).contains("author:"), search(d))
+    assert d.a.menu == .None
+}
+
+test "what is typed and not searched for yet goes along with a filter" {
+    let d = open(at(false), World { list: [issue(1)] })
+    d.a.act(.Type { field: .Search, text: "is:open  panic " })
+    d.show()
+    d.filter("Assignee", "mona")
+    need(search(d) == "is:open panic assignee:mona", search(d))
+}
+
+test "a menu finds what is typed in it, and takes what the repository didn't list" {
+    let d = open(at(false), World { list: [patch.Ticket { author: who("outsider"), ..issue(1) }] })
+    let p = d.menus("Author")
+    d.click("$p/b")
+    assert d.says("$p/menu/rows", "outsider") && d.says("$p/menu/rows", "hubot")
+    d.a.act(.Type { field: .Pick, text: "hub" })
+    d.show()
+    assert d.says("$p/menu/rows", "hubot") && !d.says("$p/menu/rows", "outsider") && d.says("$p/menu/rows", "author:hub")
+    d.a.act(.Type { field: .Pick, text: "octo-cat" })
+    d.show()
+    d.a.act(.Submit { field: .Pick })
+    need(search(d) == "is:open author:octo-cat", search(d))
+}
+
+test "only pull requests have reviews, and only issues of a repository with types have those" {
+    let d = open(at(true), World { list: [pull(1)], types: [patch.IssueType { id: "IT_1", name: "Bug", color: "RED" }] })
+    assert d.has(d.menus("Reviews")) && !d.has(d.menus("Type"))
+    let d = open(at(false), World { list: [issue(1)] })
+    assert !d.has(d.menus("Reviews")) && !d.has(d.menus("Type"))
+    let d = open(at(false), World { list: [issue(1)], types: [patch.IssueType { id: "IT_1", name: "Bug", color: "RED" }] })
+    d.filter("Type", "Bug")
+    need(search(d) == "is:open type:\"Bug\"", search(d))
+}
+
+test "a search that isn't the usual one can be cleared" {
+    let d = open(at(false), World { list: [] })
+    assert !d.has("clear")
+    let d = open(at(true, "is:closed label:bug sort:created-asc", 3), World { list: [pull(1)], total: 90 })
+    d.click("clear")
+    assert d.a.page == at(true) && d.a.search_words == "is:open" && !d.has("clear")
+}
+
+test "the filters that GitHub has ready go to their lists" {
+    let cases: Vec<(str, patch.Page)> = [
+        ("Open issues", at(false)), ("Open pull requests", at(true)), ("Your issues", at(false, "is:open author:@me")), ("Your pull requests", at(true, "is:open author:@me")),
+        ("Everything assigned to you", at(false, "is:open assignee:@me")), ("Everything mentioning you", at(false, "is:open mentions:@me")), ("Your review requests", at(true, "is:open review-requested:@me")), ("Closed", at(false, "is:closed")),
+    ]
+    for c in cases {
+        let d = open(at(false, "x"), World { list: [issue(1)] })
+        d.click("find/Filters/b")
+        assert d.says("find/Filters/menu/rows", "Open issues and pull requests")
+        d.choose("find/Filters", c.0)
+        need(d.a.page == c.1, c.0)
+    }
+}
+
+test "every menu stays in the window, whatever its width" {
+    for w in WIDTHS {
+        for pulls in [false, true] {
+            for m in ["Author", "Label", "Milestones", "Assignee", "Reviews", "Type", "Sort"] {
+                let d = open(at(pulls), World { list: [issue(1)], types: [patch.IssueType { id: "IT_1", name: "Bug" }] }, w)
+                let p = d.menus(m)
+                if !d.has(p) { assert m == (if pulls { "Type" } else { "Reviews" }); continue }
+                d.has_tidy_head()
+                d.click("$p/b")
+                let r = d.box("$p/menu")
+                need(r.x >= 24.0 && r.x + r.w <= w - 24.0 && r.w >= 180.0, "$m at $w: ${r.x} ${r.w}")
+            }
+        }
+    }
+}
+
+test "who can't triage has nothing to select with" {
+    for x in [("READ", false), ("", false), ("WRITE", true)] {
+        let d = open(at(false), World { list: [issue(1)], permission: x.0.clone(), archived: x.1 })
+        assert !d.has("list/0/pick") && !d.has("list/head/all")
+        d.a.act(.Bulk { act: .Select { number: 1 } })
+        d.a.act(.Bulk { act: .SelectAll })
+        d.show()
+        assert d.a.picked_tickets().is_empty() && d.has("list/head/Open")
+    }
+    for x in ["TRIAGE", "WRITE", "MAINTAIN", "ADMIN"] {
+        let d = open(at(false), World { list: [issue(1)], permission: x.clone() })
+        assert d.has("list/0/pick") && d.has("list/head/all")
+    }
+}
+
+test "selecting takes the place of the filters, and ends with Escape or another page" {
+    for w in WIDTHS {
+        let d = open(at(true), World { list: [pull(1), pull(2), pull(3)] }, w)
+        d.click("list/1/pick")
+        assert d.says("list/head", "1 selected") && !d.has("list/head/Open") && !d.has(d.menus("Author")) && d.has(d.menus("Mark as"))
+        d.has_tidy_head()
+        d.click("list/head/all/box")
+        assert d.says("list/head", "3 selected")
+        d.click("list/head/all/box")
+        assert d.a.picked_tickets().is_empty() && d.has("list/head/Open")
+        d.click("list/0/pick")
+        d.a.act(.Shut)
+        d.show()
+        assert d.a.picked_tickets().is_empty()
+        d.click("list/0/pick")
+        d.a.act(.Go { page: at(true, "is:open", 2) })
+        d.load()
+        assert d.a.picked_tickets().is_empty()
+    }
+}
+
+test "what is selected closes and reopens, but for what is so already" {
+    let d = open(at(false, ""), World { list: [issue(1), patch.Ticket { state: .Closed, ..issue(2) }, issue(3)] })
+    d.click("list/head/all/box")
+    d.filter("Mark as", "Closed as not planned")
+    assert d.says("list/head", "Updating 2…")
+    let sent = d.serve()
+    assert sent.len() == 2 && sent[0].contains("closeIssue") && sent[0].contains("I_1") && sent[0].contains("NOT_PLANNED") && sent[1].contains("I_3")
+    assert d.a.picked_tickets().is_empty() && !d.has("banner")
+    d.click("list/1/pick")
+    let p = d.menus("Mark as")
+    d.click("$p/b")
+    assert !d.says("$p/menu", "Closed")
+    d.choose(p, "Open")
+    let sent = d.serve()
+    assert sent.len() == 1 && sent[0].contains("reopenIssue") && sent[0].contains("I_2")
+}
+
+test "merged pull requests can't be reopened" {
+    let d = open(at(true, "is:closed"), World { list: [patch.Ticket { state: .Merged, ..pull(1) }] })
+    d.click("list/0/pick")
+    let p = d.menus("Mark as")
+    d.click("$p/b")
+    assert d.says("$p/menu", "Merged pull requests can't be reopened") && !d.has("$p/menu/rows/0")
+}
+
+test "labels and people go to those that lack them, once the menu closes" {
+    let d = open(at(false), World { list: [patch.Ticket { labels: [label("bug")], ..issue(1) }, issue(2)] })
+    d.click("list/head/all/box")
+    let p = d.menus("Label")
+    d.filter("Label", "bug")
+    d.choose(p, "good first issue")
+    assert d.a.errands.len() == 0 && d.a.menu != .None
+    d.a.act(.Dismiss)
+    d.show()
+    let sent = d.serve()
+    need(sent.len() == 2, std.text.join(sent, "\n"))
+    assert sent[0].starts_with("POST repos/a/b/issues/1/labels") && !sent[0].contains("bug") && sent[1].contains("issues/2/labels") && sent[1].contains("bug") && sent[1].contains("good first issue")
+    // All of them have it: it is taken away.
+    let d = open(at(false), World { list: [patch.Ticket { assignees: [who("mona")], ..issue(1) }] })
+    d.click("list/0/pick")
+    d.filter("Assign", "mona")
+    d.a.act(.Dismiss)
+    let sent = d.serve()
+    assert sent.len() == 1 && sent[0].starts_with("DELETE repos/a/b/issues/1/assignees")
+    // Turned around twice is as it was.
+    d.click("list/0/pick")
+    d.filter("Assign", "mona")
+    d.choose(d.menus("Assign"), "mona")
+    d.a.act(.Dismiss)
+    assert d.serve().is_empty()
+}
+
+test "a milestone goes to those that aren't in it" {
+    let d = open(at(false), World { list: [patch.Ticket { milestone: "v1 beta", ..issue(1) }, issue(2)] })
+    d.click("list/head/all/box")
+    d.filter("Milestone", "v1 beta")
+    let sent = d.serve()
+    assert sent.len() == 1 && sent[0].starts_with("PATCH repos/a/b/issues/2") && sent[0].contains("\"milestone\":7")
+    d.click("list/head/all/box")
+    d.filter("Milestone", "No milestone")
+    let sent = d.serve()
+    assert sent.len() == 1 && sent[0].starts_with("PATCH repos/a/b/issues/1") && sent[0].contains("\"milestone\":null")
+}
+
+test "what failed is said, and stays selected" {
+    let d = open(at(false), World { list: [issue(1), issue(2), issue(3)] })
+    d.click("list/head/all/box")
+    d.filter("Milestone", "v1 beta")
+    let sent = d.serve("issues/2")
+    assert sent.len() == 3 && d.says("banner", "Couldn't change 1 of 3")
+    assert [t.number for t in d.a.picked_tickets()] == [2]
+    d.click("banner/Dismiss")
+    assert !d.has("banner")
+    assert patch_gui.failures([(1, .NotFound), (2, .Offline), (3, .NotFound)]).starts_with("#1, #3: ")
+}
+
+test "one that changed in part is asked for again, and stays selected with what went wrong" {
+    let d = open(at(false), World { list: [patch.Ticket { labels: [label("bug")], ..issue(1) }] })
+    d.click("list/0/pick")
+    let p = d.menus("Label")
+    d.filter("Label", "bug")
+    d.choose(p, "good first issue")
+    d.a.act(.Dismiss)
+    // By then it has the label that was added, and still the one that couldn't be taken off.
+    d.world.list = [patch.Ticket { labels: [label("bug"), label("good first issue")], ..issue(1) }]
+    let sent = d.serve("DELETE")
+    need(sent.len() == 2 && sent[0].starts_with("POST") && sent[1].starts_with("DELETE"), std.text.join(sent, "\n"))
+    assert d.says("banner", "Couldn't change #1") && [t.number for t in d.a.picked_tickets()] == [1]
+    assert d.says("list/0", "good first issue") && d.says("list/0", "bug")
+    // Trying again asks only for what is left.
+    d.filter("Label", "bug")
+    d.a.act(.Dismiss)
+    let sent = d.serve()
+    need(sent.len() == 1 && sent[0].starts_with("DELETE repos/a/b/issues/1/labels/bug"), std.text.join(sent, "\n"))
+    assert d.a.picked_tickets().is_empty() && !d.has("banner")
+}
+
+test "a label that isn't shown for want of room is taken off all the same" {
+    for w in WIDTHS {
+        let many = [label("label $n") for n in 0..30]
+        many.push(label("bug"))
+        let d = open(at(false), World { list: [patch.Ticket { labels: many, ..issue(1) }] }, w)
+        assert d.says("list/0", "label 11") && !d.says("list/0", "label 12") && !d.says("list/0", "bug") && d.says("list/0", "+19")
+        d.is_tidy("list/0")
+        d.click("list/0/pick")
+        d.filter("Label", "bug")
+        d.a.act(.Dismiss)
+        let sent = d.serve()
+        need(sent.len() == 1 && sent[0].starts_with("DELETE repos/a/b/issues/1/labels/bug"), std.text.join(sent, "\n"))
+    }
+}
+
+test "the lists are asked for again after a change" {
+    let d = open(at(false), World { list: [issue(1)] })
+    d.click("list/0/pick")
+    d.filter("Mark as", "Closed")
+    d.world.list = []
+    let _ = d.serve()
+    assert d.says("list", "No results")
+}
+
+test "a row says what the reviews and checks came to, also once it is closed" {
+    let t = patch.Ticket { state: .Merged, review: "APPROVED", check: .Failed, checks: 16, checks_good: 11, stack_at: 1, stack_size: 3, milestone: "v1 beta", linked: 2, ..pull(1) }
+    let d = open(at(true, "is:closed"), World { list: [t, patch.Ticket { state: .Closed, review: "CHANGES_REQUESTED", ..pull(2) }, patch.Ticket { review: "REVIEW_REQUIRED", check: .Passed, ..pull(3) }, pull(4)] })
+    for x in ["Approved", "11/16", "1/3", "v1 beta"] { need(d.says("list/0/t/about", x), x) }
+    assert d.says("list/1/t/about", "Changes requested") && d.says("list/2/t/about", "Review required") && d.has("list/2/t/about/0/checks") && !d.has("list/3/t/about/0/checks") && !d.has("list/3/t/about/0/review")
+    assert d.says("list/0/side/l", patch_gui.Icon.IssueOpened.text())
+    d.click("list/0/t/about/0/review")
+    need(search(d) == "is:closed review:approved", search(d))
+    d.click("list/0/t/about/0/checks")
+    assert d.a.page is .Thread { number: 1, tab: .Checks, .. }
+    let d = open(at(false), World { list: [patch.Ticket { linked: 1, ..issue(1) }] })
+    assert d.says("list/0/side/l", patch_gui.Icon.GitPullRequest.text())
+}
+
+test "labels and authors in a row filter the list" {
+    let d = open(at(false), World { list: [patch.Ticket { labels: [label("bug"), label("good first issue")], ..issue(1) }, patch.Ticket { author: patch.Actor { kind: .Bot, ..who("dependabot") }, ..issue(2) }, patch.Ticket { author: who("ghost"), ..issue(3) }] })
+    d.click("list/0/t/line/good first issue")
+    need(search(d) == "is:open label:\"good first issue\"", search(d))
+    d.click("list/0/t/line/good first issue")
+    need(search(d) == "is:open", search(d))
+    d.click("list/0/t/about/0/by")
+    need(search(d) == "is:open author:mona", search(d))
+    d.click("list/1/t/about/0/by")
+    need(search(d) == "is:open author:app/dependabot", search(d))
+    d.click("list/2/t/about/0/by")
+    need(search(d) == "is:open author:app/dependabot", "nobody is called ghost")
+    d.click("list/0/t/line/title")
+    assert d.a.page is .Thread { number: 1, tab: .Talk, .. }
+}
+
+test "a long title with code and labels wraps, and is in nothing's way" {
+    let titles = [
+        "Display immutable status in `gh release view` and `gh release list`, and keep `--json isImmutable` in the same order as before",
+        "https://example.com/a/very/long/address/that/nobody/could/ever/break/at/a/space/as/there/is/none/in/it/and/it/goes/on/and/on/and/on",
+        "修复在没有空格的情况下标题不会换行的问题并确保标签仍然显示在标题下方而不会与右侧的评论数重叠或被截断这是一个非常长的标题", "Fix `label clone`(hanging) when `a_very_long_identifier_without_any_spaces_in_it_that_goes_on_and_on_and_on_forever` is created 🎉 :tada:", "One ` backtick",
+    ]
+    for w in WIDTHS {
+        for permission in ["READ", "WRITE"] {
+            let list = [patch.Ticket {
+                number: i + 1, title: titles[i].clone(), labels: [label("external"), label("needs-triage"), label("ready-for-review"), label("a label whose name is as long as GitHub will let it be")], assignees: [who("a"), who("b"), who("c"), who("d")], comments: 128, linked: 3,
+                review: "REVIEW_REQUIRED", check: .Passed, checks: 7, checks_good: 7, milestone: "A milestone with quite a long name for this line", state: .Draft, ..pull(1)
+            } for i in 0..titles.len()]
+            let d = open(at(true), World { list, permission: permission.clone() }, w)
+            for i in 0..titles.len() {
+                d.is_tidy("list/$i")
+                let (words, side) = (d.box("list/$i/t"), d.box("list/$i/side"))
+                let row = d.box("list/$i")
+                need(words.x + words.w <= side.x && side.x + side.w <= row.x + row.w - 15.5, "$i at $w")
+                // Three pictures, and two numbers that each have an icon: nothing takes any of their room.
+                need(side.w >= 170.0, "the side of $i is ${side.w} at $w")
+                let said = ""
+                for x in d.texts(if d.has("list/$i/t/title") { "list/$i/t/title" } else { "list/$i/t/line/title" }) { said.push(x.0) }
+                // All of it is there: nothing ends in an ellipsis.
+                need(bare(said) == bare(titles[i]), "$said at $w")
+            }
+            if w <= 680.0 { need(d.box("list/0/t/title").h >= 48.0 && d.has("list/0/t/labels/0"), "the first title is on more than one line at $w") }
+        }
+    }
+}
+
+test "a short title has its labels beside it as far as they fit" {
+    let d = open(at(false), World { list: [patch.Ticket { title: "Fix `it`", labels: [label("bug"), label("good first issue")], ..issue(1) }] }, 680.0)
+    assert d.has("list/0/t/line/bug") && d.has("list/0/t/line/good first issue") && !d.has("list/0/t/labels")
+    let many = [label("label number $n") for n in 0..8]
+    let d = open(at(false), World { list: [patch.Ticket { title: "Fix `it`", labels: many, ..issue(1) }] }, 680.0)
+    assert d.has("list/0/t/line/label number 0") && d.has("list/0/t/labels/0") && !d.has("list/0/t/line/label number 7")
+    d.is_tidy("list/0")
+}
+
+test "the pages under a list have numbers, and the one that shows isn't a link" {
+    let d = open(at(false, "is:open", 2), World { list: [issue(1)], total: 260 })
+    for n in [1u64, 2u64, 3u64, 4u64, 11u64] { need(d.has("pager/p$n"), "$n") }
+    assert !d.has("pager/p6") && d.says("pager", "…")
+    d.click("pager/p2")
+    assert d.a.page == at(false, "is:open", 2)
+    d.click("pager/p11")
+    assert d.a.page == at(false, "is:open", 11) && !d.has("cap")
+    d.click("pager/on")
+    assert d.a.page == at(false, "is:open", 11)
+    d.click("pager/back")
+    assert d.a.page == at(false, "is:open", 10)
+    let d = open(at(false), World { list: [issue(1)], total: 25 })
+    assert !d.has("pager")
+}
+
+test "the last page that GitHub's search has says so" {
+    for w in WIDTHS {
+        let d = open(at(true, "is:closed", 40), World { list: [pull(1)], total: 4_900 }, w)
+        assert d.says("cap", "Showing first 1,000 results — refine search to see more") && !d.says("pager", "41") && !d.says("pager", "196")
+        d.is_tidy("pager")
+        d.click("pager/on")
+        assert d.a.page == at(true, "is:closed", 40)
+        d.click("cap/web")
+        assert d.a.chores.any { c => c is .Browse { url } && url == "https://github.com/a/b/pulls?q=is%3Apr%20is%3Aclosed&page=40" } || d.a.chores.any { c => c is .Browse { url } && url == "https://github.com/a/b/pulls?q=is%3Apr+is%3Aclosed&page=40" }
+        let d = open(at(true, "is:closed", 39), World { list: [pull(1)], total: 4_900 }, w)
+        assert !d.has("cap")
+    }
+    let d = open(at(true, "is:closed", 40), World { list: [pull(1)], total: 1_000 })
+    assert !d.has("cap")
+}
+
+test "a page after the last leads back to the last" {
+    let d = open(at(true, "is:open", 30), World { list: [], total: 60 })
+    d.click("pager/back")
+    assert d.a.page == at(true, "is:open", 3)
+}
+
+test "a pasted address shows its search in the field" {
+    let d = open(.Home { search: "" }, World { list: [issue(1)], total: 90 })
+    d.a.act(.Type { field: .GoTo, text: "https://github.com/a/b/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22&page=2" })
+    d.a.act(.Submit { field: .GoTo })
+    d.load()
+    assert d.a.page == at(false, "is:open label:\"good first issue\"", 2) && d.a.search_words == "is:open label:\"good first issue\""
+    // A search for pull requests among the issues goes to those.
+    d.a.act(.Type { field: .Search, text: "is:pr is:merged" })
+    d.a.act(.Submit { field: .Search })
+    assert d.a.page == at(true, "is:merged")
+}
