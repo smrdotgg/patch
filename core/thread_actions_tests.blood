@@ -53,7 +53,7 @@ test "ReactionKind helpers cover all 8 GitHub reactions in order" {
     assert patch.ReactionKind.Rocket.emoji() == "🚀" && patch.ReactionKind.Rocket.api() == "ROCKET" && patch.ReactionKind.Rocket.label() == "Rocket"
     assert patch.ReactionKind.Eyes.emoji() == "👀" && patch.ReactionKind.Eyes.api() == "EYES" && patch.ReactionKind.Eyes.label() == "Eyes"
     assert patch.ReactionKind.parse("UNKNOWN") is .None
-    assert patch.CACHE_VERSION == 14
+    assert patch.CACHE_VERSION == 15
 }
 
 test "Thread, Events, and ReviewThreads parse ids, raw bodies, viewer permissions, lock state, and reactionGroups" {
@@ -1248,5 +1248,151 @@ test "Track 1B: a file is marked as viewed and as not viewed" {
     for (id, path) in [("", "a"), ("PR_1", "")] {
         let (none, refused) = sent_by("{}", .Viewed { id: id.clone(), path: path.clone(), on: true })
         assert none.len() == 0 && refused is .Err(.Refused { .. })
+    }
+}
+
+test "closing as a duplicate sends the other issue along, and refuses to without one" {
+    let s1 = std.sync.Channel.new<str>(4)
+    let g1: Result<patch.ThreadStateUpdate, patch.ApiError> = provide { RecordingSend(s1, .Ok("{\"data\":{\"closeIssue\":{\"issue\":{\"state\":\"CLOSED\",\"stateReason\":\"DUPLICATE\",\"viewerCanClose\":false,\"viewerCanReopen\":true}}}}")) } {
+        try patch.close_issue("I_1", .Duplicate, "I_2")
+    }
+    let r1 = sent_json(std.sync.Channel.into_vec(move s1)[0])
+    assert g1 is .Ok(u) && u.state == .Duplicate && u.can_reopen == .Some(true)
+    assert patch.text(r1, "query").contains("duplicateIssueId:$$duplicateIssueId")
+    assert patch.text(r1, "variables.issueId") == "I_1" && patch.text(r1, "variables.reason") == "DUPLICATE" && patch.text(r1, "variables.duplicateIssueId") == "I_2"
+
+    let s2 = std.sync.Channel.new<str>(4)
+    let g2: Result<patch.ThreadStateUpdate, patch.ApiError> = provide { RecordingSend(s2, .Ok("{}")) } { try patch.close_issue("I_1", .Duplicate, " ") }
+    assert g2 is .Err(.Refused { why }) && why == "Choose the issue that this one duplicates."
+    assert std.sync.Channel.into_vec(move s2).len() == 0
+}
+
+test "find_issue_id finds an issue, and says why a number won't do" {
+    let missing = "There is no issue #9 in a/b."
+    let cases: Vec<(str, str, str)> = [
+        ("{\"data\":{\"repository\":{\"issue\":{\"id\":\"I_9\"}}}}", "I_9", ""),
+        ("{\"data\":{\"repository\":{\"issue\":null}},\"errors\":[{\"type\":\"NOT_FOUND\",\"message\":\"Could not resolve to an Issue with the number of 9.\"}]}", "", missing.clone()),
+        ("{\"data\":{\"repository\":{\"issue\":null}}}", "", missing),
+        ("{\"data\":{\"repository\":{\"issue\":{\"id\":\"I_1\"}}}}", "", "An issue can't be a duplicate of itself."),
+    ]
+    for c in cases {
+        let sent = std.sync.Channel.new<str>(4)
+        let got: Result<str, patch.ApiError> = provide { RecordingSend(sent, .Ok(c.0.clone())) } { try patch.find_issue_id(repo(), 9, "I_1") }
+        let asked = std.sync.Channel.into_vec(move sent)
+        assert asked.len() == 1 && asked[0].contains("issue(number:9){id}")
+        if c.2.is_empty() { assert got == .Ok(c.1.clone()) } else { assert got is .Err(.Refused { why }) && why == c.2 }
+    }
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<str, patch.ApiError> = provide { RecordingSend(sent, .Ok("{}")) } { try patch.find_issue_id(repo(), 0) }
+    let asked = std.sync.Channel.into_vec(move sent)
+    assert got is .Err(.Refused { .. }) && asked.len() == 0
+}
+
+test "moderators lock issues without being able to push" {
+    for x in [("ADMIN", true, true), ("MAINTAIN", true, true), ("WRITE", true, true), ("MODERATE", false, true), ("TRIAGE_PLUS", false, true), ("TRIAGE", false, false), ("READ", false, false), ("", false, false)] {
+        assert patch.can_write(x.0) == x.1 && patch.can_moderate(x.0) == x.2
+    }
+}
+
+test "locking, pinning, and choosing a type send their mutations and need GitHub to confirm them" {
+    // What is done, what GitHub says, whether that's a yes, and what was sent.
+    let cases: Vec<(str, str, bool, str, str)> = [
+        ("lock none", "{\"data\":{\"lockLockable\":{\"lockedRecord\":{\"locked\":true,\"activeLockReason\":null}}}}", true, "lockLockable(input:{lockableId:$$id,lockReason:$$reason})", "{\"id\":\"X_1\",\"reason\":null}"),
+        ("lock heated", "{\"data\":{\"lockLockable\":{\"lockedRecord\":{\"locked\":true,\"activeLockReason\":\"TOO_HEATED\"}}}}", true, "lockLockable", "{\"id\":\"X_1\",\"reason\":\"TOO_HEATED\"}"),
+        ("lock none", "{\"data\":{\"lockLockable\":{\"lockedRecord\":{\"locked\":false}}}}", false, "lockLockable", ""),
+        ("unlock", "{\"data\":{\"unlockLockable\":{\"unlockedRecord\":{\"locked\":false}}}}", true, "unlockLockable(input:{lockableId:$$id})", "{\"id\":\"X_1\"}"),
+        ("unlock", "{\"data\":{\"unlockLockable\":{\"unlockedRecord\":null}}}", false, "unlockLockable", ""),
+        ("pin", "{\"data\":{\"pinIssue\":{\"issue\":{\"isPinned\":true}}}}", true, "{pinIssue(input:{issueId:$$issueId})", "{\"issueId\":\"X_1\"}"),
+        ("pin", "{\"data\":{\"pinIssue\":null},\"errors\":[{\"type\":\"UNPROCESSABLE\",\"message\":\"Maximum 3 pinned issues per repository\"}]}", false, "pinIssue", ""),
+        ("unpin", "{\"data\":{\"unpinIssue\":{\"issue\":{\"isPinned\":false}}}}", true, "unpinIssue(input:{issueId:$$issueId})", "{\"issueId\":\"X_1\"}"),
+        ("type", "{\"data\":{\"updateIssueIssueType\":{\"issue\":{\"issueType\":{\"id\":\"IT_1\"}}}}}", true, "updateIssueIssueType(input:{issueId:$$issueId,issueTypeId:$$issueTypeId})", "{\"issueId\":\"X_1\",\"issueTypeId\":\"IT_1\"}"),
+        ("no type", "{\"data\":{\"updateIssueIssueType\":{\"issue\":{\"issueType\":null}}}}", true, "updateIssueIssueType", "{\"issueId\":\"X_1\",\"issueTypeId\":null}"),
+        // An answer that says something else than what was asked for isn't a yes.
+        ("type", "{\"data\":{\"updateIssueIssueType\":{\"issue\":{\"issueType\":null}}}}", false, "updateIssueIssueType", ""),
+        ("type", "{\"data\":{\"updateIssueIssueType\":{\"issue\":{\"issueType\":{\"id\":\"IT_2\"}}}}}", false, "updateIssueIssueType", ""),
+        ("no type", "{\"data\":{\"updateIssueIssueType\":{\"issue\":{\"issueType\":{\"id\":\"IT_1\"}}}}}", false, "updateIssueIssueType", ""),
+        ("no type", "{\"data\":{\"updateIssueIssueType\":{\"issue\":{}}}}", false, "updateIssueIssueType", ""),
+        ("no type", "{\"data\":{\"updateIssueIssueType\":{\"issue\":null}}}", false, "updateIssueIssueType", ""),
+    ]
+    for c in cases {
+        let sent = std.sync.Channel.new<str>(4)
+        let got: Result<(), patch.ApiError> = provide { RecordingSend(sent, .Ok(c.1.clone())) } {
+            match c.0 {
+                "lock none" => try patch.lock_thread("X_1", .None)
+                "lock heated" => try patch.lock_thread("X_1", .TooHeated)
+                "unlock" => try patch.unlock_thread("X_1")
+                "pin" => try patch.set_issue_pinned("X_1", true)
+                "unpin" => try patch.set_issue_pinned("X_1", false)
+                "type" => try patch.set_issue_type("X_1", .Some("IT_1"))
+                _ => try patch.set_issue_type("X_1", .None)
+            }
+        }
+        assert got.is_ok() == c.2
+        let asked = std.sync.Channel.into_vec(move sent)
+        assert asked.len() == 1
+        assert patch.text(sent_json(asked[0]), "query").contains(c.3)
+        if !c.4.is_empty() { assert asked[0].contains("\"variables\":${c.4}") }
+        if c.1.contains("Maximum 3") { assert got is .Err(.Refused { why }) && why == "Maximum 3 pinned issues per repository" }
+    }
+
+    let sent = std.sync.Channel.new<str>(8)
+    provide { RecordingSend(sent, .Ok("{}")) } {
+        assert (try patch.lock_thread("", .Spam)) is .Err(.Refused { .. })
+        assert (try patch.unlock_thread(" ")) is .Err(.Refused { .. })
+        assert (try patch.set_issue_pinned("", true)) is .Err(.Refused { .. })
+        assert (try patch.set_issue_type("", .None)) is .Err(.Refused { .. })
+        assert (try patch.set_comment_hidden("", .Some(.Spam))) is .Err(.Refused { .. })
+    }
+    assert std.sync.Channel.into_vec(move sent).len() == 0
+}
+
+test "a comment is hidden for each of GitHub's reasons, and shown again" {
+    for r in patch.HideReason.all() {
+        let sent = std.sync.Channel.new<str>(4)
+        let got: Result<patch.HiddenState, patch.ApiError> = provide { RecordingSend(sent, .Ok("{\"data\":{\"minimizeComment\":{\"minimizedComment\":{\"isMinimized\":true,\"minimizedReason\":\"off-topic\",\"viewerCanMinimize\":true,\"viewerCanUnminimize\":true}}}}")) } {
+            try patch.set_comment_hidden("IC_1", .Some(r))
+        }
+        assert got == .Ok(patch.HiddenState { is_minimized: true, reason: "off-topic", can_minimize: true, can_unminimize: true })
+        let v = sent_json(std.sync.Channel.into_vec(move sent)[0])
+        assert patch.text(v, "query").contains("minimizeComment(input:{subjectId:$$subjectId,classifier:$$classifier})")
+        assert patch.text(v, "variables.subjectId") == "IC_1" && patch.text(v, "variables.classifier") == r.api()
+    }
+    assert [r.api() for r in patch.HideReason.all()] == ["SPAM", "ABUSE", "OFF_TOPIC", "OUTDATED", "DUPLICATE", "RESOLVED"]
+
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<patch.HiddenState, patch.ApiError> = provide { RecordingSend(sent, .Ok("{\"data\":{\"unminimizeComment\":{\"unminimizedComment\":{\"isMinimized\":false,\"minimizedReason\":null,\"viewerCanMinimize\":true,\"viewerCanUnminimize\":true}}}}")) } {
+        try patch.set_comment_hidden("IC_1", .None)
+    }
+    assert got == .Ok(patch.HiddenState { is_minimized: false, reason: "", can_minimize: true, can_unminimize: true })
+    assert std.sync.Channel.into_vec(move sent)[0].contains("unminimizeComment(input:{subjectId:$$subjectId})")
+}
+
+fn hidden_as(c: patch.Comment, to: patch.HiddenState) -> bool {
+    c.is_minimized == to.is_minimized && c.minimized_reason == to.reason && c.can_minimize && c.can_unminimize == to.can_unminimize
+}
+
+test "Store.apply_hidden hides a comment wherever it is loaded, and shows it again" {
+    let s = patch.Store.new()
+    let r = repo()
+    let q_repo = patch.Query.Repo { repo: r.clone() }
+    let q_thread = patch.Query.Thread { repo: r.clone(), number: 7 }
+    let q_events = patch.Query.Events { repo: r.clone(), number: 7, after: "C1" }
+    let q_rt = patch.Query.ReviewThreads { repo: r.clone(), number: 7 }
+    s.sync([q_repo.clone(), q_thread.clone(), q_events.clone(), q_rt.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    let talk = patch.ReviewThread { review: 10, path: "a.blood", line: 5, is_old: false, is_resolved: false, is_outdated: false, hunk: [], comments: [make_comment("PRRC_1", "inline")] }
+    s.land(patch.Landed { key: q_repo.key(), result: .Ok(.Repo { info: make_repo_info(r) }) }, 1_010)
+    s.land(patch.Landed { key: q_thread.key(), result: .Ok(.Thread { thread: make_thread(7, .Open, 2, [.Comment { comment: make_comment("IC_1", "first") }, .Review { id: 10, state: .Commented, comment: make_comment("PRR_1", "review") }], "C1") }) }, 1_010)
+    s.land(patch.Landed { key: q_events.key(), result: .Ok(.Events { events: [.Comment { comment: make_comment("IC_2", "second") }], more: "" }) }, 1_010)
+    s.land(patch.Landed { key: q_rt.key(), result: .Ok(.ReviewThreads { threads: [move talk] }) }, 1_010)
+
+    let on = patch.HiddenState { is_minimized: true, reason: "spam", can_minimize: true, can_unminimize: true }
+    let off = patch.HiddenState { is_minimized: false, reason: "", can_minimize: true, can_unminimize: false }
+    assert !s.apply_hidden(r, 7, "", on) && !s.apply_hidden(r, 7, "NO_SUCH", on)
+    for to in [on.clone(), off.clone()] {
+        for id in ["IC_1", "PRR_1", "IC_2", "PRRC_1"] { assert s.apply_hidden(r, 7, id, to) }
+        assert s.thread(r, 7) is .Some(t) && t.events[0] is .Comment { comment: a } && hidden_as(a, to) && t.events[1] is .Review { comment: b, .. } && hidden_as(b, to)
+        assert s.look(q_events.clone()) is .Some(.Events { events: pe, .. }) && pe[0] is .Comment { comment: c } && hidden_as(c, to)
+        assert s.look(q_rt.clone()) is .Some(.ReviewThreads { threads: rts, .. }) && hidden_as(rts[0].comments[0], to)
     }
 }

@@ -27,6 +27,7 @@ priv fn read_issue_meta(v: std.json.Value) -> IssueMeta {
         labels: each(v, "labels.nodes") { l => read_label(l) },
         assignees: each(v, "assignableUsers.nodes") { a => read_actor(a, "") },
         milestones: each(v, "milestones.nodes") { m => MilestoneRef { id: text(m, "id"), number: count(m, "number"), title: text(m, "title"), due: epoch(text(m, "dueOn")) } },
+        types: [x.clone() for x in each(v, "issueTypes.nodes", { t => if has(t, "isEnabled") && !flag(t, "isEnabled") { IssueType { id: "", name: "" } } else { IssueType { id: text(t, "id"), name: text(t, "name"), color: text(t, "color") } } }) if !x.id.is_empty()],
     }
 }
 
@@ -182,7 +183,7 @@ priv fn read_repo(v: std.json.Value, extra_drafts: u64 = 0) -> RepoInfo {
     RepoInfo {
         id: RepoId { owner: text(v, "owner.login"), name: text(v, "name") },
         owner_avatar: text(v, "owner.avatarUrl"), about: text(v, "description"), homepage: text(v, "homepageUrl"),
-        is_private: flag(v, "isPrivate"), is_archived: flag(v, "isArchived"), has_issues: !has(v, "hasIssuesEnabled") || flag(v, "hasIssuesEnabled"), is_fork: flag(v, "isFork"), is_template: flag(v, "isTemplate"),
+        is_private: flag(v, "isPrivate"), is_archived: flag(v, "isArchived"), archived_at: epoch(text(v, "archivedAt")), has_issues: !has(v, "hasIssuesEnabled") || flag(v, "hasIssuesEnabled"), is_fork: flag(v, "isFork"), is_template: flag(v, "isTemplate"),
         parent: text(v, "parent.nameWithOwner"), stars: count(v, "stargazerCount"), forks: count(v, "forkCount"),
         watchers: count(v, "watchers.totalCount"), issues: count(v, "issues.totalCount"), pulls: count(v, "pullRequests.totalCount"),
         license, branch: text(v, "defaultBranchRef.name"),
@@ -651,6 +652,7 @@ priv fn read_reactions(v: std.json.Value) -> Vec<Reaction> {
             count: count(g, "reactors.totalCount"),
             kind,
             viewer_reacted: flag(g, "viewerHasReacted"),
+            who: [x.clone() for x in each(g, "reactors.nodes", { n => text(n, "login") }) if !x.is_empty()],
         }
     }
     for r in move all {
@@ -677,6 +679,8 @@ priv fn read_comment(v: std.json.Value) -> Comment {
         is_pending: text(v, "state") == "PENDING" || text(v, "pullRequestReview.state") == "PENDING",
         is_minimized,
         minimized_reason: if is_minimized { text(v, "minimizedReason") } else { "" },
+        can_minimize: flag(v, "viewerCanMinimize"),
+        can_unminimize: flag(v, "viewerCanUnminimize"),
         edited_at: epoch(text(v, "lastEditedAt")),
         editor: if has(v, "editor.login") { .Some(read_actor(v, "editor")) } else { .None },
     }
@@ -729,6 +733,8 @@ priv fn read_thread(v: std.json.Value, repo: RepoId) -> Thread {
         can_reopen: flag(v, "viewerCanReopen"),
         issue_type: if is_pull { "" } else { text(v, "issueType.name") },
         issue_type_color: if is_pull { "" } else { text(v, "issueType.color") },
+        can_type: !is_pull && flag(v, "viewerCanType"),
+        pinned: !is_pull && flag(v, "isPinned"),
         duplicate_of: if !is_pull && at(v, "duplicateOf") is .Some(d) { read_linked_issue(d, false) } else { .None },
         milestone_due: epoch(text(v, "milestone.dueOn")),
         milestone_closed: text(v, "milestone.state") == "CLOSED",
@@ -969,14 +975,14 @@ priv fn read_events(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull
 }
 
 /// A sentence being written, for one-line events.
-priv struct Say { text: Vec<Inline> = [] }
+struct Say { text: Vec<Inline> = [] }
 
-priv fn Say.plain(mut s: Say, t: str) { s.text.push(.Text { text: t.clone(), marks: 0, link: "" }) }
+fn Say.plain(mut s: Say, t: str) { s.text.push(.Text { text: t.clone(), marks: 0, link: "" }) }
 priv fn Say.bold(mut s: Say, t: str) { s.text.push(.Text { text: t.clone(), marks: BOLD, link: "" }) }
 priv fn Say.link(mut s: Say, t: str, to: str) { s.text.push(.Text { text: t.clone(), marks: BOLD, link: to.clone() }) }
 priv fn Say.code(mut s: Say, t: str) { s.text.push(.Text { text: t.clone(), marks: CODE, link: "" }) }
 priv fn Say.code_link(mut s: Say, t: str, to: str) { s.text.push(.Text { text: t.clone(), marks: CODE, link: to.clone() }) }
-priv fn Say.actor_link(mut s: Say, a: Actor) {
+fn Say.actor_link(mut s: Say, a: Actor) {
     let link = if a.login == "ghost" { "" } else { a.url() }
     s.text.push(.Text { text: a.login.clone(), marks: BOLD, link })
 }
@@ -1020,6 +1026,7 @@ priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull:
     let s = Say {}
     let sign: Sign = .Dot
     let dismissed: Option<Dismissal> = .None
+    let tally: Option<Tally> = .None
     match text(v, "__typename") {
         "IssueComment" => return .Some(.Comment { comment: read_comment(v) })
         "PullRequestReview" => {
@@ -1092,12 +1099,14 @@ priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull:
         "ReopenedEvent" => { sign = .Reopened; s.plain("reopened this") }
         "LabeledEvent" => {
             sign = .Tag
+            tally = .Some(.Label { add: true, name: text(v, "label.name"), color: color_of(text(v, "label.color")) })
             s.plain("added the ")
             s.text.push(.Chip { name: text(v, "label.name"), color: color_of(text(v, "label.color")) })
             s.plain(" label")
         }
         "UnlabeledEvent" => {
             sign = .Tag
+            tally = .Some(.Label { add: false, name: text(v, "label.name"), color: color_of(text(v, "label.color")) })
             s.plain("removed the ")
             s.text.push(.Chip { name: text(v, "label.name"), color: color_of(text(v, "label.color")) })
             s.plain(" label")
@@ -1105,12 +1114,14 @@ priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull:
         "AssignedEvent" => {
             sign = .Person
             let who = read_named_actor(v, "assignee")
+            tally = .Some(.Assignee { add: true, who: who.clone() })
             if who.login == text(v, "actor.login") { s.plain("self-assigned this") }
             else { s.plain("assigned "); s.actor_link(who) }
         }
         "UnassignedEvent" => {
             sign = .Person
             let who = read_named_actor(v, "assignee")
+            tally = .Some(.Assignee { add: false, who: who.clone() })
             if who.login == text(v, "actor.login") { s.plain("removed their assignment") }
             else { s.plain("unassigned "); s.actor_link(who) }
         }
@@ -1311,7 +1322,7 @@ priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull:
         "AutoMergeDisabledEvent" => { sign = .AutoMerge; s.plain("disabled auto-merge") }
         _ => return .None
     }
-    .Some(.Note { sign, by: read_actor(v, "actor"), at: epoch(text(v, "createdAt")), text: move s.text, dismissed })
+    .Some(.Note { sign, by: read_actor(v, "actor"), at: epoch(text(v, "createdAt")), text: move s.text, dismissed, tally: move tally })
 }
 
 priv fn read_review_thread(v: std.json.Value) -> ReviewThread {
