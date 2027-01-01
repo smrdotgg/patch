@@ -252,6 +252,8 @@ priv fn before_commit(list: Vec<patch.Commit>, i: u64, base: str) -> str {
 pub fn range_of(list: Vec<patch.Commit>, from: u64, to: u64, base: str, all: u64) -> str {
     if from == to { return list[from].sha.clone() }
     if from == 0 && to + 1 == list.len() && all <= list.len() { return "" }
+    // GitHub knows the commit before the first one only by this name.
+    if from == 0 { return "${patch.PULL_BASE}..${list[to].sha}" }
     let start = before_commit(list, from, base)
     if start.is_empty() { list[to].sha.clone() } else { "$start..${list[to].sha}" }
 }
@@ -262,6 +264,7 @@ pub fn commits_shown(list: Vec<patch.Commit>, commit: str, base: str) -> Option<
         return if commit_index(list, commit) is .Some(i) { .Some((i, i)) } else { .None }
     }
     let .Some(end) = commit_index(list, to) else { return .None }
+    if from == patch.PULL_BASE { return .Some((0, end)) }
     let low = std.text.ascii_lower_str(from)
     for i in 0..=end { if before_commit(list, i, base).starts_with(low) { return .Some((i, end)) } }
     .None
@@ -294,10 +297,12 @@ pub fn App.since_review(a: App, repo: patch.RepoId, number: u64) -> Option<str> 
 
 /// Whether what changed between the two ends of `commit` can't be told: the later one doesn't come after the other, or
 /// GitHub doesn't have that any more. That is so once a branch was force-pushed.
-pub fn App.is_range_apart(a: App, repo: patch.RepoId, commit: str) -> bool {
-    let .Some((base, head)) = patch.commit_range(commit) else { return false }
-    if base == patch.NO_COMMIT { return true }
-    if a.store.comparison(repo, base, head) is .Some(c) { return c.is_apart() }
+pub fn App.is_range_apart(a: App, repo: patch.RepoId, number: u64, commit: str) -> bool {
+    let .Some((start, _)) = patch.commit_range(commit) else { return false }
+    if start == patch.NO_COMMIT { return true }
+    let .Some((base, head)) = a.store.range_ends(repo, number, commit) else { return false }
+    // The base may have gone on since the branch left it.
+    if a.store.comparison(repo, base, head) is .Some(c) { return start != patch.PULL_BASE && c.is_apart() }
     a.store.error(.Compare { repo: repo.clone(), base, head }) is .Some(.NotFound)
 }
 
@@ -321,6 +326,7 @@ pub fn App.scope_words(a: App, repo: patch.RepoId, number: u64, commit: str) -> 
     if a.store.look(.PullCommits { repo: repo.clone(), number }) is .Some(.Commits { commits, .. }) && commits_shown(commits, commit, base) is .Some((i, k)) {
         return "Showing changes from ${patch.plural(k - i + 1, "commit", "commits")} (${patch.short_sha(commits[i].sha)}–${patch.short_sha(to)})"
     }
+    if from == patch.PULL_BASE { return "Showing changes up to ${patch.short_sha(to)}" }
     "Showing changes from ${patch.short_sha(from)} to ${patch.short_sha(to)}"
 }
 
@@ -343,7 +349,7 @@ pub fn App.size_object(a: App, f: patch.FileDiff) -> str {
     let .Some(t) = a.store.thread(repo, number) else { return "" }
     let .Some(p) = t.pull else { return "" }
     let is_gone = f.status == .Removed
-    let rev = if patch.commit_range(commit) is .Some((from, to)) { if is_gone { from } else { to } } else if commit.is_empty() { if is_gone { p.base_oid.clone() } else { p.head_oid.clone() } } else if is_gone { "$commit^" } else { commit.clone() }
+    let rev = if a.store.range_ends(repo, number, commit) is .Some((from, to)) { if is_gone { from } else { to } } else if commit.is_empty() { if is_gone { p.base_oid.clone() } else { p.head_oid.clone() } } else if is_gone { "$commit^" } else { commit.clone() }
     if rev.is_empty() { "" } else { "$rev:${f.path}" }
 }
 
@@ -402,8 +408,8 @@ pub fn App.file_note(a: App, f: patch.FileDiff) -> str {
 // The bars.
 
 /// The way from one file to the next, where they are shown one at a time.
-pub fn file_steps(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    if !a.is_single() { return }
+pub fn file_steps(a: App, l: Look, pinned: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    if !a.is_single() || !pinned && a.is_up() { return }
     let (at, n) = a.file_spot()
     for (name, sign, can, down) in [("Previous file", Icon.ChevronLeft, at > 1, false), ("Next file", .ChevronRight, at < n, true)] {
         if can { round_button(mut v, l, name, sign, true, .Plain { act: .StepFile { down } }) } else { round_face(mut v, l, name, sign, false) }
@@ -411,16 +417,32 @@ pub fn file_steps(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets
     }
 }
 
+/// Whether a button of the page is at the top of the window instead. Its place in the page stays empty then, as the page
+/// still shows a little of it under that bar. One whose menu is open stays, with the menu.
+pub fn App.is_up(a: App, menu: Menu = Menu.None) -> bool { a.is_files_pinned() && !(menu != .None && a.menu == menu && !a.is_menu_pinned()) }
+
+/// Whether that bar has room for these. Where it hasn't, they are only in the page.
+pub fn App.pins_single(a: App) -> bool { a.diff_w() >= 480.0 || !a.is_single() }
+pub fn App.pins_settings(a: App) -> bool { a.diff_w() >= (if a.is_single() { 600.0 } else { 480.0 }) }
+pub fn App.pins_progress(a: App) -> bool {
+    a.w - BAR_W - 48.0 >= 760.0 + if a.is_single() { 140.0 } else { 0.0 } + if a.pending_here().id.is_empty() { 0.0 } else { 90.0 }
+}
+
 /// Turns from one file at a time to all of them, and back.
-pub fn single_button(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+pub fn single_button(a: App, l: Look, pinned: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let on = a.is_single()
-    button(mut v, l, "single", .None, if on { "All files" } else { "Single file" }, .None, .Ghost, .Plain { act: .SingleFile { on: !on } })
+    let label = if on { "All files" } else { "Single file" }
+    if !pinned && a.is_up() && a.pins_single() { v.spacer("single-gap", .Fixed(button_w(mut v, .None, label, .None, .Ghost)), .Hug); return }
+    button(mut v, l, "single", .None, label, .None, .Ghost, .Plain { act: .SingleFile { on: !on } })
 }
 
 /// A button, and what it opens: how the lines are laid out, and what is left out.
 pub fn diff_settings(a: App, l: Look, pinned: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    let label = if a.diff_w() < 480.0 { "View" } else { "Diff settings" }
-    v.col("settings", ui.Box { w: .Fixed(button_w(mut v, .None, label, .Some(.TriangleDown), .Ghost)), h: .Fixed(32.0), align: .End }) { mut v =>
+    // At the top of the window it may be beside the steps from file to file too.
+    let label = if a.diff_w() < (if pinned && a.is_single() { 760.0 } else { 480.0 }) { "View" } else { "Diff settings" }
+    let w = button_w(mut v, .None, label, .Some(.TriangleDown), .Ghost)
+    if !pinned && a.is_up(.DiffSettings) && a.pins_settings() { v.spacer("settings-gap", .Fixed(w), .Hug); return }
+    v.col("settings", ui.Box { w: .Fixed(w), h: .Fixed(32.0), align: .End }) { mut v =>
         button(mut v, l, "Diff settings", .None, label, .Some(.TriangleDown), .Ghost, .Plain { act: .Pop { menu: .DiffSettings } })
         if a.menu != .DiffSettings || !a.menu_visible() || a.is_menu_pinned() != pinned { return }
         v.col("menu", ui.Box { w: .Fixed(220.0), pad: ui.Insets.all(8.0), style: menu_style(mut v, l) }) { mut v =>
@@ -472,12 +494,11 @@ pub fn files_pin(a: App, l: Look, w: f32, top: f32, mut v: ui.View<Do>) needs { 
             }
         }
         // Where there is little room, what isn't here is in the page.
-        let needs_w: f32 = 760.0 + if a.is_single() { 140.0 } else { 0.0 } + if a.pending_here().id.is_empty() { 0.0 } else { 90.0 }
-        if w - 48.0 >= needs_w { progress(a, l, p, mut v) }
+        if a.pins_progress() { progress(a, l, p, mut v) }
         v.space()
-        file_steps(a, l, mut v)
-        if a.diff_w() >= 480.0 || !a.is_single() { single_button(a, l, mut v) }
-        if a.diff_w() >= (if a.is_single() { 640.0 } else { 480.0 }) { diff_settings(a, l, true, mut v) }
+        file_steps(a, l, true, mut v)
+        if a.pins_single() { single_button(a, l, true, mut v) }
+        if a.pins_settings() { diff_settings(a, l, true, mut v) }
         review_button(a, l, true, mut v, room + FILES_BAR_H - 40.0 - 16.0)
     }
     v.col("line", ui.Box { w: .Fixed(w), h: .Fixed(0.0), style: raised(mut v, true) }) { mut v => rule(mut v, "r", l.border) }

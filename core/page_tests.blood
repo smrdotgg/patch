@@ -145,7 +145,7 @@ test "relative links on non-file pages resolve per RFC 3986 and route to Broken 
     assert pr_files.follow("greet.py") == .Some(.Broken { repo: .Some(r.clone()), url: "https://github.com/o/r/pull/2/greet.py" })
     assert pr_files.follow("files/greet.py") == .Some(.Broken { repo: .Some(r.clone()), url: "https://github.com/o/r/pull/2/files/greet.py" })
     assert pr_files.follow("commits") == .Some(.Thread { repo: r.clone(), number: 2, tab: .Commits })
-    assert pr_files.follow("commits/deadbeef") == .Some(.Thread { repo: r.clone(), number: 2, tab: .Commits })
+    assert pr_files.follow("commits/deadbeef") == .Some(.Thread { repo: r.clone(), number: 2, tab: .Files, commit: "deadbeef" })
     // Relative link containing an embedded URL in query still resolves instead of being dropped.
     assert issue.follow("greet.py?next=https://example.com/") == .Some(.Broken { repo: .Some(r.clone()), url: "https://github.com/o/r/issues/greet.py?next=https://example.com/" })
     assert issue.resolve_url("greet.py?next=https://example.com/") == "https://github.com/o/r/issues/greet.py?next=https://example.com/"
@@ -799,4 +799,58 @@ test "a page of stars that only GitHub knows keeps its address on page 1" {
         }
     }
     assert !patch.has_lost_cursor("", .All, "", .Default, "A", "") && !patch.has_lost_cursor("db", .All, "", .MostStars, "A", "") && !patch.has_lost_cursor("", .Sources, "", .Default, "", "")
+}
+
+test "GitHub's addresses of lists about one person lead to those lists" {
+    let r = patch.RepoId { owner: "a", name: "b" }
+    let cases: Vec<(str, bool, str, u64)> = [
+        ("pulls/assigned/mona", true, "is:open assignee:mona", 1), ("pulls/mentioned/mona", true, "is:open mentions:mona", 1), ("pulls/involves/mona", true, "is:open involves:mona", 1),
+        ("pulls/review-requested/mona", true, "is:open review-requested:mona", 1), ("pulls/created_by/mona", true, "is:open author:mona", 1), ("pulls/mona", true, "is:open author:mona", 1),
+        ("pulls/involves/@me", true, "is:open involves:@me", 1), ("pulls/mona_corp", true, "is:open author:mona_corp", 1), ("pulls/app%2Fdependabot", true, "is:open author:app/dependabot", 1), ("pulls/dependabot[bot]", true, "is:open author:app/dependabot", 1),
+        // To GitHub a number here is somebody's name.
+        ("pulls/15508", true, "is:open author:15508", 1),
+        ("issues/assigned/mona", false, "is:open assignee:mona", 1), ("issues/mentioned/mona", false, "is:open mentions:mona", 1), ("issues/created_by/mona", false, "is:open author:mona", 1),
+        ("pulls/mona?page=3", true, "is:open author:mona", 3), ("pulls/mona/", true, "is:open author:mona", 1),
+        ("pulls/mona?q=is%3Apr+is%3Aclosed&page=2", true, "is:closed author:mona", 2), ("pulls/involves/mona?q=is%3Aclosed+label%3Abug", true, "is:closed label:bug involves:mona", 1),
+        ("pulls/mona?q=is%3Apr+author%3Amona+is%3Aopen", true, "author:mona is:open", 1), ("issues/assigned/mona?q=is%3Aissue+sort%3Acreated-asc", false, "sort:created-asc assignee:mona", 1),
+    ]
+    for c in cases {
+        let want = patch.Page.Tickets { repo: r.clone(), pulls: c.1, search: c.2.clone(), page: c.3 }
+        for url in ["https://github.com/a/b/${c.0}", "github.com/a/b/${c.0}", "/a/b/${c.0}"] {
+            let got = patch.Page.typed(url)
+            if got != .Some(want.clone()) { std.r#test.fail_msg("$url: ${if got is .Some(p) { p.url() } else { "nothing" }}") }
+        }
+        // What it leads to has an address that leads back.
+        assert patch.Page.parse(want.url()) == .Some(want.clone())
+    }
+    // The others under `issues` are as they were.
+    assert patch.Page.parse("https://github.com/a/b/issues/12") == .Some(.Thread { repo: r.clone(), number: 12, tab: .Talk })
+    assert patch.Page.parse("https://github.com/a/b/issues/new") is .Some(.NewIssue { choose: false, .. }) && patch.Page.parse("https://github.com/a/b/issues/new/choose") is .Some(.NewIssue { choose: true, .. })
+    for odd in ["issues/mona", "issues/involves/mona", "issues/0", "pulls/unheard-of/mona", "pulls/a/b/c", "pulls/-mona", "issues/new/mona"] { assert patch.Page.typed("/a/b/$odd") is .None }
+}
+
+const FIRST: str = "a2e5d6dcf80c9b485e5da450ed7d2fa030e92f14"
+const LATER: str = "947c792241916d99b15d1ff2d265cdb9d8645c02"
+
+test "every address of a pull request's changes leads to Files changed, with the commits that GitHub shows there" {
+    let r = patch.RepoId { owner: "o", name: "r" }
+    let cases: Vec<(str, str)> = [
+        ("files", ""), ("changes", ""),
+        ("commits/$FIRST", FIRST), ("commits/$LATER", LATER), ("changes/$LATER", LATER),
+        ("files/$LATER", "BASE..$LATER"), ("files/BASE..$LATER", "BASE..$LATER"), ("changes/BASE..$LATER", "BASE..$LATER"), ("changes/BASE..$FIRST", "BASE..$FIRST"),
+        ("files/$FIRST..$LATER", "$FIRST..$LATER"), ("changes/$FIRST..$LATER", "$FIRST..$LATER"),
+    ]
+    for c in cases {
+        let want = patch.Page.Thread { repo: r.clone(), number: 34, tab: .Files, commit: c.1.clone() }
+        for tail in ["", "?w=1", "#diff-abc"] {
+            let got = patch.Page.parse("https://github.com/o/r/pull/34/${c.0}$tail")
+            if got != .Some(want.clone()) { std.r#test.fail_msg("${c.0}$tail: ${if got is .Some(p) { p.url() } else { "nothing" }}") }
+        }
+        assert patch.Page.parse(want.url()) == .Some(want.clone())
+    }
+    // What goes out: one commit by itself, whichever it is, and a range as one.
+    for x in [("", "files"), (FIRST, "commits/$FIRST"), (LATER, "commits/$LATER"), ("$FIRST..$LATER", "files/$FIRST..$LATER"), ("BASE..$LATER", "files/BASE..$LATER")] {
+        assert patch.Page.Thread { repo: r.clone(), number: 34, tab: .Files, commit: x.0.clone() }.url() == "https://github.com/o/r/pull/34/${x.1}"
+    }
+    for odd in ["commits/BASE..$LATER", "commits/$FIRST..$LATER", "files/$FIRST..BASE", "files/BASE", "files/BASE..", "files/HEAD..$LATER", "checks/$LATER"] { assert patch.Page.parse("https://github.com/o/r/pull/34/$odd") is .None }
 }

@@ -91,6 +91,9 @@ pub enum Query {
     PullViewed { repo: RepoId, number: u64 }
     /// The review that the person is writing, and the last one they sent.
     OwnReview { repo: RepoId, number: u64, viewer: str }
+    /// How many checks of each pull request in a list count, by its GraphQL id and what the list said of them, so that it is
+    /// another question once that changes.
+    TicketChecks { repo: RepoId, pulls: Vec<(str, str)> }
     /// How large files are. Each of `objects` is a commit and a path in it, like `abc123:img/a.png`.
     FileSizes { repo: RepoId, objects: Vec<str> }
     /// The checks and statuses of one commit.
@@ -161,6 +164,8 @@ pub enum Answer {
     /// By path.
     Viewed { files: Map<str, ViewedState> }
     OwnReview { review: OwnReview }
+    /// How many went well and how many there are, by pull request.
+    TicketChecks { counts: Map<str, (u64, u64)> }
     /// In bytes, by object.
     FileSizes { sizes: Map<str, u64> }
     Workflows { workflows: Vec<Workflow> }
@@ -230,6 +235,7 @@ pub fn Query.key(q: Query) -> str {
         .MoreChecks { repo, number, sha, after } => "more-checks ${repo.slug()} $number $sha $after"
         .PullViewed { repo, number } => "pull-viewed ${repo.slug()} $number"
         .OwnReview { repo, number, viewer } => "own-review ${repo.slug()} $number $viewer"
+        .TicketChecks { repo, pulls } => "ticket-checks ${repo.slug()} ${std.text.join(["${x.0} ${x.1}" for x in pulls], "\n")}"
         .FileSizes { repo, objects } => "file-sizes ${repo.slug()} ${std.text.join(objects, "\n")}"
         .CommitStatus { repo, sha } => "commit-status ${repo.slug()} $sha"
         .Workflows { repo } => "workflows ${repo.slug()}"
@@ -411,6 +417,23 @@ priv fn read_checks(repo: RepoId, number: u64, first: std.json.Value, name: str,
     // Pages may miss some when checks come and go between them.
     if is_start && !is_cut && checks.len() > 0 && checks[checks.len() - 1].onward is .Some(o) && o.rollup.total() > checks.len() { is_cut = true }
     .Checks { checks, is_cut }
+}
+
+/// The most checks of a pull request that are looked at to count them in a list. GitHub gives no more at once.
+pub const MAX_COUNTED_CHECKS: u64 = 100
+
+/// Counts the checks of pull requests without the runs that others came after.
+priv fn run_ticket_checks(ids: Vec<str>) -> Answer needs { GitHub } fails { ApiError } {
+    let list = std.text.join([quoted(x) for x in ids], ",")
+    let v = ask(.Graph { query: "query{nodes(ids:[$list]){...on PullRequest{id commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:$MAX_COUNTED_CHECKS){pageInfo{hasNextPage} nodes{__typename ...on CheckRun{name status conclusion startedAt checkSuite{app{name} workflowRun{databaseId event workflow{databaseId name}}}} ...on StatusContext{context state}}}}}}}}}}", vars: [] })?
+    let counts: Map<str, (u64, u64)> = Map.new()
+    for (id, some) in move each(v, "data.nodes", { p => (text(p, "id"), each(p, "commits.nodes", { c =>
+        let at = "commit.statusCheckRollup"
+        let none: (u64, u64) = (0, 0)
+        // More came since the list did.
+        if flag(c, "$at.contexts.pageInfo.hasNextPage") { none } else { count_listed(each(c, "$at.contexts.nodes", { x => read_check(x) }), Check.read(text(c, "$at.state"), "")) }
+    })) }) { for n in some { if n.1 > 0 { counts.insert(id.clone(), n) } } }
+    .TicketChecks { counts }
 }
 
 /// A path for a URL: each part encoded, the slashes kept.
@@ -962,6 +985,7 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             .Viewed { files }
         }
         .OwnReview { repo, number, viewer } => run_own_review(repo, number, viewer)?
+        .TicketChecks { pulls, .. } => run_ticket_checks([x.0.clone() for x in pulls])?
         .FileSizes { repo, objects } => run_sizes(repo, objects)?
         .CommitStatus { repo, sha } => {
             let v = ask(graph(repo, commit_status_query(sha, "")))?
@@ -1965,7 +1989,7 @@ priv const MILESTONE_HEAD: str = "number title description state dueOn progressP
 /// What a list shows of an issue, and of a pull request. The labels and the people are as many as GitHub allows, since changing
 /// several at once goes by what each has.
 priv const LISTED_ISSUE: str = "id repository{nameWithOwner} number title issueState:state stateReason author{...A} createdAt closedAt labels(first:100){nodes{name color}} assignees(first:10){nodes{login name avatarUrl(size:80)}} comments{totalCount} milestone{title} closedByPullRequestsReferences(first:10,includeClosedPrs:true){totalCount} issueType{id name color} subIssuesSummary{total completed percentCompleted} blockedBy(first:1){totalCount} issueDependenciesSummary{blockedBy} status{$STATUS}"
-priv const LISTED_PULL: str = "id repository{nameWithOwner} number title prState:state isDraft author{...A} createdAt closedAt mergedAt reviewDecision labels(first:100){nodes{name color}} assignees(first:10){nodes{login name avatarUrl(size:80)}} totalCommentsCount milestone{title} closingIssuesReferences(first:1){totalCount} stack{size} stackEntry{position} commits(last:1){nodes{commit{statusCheckRollup{state contexts{totalCount checkRunCountsByState{state count} statusContextCountsByState{state count}}}}}}"
+priv const LISTED_PULL: str = "id repository{nameWithOwner} number title prState:state isDraft isArchived author{...A} createdAt closedAt mergedAt reviewDecision labels(first:100){nodes{name color}} assignees(first:10){nodes{login name avatarUrl(size:80)}} totalCommentsCount milestone{title} closingIssuesReferences(first:1){totalCount} stack{size} stackEntry{position} commits(last:1){nodes{commit{statusCheckRollup{state contexts{totalCount checkRunCountsByState{state count} statusContextCountsByState{state count}}}}}}"
 
 /// What is asked for together with a page of a list.
 priv struct ListExtras { active: bool, pinned: bool, milestone: bool }

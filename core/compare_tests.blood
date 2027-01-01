@@ -105,6 +105,32 @@ test "a comparison says which commits and files differ" {
     assert odd is .Err(.Refused { .. })
 }
 
+/// A commit by `name <email>`, with the login of who GitHub knows that address to be, if any.
+fn by(name: str, email: str, login: str = "", message: str = "Work") -> str {
+    "{\"sha\":\"$name$email\",\"commit\":{\"message\":\"$message\",\"author\":{\"name\":\"$name\",\"email\":\"$email\",\"date\":\"2027-01-01T09:00:00Z\"},\"committer\":{\"name\":\"GitHub\",\"email\":\"noreply@github.com\"}},\"author\":${if login.is_empty() { "null" } else { "{\"login\":\"$login\",\"avatar_url\":\"\"}" }},\"parents\":[]}"
+}
+
+test "contributors are counted by address, along with co-authors, as on GitHub" {
+    let also = "Work\\n\\nCo-authored-by: Hu Bot <Hubot@x.test>"
+    let cases: Vec<(Vec<str>, u64)> = [
+        // Somebody who writes from two addresses is two, as in smrdotgg/patch's main...preview.
+        ([by("mona", "mona@x.test", "mona"), by("mona", "mona@home.test", "mona")], 2),
+        // The same address is the same person, however it is written, whoever GitHub takes that for.
+        ([by("mona", "mona@x.test", "mona"), by("Mona L", "MONA@x.test")], 1),
+        // Who only put it in place isn't one.
+        ([by("mona", "mona@x.test", "mona")], 1),
+        // Co-authors are, each once.
+        ([by("mona", "mona@x.test", "mona", also), by("zed", "zed@x.test", "", also), by("hubot", "hubot@x.test", "hubot")], 3),
+        // Without an address it is the name.
+        ([by("mona", ""), by("zed", ""), by("zed", "")], 2),
+        ([], 0),
+    ]
+    for (list, n) in cases {
+        let (_, got) = ask(.Compare { repo: repo(), base: "main", head: "x" }, [said("ahead", 3, 0, std.text.join(list, ","), "")])
+        assert got is .Ok(.Comparison { comparison }) && comparison.contributors() == n
+    }
+}
+
 test "a pull request starts with the title of its only commit, or with the name of its branch" {
     let (_, one) = ask(.Compare { repo: repo(), base: "main", head: "x" }, [said("ahead", 1, 0, COMMIT, "")])
     let (_, two) = ask(.Compare { repo: repo(), base: "main", head: "x" }, [said("ahead", 2, 0, "$COMMIT,$OTHER", "")])
@@ -308,4 +334,35 @@ test "the answers about a comparison come back from the disk as they were" {
     let q = patch.Query.Compare { repo: repo(), base: "main", head: "x" }
     let replies: Vec<patch.RecordedReply> = [.Ok { bytes: std.bytes.of_str(said("ahead", 1, 0, COMMIT, "")) }]
     assert patch.replay_query(q, replies) is .Some(.Comparison { comparison }) && comparison.total == 1 && comparison.commits[0].is_verified
+}
+
+/// A check as GitHub lists it: its name, how it ended, the run it is of, the workflow and what started that.
+fn a_check(name: str, run: u64, ended: str = "SUCCESS", workflow: u64 = 1, event: str = "push") -> str {
+    "{\"__typename\":\"CheckRun\",\"name\":\"$name\",\"status\":\"COMPLETED\",\"conclusion\":\"$ended\",\"startedAt\":null,\"checkSuite\":{\"app\":{\"name\":\"GitHub Actions\"},\"workflowRun\":{\"databaseId\":$run,\"event\":\"$event\",\"workflow\":{\"databaseId\":$workflow,\"name\":\"CI\"}}}}"
+}
+
+test "the checks of a list are counted without the runs that others came after" {
+    let cases: Vec<(str, bool, Vec<str>, Option<(u64, u64)>)> = [
+        // A job that ran again is one, and one that only the earlier run had isn't there any more, as in GitHub's lists.
+        ("SUCCESS", false, [a_check("build", 5), a_check("old", 5), a_check("build", 6), a_check("lint", 6)], .Some((2, 2))),
+        // What another event or workflow started is beside it.
+        ("SUCCESS", false, [a_check("build", 5), a_check("build", 6, "SUCCESS", 1, "pull_request"), a_check("build", 4, "SUCCESS", 2)], .Some((3, 3))),
+        ("FAILURE", false, [a_check("build", 5), a_check("build", 6, "FAILURE"), a_check("docs", 6, "SKIPPED"), "{\"__typename\":\"StatusContext\",\"context\":\"cla\",\"state\":\"SUCCESS\"}"], .Some((2, 3))),
+        // GitHub says that it failed, which only the earlier run tells why.
+        ("FAILURE", false, [a_check("old", 5, "FAILURE"), a_check("build", 6)], .Some((1, 2))),
+        // More than GitHub gives at once can't be counted, and nothing isn't counted.
+        ("SUCCESS", true, [a_check("build", 5)], .None),
+        ("SUCCESS", false, [], .None),
+    ]
+    for (state, more, list, want) in cases {
+        let q = patch.Query.TicketChecks { repo: repo(), pulls: [("PR_1", "4/4 Success"), ("PR_2", "")] }
+        let answer = "{\"data\":{\"nodes\":[{\"id\":\"PR_1\",\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"$state\",\"contexts\":{\"pageInfo\":{\"hasNextPage\":$more},\"nodes\":[${std.text.join(list, ",")}]}}}}]}},{\"id\":\"PR_2\",\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":null}}]}},null]}}"
+        let (asked, got) = ask(q, [answer])
+        assert asked.len() == 1 && asked[0].contains("nodes(ids:[\"PR_1\",\"PR_2\"])")
+        let .Ok(.TicketChecks { counts }) = got else { assert false; return }
+        assert counts.lookup("PR_1") == want && counts.lookup("PR_2") is .None
+    }
+    // It is another question once the list says something else of them.
+    let (one, two) = (patch.Query.TicketChecks { repo: repo(), pulls: [("PR_1", "1/2 Running")] }.key(), patch.Query.TicketChecks { repo: repo(), pulls: [("PR_1", "2/2 Success")] }.key())
+    assert one != two && one.starts_with("ticket-checks a/b ")
 }
