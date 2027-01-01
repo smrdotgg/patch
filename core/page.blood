@@ -34,11 +34,14 @@ pub enum Page {
         /// The order on the Stars tab, which has other ones than `sort`.
         star_sort: StarSort = .Default
         /// The star that the page comes after or before, as GitHub names it. Nobody counted the pages up to an
-        /// address with one of these, and `page` is 0 there.
+        /// address with one of these, and `page` is 0 there. In an order or of a type whose pages only GitHub knows
+        /// this is page 1, and what the address had is kept for the way back: see `has_lost_cursor`.
         after: str = ""
         before: str = ""
         /// What the address of a Stars tab has in `type=` that can't be told from what GitHub's API says.
         odd_type: str = ""
+        /// The year of a person's contributions on their overview, or 0 for the last twelve months.
+        year: u32 = 0
     }
     /// A folder. `rev` empty means the default branch.
     Code { repo: RepoId, rev: str, path: str }
@@ -100,7 +103,7 @@ pub fn Page.url(p: Page) -> str {
             std.url.encode_component(mut q, search)
             "$site/search?type=repositories&q=$q"
         }
-        .Notifications { folder, read, reason, repo, search, .. } => {
+        .Notifications { folder, read, reason, repo, search, page, .. } => {
             let parsed = parse_notification_query(search)
             let eff_folder = parsed.folder ?? folder
             let eff_read = parsed.read ?? read
@@ -118,11 +121,10 @@ pub fn Page.url(p: Page) -> str {
             if !rsn.is_empty() { tokens.push(rsn) }
             if !eff_repo.is_empty() { tokens.push("repo:$eff_repo") }
             for t in parsed.terms { tokens.push(t.clone()) }
-            if tokens.len() == 0 { "$site/notifications" } else {
-                let q = ""
-                std.url.encode_component(mut q, std.text.join(tokens, " "))
-                "$site/notifications?query=$q"
-            }
+            let parts: Vec<str> = []
+            if page > 1 { push_param(mut parts, "after", offset_cursor((page - 1) * NOTIFICATIONS_PAGE_SIZE)) }
+            push_param(mut parts, "query", std.text.join(tokens, " "))
+            if parts.len() == 0 { "$site/notifications" } else { "$site/notifications?${std.text.join(parts, "&")}" }
         }
         .Profile { org_hint, .. } => p.profile_url(org_hint)
         .Code { repo, rev, path } => {
@@ -178,12 +180,14 @@ pub fn profile_web_url(
     after: str = "",
     before: str = "",
     odd_type: str = "",
+    year: u32 = 0,
 ) -> str {
     let site = "https://github.com"
     match tab {
         // An organization's has its latest repositories, which can be filtered right there.
         .Overview => {
             let parts: Vec<str> = []
+            if year > 0 && !is_org { parts.push("tab=overview&from=$year-01-01&to=$year-12-31") }
             push_param(mut parts, "q", if sort != .Pushed && has_sort_qualifier(search) { strip_sort_qualifiers(search) } else { search.clone() })
             push_param(mut parts, "type", repo_type.param())
             push_param(mut parts, "language", language)
@@ -195,9 +199,9 @@ pub fn profile_web_url(
         // first page.
         .Stars => {
             let parts: Vec<str> = []
-            if has_star_offsets(search, language) {
+            if has_star_search(search, language) {
                 if page > 1 && odd_type.is_empty() { push_param(mut parts, "after", offset_cursor((page - 1) * PROFILE_REPOS_PER_PAGE)) }
-            } else if has_star_cursors(search, repo_type, language, star_sort) && odd_type.is_empty() {
+            } else if (has_star_cursors(search, repo_type, language, star_sort) || page <= 1) && odd_type.is_empty() {
                 if !after.is_empty() { push_param(mut parts, "after", after) } else { push_param(mut parts, "before", before) }
             }
             parts.push("tab=stars")
@@ -293,18 +297,20 @@ pub fn profile_web_url(
     }
 }
 
-/// Whether GitHub's pages of someone's stars go by offset.
-priv fn has_star_offsets(search: str, language: str) -> bool { !search.trim().is_empty() || !language.trim().is_empty() }
-
 /// Whether the pages of someone's stars go by the cursors that the API has too: when they are all there, the latest first.
 pub fn has_star_cursors(search: str, repo_type: RepoTypeFilter, language: str, star_sort: StarSort) -> bool {
     !has_star_filter(search, repo_type, language) && star_sort.effective(false) == .RecentlyStarred
 }
 
+/// Whether an address of GitHub's led to a page of stars that can't be found here, so that the first one shows.
+pub fn has_lost_cursor(search: str, repo_type: RepoTypeFilter, language: str, star_sort: StarSort, after: str, before: str) -> bool {
+    !(after.is_empty() && before.is_empty()) && !has_star_search(search, language) && !has_star_cursors(search, repo_type, language, star_sort)
+}
+
 /// Whether a page after the first has an address that leads to the first one, as GitHub's API doesn't say what comes
 /// after it in such an order or of such a type.
 pub fn stars_open_first(search: str, repo_type: RepoTypeFilter, language: str, star_sort: StarSort, page: u64) -> bool {
-    page > 1 && !has_star_offsets(search, language) && !has_star_cursors(search, repo_type, language, star_sort)
+    page > 1 && !has_star_search(search, language) && !has_star_cursors(search, repo_type, language, star_sort)
 }
 
 priv fn offset_cursor(offset: u64) -> str { std.enc.base64_str("cursor:$offset", .Standard) }
@@ -315,6 +321,14 @@ priv fn cursor_offset(cursor: str) -> u64 {
     let words = std.text.from_utf8_lossy(bytes)
     if !words.starts_with("cursor:") { return 0 }
     std.num.parse_u64(words[7..words.len()].clone()) ?? 0
+}
+
+/// The page that an address with such cursors is for. Before the 31st of 30 a page is the first one, which ends with
+/// the 30th. An address with both goes by `after`.
+priv fn page_at_cursor(after: str, before: str, per_page: u64) -> u64 {
+    if !after.is_empty() { return cursor_offset(after) / per_page + 1 }
+    let back = cursor_offset(before)
+    if back > 0 { std.num.max((back - 1) / per_page, 1) } else { 1 }
 }
 
 /// Adds `name=value` to a query, or nothing for an empty value.
@@ -328,7 +342,7 @@ priv fn push_param(mut parts: Vec<str>, name: str, value: str) {
 /// Its address on github.com, accounting for whether a loaded Profile page is an organization.
 pub fn Page.profile_url(p: Page, is_org: bool) -> str {
     match p {
-        .Profile { login, tab, search, repo_type, language, sort, page, org_hint, star_sort, after, before, odd_type } => profile_web_url(login, is_org || org_hint, tab, search, repo_type, language, sort, page, star_sort, after, before, odd_type)
+        .Profile { login, tab, search, repo_type, language, sort, page, org_hint, star_sort, after, before, odd_type, year } => profile_web_url(login, is_org || org_hint, tab, search, repo_type, language, sort, page, star_sort, after, before, odd_type, year)
         _ => p.url()
     }
 }
@@ -614,6 +628,9 @@ pub fn comment_permalink(repo: RepoId, number: u64, is_pull: bool, target: Comme
     }
 }
 
+/// No inbox that can be loaded has this many pages.
+priv const MAX_NOTIFICATIONS_PAGE: u64 = 1_000
+
 priv fn read_notifications_address(p: Vec<str>, query: str) -> Option<Page> {
     let folder: NotificationFolder = .Inbox
     let read: NotificationReadFilter = .All
@@ -626,6 +643,7 @@ priv fn read_notifications_address(p: Vec<str>, query: str) -> Option<Page> {
     let repo = ""
     let search = ""
     let page: u64 = 1
+    let (after, before) = ("", "")
     if !query.is_empty() {
         for pair in query.split("&") {
             if pair.is_empty() { continue }
@@ -641,6 +659,8 @@ priv fn read_notifications_address(p: Vec<str>, query: str) -> Option<Page> {
                     let n = std.num.parse_u64(v) ?? 0
                     if n >= 1 { page = n }
                 }
+                "after" => after = v.trim()
+                "before" => before = v.trim()
                 "query" => {
                     let parsed = parse_notification_query(v)
                     if parsed.folder is .Some(f) { folder = f }
@@ -654,7 +674,8 @@ priv fn read_notifications_address(p: Vec<str>, query: str) -> Option<Page> {
         }
     }
     if folder == .Done { read = .All }
-    .Some(.Notifications { folder, read, reason, repo, search, page })
+    if !after.is_empty() || !before.is_empty() { page = page_at_cursor(after, before, NOTIFICATIONS_PAGE_SIZE) }
+    .Some(.Notifications { folder, read, reason, repo, search, page: std.num.clamp(page, 1, MAX_NOTIFICATIONS_PAGE) })
 }
 
 /// Parses a GitHub web address (such as `https://github.com/notifications` or `https://github.com/a/b/issues/1`) into a `Page`.
@@ -725,6 +746,24 @@ priv struct ProfileParams {
     kind: str = ""
     after: str = ""
     before: str = ""
+    from: str = ""
+    to: str = ""
+}
+
+/// The year that the whole of a range of dates like `2025-12-01` is in, as GitHub links to one by any part of it. 0 when
+/// there is none, or when that is before there was GitHub.
+priv fn year_of_range(from: str, to: str) -> u32 {
+    let year = year_of_date(from)
+    if year < 2008 || !to.is_empty() && year_of_date(to) != year { 0 } else { year }
+}
+
+priv fn year_of_date(date: str) -> u32 {
+    if date.len() != 10 { return 0 }
+    for i in 0..10u64 {
+        let c = date.byte(i)
+        if i == 4 || i == 7 { if c != '-' { return 0 } } else if c < '0' || c > '9' { return 0 }
+    }
+    (std.num.parse_u64(date[0..4].clone()) ?? 0).to_u32()
 }
 
 /// The Stars tab as GitHub shows it at such an address.
@@ -732,14 +771,13 @@ priv fn read_stars_address(login: str, x: ProfileParams) -> Page {
     let (repo_type, odd_type) = parse_star_type(x.kind)
     let first = Page.Profile { login: login.clone(), tab: .Stars, search: x.search.clone(), repo_type, language: x.language.clone(), star_sort: x.star_sort, odd_type: odd_type.clone() }
     if !odd_type.is_empty() { return first }
-    if has_star_offsets(x.search, x.language) {
-        // Before the 31st is the first page, which ends with the 30th.
-        let back = cursor_offset(x.before)
-        let page = if !x.after.is_empty() { cursor_offset(x.after) / PROFILE_REPOS_PER_PAGE + 1 } else if back > 0 { (back - 1) / PROFILE_REPOS_PER_PAGE } else { 1 }
+    if has_star_search(x.search, x.language) {
+        let page = page_at_cursor(x.after, x.before, PROFILE_REPOS_PER_PAGE)
         return .Profile { login: login.clone(), tab: .Stars, search: x.search.clone(), repo_type, language: x.language.clone(), star_sort: x.star_sort, page: std.num.clamp(page, 1, MAX_PROFILE_REPOS_PAGE) }
     }
-    if x.after.is_empty() && x.before.is_empty() || !has_star_cursors(x.search, repo_type, x.language, x.star_sort) { return first }
-    .Profile { login: login.clone(), tab: .Stars, star_sort: x.star_sort, page: 0, after: x.after.clone(), before: if x.after.is_empty() { x.before.clone() } else { "" } }
+    if x.after.is_empty() && x.before.is_empty() { return first }
+    let page: u64 = if has_star_cursors(x.search, repo_type, x.language, x.star_sort) { 0 } else { 1 }
+    .Profile { login: login.clone(), tab: .Stars, repo_type, star_sort: x.star_sort, page, after: x.after.clone(), before: if x.after.is_empty() { x.before.clone() } else { "" } }
 }
 
 /// Reads a URL tail's query string (ignoring any `#fragment`).
@@ -764,6 +802,8 @@ priv fn profile_query_params(tail: str) -> ProfileParams {
             "type" => { out.repo_type = RepoTypeFilter.parse(val); out.kind = val }
             "after" => out.after = val.trim()
             "before" => out.before = val.trim()
+            "from" => out.from = val.trim()
+            "to" => out.to = val.trim()
             "language" => out.language = val.trim().clone()
             "sort" => { out.sort = RepoSort.parse(val); out.star_sort = StarSort.parse(val) }
             "page" => {
@@ -785,7 +825,7 @@ priv fn read_address(tail: str) -> Option<Page> {
         if !is_profile_login(p[0]) { return .None }
         let x = profile_query_params(tail)
         return match x.tab {
-            "" | "overview" => .Some(.Profile { login: p[0].clone(), tab: .Overview, search: x.search, repo_type: x.repo_type, language: x.language, sort: x.sort })
+            "" | "overview" => .Some(.Profile { login: p[0].clone(), tab: .Overview, search: x.search, repo_type: x.repo_type, language: x.language, sort: x.sort, year: year_of_range(x.from, x.to) })
             "repositories" => .Some(.Profile { login: p[0].clone(), tab: .Repositories, search: x.search, repo_type: x.repo_type, language: x.language, sort: x.sort, page: x.page })
             "stars" => .Some(read_stars_address(p[0], x))
             _ => .None
@@ -920,8 +960,9 @@ priv fn push_wave1_wants(p: Page, s: Store, mut out: Vec<Query>) {
                 out.push(all_notifications_query())
             }
         }
-        .Profile { login, tab, search, repo_type, language, sort, page, star_sort, after, before, odd_type, .. } => {
+        .Profile { login, tab, search, repo_type, language, sort, page, star_sort, after, before, odd_type, year, .. } => {
             out.push(.Profile { login: login.clone() })
+            if tab == .Overview && year > 0 { out.push(.ProfileContributions { login: login.clone(), year }) }
             match tab {
                 // What a filter finds among an organization's repositories. A person's page doesn't have that.
                 .Overview => if has_repo_filter(search, repo_type, language, sort) && !(s.profile(login) is .Some(prof) && prof.kind == .User) {
