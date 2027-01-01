@@ -268,10 +268,12 @@ pub enum Do {
     SpendPress { down: bool }
     /// Explicit user scroll interaction releases an active deep-link reveal pin.
     UnpinReveal
+    /// Select issues or pull requests in a list, and change those that are.
+    Bulk { act: BulkAct }
 }
 
 @derive(Copy, Eq)
-pub enum Menu { None, Refs, Clone, State, App, Theme, Network, Shortcuts, Assignees, Labels, Reviewers, Milestone, Type, Lock, MergeMethod, CloseReason, Duplicate, Comment, Hide, React, Review, PullCommits, CommitChecks, PullBaseRepo, PullBase, PullHeadRepo, PullHead, PullKind, NotifRepos, NotifReason, RepoType, RepoLanguage, RepoSort }
+pub enum Menu { None, Refs, Clone, State, App, Theme, Network, Shortcuts, Assignees, Labels, Reviewers, Milestone, Type, Lock, MergeMethod, CloseReason, Duplicate, Comment, Hide, React, Review, PullCommits, CommitChecks, PullBaseRepo, PullBase, PullHeadRepo, PullHead, PullKind, NotifRepos, NotifReason, RepoType, RepoLanguage, RepoSort, List { part: ListMenu } }
 
 @derive(Copy, Eq)
 pub enum Field { GoTo, Ref, File, Search, Title, Pick, DiffFilter, ThreadTitle, MergeTitle, PullTitle }
@@ -507,6 +509,8 @@ pub struct App {
     /// Original unsplit page retained after eager canonicalization from a cached/disk-hydrated
     /// `Query.ResolveRef` answer until fresh network revalidation settles.
     pub resolve_origin: Option<patch.Page> = .None
+    /// What is selected in a list of issues or pull requests.
+    pub bulk: Bulk = Bulk {}
 }
 
 @derive(Copy, Eq)
@@ -585,6 +589,7 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.trouble = Trouble {}
     a.follows.clear()
     a.follow_trouble = FollowTrouble {}
+    a.bulk = Bulk {}
     a.contribution_year = 0
     a.day_pointed = ""
     a.day_kept = ""
@@ -684,6 +689,7 @@ pub fn App.page_wants(a: App) -> Vec<patch.Query> {
     // Without a cache the colors of labels are only there for as long as they are wanted, and saving them needs those.
     if a.page is .Thread { repo, number, .. } && (a.menu.part() is .Some(_) || a.cache_disabled && a.is_recasting(repo, number)) { qs.push(.IssueMeta { repo: repo.clone() }) }
     if a.page is .Thread { repo, .. } && a.menu == .Duplicate { qs.push(.TicketRefs { repo: repo.clone() }) }
+    a.push_list_wants(mut qs)
     // The bell on the top bar is on every page.
     if !a.is_signed_out() { qs.push(.Notifications { all: false, participating: false, repo: "", pages: a.notif_page_limit() }) }
     // On the Notifications view, also request batched subject enrichment for the visible page
@@ -743,6 +749,7 @@ pub fn App.menu_visible(a: App) -> bool {
         .Review | .PullCommits | .CommitChecks => !a.is_signed_out() && a.review_menu_visible()
         .NotifRepos | .NotifReason => !a.is_signed_out() && a.page is .Notifications { .. } && !a.has_inbox_side()
         .RepoType | .RepoLanguage | .RepoSort => !a.is_signed_out() && (a.has_repo_controls() || a.profile_tab() == .Some(.Stars))
+        .List { part } => !a.is_signed_out() && a.list_menu_visible(part)
     }
 }
 
@@ -926,6 +933,7 @@ pub fn App.go(mut a: App, move page: patch.Page) {
             a.search_words = search.clone()
             a.ask()
         }
+        if a.page is .Tickets { search, .. } { a.search_words = search.clone() }
         if a.page is .Thread { target, .. } && target != .None {
             a.pending_target = target
             a.clear_reveal_pin()
@@ -1002,6 +1010,7 @@ pub fn App.set_menu(mut a: App, menu: Menu) {
     if a.menu == .App && menu != .App { a.auth_error = "" }
     if a.menu == .Shortcuts && menu != .Shortcuts { a.stop_recording(); a.pad_behind = .None }
     if a.picks.menu != .None && a.picks.menu != menu { a.send_picks() }
+    if a.bulk.menu != .None && a.bulk.menu != menu { a.send_bulk_wants() }
     a.menu = menu
     a.throttle_open = false
     // A text behind it that is no longer drawn can't let go of the selection itself.
@@ -1061,6 +1070,7 @@ pub fn App.arrive(mut a: App, keep_notif: bool = false, clear_target: bool = fal
         a.inbox.confirm_mark_all = false
     }
     a.follow_trouble = FollowTrouble {}
+    a.drop_picked()
     a.contribution_year = 0
     a.day_pointed = ""
     a.day_kept = ""
@@ -1183,6 +1193,7 @@ pub fn App.act(mut a: App, move act: Do) {
                 a.inbox.clear_selection()
                 return
             }
+            if !a.picked_tickets().is_empty() && !a.is_floating() { a.drop_picked(); return }
             a.set_menu(.None)
             a.confirm = false
             a.go_words = ""
@@ -1507,6 +1518,7 @@ pub fn App.act(mut a: App, move act: Do) {
         .DragRoll => a.roll.dragged = true
         .SpendPress { down } => a.spend_press(down)
         .UnpinReveal => a.clear_reveal_pin()
+        .Bulk { act } => a.bulk_act(move act)
     }
 }
 
@@ -1557,7 +1569,7 @@ priv fn App.submit(mut a: App, field: Field) {
         }
         .Search => {
             let words = a.search_words.trim()
-            if a.page is .Tickets { repo, pulls, .. } { a.go(.Tickets { repo: repo.clone(), pulls, search: words, page: 1 }) }
+            if a.page is .Tickets { repo, pulls, .. } { a.go(patch.tickets_page(repo, pulls, words, 1)) }
             else if a.page is .Notifications { .. } { a.submit_notification_search() }
             else if a.page is .Home { .. } {
                 if patch.Page.typed(words) is .Some(page) { a.go(page) } else { a.go(.Home { search: words }) }
@@ -1589,7 +1601,8 @@ priv fn App.submit(mut a: App, field: Field) {
         }
         .ThreadTitle => a.save_title()
         .MergeTitle => a.confirm_merge()
-        .Ref | .Title | .Pick | .PullTitle => {}
+        .Pick => a.take_choice()
+        .Ref | .Title | .PullTitle => {}
     }
 }
 
