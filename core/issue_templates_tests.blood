@@ -1,0 +1,243 @@
+namespace patch.issue_templates_tests
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+
+/// As `cli/cli` has it.
+const BUG: str = "---\nname: \"\\U0001F41B Bug report\"\nabout: Report a bug or unexpected behavior while using GitHub CLI\ntitle: ''\nlabels: bug, needs triage\nassignees: ''\n---\n\n### Describe the bug\n\nA clear description.\n\n---\n\n### Steps\n"
+const CONFIG: str = "blank_issues_enabled: true\ncontact_links:\n  - name: Ask a question\n    url: https://docs.github.com/discussions\n    about: Talk to others\n  - name: Odd\n    url: file:///etc/passwd\n    about: Not a web page\n"
+/// As `smrdotgg/github-client-fixtures-public` has it, and one of every other part.
+const DISPLAY: str = "name: Display fixture\ndescription: Synthetic data only.\ntitle: \"[Fixture] \"\nlabels: [\"bug\"]\nassignees:\n  - mona\ntype: Bug\nbody:\n  - type: markdown\n    attributes:\n      value: |\n        ## Read this\n  - type: dropdown\n    id: screen\n    attributes:\n      label: Screen\n      options: [Inbox, Timeline, Diff]\n    validations:\n      required: true\n  - type: dropdown\n    id: areas\n    attributes:\n      label: Areas\n      multiple: true\n      options:\n        - One\n        - Two\n        - Three\n      default: 1\n  - type: input\n    id: version\n    attributes:\n      label: Version\n      description: See `--version`.\n      placeholder: 1.2.3\n    validations:\n      required: true\n  - type: textarea\n    attributes:\n      label: Sample text\n  - type: textarea\n    id: logs\n    attributes:\n      label: Logs\n      render: shell\n  - type: checkboxes\n    id: terms\n    attributes:\n      label: Terms\n      options:\n        - label: I agree\n          required: true\n        - label: I can help\n"
+
+fn parts_of(t: patch.IssueTemplate) -> Vec<patch.FormPart> { if t.body is .Form { parts } { parts.clone() } else { [] } }
+
+fn names(options: Vec<patch.FormOption>) -> Vec<str> { [o.label.clone() for o in options] }
+
+fn files(s: patch.IssueSetup) -> Vec<str> { [t.file.clone() for t in s.templates] }
+
+/// Which parts still need something.
+fn lacking(parts: Vec<patch.FormPart>, answers: Vec<patch.FormAnswer>) -> Vec<u64> { [i for i in 0..parts.len() if !parts[i].trouble(answers[i]).is_empty()] }
+
+fn why(t: patch.IssueTemplate) -> str { if t.body is .Broken { why } { why.clone() } else { "" } }
+
+test "a Markdown template is read without what comes before its text" {
+    let t = patch.read_markdown_template("bug_report.md", BUG)
+    assert t.name == "🐛 Bug report" && t.about.starts_with("Report a bug") && t.title == "" && t.is_listed
+    assert t.labels == ["bug", "needs triage"] && t.assignees.len() == 0 && t.issue_type == ""
+    assert t.body is .Markdown { text } && text == "### Describe the bug\n\nA clear description.\n\n---\n\n### Steps\n"
+    // The same with Windows' line ends, a byte order mark, and lists.
+    let t = patch.read_markdown_template("x.md", "\u{FEFF}---\r\nname: X\r\nabout: Y\r\ntitle: '[X] '\r\nlabels: [one, two, one]\r\nassignees:\r\n  - mona\r\ntype: Bug\r\n---\r\nHi\r\nthere")
+    assert t.name == "X" && t.title == "[X] " && t.labels == ["one", "two"] && t.assignees == ["mona"] && t.issue_type == "Bug"
+    assert t.body is .Markdown { text } && text == "Hi\nthere"
+}
+
+test "a Markdown file that isn't called anything isn't offered, and opens by its address" {
+    for words in ["# Read me\n", "--- not YAML\n", "---\nname: never ends\n", "---\nabout: x\n---\nText"] {
+        let t = patch.read_markdown_template("README.md", words)
+        assert !t.is_listed && t.name == "README.md" && t.body is .Markdown { text } && !text.is_empty()
+    }
+    assert patch.read_markdown_template("x.md", "---\ntitle: [Bug]: it breaks\n---\nText").body is .Broken { why } && why.contains("Line 2")
+}
+
+test "the configuration says whether an issue can be blank, and where else to ask" {
+    let (blank, links) = patch.read_template_config(CONFIG)
+    assert blank && links == [patch.ContactLink { name: "Ask a question", url: "https://docs.github.com/discussions", about: "Talk to others" }]
+    let (blank, links) = patch.read_template_config("blank_issues_enabled: false\n")
+    assert !blank && links.len() == 0
+    for odd in ["", "- a\n- b\n", "{{{", "contact_links: 7\n"] { assert patch.read_template_config(odd).0 && patch.read_template_config(odd).1.len() == 0 }
+}
+
+test "a form is read with all its parts" {
+    let t = patch.read_form_template("display.yml", DISPLAY)
+    assert t.name == "Display fixture" && t.about == "Synthetic data only." && t.title == "[Fixture] " && t.labels == ["bug"] && t.assignees == ["mona"] && t.issue_type == "Bug"
+    let p = parts_of(t)
+    let kinds: Vec<patch.PartKind> = [x.kind for x in p]
+    assert kinds == [.Words, .Choice, .Choice, .Input, .Area, .Area, .Checks]
+    assert p[0].value == "## Read this"
+    assert p[1].id == "screen" && p[1].label == "Screen" && p[1].is_required && !p[1].is_many && p[1].first is .None && names(p[1].options) == ["Inbox", "Timeline", "Diff"]
+    assert p[2].is_many && p[2].first == .Some(1) && !p[2].is_required
+    assert p[3].about == "See `--version`." && p[3].placeholder == "1.2.3" && p[3].is_required
+    assert p[4].id == "" && p[5].render == "shell"
+    assert p[6].options == [patch.FormOption { label: "I agree", is_required: true }, patch.FormOption { label: "I can help" }]
+}
+
+test "a form that Patch can't show says why, and never looks like an empty one" {
+    let bad = [
+        ("name: X\nbody:\n  - type: upload\n    attributes:\n      label: File\n", "“upload”"),
+        ("name: X\nbody:\n  - type: input\n   bad indent: [\n", "Line "),
+        ("", "empty"),
+        ("name: X\n", "nothing to fill in"),
+        ("name: X\nbody:\n  - type: markdown\n    attributes:\n      value: Hi\n", "nothing to fill in"),
+        ("name: X\nbody:\n  - type: input\n", "no attributes"),
+        ("name: X\nbody:\n  - type: input\n    attributes:\n      description: x\n", "no label"),
+        ("name: X\nbody:\n  - type: dropdown\n    attributes:\n      label: Pick\n", "no options"),
+        ("name: X\nbody:\n  - attributes:\n      label: Pick\n", "what it is"),
+    ]
+    for x in bad {
+        let t = patch.read_form_template("x.yml", x.0)
+        assert why(t).contains(x.1)
+        assert t.is_listed && !t.name.is_empty()
+    }
+}
+
+/// A form with one dropdown, or checkboxes, that has `options` as they are in the file.
+fn choices(kind: str, options: str, extra: str) -> patch.IssueTemplate {
+    patch.read_form_template("x.yml", "name: X\nbody:\n  - type: $kind\n    attributes:\n      label: Pick\n$extra      options:\n$options")
+}
+
+test "options that GitHub wouldn't take make a form one that Patch can't show" {
+    for bad in [
+        ("        - One\n        -\n", "isn't text"),
+        ("        - One\n        - \"  \"\n", "isn't text"),
+        ("        - One\n        - ~\n", "isn't text"),
+        ("        - true\n        - One\n", "isn't text"),
+        ("        - Yes\n        - No\n", "isn't text"),
+        ("        - One\n        - off\n", "isn't text"),
+        ("        - [One, Two]\n", "isn't text"),
+        ("        - label: One\n", "isn't text"),
+        ("        - One\n        - Two\n        - \"One\"\n", "twice"),
+        ("        - One\n        - None\n", "“None”, which GitHub keeps"),
+        ("        - none\n", "which GitHub keeps"),
+        ("        []\n", "no options"),
+        ("        One\n", "no options"),
+    ] { assert why(choices("dropdown", bad.0, "")).contains(bad.1) }
+    for first in ["2", "-1", "One", "1.5", "true", "[0]", "99999999999999999999999"] { assert why(choices("dropdown", "        - One\n        - Two\n", "      default: $first\n")).contains("The default of “Pick”") }
+    assert why(choices("dropdown", "        - One\n        - N/A\n", "      default: 0\n")).contains("GitHub keeps")
+    // A quoted word is text, and so is a number.
+    let t = choices("dropdown", "        - \"Yes\"\n        - 'no'\n        - 1.10\n        - !!str on\n        - N/A\n        - y\n", "")
+    assert names(parts_of(t)[0].options) == ["Yes", "no", "1.10", "on", "N/A", "y"]
+    assert parts_of(choices("dropdown", "        - One\n        - Two\n", "      default: 1\n"))[0].first == .Some(1)
+    assert parts_of(choices("dropdown", "        - One\n", "      default:\n"))[0].first is .None
+}
+
+test "every checkbox has to say what it is for" {
+    for bad in [
+        ("        - label: One\n        - required: true\n", "isn't text"),
+        ("        - label: \"\"\n", "isn't text"),
+        ("        - label: true\n", "isn't text"),
+        ("        - label: [One]\n", "isn't text"),
+        ("        - One\n", "isn't text"),
+        ("        - label: One\n        - label: One\n", "twice"),
+    ] { assert why(choices("checkboxes", bad.0, "")).contains(bad.1) }
+    assert names(parts_of(choices("checkboxes", "        - label: None\n        - label: \"Yes\"\n", ""))[0].options) == ["None", "Yes"]
+}
+
+test "a form becomes the Markdown that GitHub makes of it" {
+    let p = parts_of(patch.read_form_template("display.yml", DISPLAY))
+    let a = patch.first_answers(p) { _ => "" }
+    assert a[1].picks.len() == 0 && a[2].picks == [1]
+    assert patch.form_markdown(p, a) == "### Screen\n\n_No response_\n\n### Areas\n\nTwo\n\n### Version\n\n_No response_\n\n### Sample text\n\n_No response_\n\n### Logs\n\n```shell\n\n```\n\n### Terms\n\n- [ ] I agree\n- [ ] I can help"
+    a[1].picks = [0]
+    a[2].picks = [2, 0]
+    a[3].text = " 1.2 "
+    a[4].text = "\n\n    code\n\nmore \n"
+    a[5].text = "$$ ls\n```\nx\n"
+    a[6].picks = [1, 0]
+    assert patch.form_markdown(p, a) == "### Screen\n\nInbox\n\n### Areas\n\nOne, Three\n\n### Version\n\n1.2\n\n### Sample text\n\n    code\n\nmore\n\n### Logs\n\n````shell\n$$ ls\n```\nx\n````\n\n### Terms\n\n- [x] I agree\n- [x] I can help"
+}
+
+test "what a form still needs" {
+    let p = parts_of(patch.read_form_template("display.yml", DISPLAY))
+    let a = patch.first_answers(p) { _ => "" }
+    assert lacking(p, a) == [1, 3, 6]
+    a[1].picks = [2]
+    a[3].text = "  "
+    a[6].picks = [1]
+    assert lacking(p, a) == [3, 6]
+    a[3].text = "1"
+    a[6].picks = [1, 0]
+    assert lacking(p, a).len() == 0
+}
+
+test "an address fills in the parts it names" {
+    let p = parts_of(patch.read_form_template("display.yml", DISPLAY))
+    let a = patch.first_answers(p) { id => match id { "screen" => "Diff", "areas" => "One, Three, Nine", "version" => "9", "logs" => "boom", "terms" => "I agree", _ => "" } }
+    assert a[1].picks == [2] && a[2].picks == [0, 2] && a[3].text == "9" && a[5].text == "boom" && a[6].picks.len() == 0
+    assert patch.first_answers(p) { id => if id == "screen" { "Nowhere" } else { "" } }[1].picks.len() == 0
+}
+
+// Asking GitHub.
+
+/// Answers with what `answers` has for the repository that is asked about, and writes down who that was.
+layer Shelf(sent: std.sync.Channel<str>, move answers: Vec<(str, str)>): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let .Graph { vars, .. } = r else { fail .NotFound }
+        let name = "${vars[0].1}/${vars[1].1}"
+        let _ = sent.try_send(name.clone())
+        for x in answers { if x.0 == name { return std.bytes.of_str(x.1) } }
+        fail .NotFound
+    }
+}
+
+fn setup_of(move answers: Vec<(str, str)>) -> (Vec<str>, Result<patch.Answer, patch.ApiError>) {
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<patch.Answer, patch.ApiError> = provide { Shelf(sent, move answers) } { try patch.Query.IssueSetup { repo: repo() }.run() }
+    (std.sync.Channel.into_vec(move sent), move got)
+}
+
+fn answer(fields: str) -> str { "{\"data\":{\"repository\":{\"hasIssuesEnabled\":true,\"isArchived\":false,\"viewerPermission\":\"READ\"$fields}}}" }
+
+fn file(name: str, text: str) -> str { "{\"name\":${patch.quoted(name)},\"type\":\"blob\",\"object\":{\"text\":${patch.quoted(text)},\"isTruncated\":false}}" }
+
+test "a repository's templates come in one question" {
+    let entries = std.text.join([file("bug_report.md", BUG), file("config.yml", CONFIG), file("display.yml", DISPLAY), file("logo.svg", "<svg/>"), "{\"name\":\"more\",\"type\":\"tree\",\"object\":{}}"], ",")
+    let (sent, got) = setup_of([("a/b", answer(",\"isBlankIssuesEnabled\":true,\"d0\":{\"entries\":[$entries]},\"f0\":{\"text\":\"Old\"}"))])
+    assert sent == ["a/b"]
+    assert got is .Ok(.IssueSetup { setup: s }) && files(s) == ["bug_report.md", "display.yml"] && s.links.len() == 1 && s.is_blank_enabled && s.permission == "READ" && s.starter == "" && s.has_choices()
+    // Both have to allow a blank one.
+    for x in [(true, false), (false, true), (false, false)] {
+        let (_, got) = setup_of([("a/b", answer(",\"isBlankIssuesEnabled\":${x.0},\"d1\":{\"entries\":[${file("config.yaml", "blank_issues_enabled: ${x.1}")},${file("bug.md", BUG)}]}"))])
+        assert got is .Ok(.IssueSetup { setup: s }) && !s.is_blank_enabled && s.templates.len() == 1
+    }
+    let (_, got) = setup_of([("a/b", answer(",\"d2\":{\"entries\":[{\"name\":\"big.yml\",\"object\":{\"text\":\"name: x\",\"isTruncated\":true}}]}"))])
+    assert got is .Ok(.IssueSetup { setup: s }) && why(s.templates[0]).contains("part of it") && s.is_blank_enabled
+}
+
+test "one template for everything starts every issue" {
+    let (sent, got) = setup_of([("a/b", answer(",\"d0\":null,\"f1\":{\"text\":\"---\\nname: x\\n---\\nWhat happened?\"}"))])
+    assert sent.len() == 1 && got is .Ok(.IssueSetup { setup: s }) && s.starter == "What happened?" && !s.has_choices()
+}
+
+test "only the templates that GitHub's API lists have a name to send it" {
+    let entries = std.text.join([file("bug_report.md", BUG), file("display.yml", DISPLAY)], ",")
+    let listed = ",\"issueTemplates\":[{\"name\":\"API bug\",\"filename\":\"bug_report.md\"},{\"name\":\"Display fixture\",\"filename\":\"other.yml\"}]"
+    let (_, got) = setup_of([("a/b", answer("$listed,\"d0\":{\"entries\":[$entries]}"))])
+    assert got is .Ok(.IssueSetup { setup: s }) && s.templates[0].api_name == "API bug" && s.templates[1].api_name == ""
+    for none in ["", ",\"issueTemplates\":null", ",\"issueTemplates\":[]"] {
+        let (_, got) = setup_of([("a/b", answer("$none,\"d0\":{\"entries\":[$entries]}"))])
+        assert got is .Ok(.IssueSetup { setup: s }) && !s.templates.any({ t => !t.api_name.is_empty() })
+    }
+    // The owner's are those of this repository too, when GitHub says so.
+    let shared = "{\"data\":{\"repository\":{\"isPrivate\":false,\"issueTemplates\":[{\"name\":\"Theirs\",\"filename\":\"display.yml\"}],\"d0\":{\"entries\":[$entries]}}}}"
+    let (_, got) = setup_of([("a/b", answer(listed)), ("a/.github", shared)])
+    assert got is .Ok(.IssueSetup { setup: s }) && s.templates[0].api_name == "API bug" && s.templates[1].api_name == ""
+}
+
+test "a repository with any template file of its own doesn't take its owner's" {
+    let shared = "{\"data\":{\"repository\":{\"isPrivate\":false,\"d0\":{\"entries\":[${file("bug.md", BUG)}]}}}}"
+    for own in [
+        "\"d0\":{\"entries\":[${file("config.yml", "blank_issues_enabled: false\n")}]}",
+        "\"d3\":{\"entries\":[${file("config.yml", "{{{")}]}",
+        "\"d0\":{\"entries\":[${file("config.yml", CONFIG)}]}",
+        "\"d1\":{\"entries\":[${file("notes.txt", "x")}]}",
+        "\"f0\":{\"text\":\"\"}",
+    ] {
+        let (sent, got) = setup_of([("a/b", answer(",$own")), ("a/.github", shared.clone())])
+        assert sent == ["a/b"] && got is .Ok(.IssueSetup { setup: s }) && s.templates.len() == 0
+    }
+    // An empty folder can't be in Git, and GitHub says nothing of one.
+    let (sent, _) = setup_of([("a/b", answer(",\"d0\":null,\"d1\":{\"entries\":[]},\"f0\":{}")), ("a/.github", shared)])
+    assert sent.len() == 2
+}
+
+test "a repository without templates takes its owner's" {
+    let shared = "{\"data\":{\"repository\":{\"isPrivate\":false,\"d0\":{\"entries\":[${file("bug.md", BUG)}]}}}}"
+    let (sent, got) = setup_of([("a/b", answer("")), ("a/.github", shared)])
+    assert sent == ["a/b", "a/.github"] && got is .Ok(.IssueSetup { setup: s }) && s.templates.len() == 1 && s.permission == "READ"
+    // GitHub doesn't take them from a private one. Most owners have none.
+    for none in ["{\"data\":{\"repository\":{\"isPrivate\":true,\"d0\":{\"entries\":[${file("bug.md", BUG)}]}}}}", "{\"data\":{\"repository\":null},\"errors\":[{\"type\":\"NOT_FOUND\"}]}"] {
+        let (_, got) = setup_of([("a/b", answer("")), ("a/.github", none.clone())])
+        assert got is .Ok(.IssueSetup { setup: s }) && s.templates.len() == 0 && s.is_blank_enabled && !s.has_choices()
+    }
+    assert setup_of([("a/b", "{\"data\":{\"repository\":null}}")]).1 is .Err(.NotFound)
+    assert patch.Query.IssueSetup { repo: repo() }.key() == "issue-setup a/b"
+}
