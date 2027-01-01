@@ -275,7 +275,11 @@ fn Desk.box(d: Desk, id: ui.Id) -> ui.Rect needs { std.r#test.Asserts } {
 
 fn Desk.click(mut d: Desk, id: ui.Id, button: ui.Button = .Left) needs { std.r#test.Asserts } {
     let r = d.box(id)
-    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    d.click_at(r.x + r.w / 2.0, r.y + r.h / 2.0, button)
+}
+
+/// Clicks a place, whatever is there by now.
+fn Desk.click_at(mut d: Desk, x: f32, y: f32, button: ui.Button = .Left) {
     d.put(.Move { x, y }, button)
     d.put(.Down { x, y }, button)
     d.put(.Up { x, y }, button)
@@ -1701,4 +1705,150 @@ test "a page that couldn't be loaded says that, and stays the one that was asked
     d.a.act(.Refresh)
     d.load()
     assert d.a.page == .Notifications { page: 20 } && d.has_row("1475")
+}
+
+/// What there is to click in the bar over the list, from left to right. All of it is inside the bar, side by side.
+fn Desk.bar_controls(d: Desk) -> Vec<(str, ui.Rect)> needs { std.r#test.Asserts } {
+    let (bar, list) = (d.box(d.id("main/list/select_bar")), d.box(d.id("main/list")))
+    assert bar.x >= list.x && bar.x + bar.w <= list.x + list.w
+    let out: Vec<(str, ui.Rect)> = []
+    let (left, bulks_x, bulks) = (bar.x, 0.0f32, 0.0f32)
+    for key in ["all_box", "select_matching", "bulk_done", "bulk_inbox", "bulk_sub", "bulk_unsub", "bulk_read", "bulk_save"] {
+        let .Some(r) = d.w.rect_of(d.id("main/list/select_bar/$key")) else { continue }
+        assert r.h == 28.0 && r.x >= left && r.x + r.w <= bar.x + bar.w && r.y >= bar.y && r.y + r.h <= bar.y + bar.h
+        left = r.x + r.w
+        if key.starts_with("bulk_") {
+            if bulks == 0.0 { bulks_x = r.x }
+            bulks += 1.0
+        }
+        out.push((key.clone(), r))
+    }
+    assert d.box(d.id("main/list/select_bar/all_box")).w == 28.0 && left <= bar.x + bar.w - 9.99
+    // The icons' font isn't there in tests, where an icon is less than 9 wide instead of 16. There is room for the rest:
+    // what is before the buttons ends where the words do.
+    let words_end = bar.x
+    let t = d.w.slab.v.decl
+    for i in 0..t.len() {
+        let r = d.w.slab.laid.target[i]
+        if t.text_len[i] > 0 && r.y >= bar.y && r.y + r.h <= bar.y + bar.h && r.x + r.w <= bulks_x { words_end = std.num.max(words_end, r.x + r.w) }
+    }
+    assert words_end + bulks * 7.4 <= bulks_x
+    out
+}
+
+/// `mixed`, all of it unsubscribed from and so in Done.
+fn all_done(group: patch.NotificationGroupBy, w: f32) -> Desk needs { std.r#test.Asserts } {
+    let d = open(.Notifications { group }, mixed(), w)
+    for n in mixed() { d.a.act(.Notice { act: .Unsubscribe, id: n.id.clone() }) }
+    assert d.serve().len() > 0
+    d.a.act(.Go { page: .Notifications { folder: .Done, group } })
+    d.load()
+    d
+}
+
+test "R4-M1: clicking a checkbox twice in the same place selects and clears, and never moves a row or reaches another button" {
+    for w in [400.0f32, 640.0, 900.0, 1280.0] {
+        for group in [patch.NotificationGroupBy.Date, .Repo] {
+            for folder in [patch.NotificationFolder.Inbox, .Done] {
+                let d = if folder == .Done { all_done(group, w) } else { open(.Notifications { group }, mixed(), w) }
+                let first = d.box(row_id(d, "11", "chk/box"))
+                let (cx, cy) = (first.x + first.w / 2.0, first.y + first.h / 2.0)
+                let bar = d.box(d.id("main/list/select_bar"))
+                let all_box = d.box(d.id("main/list/select_bar/all_box"))
+                let rows = [d.box(row_id(d, id)) for id in ROWS_DATE]
+                assert bar.h == 44.0
+
+                d.click_at(cx, cy)
+                assert d.a.inbox.selected.len() == 1 && d.a.inbox.selected.contains("11") && d.says("1 selected")
+                assert d.box(row_id(d, "11", "chk/box")) == first && d.box(d.id("main/list/select_bar")) == bar && d.box(d.id("main/list/select_bar/all_box")) == all_box
+                assert [d.box(row_id(d, id)) for id in ROWS_DATE] == rows
+                let keys = [c.0.clone() for c in d.bar_controls()]
+                assert keys == if folder == .Done { ["all_box", "bulk_inbox", "bulk_sub", "bulk_save"] } else { ["all_box", "bulk_done", "bulk_unsub", "bulk_read", "bulk_save"] }
+
+                d.click_at(cx, cy)
+                assert d.a.inbox.selected.is_empty() && d.has_row("11")
+                assert d.box(row_id(d, "11", "chk/box")) == first && d.box(d.id("main/list/select_bar")) == bar
+                assert d.serve().len() == 0 && !d.a.inbox.ledger.is_saved("11") && d.a.page == .Notifications { folder, group }
+            }
+        }
+    }
+}
+
+test "R4-M1: selecting a whole page and then all that matches keeps the rows and the buttons where they are" {
+    for w in [400.0f32, 640.0, 900.0, 1280.0] {
+        for total in [30u64, 342] {
+            let items = [patch.Notification { subject_number: i, ..note("1$i", blood(), "Item $i", .Issue, "mention", true, i.to_i64() * 60) } for i in 1..=total]
+            let d = open(everything(), items, w)
+            let (bar, first) = (d.box(d.id("main/list/select_bar")), d.box(row_id(d, "11")))
+            d.click(d.id("main/list/select_bar/all_box"))
+            assert d.a.inbox.selected.len() == 25
+            let page = d.bar_controls()
+            assert page.len() == 6 && page[1].0 == "select_matching"
+            assert d.box(d.id("main/list/select_bar")) == bar && d.box(row_id(d, "11")) == first
+            // What is loaded is not all there is.
+            assert d.words(d.id("main/list/select_bar/select_matching"))[0].ends_with("loaded") == (total == 342)
+
+            // Twice, as the button goes once it is clicked.
+            let (x, y) = (page[1].1.x + page[1].1.w - 1.0, page[1].1.y + 14.0)
+            d.click_at(x, y)
+            d.click_at(x, y)
+            let n = std.num.min(total, 300)
+            assert d.a.inbox.selected.len() == n && d.says("$n selected")
+            let all = d.bar_controls()
+            assert all.len() == 5
+            assert std.f32.abs(all[1].1.x - page[2].1.x) < 0.01 && std.f32.abs(all[4].1.x - page[5].1.x) < 0.01
+            assert d.box(d.id("main/list/select_bar")) == bar && d.box(row_id(d, "11")) == first && d.serve().len() == 0
+        }
+    }
+}
+
+test "R4-M1: every bulk action works in a narrow inbox, and a second click in its place does nothing else" {
+    for w in [400.0f32, 640.0] {
+        for group in [patch.NotificationGroupBy.Date, .Repo] {
+            for key in ["bulk_done", "bulk_unsub", "bulk_read", "bulk_save"] {
+                let d = open(.Notifications { group }, mixed(), w)
+                d.click(row_id(d, "11", "chk/box"))
+                d.click(row_id(d, "21", "chk/box"))
+                assert d.click_label(d.id("main/list/select_bar/$key")) == match key { "bulk_done" => "Done", "bulk_unsub" => "Unsubscribe", "bulk_read" => "Mark as read", _ => "Save" }
+                let at = d.box(d.id("main/list/select_bar/$key"))
+                d.click(d.id("main/list/select_bar/$key"))
+                if key == "bulk_read" { d.reads("11"); d.reads("21") }
+                let sent = d.serve()
+                let gone = key == "bulk_done" || key == "bulk_unsub"
+                assert d.has_row("11") != gone && d.has_row("21") != gone && d.has_row("12")
+                match key {
+                    "bulk_done" => { assert sent == ["DELETE notifications/threads/11 ", "DELETE notifications/threads/21 "] }
+                    "bulk_read" => {
+                        assert sent.len() == 2 && sent[0].starts_with("PATCH notifications/threads/11 ") && sent[1].starts_with("PATCH notifications/threads/21 ")
+                        // Nothing is left to mark as read. The button stays, so that what is beside it does too.
+                        assert d.box(d.id("main/list/select_bar/bulk_read")) == at
+                        d.click_at(at.x + at.w / 2.0, at.y + at.h / 2.0)
+                        assert d.serve().len() == 0 && d.a.inbox.selected.len() == 2
+                    }
+                    "bulk_save" => {
+                        assert sent.len() == 0 && d.a.inbox.ledger.is_saved("11") && d.a.inbox.ledger.is_saved("21") && !d.a.inbox.ledger.is_saved("12")
+                        assert d.click_label(d.id("main/list/select_bar/bulk_save")) == "Unsave" && d.bar_controls().len() == 5
+                    }
+                    _ => { assert sent.len() >= 2 && sent.all({ x => x.contains("/subscription") || x.starts_with("DELETE ") }) && d.a.inbox.ledger.is_unsubscribed("11") }
+                }
+            }
+            for key in ["bulk_inbox", "bulk_sub", "bulk_save"] {
+                let d = all_done(group, w)
+                d.click(row_id(d, "11", "chk/box"))
+                assert d.click_label(d.id("main/list/select_bar/$key")) == match key { "bulk_inbox" => "Move to inbox", "bulk_sub" => "Subscribe", _ => "Save" }
+                d.click(d.id("main/list/select_bar/$key"))
+                let sent = d.serve()
+                match key {
+                    "bulk_inbox" => {
+                        assert sent.len() == 0 && !d.has_row("11") && d.has_row("12") && d.a.inbox.selected.is_empty()
+                        d.a.act(.Go { page: .Notifications { group } })
+                        d.load()
+                        assert d.has_row("11") && !d.has_row("12")
+                    }
+                    "bulk_sub" => { assert sent == ["PUT notifications/threads/11/subscription {\"subscribed\":true,\"ignored\":false}"] && !d.a.inbox.ledger.is_unsubscribed("11") }
+                    _ => { assert sent.len() == 0 && d.a.inbox.ledger.is_saved("11") && !d.a.inbox.ledger.is_saved("12") }
+                }
+            }
+        }
+    }
 }

@@ -560,13 +560,13 @@ priv fn notification_list(a: App, l: Look, eff: EffectiveNotifView, slice: patch
     let header_state: u8 = if page_selected == 0 { 0 } else if page_selected == slice.items.len() { 1 } else { 2 }
     let picked = a.selected_notifications()
     let selected_n = picked.len()
-    let compact_bar = a.inbox_w() < 640.0
 
     v.col("list", ui.Box { style: frame(mut v, l) }) { mut v =>
-        // List Header: Select all checkbox + range text OR Bulk Action Toolbar
+        // List Header: Select all checkbox + range text OR Bulk Action Toolbar. It is as tall either way, so that
+        // no row moves under the pointer that selects it.
         let head_bg = v.style(ui.Style { bg: .Some(l.subtle) })
         if selected_n == 0 {
-            v.row("select_bar", ui.Box { h: .Fixed(42.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: head_bg }) { mut v =>
+            v.row("select_bar", ui.Box { h: .Fixed(SELECT_BAR), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: head_bg }) { mut v =>
                 checkbox(mut v, l, "all_box", header_state, "Select all", .NotifToggleSelectPage)
                 say(mut v, "Select all", medium(13.0), l.fg)
                 v.space()
@@ -577,30 +577,21 @@ priv fn notification_list(a: App, l: Look, eff: EffectiveNotifView, slice: patch
             let all_saved = picked.all { x => a.inbox.ledger.is_saved(x.id) }
             let any_unsub = picked.any { x => a.inbox.ledger.is_unsubscribed(x.id) }
             let can_select_all_matching = page_selected == slice.items.len() && slice.total > slice.items.len() && !a.inbox.select_all_matching
-            let select_all_label = if capped { "Select all ${patch.commas(slice.total)} loaded" } else { "Select all ${patch.commas(slice.total)} matching" }
-            let select_all_compact = if capped { "All ${patch.commas(slice.total)} loaded" } else { "All ${patch.commas(slice.total)}" }
-            if !compact_bar {
-                v.row("select_bar", ui.Box { h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: head_bg }) { mut v =>
-                    checkbox(mut v, l, "all_box", header_state, "Select all", .NotifToggleSelectPage)
-                    say(mut v, "$selected_n selected", bold(13.0), l.fg)
-                    if can_select_all_matching {
-                        button(mut v, l, "select_matching", .None, select_all_label, .None, .SmallGhost, .Plain { act: .NotifSelectAllMatching })
-                    }
-                    v.space()
-                    bulk_buttons(l, eff.folder, any_unread, all_saved, any_unsub, false, mut v)
+            let fit = bulk_fit(mut v, eff.folder, slice, capped, a.inbox_w() - 22.0)
+            v.row("select_bar", ui.Box { h: .Fixed(SELECT_BAR), gap: fit.gap(), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: head_bg }) { mut v =>
+                checkbox(mut v, l, "all_box", header_state, "Select all", .NotifToggleSelectPage)
+                let count = patch.commas(selected_n)
+                say(mut v, if can_select_all_matching && fit.is_tight() { count } else { "$count selected" }, bold(13.0), l.fg)
+                if can_select_all_matching {
+                    button(mut v, l, "select_matching", .None, select_all_words(slice.total, capped, fit), .None, .SmallGhost, .Plain { act: .NotifSelectAllMatching })
                 }
-            } else {
-                v.col("select_bar", ui.Box { gap: 6.0, pad: ui.Insets.xy(10.0, 8.0), style: head_bg }) { mut v =>
-                    v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                        checkbox(mut v, l, "all_box", header_state, "Select all", .NotifToggleSelectPage)
-                        say(mut v, "$selected_n selected", bold(13.0), l.fg)
-                        if can_select_all_matching {
-                            button(mut v, l, "select_matching", .None, select_all_compact, .None, .SmallGhost, .Plain { act: .NotifSelectAllMatching })
-                        }
-                    }
-                    v.row("acts", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                        bulk_buttons(l, eff.folder, any_unread, all_saved, any_unsub, true, mut v)
-                    }
+                v.space()
+                let acts = notice_bulks(eff.folder, any_unread, all_saved, any_unsub)
+                let is_first = true
+                for b in move acts {
+                    let words = b.words(fit, is_first)
+                    bulk_button(mut v, l, b, words)
+                    is_first = false
                 }
             }
         }
@@ -634,21 +625,81 @@ priv fn notification_list(a: App, l: Look, eff: EffectiveNotifView, slice: patch
     }
 }
 
-priv fn bulk_buttons(l: Look, folder: patch.NotificationFolder, any_unread: bool, all_saved: bool, any_unsub: bool, compact: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+/// How tall the bar over the list is, whether or not anything is selected.
+priv const SELECT_BAR: f32 = 44.0
+
+/// How much the bar over the list says of what is selected: all of it, or shorter words on the buttons. Then the count
+/// goes without its word beside another button, only the first button has a word, and at last none has.
+@derive(Copy, Eq)
+priv enum NoticeFit { Full, Short, Tight, First, Signs }
+
+priv fn NoticeFit.gap(f: NoticeFit) -> f32 { if f == .Full { 8.0 } else { 6.0 } }
+priv fn NoticeFit.is_tight(f: NoticeFit) -> bool { f is .Tight | .First | .Signs }
+
+/// Something to do with all that is selected. One that is off has nothing to do, but keeps its place.
+priv struct NoticeBulk { key: str, sign: Icon, name: str, short: str, on: bool, act: Do }
+
+priv fn NoticeBulk.words(b: NoticeBulk, fit: NoticeFit, is_first: bool) -> str {
+    match fit {
+        .Full => b.name.clone()
+        .Short | .Tight => b.short.clone()
+        .First => if is_first { b.short.clone() } else { "" }
+        .Signs => ""
+    }
+}
+
+priv fn notice_bulks(folder: patch.NotificationFolder, any_unread: bool, all_saved: bool, any_unsub: bool) -> Vec<NoticeBulk> {
+    let out: Vec<NoticeBulk> = []
     if folder == .Done {
-        button(mut v, l, "bulk_inbox", .Some(.Inbox), if compact { "Inbox" } else { "Move to inbox" }, .None, .Small, .Plain { act: .NotifBulkMoveToInbox })
-        if any_unsub {
-            button(mut v, l, "bulk_sub", .Some(.Bell), "Subscribe", .None, .Small, .Plain { act: .NotifBulkSubscribe })
+        out.push(NoticeBulk { key: "bulk_inbox", sign: .Inbox, name: "Move to inbox", short: "Inbox", on: true, act: .NotifBulkMoveToInbox })
+        if any_unsub { out.push(NoticeBulk { key: "bulk_sub", sign: .Bell, name: "Subscribe", short: "Subscribe", on: true, act: .NotifBulkSubscribe }) }
+    } else {
+        out.push(NoticeBulk { key: "bulk_done", sign: .Check, name: "Done", short: "Done", on: true, act: .NotifBulk { act: .Done } })
+        out.push(NoticeBulk { key: "bulk_unsub", sign: .BellSlash, name: "Unsubscribe", short: "Unsub", on: true, act: .NotifBulk { act: .Unsubscribe } })
+        // Were it gone once all is read, a second click would be on the button beside it.
+        out.push(NoticeBulk { key: "bulk_read", sign: .Read, name: "Mark as read", short: "Read", on: any_unread, act: .NotifBulk { act: .Read } })
+    }
+    let save = if all_saved { "Unsave" } else { "Save" }
+    out.push(NoticeBulk { key: "bulk_save", sign: if all_saved { .BookmarkFill } else { .Bookmark }, name: save.clone(), short: save, on: true, act: .NotifBulkSave { save: !all_saved } })
+    out
+}
+
+priv fn bulk_button(mut v: ui.View<Do>, l: Look, move b: NoticeBulk, label: str) needs { Pictures, Targets } {
+    button_face(mut v, l, b.key, .Some(b.sign), label, .None, .Small, b.on)
+    if !b.on { return }
+    let name = b.name.clone()
+    on_act(mut v, b.act)
+    v.describe_click_label(name)
+}
+
+priv fn select_all_words(total: u64, capped: bool, fit: NoticeFit) -> str {
+    let n = patch.commas(total)
+    if fit == .Full { return if capped { "Select all $n loaded" } else { "Select all $n matching" } }
+    if capped { "All $n loaded" } else { "All $n" }
+}
+
+/// The most that the bar can say on its one line, `room` wide. It leaves room for whatever a selection in this list
+/// may need, so that the buttons stay where they are while that changes.
+priv fn bulk_fit(mut v: ui.View<Do>, folder: patch.NotificationFolder, slice: patch.NotificationPageSlice, capped: bool, room: f32) -> NoticeFit needs { Pictures } {
+    let acts = notice_bulks(folder, true, true, true)
+    let all = wide(mut v, "${patch.commas(slice.total)} selected", bold(13.0))
+    let page = wide(mut v, patch.commas(slice.items.len()), bold(13.0))
+    for fit in [NoticeFit.Full, .Short, .Tight, .First] {
+        let words = all
+        if slice.total > slice.items.len() {
+            let more = fit.gap() + button_w(mut v, .None, select_all_words(slice.total, capped, fit), .None, .SmallGhost)
+            words = if fit.is_tight() { std.num.max(all, page + more) } else { all + more }
         }
-        button(mut v, l, "bulk_save", .Some(if all_saved { .BookmarkFill } else { .Bookmark }), if all_saved { "Unsave" } else { "Save" }, .None, .Small, .Plain { act: .NotifBulkSave { save: !all_saved } })
-        return
+        // The checkbox, and the gaps around the words and around the space after them.
+        let w = 28.0 + words + fit.gap() * 2.0
+        for i in 0..acts.len() {
+            let label = acts[i].words(fit, i == 0)
+            // An icon is as wide as it is tall, and 8 from its label.
+            w += fit.gap() + 16.0 + (if label.is_empty() { 0.0 } else { 8.0 }) + button_w(mut v, .None, label, .None, .Small)
+        }
+        if w <= room { return fit }
     }
-    button(mut v, l, "bulk_done", .Some(.Check), "Done", .None, .Small, .Plain { act: .NotifBulk { act: .Done } })
-    button(mut v, l, "bulk_unsub", .Some(.BellSlash), if compact { "Unsub" } else { "Unsubscribe" }, .None, .Small, .Plain { act: .NotifBulk { act: .Unsubscribe } })
-    if any_unread {
-        button(mut v, l, "bulk_read", .Some(.Read), if compact { "Read" } else { "Mark as read" }, .None, .Small, .Plain { act: .NotifBulk { act: .Read } })
-    }
-    button(mut v, l, "bulk_save", .Some(if all_saved { .BookmarkFill } else { .Bookmark }), if all_saved { "Unsave" } else { "Save" }, .None, .Small, .Plain { act: .NotifBulkSave { save: !all_saved } })
+    .Signs
 }
 
 priv fn group_head(l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures, Targets } {
