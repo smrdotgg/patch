@@ -21,4 +21,9 @@ npm run build  # into dist/
 `<alias>-patch.smr.gg` until its PR is merged or the branch is deleted. [branch.mjs](scripts/branch.mjs) works out the
 alias, stage and channel. Preview pages ask search engines not to index them.
 
+Each pull request from this repository gets one comment with its preview's address and install commands.
+[pr-comment.mjs](scripts/pr-comment.mjs) edits it in place: it says "building" until the head commit's own build is
+published and the website has it, then the version and commit, and "removed" once the preview is gone. `npm test`
+tests it.
+
 The workflow needs `CLOUDFLARE_DEFAULT_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` as repository secrets.
