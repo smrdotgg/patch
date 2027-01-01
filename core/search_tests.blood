@@ -1,0 +1,268 @@
+/// Tests for the searches of the lists of issues and pull requests: their addresses, their filters, their pages,
+/// what a row says, and changing several at once.
+namespace patch.search_tests
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+
+fn at(pulls: bool, search: str, page: u64) -> patch.Page { .Tickets { repo: repo(), pulls, search: search.clone(), page } }
+
+/// A check that says what it was about when it fails.
+fn need(ok: bool, what: str) needs { std.r#test.Asserts } { if !ok { std.r#test.fail_msg(what) } }
+
+fn url_of(p: Option<patch.Page>) -> str { if p is .Some(x) { x.url() } else { "nothing" } }
+
+/// Answers every request with the next reply, and keeps what was asked.
+layer Scripted(sent: std.sync.Channel<str>, replies: std.sync.Channel<patch.RecordedReply>): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let words = match r {
+            .Graph { query, vars } => "GRAPH $query ${std.text.join(["${v.0}=${v.1}" for v in vars], "|")}"
+            .Rest { path, .. } => "GET $path"
+            .Post { path, body, .. } => "POST $path $body"
+            .Patch { path, body, .. } => "PATCH $path $body"
+            .Put { path, body, .. } => "PUT $path $body"
+            .Delete { path, body, .. } => "DELETE $path $body"
+            .Upload { url, .. } => "UPLOAD $url"
+        }
+        let _ = sent.try_send(words)
+        match replies.try_recv() {
+            .Ok(.Ok { bytes }) => bytes
+            .Ok(.Err { err }) => fail err
+            .Err(_) => fail .Refused { why: "unexpected request" }
+        }
+    }
+}
+
+fn ok(s: str) -> patch.RecordedReply { .Ok { bytes: std.bytes.of_str(s) } }
+
+fn ask(q: patch.Query, reply: str) -> (str, Result<patch.Answer, patch.ApiError>) {
+    let sent = std.sync.Channel.new<str>(0)
+    let replies = std.sync.Channel.new<patch.RecordedReply>(0)
+    let _ = replies.try_send(ok(reply))
+    let res = provide { Scripted(sent, replies) } { try q.run() }
+    std.sync.Channel.release(move replies)
+    (std.text.join(std.sync.Channel.into_vec(move sent), "\n"), res)
+}
+
+/// Does `what` to issues and pull requests, which are those whose GraphQL id starts with `P`.
+fn change(items: Vec<(u64, str)>, what: patch.BulkChange, answers: Vec<patch.RecordedReply>) -> (Vec<str>, patch.BulkReport) {
+    let sent = std.sync.Channel.new<str>(0)
+    let replies = std.sync.Channel.new<patch.RecordedReply>(0)
+    for x in answers { let _ = replies.try_send(x.clone()) }
+    let res = provide { Scripted(sent, replies) } { patch.change_all(repo(), [patch.BulkStep { number: x.0, id: x.1.clone(), is_pull: x.1.starts_with("P"), change: what.clone() } for x in items]) }
+    std.sync.Channel.release(move replies)
+    (std.sync.Channel.into_vec(move sent), res)
+}
+
+test "A pasted address of a list keeps its search and its page" {
+    let cases: Vec<(str, patch.Page)> = [
+        ("https://github.com/a/b/pulls?q=is%3Apr+is%3Aopen+label%3A%22good+first+issue%22&page=2", at(true, "is:open label:\"good first issue\"", 2)),
+        ("https://github.com/a/b/issues?q=is%3Aissue+is%3Aclosed+author%3A%40me&page=3", at(false, "is:closed author:@me", 3)),
+        ("a/b/pulls?page=2&q=is%3Aopen", at(true, "is:open", 2)),
+        // Spaces and colons as they are typed.
+        ("github.com/a/b/pulls?q=is:open label:\"good first issue\"", at(true, "is:open label:\"good first issue\"", 1)),
+        // A bare address is the open ones; an empty search is all of them.
+        ("https://github.com/a/b/issues", at(false, patch.OPEN, 1)),
+        ("https://github.com/a/b/issues?page=4", at(false, patch.OPEN, 4)),
+        ("https://github.com/a/b/issues?q=", at(false, "", 1)),
+        ("https://github.com/a/b/issues?q=is%3Aissue", at(false, "", 1)),
+        // The search says which list it is.
+        ("https://github.com/a/b/issues?q=is%3Apr+is%3Amerged", at(true, "is:merged", 1)),
+        ("https://github.com/a/b/pulls?q=is%3Aissue+is%3Aopen", at(false, "is:open", 1)),
+        // Letters of other scripts, a plus, a percent sign and an ampersand.
+        ("https://github.com/a/b/issues?q=%C3%A9t%C3%A9+%2B1+100%25+R%26D", at(false, "été +1 100% R&D", 1)),
+        // A percent sign that starts nothing stays.
+        ("https://github.com/a/b/issues?q=100%+sure", at(false, "100% sure", 1)),
+    ]
+    for c in cases {
+        let got = patch.Page.typed(c.0)
+        need(got == .Some(c.1.clone()), "${c.0}: ${url_of(got)}")
+    }
+}
+
+test "The page of an address is between the first and the last that the search has" {
+    for c in [("0", 1u64), ("-3", 1u64), ("x", 1u64), ("", 1u64), ("1", 1u64), ("40", 40u64), ("41", 40u64), ("99999999999999999999999", 40u64)] {
+        let got = patch.Page.typed("https://github.com/a/b/pulls?q=is%3Aopen&page=${c.0}")
+        need(got == .Some(at(true, "is:open", c.1)), "${c.0}: ${url_of(got)}")
+    }
+}
+
+test "A list's address reads as the same list, with every filter and order" {
+    let searches = [
+        "is:open", "", "is:closed", "is:open label:\"good first issue\" label:bug", "is:open milestone:\"v1.0: a & b\"", "is:open author:app/dependabot assignee:x-y",
+        "is:open sort:reactions-+1-desc", "is:open sort:comments-asc crash \"on start\"", "100% C++ c#", "is:open review:changes_requested", "(is:open OR is:merged) ünïcode 日本語", "-label:bug no:assignee",
+    ]
+    for s in searches {
+        for pulls in [false, true] {
+            for n in [1u64, 2u64, 40u64] {
+                let page = at(pulls, s, n)
+                let url = page.url()
+                let got = patch.Page.typed(url)
+                need(got == .Some(page.clone()), "$url: ${url_of(got)}")
+                assert got is .Some(p) && p.url() == url
+            }
+        }
+    }
+    need(at(true, "", 1).url() == "https://github.com/a/b/pulls?q=is%3Apr&page=1" || at(true, "", 1).url() == "https://github.com/a/b/pulls?q=is%3Apr", at(true, "", 1).url())
+}
+
+test "A filter takes the place of its own kind, and leaves the rest of the search" {
+    let s = "is:open crash label:\"good first issue\" author:mona sort:created-asc"
+    assert patch.pick_qualifier(s, "author:hubot") == "is:open crash label:\"good first issue\" author:hubot sort:created-asc"
+    // Again is off.
+    assert patch.pick_qualifier(s, "author:mona") == "is:open crash label:\"good first issue\" sort:created-asc"
+    assert patch.pick_qualifier(s, "author:MONA") == "is:open crash label:\"good first issue\" sort:created-asc"
+    assert patch.pick_qualifier(s, "assignee:hubot") == "$s assignee:hubot"
+    assert patch.pick_qualifier("$s no:assignee", "assignee:hubot") == "$s assignee:hubot"
+    assert patch.pick_qualifier("$s assignee:hubot", "no:assignee") == "$s no:assignee"
+    assert patch.pick_qualifier(s, "sort:comments-desc") == "is:open crash label:\"good first issue\" author:mona sort:comments-desc"
+    assert patch.pick_qualifier("", patch.quoted_qualifier("milestone", "v1 \"beta\"")) == "milestone:\"v1 beta\""
+    assert patch.pick_qualifier("milestone:\"v1 beta\" x", "milestone:\"v2\"") == "milestone:\"v2\" x"
+    assert patch.pick_qualifier("type:Bug is:open", "type:\"Feature\"") == "type:\"Feature\" is:open"
+    // `type:pr` is about something else.
+    assert patch.pick_qualifier("type:pr is:open", "type:\"Bug\"") == "type:pr is:open type:\"Bug\""
+}
+
+test "What reviews a pull request has is one choice" {
+    let s = patch.pick_qualifier("is:open fix", "review:approved")
+    assert s == "is:open fix review:approved"
+    s = patch.pick_qualifier(s, "review-requested:@me")
+    assert s == "is:open fix review-requested:@me"
+    s = patch.pick_qualifier(s, "reviewed-by:@me")
+    assert s == "is:open fix reviewed-by:@me"
+    s = patch.pick_qualifier(s, "review:changes_requested")
+    assert s == "is:open fix review:changes_requested"
+    assert patch.has_qualifier("review:changes-requested", "review:changes_requested")
+    assert patch.pick_qualifier(s, "review:changes_requested") == "is:open fix"
+    // Somebody else's reviews were typed for a reason.
+    assert patch.pick_qualifier("reviewed-by:mona", "review:approved") == "reviewed-by:mona review:approved"
+}
+
+test "Labels are added to each other, and taken out one by one" {
+    let s = patch.toggle_label("is:open", "bug")
+    assert s == "is:open label:\"bug\""
+    s = patch.toggle_label(s, "good first issue")
+    assert s == "is:open label:\"bug\" label:\"good first issue\""
+    assert patch.has_qualifier(s, "label:bug") && patch.has_qualifier(s, "label:\"Good First Issue\"") && !patch.has_qualifier(s, "label:good")
+    s = patch.toggle_label(s, "bug")
+    assert s == "is:open label:\"good first issue\""
+    assert patch.toggle_label("label:bug,\"help wanted\",ui x", "help wanted") == "label:\"bug\",\"ui\" x"
+    assert patch.toggle_label("is:open no:label", "bug") == "is:open label:\"bug\""
+    assert patch.toggle_label("-label:bug", "bug") == "-label:bug label:\"bug\""
+}
+
+test "Filters leave alone what belongs to an expression, and what not to find" {
+    assert patch.pick_qualifier("(author:mona OR author:hubot) is:open", "author:x") == "(author:mona OR author:hubot) is:open author:x"
+    assert patch.pick_qualifier("author:mona OR author:hubot", "author:x") == "author:mona OR author:hubot author:x"
+    assert patch.pick_qualifier("NOT author:mona -author:hubot", "author:x") == "NOT author:mona -author:hubot author:x"
+    assert !patch.has_qualifier("-author:hubot", "author:hubot") && !patch.has_qualifier("(author:mona OR author:x)", "author:mona")
+    assert patch.pick_qualifier("\"author:mona said\"", "author:x") == "\"author:mona said\" author:x"
+}
+
+test "The state of a search changes alone" {
+    assert patch.with_state("is:open label:\"is:open now\" x", "is:closed") == "is:closed label:\"is:open now\" x"
+    assert patch.with_state("author:mona is:merged", "is:open") == "is:open author:mona"
+    assert patch.with_state("state:open is:unmerged", "is:closed") == "is:closed"
+    assert patch.with_state("", "is:open") == "is:open"
+}
+
+test "Only a search for the open ones is the default" {
+    for s in ["is:open", " is:open ", "state:open", "IS:OPEN"] { need(patch.is_default_search(s), s) }
+    for s in ["", "is:closed", "is:open x", "is:open sort:created-asc", "is:open label:bug", "open", "-is:open"] { need(!patch.is_default_search(s), s) }
+}
+
+test "The order of a search, and whether it has words to fit" {
+    assert patch.ticket_sort("is:open") == "created-desc"
+    assert patch.ticket_sort("sort:updated") == "updated-desc" && patch.ticket_sort("x sort:comments-asc") == "comments-asc"
+    assert patch.ticket_sort("sort:reactions-+1-desc") == "reactions-+1-desc" && patch.ticket_sort("sort:best-match") == "relevance-desc"
+    assert patch.has_free_text("is:open crash") && patch.has_free_text("\"on start\"")
+    assert !patch.has_free_text("is:open label:\"good first issue\" -author:x") && !patch.has_free_text("(is:open OR is:merged)")
+}
+
+test "Bots are searched for as the apps that they are" {
+    assert patch.author_qualifier(patch.Actor { login: "mona", avatar: "" }) == "author:mona"
+    assert patch.author_qualifier(patch.Actor { login: "dependabot[bot]", avatar: "" }) == "author:app/dependabot"
+    assert patch.author_qualifier(patch.Actor { login: "dependabot", avatar: "", kind: .Bot }) == "author:app/dependabot"
+}
+
+test "The pages under a list are the ends and those around the current one" {
+    assert patch.page_numbers(1, 1) == [1]
+    assert patch.page_numbers(2, 3) == [1, 2, 3]
+    assert patch.page_numbers(1, 40) == [1, 2, 3, 4, 0, 40]
+    assert patch.page_numbers(4, 40) == [1, 2, 3, 4, 5, 0, 40]
+    assert patch.page_numbers(20, 40) == [1, 0, 19, 20, 21, 0, 40]
+    assert patch.page_numbers(40, 40) == [1, 0, 37, 38, 39, 40]
+    // Dots never stand for one page.
+    for last in 1..=40 {
+        for page in 1..=last {
+            let list = patch.page_numbers(page, last)
+            assert list.contains(page) && list[0] == 1 && list[list.len() - 1] == last && list.len() <= 9
+            for i in 0..list.len() { if list[i] == 0 { need(list[i + 1] > list[i - 1] + 2, "$page of $last: $list") } else if i > 0 && list[i - 1] != 0 { assert list[i] == list[i - 1] + 1 } }
+        }
+    }
+}
+
+test "A list has no more pages than the first 1,000 results fill" {
+    assert patch.MAX_TICKETS_PAGE == 40
+    for c in [(0u64, 1u64), (1u64, 1u64), (25u64, 1u64), (26u64, 2u64), (999u64, 40u64), (1_000u64, 40u64), (1_001u64, 40u64), (5_792u64, 40u64)] { assert patch.ticket_pages(c.0) == c.1 }
+}
+
+fn pull_json(n: u64, state: str, review: str, more: str) -> str {
+    "{\"__typename\":\"PullRequest\",\"id\":\"PR_$n\",\"number\":$n,\"title\":\"T\",\"state\":\"$state\",\"isDraft\":false,\"createdAt\":\"2026-01-02T03:04:05Z\",\"updatedAt\":\"2026-01-02T03:04:05Z\",\"closedAt\":null,\"author\":{\"__typename\":\"User\",\"login\":\"mona\",\"avatarUrl\":\"\"},\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"reviewDecision\":$review,\"closingIssuesReferences\":{\"totalCount\":2}$more}"
+}
+
+fn list_json(nodes: str) -> str { "{\"data\":{\"found\":{\"issueCount\":3,\"nodes\":[$nodes]},\"open\":{\"issueCount\":1},\"closed\":{\"issueCount\":2}}}" }
+
+test "A list's answer has reviews of closed pull requests too, the ratio of checks, and the place in a stack" {
+    let checks = ",\"stack\":{\"size\":3},\"stackEntry\":{\"position\":1},\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"FAILURE\",\"contexts\":{\"totalCount\":16,\"checkRunCountsByState\":[{\"state\":\"SUCCESS\",\"count\":4},{\"state\":\"SKIPPED\",\"count\":5},{\"state\":\"NEUTRAL\",\"count\":1},{\"state\":\"FAILURE\",\"count\":4}],\"statusContextCountsByState\":[{\"state\":\"SUCCESS\",\"count\":1},{\"state\":\"PENDING\",\"count\":1}]}}}}]}"
+    let reply = list_json("${pull_json(1, "MERGED", "\"APPROVED\"", checks)},${pull_json(2, "CLOSED", "\"REVIEW_REQUIRED\"", ",\"stack\":null,\"stackEntry\":null,\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":null}}]}")},${pull_json(3, "OPEN", "null", "")}")
+    let q = patch.Query.Tickets { repo: repo(), pulls: true, search: "is:closed", page: 1 }
+    let (sent, res) = ask(q, reply)
+    need(!sent.contains("\n"), "one request for the whole list")
+    let .Ok(.Tickets { tickets: list, total, open, closed }) = res else { assert false; return }
+    assert total == 3 && open == 1 && closed == 2 && list.len() == 3
+    assert list[0].state == .Merged && list[0].review_words() == ("Approved", "review:approved") && list[0].checks_ratio() == "11/16" && list[0].check == .Failed
+    assert list[0].stack_at == 1 && list[0].stack_size == 3 && list[0].id == "PR_1" && list[0].linked == 2
+    assert list[1].state == .Closed && list[1].review_words() == ("Review required", "review:required") && list[1].checks_ratio() == "" && list[1].stack_size == 0
+    assert list[2].review_words() == ("", "") && list[2].checks_ratio() == ""
+}
+
+test "A list is in the order it was asked for, or else has the newest first" {
+    let (sent, _) = ask(.Tickets { repo: repo(), pulls: false, search: "is:open crash", page: 1 }, list_json(""))
+    need(sent.contains("q=repo:a/b is:issue is:open crash sort:created-desc|"), sent)
+    let (sent, _) = ask(.Tickets { repo: repo(), pulls: true, search: "is:open sort:comments-asc crash", page: 1 }, list_json(""))
+    need(sent.contains("q=repo:a/b is:pr is:open sort:comments-asc crash|"), sent)
+    // The counts of both states are of everything else that was searched for.
+    need(sent.contains("repo:a/b is:pr crash state:open") && sent.contains("repo:a/b is:pr crash state:closed"), sent)
+}
+
+test "People who may triage can change what others wrote, and readers can't" {
+    for x in ["ADMIN", "MAINTAIN", "WRITE", "TRIAGE"] { assert patch.can_triage(x) }
+    for x in ["READ", "", "NONE"] { assert !patch.can_triage(x) }
+}
+
+test "Several are changed one after another, and one that fails doesn't keep the others from it" {
+    let items: Vec<(u64, str)> = [(1, "I_1"), (2, "PR_2"), (3, "I_3")]
+    let (sent, r) = change(items, .Labels { add: ["bug"], remove: [] }, [ok("[]"), .Err { err: .Refused { why: "No" } }, ok("[]")])
+    assert sent.len() == 3 && sent[0].contains("repos/a/b/issues/1/labels") && sent[1].contains("repos/a/b/issues/2/labels") && sent[2].contains("repos/a/b/issues/3/labels")
+    assert r.done == [1, 3] && r.failed.len() == 1 && r.failed[0].0 == 2 && r.failed[0].1 is .Refused { .. }
+    let (sent, r) = change(items, .Milestone { to: .Some(patch.MilestoneRef { id: "MI_7", number: 7, title: "v1" }) }, [ok("{}"), ok("{}"), ok("{}")])
+    assert sent.len() == 3 && sent[1].starts_with("PATCH repos/a/b/issues/2") && sent[1].contains("\"milestone\":7") && r.done.len() == 3
+    let (sent, _) = change(items, .Assignees { add: [], remove: ["mona"] }, [ok("{}"), ok("{}"), ok("{}")])
+    assert sent.len() == 3 && sent[0].starts_with("DELETE repos/a/b/issues/1/assignees")
+}
+
+test "Issues and pull requests are closed each in their own way" {
+    let items: Vec<(u64, str)> = [(1, "I_1"), (2, "PR_2")]
+    let (sent, _) = change(items, .Close { reason: .NotPlanned }, [])
+    assert sent.len() == 2 && sent[0].contains("closeIssue") && sent[0].contains("I_1") && sent[0].contains("NOT_PLANNED") && sent[1].contains("closePullRequest") && sent[1].contains("PR_2")
+    let (sent, _) = change(items, .Reopen, [])
+    assert sent.len() == 2 && sent[0].contains("reopenIssue") && sent[1].contains("reopenPullRequest")
+}
+
+test "Nothing more is tried once nothing more can work" {
+    let items: Vec<(u64, str)> = [(n, "I_$n") for n in 1..=4]
+    for e in [patch.ApiError.RateLimited, .Offline, .SignedOut] {
+        let (sent, r) = change(items, .Labels { add: ["bug"], remove: [] }, [ok("[]"), .Err { err: e.clone() }])
+        assert sent.len() == 2 && r.done == [1] && [x.0 for x in r.failed] == [2, 3, 4]
+    }
+}

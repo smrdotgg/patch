@@ -4,23 +4,28 @@ namespace patch_gui
 pub fn tickets(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, page: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.col("tickets", ui.Box { w: .Fixed(a.full()), gap: 16.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
         v.row("find", ui.Box { gap: 8.0 }) { mut v =>
+            list_menu(a, l, .Presets, .Plain, 0.0, a.full(), mut v)
             search_field(mut v, l, "q", if pulls { "Search pull requests" } else { "Search issues" }, a.search_words, 0.0, .Search)
             let to: Link = if pulls { .Page { page: a.pull_start(repo) } } else { .Page { page: .NewIssue { repo: repo.clone() } } }
             button(mut v, l, "new", .None, if pulls { "New pull request" } else { "New issue" }, .None, .Primary, .Link { to })
         }
+        if !patch.is_default_search(search) {
+            v.row("clear", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                icon_in(mut v, .X, 16.0, l.muted, l.accent)
+                v.text("t", "Clear current search query, filters, and sorts", v.style(ui.Style { font: medium(14.0), color: .Some(l.muted), hover_color: .Some(l.accent), inherit_hover: true }))
+            }
+            on_link(mut v, .Page { page: .Tickets { repo: repo.clone(), pulls, search: patch.OPEN, page: 1 }, prefetch: .Force { mode: .None } })
+        }
+        if a.bulk.trouble_in == .Some(repo.clone()) { banner(mut v, l, a.bulk.trouble, a.bulk.why, .Some(.Bulk { act: .Hush })) }
         let q = patch.Query.Tickets { repo: repo.clone(), pulls, search: search.clone(), page }
         let answer = a.store.look(q)
-        v.col("list", ui.Box { style: frame(mut v, l) }) { mut v =>
-            v.row("head", ui.Box { h: .Fixed(48.0), gap: 16.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
-                let words = search.split(" ")
-                let has_closed = false
-                for w in words { if w == "is:closed" || w == "is:merged" || w == "state:closed" { has_closed = true } }
-                let has_open = false
-                for w in words { if w == "is:open" || w == "state:open" { has_open = true } }
-                let (open, closed): (str, str) = if answer is .Some(.Tickets { open: o, closed: c, .. }) { (patch.commas(o), patch.commas(c)) } else { ("", "") }
-                state_link(mut v, l, "Open", open, has_open, .Page { page: .Tickets { repo: repo.clone(), pulls, search: patch.with_state(search, "is:open"), page: 1 } })
-                state_link(mut v, l, "Closed", closed, has_closed, .Page { page: .Tickets { repo: repo.clone(), pulls, search: patch.with_state(search, "is:closed"), page: 1 } })
-            }
+        let can_bulk = a.can_bulk(repo)
+        // The menus reach out of it.
+        v.col("list", ui.Box { pad: ui.Insets.all(1.0), style: loose_frame(mut v, l) }) { mut v =>
+            let picked = a.picked_tickets().len()
+            let count: u64 = if answer is .Some(.Tickets { tickets: list, .. }) { list.len() } else { 0 }
+            let counts: (str, str) = if answer is .Some(.Tickets { open: o, closed: c, .. }) { (patch.commas(o), patch.commas(c)) } else { ("", "") }
+            list_head(a, l, repo, pulls, search, counts, if can_bulk { count } else { 0 }, picked, mut v)
             let .Some(found) = answer else {
                 rule(mut v, "r", l.border)
                 waiting(a, l, mut v, q, 10)
@@ -37,71 +42,391 @@ pub fn tickets(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, pa
             }
             for i in 0..list.len() {
                 rule(mut v, "r$i", l.border)
-                ticket_row(l, repo, i, list[i], mut v)
+                ticket_row(a, l, repo, i, list[i], can_bulk, i + 1 == list.len(), mut v)
             }
         }
-        if answer is .Some(.Tickets { total, .. }) { pager(mut v, l, page, total > page * 25, "Previous", "Next", { n => .Page { page: .Tickets { repo: repo.clone(), pulls, search: search.clone(), page: n } } }) }
+        if answer is .Some(.Tickets { total, .. }) { page_bar(a, l, repo, pulls, search, page, total, mut v) }
     }
+}
+
+priv const HEAD_GAP: f32 = 16.0
+
+/// Over the list: how many there are and the filters, or what can be done to those that are selected. What doesn't fit
+/// beside the counts goes on lines of its own. `most` is how many can be selected.
+priv fn list_head(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, counts: (str, str), most: u64, picked: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let bg = v.style(ui.Style { bg: .Some(l.subtle) })
+    let room = a.full() - 2.0 - 32.0
+    let box_w: f32 = if most > 0 { 28.0 + 8.0 } else { 0.0 }
+    let is_busy = a.bulk.errand != 0
+    let menus: Vec<ListMenu> = if picked > 0 { [.MarkAs, .SetLabels, .Assign, .SetMilestone] } else {
+        let has_types = !pulls && a.store.repo(repo) is .Some(info) && info.issue_types.len() > 0
+        [m for m in [ListMenu.Author, .Label, .Milestone, .Assignee, .Review, .Type, .Sort] if match m { .Review => pulls, .Type => has_types, _ => true }]
+    }
+    let kind: ButtonKind = if picked > 0 { .Plain } else { .Ghost }
+    let gap: f32 = if picked > 0 { 8.0 } else { 0.0 }
+    let widths = [list_menu_w(mut v, m, kind) for m in menus]
+    let menus_w: f32 = 0.0
+    for w in widths { menus_w += w + gap }
+    let is_open = patch.has_qualifier(search, "is:open")
+    let is_closed = patch.has_qualifier(search, "is:closed") || patch.has_qualifier(search, "is:merged")
+    let told = if is_busy { "Updating ${a.bulk.count}…" } else { "$picked selected" }
+    let first_w: f32 = box_w + if picked > 0 { wide(mut v, told, bold(14.0)) } else { state_w(mut v, "Open", counts.0, is_open) + HEAD_GAP + state_w(mut v, "Closed", counts.1, is_closed) }
+    let fits = first_w + HEAD_GAP + menus_w <= room
+    v.row("head", ui.Box { h: .Fixed(48.0), gap: HEAD_GAP, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle), radii: .Some(FRAME_TOP) }) }) { mut v =>
+        if most > 0 {
+            let state: u8 = if picked == 0 { 0 } else if picked == most { 1 } else { 2 }
+            // As far from what is after it as in a row.
+            v.row("all", ui.Box { w: .Fixed(28.0 - 8.0), h: .Fixed(28.0) }) { mut v => checkbox(mut v, l, "box", state, "Select all", .Bulk { act: .SelectAll }) }
+        }
+        if picked > 0 { say(mut v, told, bold(14.0), l.fg) } else {
+            state_link(mut v, l, "Open", counts.0, is_open, .Page { page: .Tickets { repo: repo.clone(), pulls, search: patch.with_state(search, "is:open"), page: 1 } })
+            state_link(mut v, l, "Closed", counts.1, is_closed, .Page { page: .Tickets { repo: repo.clone(), pulls, search: patch.with_state(search, "is:closed"), page: 1 } })
+        }
+        if fits {
+            v.space()
+            v.row("menus", ui.Box { w: .Hug, gap, align: .Center }) { mut v =>
+                let x = 16.0 + room - menus_w + gap
+                for i in 0..menus.len() { list_menu(a, l, menus[i], kind, x, room + 32.0, mut v); x += widths[i] + gap }
+            }
+        }
+    }
+    if fits { return }
+    let i: u64 = 0
+    let lines: u64 = 0
+    // The words in a button without an edge start where the counts do.
+    let inset: f32 = if picked > 0 { 16.0 } else { 4.0 }
+    while i < menus.len() {
+        let from = i
+        let used = widths[i]
+        i += 1
+        while i < menus.len() && used + gap + widths[i] <= room + 32.0 - inset * 2.0 { used += gap + widths[i]; i += 1 }
+        v.row("menus$lines", ui.Box { h: .Fixed(40.0), gap, align: .Start, pad: ui.Insets.xy(inset, 0.0), style: bg }) { mut v =>
+            let x = inset
+            for k in from..i { list_menu(a, l, menus[k], kind, x, room + 32.0, mut v); x += widths[k] + gap }
+        }
+        lines += 1
+    }
+}
+
+priv fn state_font(on: bool) -> ui.Font { if on { bold(14.0) } else { regular(14.0) } }
+
+priv fn state_w(mut v: ui.View<Do>, word: str, n: str, on: bool) -> f32 needs { Pictures } {
+    wide(mut v, word, state_font(on)) + if n.is_empty() { 0.0 } else { 6.0 + std.num.max(20.0, wide(mut v, n, medium(12.0)) + 12.0) }
 }
 
 priv fn state_link(mut v: ui.View<Do>, l: Look, word: str, n: str, on: bool, move to: Link) needs { Pictures, Targets } {
     v.row(word, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-        let font = if on { bold(14.0) } else { regular(14.0) }
-        let st = v.style(ui.Style { font, color: .Some(if on { l.fg } else { l.muted }), hover_color: .Some(l.fg), inherit_hover: true })
+        let st = v.style(ui.Style { font: state_font(on), color: .Some(if on { l.fg } else { l.muted }), hover_color: .Some(l.fg), inherit_hover: true })
         v.text("w", word, st)
         if !n.is_empty() { counter(mut v, l, "n", n) }
     }
     on_link(mut v, move to)
 }
 
-priv fn ticket_row(l: Look, repo: patch.RepoId, i: u64, t: patch.Ticket, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn count_w(mut v: ui.View<Do>, words: str) -> f32 needs { Pictures } { 20.0 + std.f32.ceil(wide(mut v, words, regular(12.0))) }
+
+/// What is at the right end of a row: who is assigned, and how many other threads and comments it has.
+priv fn side_w(mut v: ui.View<Do>, t: patch.Ticket) -> f32 needs { Pictures } {
+    let w: f32 = 0.0
+    let faces = std.num.min(t.assignees.len(), 3)
+    if faces > 0 { w += faces.to_f32() * 22.0 - 2.0 + 16.0 }
+    for n in [t.linked, t.comments] { if n > 0 { w += count_w(mut v, "$n") + 16.0 } }
+    // The last has no gap after it, but there is one before the first.
+    if w > 0.0 { std.f32.ceil(w) - 16.0 + 8.0 } else { 0.0 }
+}
+
+priv fn ticket_row(a: App, l: Look, repo: patch.RepoId, i: u64, t: patch.Ticket, can_bulk: bool, is_last: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let to = patch.Page.Thread { repo: repo.clone(), number: t.number, tab: .Talk }
-    v.row_ix(i, ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.xy(16.0, 10.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.subtle) }) }) { mut v =>
-        let (sign, ink) = ticket_sign(l, t.state, t.is_pull)
-        v.col("s", ui.Box { w: .Fixed(16.0), pad: ui.Insets { left: 0.0, right: 0.0, top: 3.0, bottom: 0.0, specified: true } }) { mut v => icon(mut v, sign, 16.0, ink) }
-        v.col("t", ui.Box { gap: 4.0 }) { mut v =>
-            title_line(l, t, to, mut v)
-            let (before, after) = t.about(l.now)
-            v.row("about", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-                say(mut v, before, regular(12.0), l.muted)
-                name_link(mut v, "by", t.author, regular(12.0), l.muted, l.accent, .Hug)
-                if !after.is_empty() { line(mut v, "after", after, regular(12.0), l.muted, .Fill) }
-            }
+    let is_picked = can_bulk && a.bulk.picked.contains(t.number)
+    let side = side_w(mut v, t)
+    let w = std.num.max(48.0, std.f32.floor(a.full() - 2.0 - 32.0 - 24.0 - side - if side > 0.0 { 16.0 } else { 0.0 } - if can_bulk { 36.0 } else { 0.0 }))
+    // A checkbox is taller than a line of the title, and beside its middle.
+    let down: f32 = if can_bulk { 2.0 } else { 0.0 }
+    let lower = ui.Insets { left: 0.0, right: 0.0, top: 3.0 + down, bottom: 0.0, specified: true }
+    let st = v.style(ui.Style {
+        bg: .Some(if is_picked { l.accent_tint } else { ui.Color.clear() }), hover_bg: .Some(if is_picked { l.accent_tint } else { l.subtle }), radii: if is_last { .Some(ui.CornerRadii { tl: 0.0, tr: 0.0, br: 5.0, bl: 5.0 }) } else { .None },
+    })
+    v.row_ix(i, ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.xy(16.0, 10.0), style: st }) { mut v =>
+        if can_bulk {
+            if a.bulk.errand != 0 { v.col("pick", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut _v => } } else { checkbox(mut v, l, "pick", if is_picked { 1 } else { 0 }, "Select #${t.number}", .Bulk { act: .Select { number: t.number } }) }
         }
-        v.row("side", ui.Box { w: .Hug, gap: 16.0, align: .Center, pad: ui.Insets { left: 8.0, right: 0.0, top: 3.0, bottom: 0.0, specified: true } }) { mut v =>
+        let (sign, ink) = ticket_sign(l, t.state, t.is_pull)
+        v.col("s", ui.Box { w: .Fixed(16.0), pad: lower }) { mut v => icon(mut v, sign, 16.0, ink) }
+        v.col("t", ui.Box { w: .Fixed(w), gap: 4.0, pad: ui.Insets { top: down, left: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            title_lines(a, l, t, to, w, mut v)
+            about_lines(a, l, repo, t, w, mut v)
+        }
+        v.space()
+        if side > 0.0 { v.row("side", ui.Box { w: .Fixed(side), gap: 16.0, align: .Center, pad: ui.Insets { left: 8.0, ..lower } }) { mut v =>
             if t.assignees.len() > 0 {
                 v.row("who", ui.Box { w: .Hug, gap: 2.0 }) { mut v => for k in 0..t.assignees.len() { if k < 3 { avatar_link(mut v, l, "a$k", t.assignees[k], 20.0) } } }
             }
-            if t.linked > 0 { small_fact(mut v, l, "l", .GitPullRequest, "${t.linked}") }
+            if t.linked > 0 { small_fact(mut v, l, "l", if t.is_pull { .IssueOpened } else { .GitPullRequest }, "${t.linked}") }
             if t.comments > 0 { small_fact(mut v, l, "c", .Comment, "${t.comments}") }
+        } }
+    }
+}
+
+/// The title on as many lines as it needs, and its labels after it: beside a title of one line as far as they fit,
+/// then on more.
+priv fn title_lines(a: App, l: Look, t: patch.Ticket, to: patch.Page, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let lines = title_fill(mut v, t.title, bold(16.0), w)
+    let widest: f32 = 0.0
+    for x in lines { widest = std.num.max(widest, run_w(x)) }
+    let used: f32 = std.f32.ceil(widest) + 1.0
+    let first: u64 = 0
+    let sizes = [std.num.min(w, std.f32.ceil(wide(mut v, x.name, medium(12.0))) + 15.0) for x in t.labels]
+    if lines.len() == 1 && sizes.len() > 0 && used + 6.0 + sizes[0] <= w {
+        v.row("line", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            title_box(mut v, l, lines, used, to)
+            while first < sizes.len() && used + 6.0 + sizes[first] <= w { label_chip(a, l, t.labels[first], sizes[first], mut v); used += 6.0 + sizes[first]; first += 1 }
+        }
+    } else { title_box(mut v, l, lines, std.num.min(used, w), to) }
+    if first >= sizes.len() { return }
+    v.col("labels", ui.Box { gap: 4.0 }) { mut v =>
+        let n: u64 = 0
+        while first < sizes.len() {
+            let from = first
+            let x = sizes[first]
+            first += 1
+            while first < sizes.len() && x + 4.0 + sizes[first] <= w { x += 4.0 + sizes[first]; first += 1 }
+            v.row_ix(n, ui.Box { gap: 4.0 }) { mut v => for k in from..first { label_chip(a, l, t.labels[k], sizes[k], mut v) } }
+            n += 1
         }
     }
 }
 
-/// The title and, after it, its labels: on the same line as far as they fit, then on more.
-priv fn title_line(l: Look, t: patch.Ticket, to: patch.Page, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    let font = ui.Font { line_height: 22.0, trim_line_height: false, ..bold(16.0) }
-    let ink = v.style(ui.Style { font, color: .Some(l.fg), hover_color: .Some(l.accent) })
-    let title_w = wide(mut v, t.title, bold(16.0))
-    let chips: f32 = 0.0
-    for x in t.labels { chips += wide(mut v, x.name, medium(12.0)) + 20.0 }
-    if t.labels.len() == 0 || title_w + chips > 760.0 {
-        if !code_title(mut v, l, "title", t.title, bold(16.0), l.accent, 760.0, .Some(.Page { page: to.clone() })) {
-            if has_script(t.title) {
-                // As wide as the row leaves it: the icon is before it, and the counts are after it.
-                wrapped(mut v, "title", t.title, ui.Style { font: bold(16.0), color: .Some(l.fg), hover_color: .Some(l.accent), inherit_hover: true }, std.num.min(760.0, v.width() - 250.0), 22.0)
-            } else { v.text_box("title", t.title, .Fill, .Hug, ink) }
-            on_link(mut v, .Page { page: to.clone() })
-        }
-        if t.labels.len() > 0 { v.row("labels", ui.Box { gap: 4.0 }) { mut v => for x in t.labels { chip(mut v, l, x.name, x) } } }
-        return
+/// A label that filters the list by it, or no longer does.
+priv fn label_chip(a: App, l: Look, x: patch.Label, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    chip(mut v, l, x.name, x, w)
+    on_link(mut v, a.label_link(x.name))
+    v.describe_click_label("Label ${x.name}")
+}
+
+/// A piece of a title that stays on one line, and how wide it is. `code` is which of its `code` parts it is in, from 1
+/// on. `gap` is the width of the space before it, and without one it only starts a line when it `breaks`.
+pub struct TitleBit { pub parts: Vec<Part>, pub w: f32, pub code: u64, pub gap: f32, pub breaks: bool }
+
+priv const CODE_PAD: f32 = 5.0
+
+priv fn code_font(font: ui.Font) -> ui.Font { mono(std.f32.round(font.size_pt * 0.85)) }
+
+/// How wide pieces are on one line. A box around code has room on both sides of it.
+priv fn run_w(line: Vec<TitleBit>) -> f32 {
+    let w: f32 = 0.0
+    for i in 0..line.len() {
+        if i > 0 { w += line[i].gap }
+        w += line[i].w
+        if line[i].code > 0 && (i == 0 || line[i - 1].code != line[i].code) { w += CODE_PAD * 2.0 }
     }
-    v.row("line", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-        if !code_title(mut v, l, "title", t.title, bold(16.0), l.accent, 760.0, .Some(.Page { page: to.clone() })) {
-            if has_script(t.title) { line_in(mut v, "title", t.title, ui.Style { font: bold(16.0), color: .Some(l.fg), hover_color: .Some(l.accent), inherit_hover: true }, .Hug) } else { v.text_box("title", t.title, .Hug, .Hug, ink) }
-            on_link(mut v, .Page { page: to.clone() })
+    w
+}
+
+priv fn parts_w(mut v: ui.View<Do>, parts: Vec<Part>, font: ui.Font) -> f32 {
+    let w: f32 = 0.0
+    for p in parts { w += if p.emoji { std.f32.round(font.size_pt * 1.2) } else { v.measure_text(p.text, ui.Font { face: p.face, ..font }) } }
+    w
+}
+
+/// Fills lines `w` wide with a title, in which what is between backticks is code.
+pub fn title_fill(mut v: ui.View<Do>, title: str, font: ui.Font, w: f32) -> Vec<Vec<TitleBit>> needs { Pictures } {
+    let cut = title.split("`")
+    // One without its other end is only a backtick.
+    let spans: Vec<str> = if cut.len() % 2 == 0 { [title.clone()] } else { [x.clone() for x in cut] }
+    let bits: Vec<TitleBit> = []
+    let has_gap = false
+    for i in 0..spans.len() {
+        let code = if i % 2 == 1 { i } else { 0 }
+        let f = if code > 0 { code_font(font) } else { font }
+        let words = spans[i].split(" ")
+        for k in 0..words.len() {
+            if k > 0 { has_gap = true }
+            if words[k].is_empty() { continue }
+            let units = units_of(parts_of(words[k], f, Lean.of(title)))
+            for n in 0..units.len() {
+                bits.push(TitleBit { w: parts_w(mut v, units[n], f), parts: units[n].clone(), code, gap: if has_gap { v.measure_text(" ", if k > 0 { f } else { font }) } else { 0.0 }, breaks: has_gap || n > 0 })
+                has_gap = false
+            }
         }
-        for x in t.labels { chip(mut v, l, x.name, x) }
+    }
+    let lines: Vec<Vec<TitleBit>> = []
+    let line: Vec<TitleBit> = []
+    let i: u64 = 0
+    while i < bits.len() {
+        // What has to stay together.
+        let whole: Vec<TitleBit> = [bits[i].clone()]
+        i += 1
+        while i < bits.len() && !bits[i].breaks { whole.push(bits[i].clone()); i += 1 }
+        let with_it = [x.clone() for x in line]
+        for x in whole { with_it.push(x.clone()) }
+        if run_w(with_it) <= w { line = with_it; continue }
+        if line.len() > 0 { lines.push(std.mem.take(mut line)) }
+        if run_w(whole) <= w { line = whole; continue }
+        // Too long for any line, like an address: it is cut where the line ends.
+        for x in whole { for p in x.parts {
+            let f = if x.code > 0 { code_font(font) } else { font }
+            let rest = p.clone()
+            loop {
+                let bit = TitleBit { w: parts_w(mut v, [rest.clone()], f), parts: [rest.clone()], code: x.code, gap: 0.0, breaks: true }
+                let room = w - run_w(line) - if x.code > 0 && !(line.len() > 0 && line[line.len() - 1].code == x.code) { CODE_PAD * 2.0 } else { 0.0 }
+                if rest.emoji || bit.w <= room { if bit.w > room && line.len() > 0 { lines.push(std.mem.take(mut line)) }; line.push(bit); break }
+                let fits = cut_at(rest, line.len() > 0, { q => v.measure_text(q.text, ui.Font { face: q.face, ..f }) }, room)
+                if fits >= rest.text.len() { line.push(bit); break }
+                if fits > 0 { let head = Part { text: rest.text[0..fits].clone(), ..rest.clone() }; line.push(TitleBit { w: parts_w(mut v, [head.clone()], f), parts: [head], ..bit }) }
+                lines.push(std.mem.take(mut line))
+                rest.text = rest.text[fits..rest.text.len()].clone()
+            }
+        } }
+    }
+    if line.len() > 0 || lines.len() == 0 { lines.push(line) }
+    lines
+}
+
+/// The title itself, a link as wide as its words are.
+priv fn title_box(mut v: ui.View<Do>, l: Look, lines: Vec<Vec<TitleBit>>, w: f32, to: patch.Page) needs { Pictures, Targets } {
+    let font = bold(16.0)
+    let ink = ui.Style { font, color: .Some(l.fg), hover_color: .Some(l.accent), inherit_hover: true }
+    let small = code_font(font)
+    let box = v.style(ui.Style { bg: .Some(l.code), radius: 6.0 })
+    v.col("title", ui.Box { w: .Fixed(w) }) { mut v =>
+        for n in 0..lines.len() {
+            let line = lines[n]
+            v.row_ix(n, ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+                let i: u64 = 0
+                while i < line.len() {
+                    let code = line[i].code
+                    if i > 0 && line[i].gap > 0.0 { v.spacer("g$i", .Fixed(line[i].gap), .Fixed(1.0)) }
+                    let at = i
+                    let run: Vec<Part> = []
+                    // Words in one look are one text, with the spaces between them.
+                    while i < line.len() && line[i].code == code {
+                        if i > at && line[i].gap > 0.0 { add_part(mut run, Part { text: " ", emoji: false, face: if run[run.len() - 1].emoji { line[i].parts[0].face } else { run[run.len() - 1].face } }) }
+                        for p in line[i].parts { add_part(mut run, p.clone()) }
+                        i += 1
+                    }
+                    if code == 0 { parts_in(mut v, "t$at", run, ink); continue }
+                    v.row("c$at", ui.Box { w: .Hug, h: .Fixed(std.f32.round(small.size_pt * 1.55)), align: .Center, pad: ui.Insets.xy(CODE_PAD, 0.0), style: box }) { mut v => parts_in(mut v, "t", run, ui.Style { font: small, ..ink }) }
+                }
+            }
+        }
+    }
+    on_link(mut v, .Page { page: to.clone() })
+}
+
+priv fn parts_in(mut v: ui.View<Do>, key: str, parts: Vec<Part>, look: ui.Style) needs { Pictures, Targets } {
+    if is_one(parts, look.font) { v.text(key, parts[0].text, v.style(look)) } else { mixed(mut v, key, parts, look, .Hug) }
+}
+
+/// A piece of the line under a title.
+priv enum AboutBit { Words { text: str }, By, Review { text: str, word: str }, Checks { text: str }, Stack, Milestone }
+
+/// Under the title: who opened it and when, what its reviews and checks came to, and where it belongs. What doesn't fit
+/// goes on another line.
+priv fn about_lines(a: App, l: Look, repo: patch.RepoId, t: patch.Ticket, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let font = regular(12.0)
+    let (before, after) = t.about(l.now)
+    let (review, word) = t.review_words()
+    let ratio = t.checks_ratio()
+    // Each with whether it starts something else, which a dot comes before.
+    let bits: Vec<(AboutBit, bool)> = [(.Words { text: before }, false), (.By, false)]
+    if !after.is_empty() { bits.push((.Words { text: after }, false)) }
+    if t.state == .Draft { bits.push((.Words { text: "Draft" }, true)) }
+    if !review.is_empty() { bits.push((.Review { text: review, word }, true)) }
+    if t.is_pull && t.check != .None { bits.push((.Checks { text: ratio }, true)) }
+    if t.stack_size > 0 { bits.push((.Stack, true)) }
+    if !t.milestone.is_empty() { bits.push((.Milestone, true)) }
+    let dot_w = std.f32.ceil(v.measure_text("·", font)) + 4.0
+    let widths = [std.num.min(w, match x.0 {
+        .Words { text } | .Review { text, .. } => std.f32.ceil(wide(mut v, text, font))
+        .By => std.f32.ceil(wide(mut v, t.author.login, font))
+        .Checks { text } => if text.is_empty() { 16.0 } else { count_w(mut v, text) }
+        .Stack => count_w(mut v, "${t.stack_at}/${t.stack_size}")
+        .Milestone => count_w(mut v, t.milestone)
+    }) for x in bits]
+    v.col("about", ui.Box { gap: 2.0 }) { mut v =>
+        let i: u64 = 0
+        let n: u64 = 0
+        while i < bits.len() {
+            let from = i
+            let used = widths[i]
+            i += 1
+            loop {
+                if i >= bits.len() { break }
+                let more = 4.0 + widths[i] + if bits[i].1 { dot_w } else { 0.0 }
+                if used + more > w { break }
+                used += more
+                i += 1
+            }
+            v.row_ix(n, ui.Box { h: .Fixed(18.0), gap: 4.0, align: .Center }) { mut v =>
+                for k in from..i {
+                    if k > from && bits[k].1 { say(mut v, "·", font, l.muted) }
+                    // Only one that is too long for a line of its own is cut.
+                    let size: ui.Sizing = if widths[k] >= w { .Fixed(w) } else { .Hug }
+                    match bits[k].0 {
+                        .Words { text } => line(mut v, "w$k", text, font, l.muted, size)
+                        .By => if can_filter(t.author) {
+                            link(mut v, "by", t.author.login, font, l.muted, l.accent, size, a.filter_link(patch.author_qualifier(t.author)))
+                            v.describe_click_label("By ${t.author.login}")
+                        } else { line(mut v, "by", t.author.login, font, l.muted, size) }
+                        .Review { text, word: q } => link(mut v, "review", text, font, l.muted, l.accent, size, a.filter_link(q))
+                        .Checks { text } => {
+                            let (sign, ink) = check_sign(l, t.check)
+                            v.row("checks", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                                icon(mut v, sign, 16.0, ink)
+                                if !text.is_empty() { words_in(mut v, "t", text, ui.Style { font, color: .Some(l.muted), hover_color: .Some(l.accent), inherit_hover: true }) }
+                            }
+                            // Only when the pointer is on it: a request for each row would be too many.
+                            on_link(mut v, .Page { page: .Thread { repo: repo.clone(), number: t.number, tab: .Checks }, prefetch: .Pointed })
+                            v.describe_click_label(if text.is_empty() { "Checks" } else { "${t.checks_good} of ${t.checks} checks passed" })
+                        }
+                        .Stack => { small_fact(mut v, l, "stack", .Stack, "${t.stack_at}/${t.stack_size}"); v.describe_label("${t.stack_at} of ${t.stack_size} in a stack") }
+                        .Milestone => {
+                            v.row("milestone", ui.Box { w: size, gap: 4.0, align: .Center }) { mut v =>
+                                icon_in(mut v, .Milestone, 16.0, l.muted, l.accent)
+                                line_in(mut v, "t", t.milestone, ui.Style { font, color: .Some(l.muted), hover_color: .Some(l.accent), inherit_hover: true }, if size is .Hug { .Hug } else { .Fill })
+                            }
+                            on_link(mut v, a.filter_link(patch.quoted_qualifier("milestone", t.milestone)))
+                        }
+                    }
+                }
+            }
+            n += 1
+        }
     }
 }
 
+priv fn list_page(repo: patch.RepoId, pulls: bool, search: str, page: u64) -> patch.Page { .Tickets { repo: repo.clone(), pulls, search: search.clone(), page } }
+
+/// The numbers of the pages under a list, as far as GitHub's search goes.
+priv fn page_bar(a: App, l: Look, repo: patch.RepoId, pulls: bool, search: str, page: u64, total: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let last = patch.ticket_pages(total)
+    if last <= 1 && page <= 1 { return }
+    let here = std.num.min(page, last)
+    let numbers = patch.page_numbers(here, last)
+    let sizes = [std.num.max(32.0, std.f32.ceil(v.measure_text("$n", medium(14.0))) + 16.0) for n in numbers]
+    let all = std.f32.ceil(button_w(mut v, .Some(.ChevronLeft), "Previous", .None, .Ghost) + button_w(mut v, .None, "Next", .Some(.ChevronRight), .Ghost)) + 8.0
+    for w in sizes { all += w + 4.0 }
+    v.row("pager", ui.Box { gap: 4.0, align: .Center, justify: .Center, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+        if page > 1 { button(mut v, l, "back", .Some(.ChevronLeft), "Previous", .None, .Ghost, .Link { to: .Page { page: list_page(repo, pulls, search, std.num.min(page - 1, last)) } }) } else { button_face(mut v, l, "back", .Some(.ChevronLeft), "Previous", .None, .Ghost, false) }
+        // A window this narrow is one that is zoomed in.
+        if all > a.full() { say(mut v, "Page $page of $last", regular(14.0), l.muted) } else {
+            for i in 0..numbers.len() {
+                let n = numbers[i]
+                if n == 0 { v.row("gap$i", ui.Box { w: .Fixed(sizes[i]), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v => say(mut v, "…", regular(14.0), l.muted) }; continue }
+                let is_here = n == page
+                let st = v.style(ui.Style { bg: .Some(if is_here { l.accent_fill } else { ui.Color.clear() }), hover_bg: .Some(if is_here { l.accent_fill } else { l.hover }), radius: 6.0 })
+                v.row("p$n", ui.Box { w: .Fixed(sizes[i]), h: .Fixed(32.0), align: .Center, justify: .Center, style: st }) { mut v => say(mut v, "$n", medium(14.0), if is_here { rgb(0xFFFFFF) } else { l.fg }) }
+                if is_here { v.describe_label("Page $n, current page"); continue }
+                on_link(mut v, .Page { page: list_page(repo, pulls, search, n), prefetch: .Pointed })
+                v.describe_click_label("Page $n")
+            }
+        }
+        if page < last { button(mut v, l, "on", .None, "Next", .Some(.ChevronRight), .Ghost, .Link { to: .Page { page: list_page(repo, pulls, search, page + 1) } }) } else { button_face(mut v, l, "on", .None, "Next", .Some(.ChevronRight), .Ghost, false) }
+    }
+    if total > patch.MAX_SEARCH_RESULTS && page >= last {
+        v.col("cap", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            say(mut v, "Showing first 1,000 results — refine search to see more", regular(14.0), l.muted)
+            link(mut v, "web", "Continue on GitHub.com", regular(14.0), l.accent, l.accent, .Hug, .Web { url: list_page(repo, pulls, search, last).url() })
+        }
+    }
+}
