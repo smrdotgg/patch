@@ -12,14 +12,15 @@ layer NoPictures: patch_gui.Pictures {
 /// GitHub: writes down what it is sent and does it, but for what has `not` in it.
 layer Hub(sent: std.sync.Channel<str>, not: str): patch.GitHub {
     fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let to = ""
         let said = match r {
-            .Graph { query, .. } => query.clone()
+            .Graph { query, vars } => { for v in vars { if v.0 == "ho" || v.0 == "hn" { to.push("/${v.1}") } }; query.clone() }
             .Post { path, body, .. } | .Patch { path, body, .. } => "$path $body"
             _ => fail .NotFound
         }
         let _ = sent.try_send(said.clone())
         if !not.is_empty() && said.contains(not) { fail .Refused { why: "Not today." } }
-        std.bytes.of_str(if said.contains("createPullRequest") { "{\"data\":{\"createPullRequest\":{\"pullRequest\":{\"number\":7}}}}" } else { "{\"data\":{\"repository\":{\"id\":\"R_1\"},\"head\":{\"id\":\"R_2\"}}}" })
+        std.bytes.of_str(if said.contains("createPullRequest") { "{\"data\":{\"createPullRequest\":{\"pullRequest\":{\"number\":7}}}}" } else { "{\"data\":{\"repository\":{\"id\":\"R/a/b\",\"base\":{\"name\":\"main\"}},\"head\":{\"id\":\"R$to\",\"nameWithOwner\":\"${if to.is_empty() { "a/b" } else { to[1..to.len()].clone() }}\",\"isFork\":true,\"viewerPermission\":\"WRITE\",\"head\":{\"name\":\"x\"}}}}" })
     }
 }
 
@@ -37,6 +38,8 @@ struct Want {
     offer: patch.PullOffer = patch.PullOffer {}
     can_triage: bool = true
     archived: bool = false
+    /// The default branch of a repository.
+    branch: str = "main"
     /// How many more branches there are.
     more: u64 = 0
     /// Questions that start with this fail, and those that start with `deaf` get no answer.
@@ -50,7 +53,7 @@ fn about(id: patch.RepoId, want: Want) -> patch.RepoInfo {
     let is_fork = id == fork()
     patch.RepoInfo {
         id: id.clone(), owner_avatar: "", about: "", homepage: "", is_private: false, is_archived: want.archived, is_fork, is_template: false, parent: if is_fork { "a/b" } else { "" }, stars: 0, forks: 0, watchers: 0,
-        issues: 1, pulls: 1, license: "", branch: "main", topics: [], languages: [], releases: 0, latest: .None, branches: 4, tags: 1, packages: 0, deployments: 0, conduct: "", security: "",
+        issues: 1, pulls: 1, license: "", branch: want.branch.clone(), topics: [], languages: [], releases: 0, latest: .None, branches: 4, tags: 1, packages: 0, deployments: 0, conduct: "", security: "",
         contributing: "https://github.com/a/b/blob/main/CONTRIBUTING.md", starred: false, watching: false,
     }
 }
@@ -407,7 +410,7 @@ test "branches are compared across forks" {
         d.click("$MAIN/modify/box")
         d.pull(.Create)
         let sent = d.serve()
-        assert sent[1].contains("\"headRefName\":\"dev\",\"headRepositoryId\":\"R_2\"") && sent[1].contains("\"maintainerCanModify\":false")
+        assert sent[1].contains("\"headRefName\":\"dev\",\"headRepositoryId\":\"R/zed/b-fork\"") && sent[1].contains("\"maintainerCanModify\":false")
         // An address needn't say a fork's name.
         let d = open(page("main", "zed:trunk"))
         let .Some(r) = d.a.pull_range() else { assert false; return }
@@ -442,6 +445,69 @@ test "the description names people and tickets, takes pictures, and shows how it
         d.act(.Dismiss)
         d.click("$MAIN/write/tabs/Preview")
         assert d.a.pull.text.preview && d.has("$MAIN/write/drawn") && !d.has("$MAIN/write/Description")
+    }
+}
+
+test "what is written goes along to a repository that isn't listed" {
+    provide { ui.WindowHost } {
+        let d = open(page("main", "me:dev"))
+        d.act(.Type { field: .PullTitle, text: "Mine" })
+        d.act(.Write { target: .NewPull, stroke: .Insert { text: "![Image](https://github.com/user-attachments/assets/1)" } })
+        for x in [patch_gui.Menu.Labels, .Reviewers, .Assignees] { d.pull(.Item { menu: x, name: "bug" }) }
+        d.pull(.Milestone { milestone: patch.MilestoneRef { id: "M_1", number: 4, title: "Spring" } })
+        let seq = d.a.pull.text.seq
+        let far = patch.RepoId { owner: "far", name: "away" }
+        d.act(.Pop { menu: .PullBaseRepo })
+        d.act(.Type { field: .Pick, text: "far/away" })
+        assert d.a.store.network(repo()) is .Some(all) && !all.any({ x => x.id == far })
+        let at = if d.has("range/both") { "range/both" } else { "range" }
+        d.click("$at/from/base repository:/menu/list/#0")
+        assert d.a.page == .NewPull { repo: far.clone(), head: "me:b:dev", expand: true } && d.a.pull.repo == .Some(far.clone())
+        assert d.a.pull_title() == "Mine" && d.a.pull.text.body.text.starts_with("![Image]") && d.a.pull.text.seq == seq
+        assert d.a.pull.labels.len() == 0 && d.a.pull.reviewers.len() == 0 && d.a.pull.assignees.len() == 0 && d.a.pull.milestone is .None
+        // Back and forward between the two keep it too.
+        d.act(.Back)
+        assert d.a.page == page("main", "me:dev") && d.a.pull_title() == "Mine" && d.a.pull.text.seq == seq
+        d.act(.Forward)
+        assert d.a.pull.repo == .Some(far) && d.a.pull_title() == "Mine"
+        // An address of some other repository is another pull request.
+        d.act(.Go { page: .NewPull { repo: patch.RepoId { owner: "else", name: "where" }, base: "main", head: "dev", expand: true } })
+        assert d.a.pull_title() != "Mine" && d.a.pull.text.body.text.is_empty()
+    }
+}
+
+test "only who can push to the head can create a pull request" {
+    provide { ui.WindowHost } {
+        for x in [("dev", false), ("me:dev", false), ("dev", true), ("me:dev", true)] {
+            for expand in [false, true] {
+                // None of them can write to the repository that it goes into, but for what the head says.
+                let d = open(page("main", x.0, expand), Want { can_triage: false, behind: 1, offer: patch.PullOffer { can_push: x.1, from: .Some(if x.0 == "dev" { repo() } else { fork() }) } })
+                assert d.a.pull_state() == (if x.1 { patch_gui.PullState.Open } else { .NoAccess }) && d.a.can_create_pull() == (x.1 && expand)
+                assert d.says("Create pull request") == x.1 && d.has("no_access") != x.1
+                // What differs shows either way.
+                assert d.has("summary") && d.has("long/one.rs")
+                if x.1 { continue }
+                assert d.says("Opening a pull request from here takes write access to ${if x.0 == "dev" { "a/b" } else { "me/b" }}.")
+                d.put(.Key { key: .Enter, mods: CMD })
+                d.pull(.Create)
+                assert d.a.errands.len() == 0
+            }
+        }
+        // One that is there already can be seen by everyone.
+        let d = open(page("main", "dev"), Want { offer: patch.PullOffer { can_push: false, existing: .Some(patch.OpenPull { number: 7, title: "Trim" }) } })
+        assert d.a.pull_state() == .Exists && !d.has("no_access") && d.says("View pull request #7")
+    }
+}
+
+test "a repository without branches says so" {
+    provide { ui.WindowHost } {
+        for w in [680.0f32, 1280.0] {
+            let d = open(.NewPull { repo: repo() }, Want { w, branch: "" })
+            assert d.a.pull_state() == .EmptyRepo && d.says("This repository is empty") && !d.has("bones") && !d.has("range") && !d.a.can_create_pull()
+        }
+        // While it loads nobody knows that.
+        let d = open(.NewPull { repo: repo() }, Want { deaf: "repo " })
+        assert d.a.pull_state() == .Loading && d.has("bones")
     }
 }
 

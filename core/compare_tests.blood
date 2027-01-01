@@ -18,6 +18,7 @@ layer Scripted(seen: std.sync.Channel<str>, replies: std.sync.Channel<str>): pat
         })
         let .Ok(said) = replies.try_recv() else { fail .Refused { why: "Nothing more to say." } }
         if said == "?" { fail .Offline }
+        if said == "-" { fail .NotFound }
         if said.starts_with("!") { fail .Refused { why: said[1..said.len()].clone() } }
         std.bytes.of_str(said)
     }
@@ -71,7 +72,7 @@ test "an address of a comparison is read however it is written" {
     let odd = page("main", "fix#12 or not?".replace(" ", "+"))
     assert odd.url() == "$SITE/main...fix%2312%2Bor%2Bnot%3F" && patch.Page.typed(odd.url()) == .Some(odd.clone())
     // Ranges that are no pull request are left to the browser.
-    for bad in ["main..preview", "main@%7B1day%7D...main", "other:main...preview", "main...a:b:c:d", "main...:x", "main...fork:", "main%5E...x"] { assert patch.Page.typed("$SITE/$bad") is .None }
+    for bad in ["main..preview", "main..fork:feature", "fork:a..b", "main...fork:a..b", "main..a...b", "a..fork:b...c", "main@%7B1day%7D...main", "other:main...preview", "main...a:b:c:d", "main...:x", "main...fork:", "main%5E...x"] { assert patch.Page.typed("$SITE/$bad") is .None }
 }
 
 test "where a head is, and how it is written" {
@@ -112,23 +113,71 @@ test "a pull request starts with the title of its only commit, or with the name 
     assert patch.branch_title("preview") == "Preview" && patch.branch_title("élan-vital") == "élan vital" && patch.branch_title("-") == ""
 }
 
-fn node(n: u64, slug: str, owner: str) -> str { "{\"number\":$n,\"title\":\"PR $n\",\"isDraft\":false,\"mergeable\":\"CONFLICTING\",\"headRepository\":{\"nameWithOwner\":\"$slug\"},\"headRepositoryOwner\":{\"login\":\"$owner\"}}" }
+/// Both ends of a pull request in `a/b`, as GitHub says them. `perm` is the person's part in the head's repository.
+fn end(slug: str, perm: str, has_branch: bool = true, parent: str = "a/b") -> str { "{\"id\":\"R_$slug\",\"nameWithOwner\":\"$slug\",\"isFork\":${!parent.is_empty()},\"viewerPermission\":\"$perm\",\"parent\":${if parent.is_empty() { "null" } else { "{\"nameWithOwner\":\"$parent\"}" }},\"head\":${if has_branch { "{\"name\":\"x\"}" } else { "null" }}}" }
+fn ends(head: str, base: str = "{\"name\":\"main\"}") -> str { "{\"data\":{\"repository\":{\"id\":\"R_a/b\",\"parent\":null,\"base\":$base},\"head\":$head}}" }
+fn forks(list: str, next: str = "") -> str { "{\"data\":{\"repository\":{\"id\":\"R_a/b\",\"parent\":null,\"base\":{\"name\":\"main\"}},\"repositoryOwner\":{\"repositories\":{\"pageInfo\":{\"hasNextPage\":${!next.is_empty()},\"endCursor\":\"$next\"},\"nodes\":[$list]}}}}" }
+fn listed(n: u64, slug: str, ref: str = "x") -> str { "{\"number\":$n,\"title\":\"PR $n\",\"draft\":false,\"head\":{\"ref\":\"$ref\",\"repo\":{\"full_name\":\"$slug\",\"owner\":{\"login\":\"${slug.split("/")[0]}\"}}}}" }
+const CLASH: str = "{\"data\":{\"repository\":{\"pullRequest\":{\"mergeable\":\"CONFLICTING\"}}}}"
+/// What `gh` says of a repository that isn't there.
+const GONE: str = "-"
 
-test "an open pull request between two branches is found among those of the forks" {
-    let all = "{\"data\":{\"repository\":{\"pullRequests\":{\"nodes\":[${node(1, "fork/b", "fork")},${node(2, "a/b", "a")},${node(3, "fork/renamed", "fork")}]},\"base\":{\"name\":\"main\"},\"head\":{\"name\":\"x\"}}}}"
-    for want in [("x", 2u64), ("fork:x", 1), ("Fork:renamed:x", 3), ("none:x", 0)] {
-        let (asked, got) = ask(.PullOffer { repo: repo(), base: "main", head: want.0.clone() }, [all.clone()])
-        assert asked.len() == 1 && asked[0].ends_with("o=a n=b b=main h=x bq=refs/heads/main hq=refs/heads/x")
-        let .Ok(.PullOffer { offer }) = got else { assert false; return }
-        let n: u64 = if offer.existing is .Some(p) { p.number } else { 0 }
-        assert n == want.1 && offer.has_base && offer.has_head
+fn offered(head: str, said: Vec<str>) -> (Vec<str>, patch.PullOffer) needs { std.r#test.Asserts } {
+    let (asked, got) = ask(.PullOffer { repo: repo(), base: "main", head: head.clone() }, said)
+    assert got is .Ok(_)
+    (asked, if got is .Ok(.PullOffer { offer }) { offer.clone() } else { patch.PullOffer {} })
+}
+
+test "an open pull request between two branches is asked for exactly" {
+    // Only GitHub can tell it from the hundreds that other forks have from a branch of that name.
+    let (asked, o) = offered("x", [ends(end("a/b", "WRITE", true, "")), "[${listed(2, "a/b")}]", CLASH])
+    assert asked.len() == 3 && asked[1] == "GET repos/a/b/pulls?state=open&base=main&head=a%3Ax&per_page=100" && asked[2].contains("pullRequest(number:2){mergeable}")
+    assert o == patch.PullOffer { existing: .Some(patch.OpenPull { number: 2, title: "PR 2", mergeable: "CONFLICTING" }), from: .Some(repo()) }
+    let (asked, o) = offered("fork:fix/a&b", [ends(end("fork/b", "READ")), "[${listed(1, "fork/b", "fix/a&b")}]", CLASH])
+    assert asked[1].ends_with("&head=fork%3Afix%2Fa%26b&per_page=100") && o.existing is .Some(p) && p.number == 1
+    // Somebody may have several forks, and GitHub may answer with more than it was asked for.
+    let (_, o) = offered("fork:b-2:x", [ends(end("fork/b-2", "WRITE")), "[${listed(1, "fork/b")},${listed(4, "Fork/b-2", "xy")},${listed(3, "Fork/b-2")}]", CLASH])
+    assert o.existing is .Some(p) && p.number == 3
+    let (asked, o) = offered("fork:x", [ends(end("fork/b", "WRITE")), "[]"])
+    assert asked.len() == 2 && o.existing is .None
+    // It is there also when nobody knows whether there are conflicts.
+    let (_, o) = offered("x", [ends(end("a/b", "WRITE", true, "")), "[${listed(2, "a/b")}]", "?"])
+    assert o.existing is .Some(p) && p.number == 2 && p.mergeable.is_empty()
+}
+
+test "a tag is no branch, also in a fork" {
+    for head in ["v2", "fork:v2", "fork:b:v2"] {
+        let slug = if head == "v2" { "a/b" } else { "fork/b" }
+        let (asked, o) = offered(head, [ends(end(slug, "ADMIN", false)), "[]"])
+        assert asked[0].contains("hq=refs/heads/v2") && asked[0].contains("ho=${slug.split("/")[0]}") && !o.has_head && o.has_base && o.can_push
     }
-    // A tag can be compared, but there is no pull request from one. What a fork has isn't known from here.
-    let bare = "{\"data\":{\"repository\":{\"pullRequests\":{\"nodes\":[]},\"base\":null,\"head\":null}}}"
-    let (_, here) = ask(.PullOffer { repo: repo(), base: "v1", head: "v2" }, [bare.clone()])
-    assert here is .Ok(.PullOffer { offer }) && offer == patch.PullOffer { has_base: false, has_head: false }
-    let (_, there) = ask(.PullOffer { repo: repo(), base: "v1", head: "fork:v2" }, [bare])
-    assert there is .Ok(.PullOffer { offer }) && offer == patch.PullOffer { has_base: false }
+    let (_, o) = offered("x", [ends(end("a/b", "ADMIN"), "null"), "[]"])
+    assert !o.has_base && o.has_head
+}
+
+test "it takes a push to the head to open a pull request, and nothing of the base" {
+    for x in [("x", "a/b", "READ", false), ("x", "a/b", "TRIAGE", false), ("x", "a/b", "WRITE", true), ("fork:x", "fork/b", "ADMIN", true), ("fork:x", "fork/b", "MAINTAIN", true), ("fork:x", "fork/b", "READ", false)] {
+        let (_, o) = offered(x.0, [ends(end(x.1, x.2)), "[]"])
+        assert o.can_push == x.3 && o.has_head
+    }
+}
+
+test "a fork that has another name is found among its owner's" {
+    let other = end("fork/else", "WRITE", true, "x/y")
+    let (asked, o) = offered("fork:x", [GONE, forks(other, "C1"), forks(end("fork/b-2", "WRITE")), "[]"])
+    assert asked.len() == 4 && asked[2].contains("after:\"C1\"") && o.from == .Some(patch.RepoId { owner: "fork", name: "b-2" }) && o.can_push && o.has_head
+    // A repository that only has the same name isn't a fork.
+    let (_, o) = offered("fork:x", [ends(end("fork/b", "ADMIN", true, "")), forks(end("fork/b-2", "READ")), "[]"])
+    assert o.from == .Some(patch.RepoId { owner: "fork", name: "b-2" }) && !o.can_push
+    // Without any nobody can open one, though there may be one. It isn't looked for without end.
+    let (asked, o) = offered("fork:x", [GONE, forks("", "C1"), forks("", "C2"), forks("", "C3"), "[${listed(5, "fork/gone")}]", CLASH])
+    assert asked.len() == 6 && !o.can_push && !o.has_head && o.from is .None && o.existing is .Some(p) && p.number == 5
+    // One that is named is only that one.
+    let (asked, o) = offered("fork:b-2:x", [GONE, "[]"])
+    assert asked.len() == 2 && !o.can_push
+    // That GitHub can't be reached says nothing about the branches.
+    let (_, lost) = ask(.PullOffer { repo: repo(), base: "main", head: "fork:x" }, ["?"])
+    assert lost is .Err(.Offline)
 }
 
 fn behind(n: u64) -> patch.Comparison { patch.Comparison { status: if n > 0 { .Diverged } else { .Ahead }, ahead: 1, behind: n, total: 1, commits: [], files: [] } }
@@ -147,47 +196,54 @@ test "the repositories to compare are the parent and its forks, each once" {
     assert [r.id.slug() for r in repos] == ["me/b", "a/b", "y/b", "x/b"] && repos[0].branch == "dev"
 }
 
-const ID: str = "{\"data\":{\"repository\":{\"id\":\"R_1\"},\"head\":{\"id\":\"R_2\"}}}"
 const MADE: str = "{\"data\":{\"createPullRequest\":{\"pullRequest\":{\"number\":12}}}}"
+
+fn own() -> str { ends(end("a/b", "WRITE", true, "")) }
 
 fn draft(head: str) -> patch.PullDraft { patch.PullDraft { repo: repo(), base: "main", head: head.clone(), title: " Say \"hi\" ", body: "One\nTwo" } }
 
 test "creating a pull request names the branches, and a fork as it has to" {
-    let (asked, got) = create(draft("fix/one"), [ID, MADE])
+    let (asked, got) = create(draft("fix/one"), [own(), MADE])
     assert got is .Ok(x) && x == patch.CreatedPull { number: 12 } && asked.len() == 2
-    assert asked[1].starts_with("POST graphql ") && asked[1].contains("\"repositoryId\":\"R_1\",\"baseRefName\":\"main\",\"headRefName\":\"fix/one\",\"title\":\"Say \\\"hi\\\"\",\"body\":\"One\\nTwo\",\"draft\":false}")
-    let (asked, _) = create(patch.PullDraft { is_draft: true, can_modify: false, ..draft("fork:fix") }, [ID, MADE])
-    assert asked[1].contains("\"headRefName\":\"fork:fix\",\"title\"") && asked[1].contains("\"draft\":true,\"maintainerCanModify\":false")
-    let (asked, _) = create(draft("a:b-2:fix"), [ID, MADE])
-    assert asked[0].ends_with("ho=a hn=b-2") && asked[1].contains("\"headRefName\":\"fix\",\"headRepositoryId\":\"R_2\"") && asked[1].contains("\"maintainerCanModify\":true")
+    assert asked[1].starts_with("POST graphql ") && asked[1].contains("\"repositoryId\":\"R_a/b\",\"baseRefName\":\"main\",\"headRefName\":\"fix/one\",\"title\":\"Say \\\"hi\\\"\",\"body\":\"One\\nTwo\",\"draft\":false}")
+    // Every other repository goes by its ID, also one of the same name: an organization may have both.
+    for x in [("fork:fix", "fork/b"), ("fork:b:fix", "fork/b"), ("a:b-2:fix", "a/b-2")] {
+        let (asked, _) = create(draft(x.0), [ends(end(x.1, "WRITE")), MADE])
+        assert asked[0].contains("hn=${x.1.split("/")[1]}") && asked[1].contains("\"headRefName\":\"fix\",\"headRepositoryId\":\"R_${x.1}\"") && asked[1].contains("\"draft\":false,\"maintainerCanModify\":true")
+    }
+    let (asked, _) = create(patch.PullDraft { is_draft: true, can_modify: false, ..draft("fork:fix") }, [GONE, forks(end("fork/b-2", "WRITE")), MADE])
+    assert asked[2].contains("\"headRefName\":\"fix\",\"headRepositoryId\":\"R_fork/b-2\"") && asked[2].contains("\"draft\":true,\"maintainerCanModify\":false")
+    // Nothing is created from one that can't be found.
+    let (asked, got) = create(draft("fork:b:fix"), [GONE])
+    assert asked.len() == 1 && got is .Err(.NotFound)
 }
 
 test "who and what a pull request is for is set once it is there" {
     let full = patch.PullDraft { reviewers: ["hubot"], assignees: ["mona"], labels: ["bug", "a/b"], milestone: .Some(patch.MilestoneRef { id: "M", number: 3, title: "One" }), ..draft("x") }
-    let (asked, got) = create(full, [ID, MADE, "{}", "{}", "[]", "{}"])
+    let (asked, got) = create(full, [own(), MADE, "{}", "{}", "[]", "{}"])
     assert got is .Ok(x) && x == patch.CreatedPull { number: 12 }
     assert asked.slice(2, asked.len()) == [
         "POST repos/a/b/pulls/12/requested_reviewers {\"reviewers\":[\"hubot\"]}", "POST repos/a/b/issues/12/assignees {\"assignees\":[\"mona\"]}",
         "POST repos/a/b/issues/12/labels {\"labels\":[\"bug\",\"a/b\"]}", "PATCH repos/a/b/issues/12 {\"milestone\":3}",
     ]
     // What fails doesn't keep the rest from being set, nor take the pull request away.
-    let (asked, got) = create(full, [ID, MADE, "!Reviews may only be requested from collaborators. (HTTP 422)", "{}", "!No such label.", "{}"])
+    let (asked, got) = create(full, [own(), MADE, "!Reviews may only be requested from collaborators. (HTTP 422)", "{}", "!No such label.", "{}"])
     assert asked.len() == 6 && got is .Ok(x) && x.number == 12 && x.troubles == ["Couldn't request reviews: Reviews may only be requested from collaborators.", "Couldn't add the labels: No such label."]
 }
 
 test "a pull request that wasn't created says why, and one that may be says that" {
-    let (_, got) = create(draft("x"), [ID, "!A pull request already exists for a:x."])
+    let (_, got) = create(draft("x"), [own(), "!A pull request already exists for a:x."])
     assert got is .Err(.Refused { why }) && why == "A pull request already exists for a:x."
-    let (_, got) = create(draft("x"), [ID, "{\"data\":{\"createPullRequest\":null},\"errors\":[{\"message\":\"No commits between main and x\"}]}"])
+    let (_, got) = create(draft("x"), [own(), "{\"data\":{\"createPullRequest\":null},\"errors\":[{\"message\":\"No commits between main and x\"}]}"])
     assert got is .Err(.Refused { why }) && why == "No commits between main and x"
     for lost in ["?", "nonsense", "{\"data\":{\"createPullRequest\":{\"pullRequest\":{}}}}"] {
-        let (_, got) = create(draft("x"), [ID, lost.clone()])
+        let (_, got) = create(draft("x"), [own(), lost.clone()])
         assert got is .Err(.Refused { why }) && why.starts_with("GitHub didn't say whether")
     }
     // Before that nothing was sent.
     let (_, got) = create(draft("x"), ["?"])
     assert got is .Err(.Offline)
-    for bad in [patch.PullDraft { title: "  ", ..draft("x") }, draft(""), patch.PullDraft { base: "", ..draft("x") }] { let (asked, got) = create(bad, [ID, MADE]); assert asked.len() == 0 && got is .Err(.Refused { .. }) }
+    for bad in [patch.PullDraft { title: "  ", ..draft("x") }, draft(""), patch.PullDraft { base: "", ..draft("x") }] { let (asked, got) = create(bad, [own(), MADE]); assert asked.len() == 0 && got is .Err(.Refused { .. }) }
 }
 
 fn info(branch: str) -> patch.Answer {
@@ -213,6 +269,16 @@ test "a comparison is asked for once its branches are known, and differ" {
 }
 
 fn file(path: str) -> patch.FileDiff { patch.FileDiff { path: path.clone(), old_path: "", status: .Modified, additions: 1, deletions: 0, rows: [], note: "" } }
+
+test "a repository without branches is told from one that is on its way" {
+    let s = patch.Store.new()
+    assert !s.is_empty_repo(repo())
+    for x in [("", true), ("main", false)] {
+        s.sync([.Repo { repo: repo() }], 1, 0)
+        s.land(patch.Landed { key: "repo a/b", result: .Ok(info(x.0)) }, 0)
+        assert s.is_empty_repo(repo()) == x.1 && page("", "").compared(s) is .None == x.1
+    }
+}
 
 test "the files of a comparison are those of its page, and a new pull request puts the offer out of date" {
     let s = patch.Store.new()

@@ -20,6 +20,8 @@ pub struct PullForm {
     pub assignees: Vec<str> = []
     pub labels: Vec<str> = []
     pub milestone: Option<patch.MilestoneRef> = .None
+    /// The other repositories that it was for before another one was chosen.
+    pub others: Vec<patch.RepoId> = []
     /// Whether the repositories can be chosen too.
     pub forks: bool = false
     /// Whether the open list of branches shows tags.
@@ -42,6 +44,8 @@ pub enum PullAct {
     Forks
     /// A list of branches shows tags, or branches again.
     Tags { on: bool }
+    /// Have it go into another repository, and keep what is written.
+    Move { repo: patch.RepoId, to: patch.Page }
     /// Write the pull request.
     Expand
     /// Take someone or something from the list that `menu` is, or let go of it.
@@ -69,6 +73,10 @@ pub enum PullState {
     Exists
     /// One of the two is no branch, but a tag or a commit.
     NoBranch
+    /// The person can't push to the repository that the head is in.
+    NoAccess
+    /// The repository has no branches at all.
+    EmptyRepo
     Open
 }
 
@@ -96,20 +104,21 @@ priv fn App.pull_offer(a: App, r: Range) -> Option<patch.PullOffer> {
 }
 
 pub fn App.pull_state(a: App) -> PullState {
-    let .Some(r) = a.pull_range() else { return .Loading }
+    let .Some(r) = a.pull_range() else { return if a.page is .NewPull { repo, .. } && a.store.is_empty_repo(repo) { .EmptyRepo } else { .Loading } }
     if r.base == r.head { return .Same }
     if a.store.error(.Compare { repo: r.repo.clone(), base: r.base.clone(), head: r.head.clone() }) is .Some(_) { return .Failed }
     let (.Some(c), .Some(offer)) = (a.store.comparison(r.repo, r.base, r.head), a.pull_offer(r)) else { return .Loading }
     if c.status == .Identical { return .Same }
     if offer.existing is .Some(_) { return .Exists }
     if c.total == 0 { return .Empty }
-    if offer.has_base && offer.has_head { .Open } else { .NoBranch }
+    if !offer.has_base || !offer.has_head { .NoBranch } else if offer.can_push { .Open } else { .NoAccess }
 }
 
 /// The repository that the head is in, and its branch. A fork may have another name than its parent, which its address
 /// doesn't have to say.
 pub fn App.pull_head(a: App, r: Range) -> (patch.RepoId, str) {
     let (from, branch) = patch.head_repo(r.repo, r.head)
+    if a.pull_offer(r) is .Some(o) && o.from is .Some(x) { return (x.clone(), branch) }
     if from != r.repo && a.store.network(r.repo) is .Some(all) && !all.any({ x => x.id == from }) {
         for x in all { if x.id.owner == from.owner && x.id != r.repo { return (x.id.clone(), branch) } }
     }
@@ -184,7 +193,8 @@ pub fn App.pull_start(a: App, repo: patch.RepoId) -> patch.Page {
 /// Whether what is written is kept on a comparison with `head` in `repo`.
 pub fn App.keeps_pull(a: App, repo: patch.RepoId, head: str) -> bool {
     let .Some(own) = a.pull.repo else { return false }
-    if own != repo && !(a.pull.is_here && a.store.network(own) is .Some(all) && all.any({ x => x.id == repo })) { return false }
+    // Only the page's own list takes it to another repository, and back and forward between those.
+    if own != repo && !(a.pull.is_here && a.pull.others.contains(repo)) { return false }
     a.pull.is_here || a.pull.head == head
 }
 
@@ -208,6 +218,7 @@ pub fn App.start_pull(mut a: App) {
         a.pull.assignees.clear()
         a.pull.labels.clear()
         a.pull.milestone = .None
+        if a.pull.repo is .Some(was) && !a.pull.others.contains(was) { a.pull.others.push(was.clone()) }
         a.pull.repo = .Some(repo)
     }
     a.pull.head = head
@@ -227,6 +238,10 @@ pub fn App.pull_act(mut a: App, move act: PullAct) {
     match move act {
         .Forks => { a.pull.forks = true; a.ask() }
         .Tags { on } => { a.pull.tags = on; a.draft.find = ""; a.ask() }
+        .Move { repo, to } => {
+            if !a.pull.others.contains(repo) { a.pull.others.push(repo) }
+            a.go(to)
+        }
         .Expand => if a.page is .NewPull { repo, base, head, .. } {
             a.page = .NewPull { repo: repo.clone(), base: base.clone(), head: head.clone(), expand: true }
             a.focus = .At { id: a.pull_form_id().child("Title") }
@@ -337,6 +352,7 @@ pub fn new_pull(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs {
         }
         let state = a.pull_state()
         pull_heading(a, l, state, mut v)
+        if state == .EmptyRepo { blank(mut v, l, "empty", .GitBranch, "This repository is empty", "There are no branches to compare."); return }
         let .Some(r) = a.pull_range() else { bones(mut v, l, "bones", 6); return }
         pull_range_box(a, l, r, state, mut v)
         match state {
@@ -344,7 +360,8 @@ pub fn new_pull(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs {
             .Failed => { pull_failed(a, l, r, mut v); return }
             .Same | .Empty => { pull_nothing(a, l, r, state, mut v); return }
             .Exists => if a.pull_offer(r) is .Some(o) && o.existing is .Some(p) { pull_existing(a, l, repo, p, mut v) }
-            .NoBranch => {}
+            .NoBranch | .EmptyRepo => {}
+            .NoAccess => no_access(a, l, r, mut v)
             .Open => if a.is_pull_drawn() { pull_form(a, l, r, mut v) } else { pull_invite(a, l, mut v) }
         }
         pull_changes(a, l, r, mut v)
@@ -428,7 +445,7 @@ priv fn pull_refs(a: App, l: Look, r: Range, c: Chooser, mut v: ui.View<Do>) nee
         for name in if tags { tag_names.clone() } else { branches.clone() } {
             if !std.text.ascii_lower_str(name.clone()).contains(low) { continue }
             let to: patch.Page = if is_base { a.pull_with(r.repo, name, from, branch) } else { a.pull_with(r.repo, r.base, from, name) }
-            pull_choice(mut v, l, n, name, name == (if is_base { r.base } else { branch }), to)
+            pull_choice(mut v, l, n, name, name == (if is_base { r.base } else { branch }), pull_link(to))
             n += 1
         }
         if n == 0 { say(mut v, "Nothing to show", regular(14.0), l.muted) }
@@ -440,15 +457,20 @@ priv fn App.pull_with(a: App, repo: patch.RepoId, base: str, from: patch.RepoId,
     .NewPull { repo: repo.clone(), base: base.clone(), head: patch.head_in(repo, from, branch), expand: a.page is .NewPull { expand: true, .. } }
 }
 
-priv fn pull_choice(mut v: ui.View<Do>, l: Look, ix: u64, name: str, on: bool, move to: patch.Page) needs { Pictures, Targets } {
+priv fn pull_choice(mut v: ui.View<Do>, l: Look, ix: u64, name: str, on: bool, move to: Link) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
     v.row_ix(ix, ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
         v.col("tick", ui.Box { w: .Fixed(16.0) }) { mut v => if on { icon(mut v, .Check, 16.0, l.fg) } }
         line(mut v, "n", name, regular(12.0), l.fg, .Fill)
     }
-    // A comparison is a lot to load for every name that passes by.
-    on_link(mut v, .Page { page: to, prefetch: .Force { mode: .None } })
+    on_link(mut v, move to)
 }
+
+/// A comparison is a lot to load for every name that passes by.
+priv fn pull_link(to: patch.Page) -> Link { .Page { page: to.clone(), prefetch: .Force { mode: .None } } }
+
+/// What is written goes along to another repository.
+priv fn move_link(repo: patch.RepoId, to: patch.Page) -> Link { .Both { act: .Pull { act: .Move { repo: repo.clone(), to: to.clone() } }, url: to.url(), prefetch: .Force { mode: .None } } }
 
 priv fn pull_repos(a: App, l: Look, r: Range, c: Chooser, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let is_base = c.menu == .PullBaseRepo
@@ -472,11 +494,11 @@ priv fn pull_repos(a: App, l: Look, r: Range, c: Chooser, mut v: ui.View<Do>) ne
         for x in list {
             if !std.text.ascii_lower_str(x.id.slug()).contains(low) { continue }
             let to: patch.Page = if is_base { a.pull_with(x.id, "", from, branch) } else { a.pull_with(r.repo, r.base, x.id, if x.branch.is_empty() { branch.clone() } else { x.branch.clone() }) }
-            pull_choice(mut v, l, n, x.id.slug(), x.id == (if is_base { r.repo } else { from }), to)
+            pull_choice(mut v, l, n, x.id.slug(), x.id == (if is_base { r.repo } else { from }), if is_base { move_link(x.id, to) } else { pull_link(to) })
             n += 1
         }
         if n == 0 && patch.RepoId.parse(a.draft.find) is .Some(typed) {
-            pull_choice(mut v, l, 0, typed.slug(), false, if is_base { a.pull_with(typed, "", from, branch) } else { a.pull_with(r.repo, r.base, typed, branch) })
+            pull_choice(mut v, l, 0, typed.slug(), false, if is_base { move_link(typed, a.pull_with(typed, "", from, branch)) } else { pull_link(a.pull_with(r.repo, r.base, typed, branch)) })
             n += 1
         }
         if n == 0 { say(mut v, "Nothing to show", regular(14.0), l.muted) }
@@ -545,15 +567,15 @@ priv struct Verdict { sign: Icon, ink: ui.Color, title: str, about: str }
 priv fn App.merge_words(a: App, l: Look, r: Range, state: PullState) -> Option<Verdict> {
     match state {
         .Loading => return .Some(Verdict { sign: .Sync, ink: l.muted, title: "Comparing…", about: "" })
-        .Same | .Empty | .Failed => return .None
+        .Same | .Empty | .Failed | .EmptyRepo => return .None
         .NoBranch => return .Some(Verdict { sign: .Info, ink: l.muted, title: "These aren’t two branches.", about: "Choose branches to open a pull request." })
-        .Exists | .Open => {}
+        .Exists | .NoAccess | .Open => {}
     }
     let (.Some(c), .Some(offer)) = (a.store.comparison(r.repo, r.base, r.head), a.pull_offer(r)) else { return .None }
     .Some(match patch.mergeability(c, offer) {
         .Clean => Verdict { sign: .Check, ink: l.success, title: "Able to merge.", about: "These branches can be automatically merged." }
         .Conflicts => Verdict { sign: .X, ink: l.danger, title: "Can’t automatically merge.", about: "These branches have conflicts." }
-        .Unknown => Verdict { sign: .Info, ink: l.muted, title: "Not checked for conflicts yet.", about: "You can still create the pull request." }
+        .Unknown => Verdict { sign: .Info, ink: l.muted, title: "Not checked for conflicts yet.", about: if state == .Open { "You can still create the pull request." } else { "" } }
     })
 }
 
@@ -623,6 +645,15 @@ priv fn pull_existing(a: App, l: Look, repo: patch.RepoId, p: patch.OpenPull, mu
             line(mut v, "about", "#${p.number} is ${if p.is_draft { "a draft" } else { "open" }} for these branches", regular(12.0), l.muted, .Fill)
         }
         button(mut v, l, "view", .None, "View pull request #${p.number}", .None, .Primary, .Link { to: .Page { page: to } })
+    }
+}
+
+/// Who reads a repository can compare its branches, but not ask for them to be merged.
+priv fn no_access(a: App, l: Look, r: Range, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(l.subtle), border: .Some(l.border), border_w: 1.0, radius: 6.0 })
+    v.row("no_access", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        icon(mut v, .Lock, 16.0, l.muted)
+        prose(mut v, "why", "Opening a pull request from here takes write access to ${a.pull_head(r).0.slug()}.", regular(14.0), l.fg)
     }
 }
 

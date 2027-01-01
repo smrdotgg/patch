@@ -50,6 +50,8 @@ priv fn read_compare(move repo: RepoId, range: str, query: str) -> Option<Page> 
         .Some(i) => (range[0..i].clone(), range[i + 3..range.len()].clone())
         .None => ("", range.clone())
     }
+    // Before an owner is told from a branch: `main..fork:x` has two dots and no owner `main..fork`.
+    if base.contains("..") || head.contains("..") || head.starts_with(".") { return .None }
     if !base.is_empty() {
         let b = HeadRef.parse(base)?
         let (at, branch) = head_repo(repo, base)
@@ -79,6 +81,9 @@ pub fn Page.compared(p: Page, s: Store) -> Option<(str, str)> {
     let to = if head.is_empty() { main_ } else { head.clone() }
     if from.is_empty() || to.is_empty() { .None } else { .Some((from, to)) }
 }
+
+/// Whether a repository has loaded and has no default branch, so that there is nothing in it to compare.
+pub fn Store.is_empty_repo(s: Store, repo: RepoId) -> bool { s.repo(repo) is .Some(info) && info.branch.is_empty() }
 
 @derive(Copy, Eq, Show)
 pub enum CompareStatus { Identical, Ahead, Behind, Diverged }
@@ -131,13 +136,18 @@ pub fn branch_title(branch: str) -> str {
 @derive(Eq, Show)
 pub struct OpenPull { pub number: u64, pub title: str, pub is_draft: bool = false, pub mergeable: str = "" }
 
-/// What stands in the way of a pull request, or is there already. A fork's branch is taken to be one, as is anything
-/// that wasn't looked up.
+/// What stands in the way of a pull request, or is there already.
 @derive(Eq, Show)
 pub struct PullOffer {
     pub existing: Option<OpenPull> = .None
+    /// Whether each end is a branch, and no tag or commit.
     pub has_base: bool = true
     pub has_head: bool = true
+    /// Whether the person may push to the repository of the head, which GitHub asks of whoever opens a pull request. The
+    /// one it goes into can be read-only.
+    pub can_push: bool = true
+    /// The repository that the head is in, as GitHub calls it.
+    pub from: Option<RepoId> = .None
 }
 
 /// A repository that can be on either side of a pull request, with its default branch.
@@ -177,20 +187,76 @@ priv fn run_compare(repo: RepoId, base: str, head: str) -> Answer needs { GitHub
     .Comparison { comparison: read_comparison(v) }
 }
 
-priv const OFFER: str = "query($$o:String!,$$n:String!,$$b:String!,$$h:String!,$$bq:String!,$$hq:String!){repository(owner:$$o,name:$$n){pullRequests(states:OPEN,first:100,baseRefName:$$b,headRefName:$$h,orderBy:{field:CREATED_AT,direction:DESC}){nodes{number title isDraft mergeable headRepository{nameWithOwner} headRepositoryOwner{login}}} base:ref(qualifiedName:$$bq){name} head:ref(qualifiedName:$$hq){name}}}"
+/// Both ends of a pull request as GitHub has them.
+priv struct Ends { id: str, has_base: bool, from: RepoId, from_id: str, has_head: bool, can_push: bool }
+
+priv const BASE_END: str = "repository(owner:$$o,name:$$n){id parent{nameWithOwner} base:ref(qualifiedName:$$bq){name}}"
+priv const HEAD_END: str = "fragment H on Repository{id nameWithOwner isFork viewerPermission parent{nameWithOwner} head:ref(qualifiedName:$$hq){name}}"
+/// How many of an owner's forks are gone through for the one that is meant, 100 to a request.
+priv const MAX_FORK_PAGES: u64 = 3
+
+/// Finds both ends. `owner:branch` doesn't say what the fork is called. Mostly that is what its parent is called, and
+/// otherwise it is looked for among the owner's forks.
+priv fn find_ends(repo: RepoId, base: str, head: str) -> Ends needs { GitHub } fails { ApiError } {
+    let (from, branch) = head_repo(repo, head)
+    let is_sure = !(HeadRef.parse(head) is .Some(h) && !h.owner.is_empty() && h.name.is_empty())
+    let vars: Vec<(str, str)> = [("o", repo.owner.clone()), ("n", repo.name.clone()), ("bq", "refs/heads/$base"), ("ho", from.owner.clone()), ("hq", "refs/heads/$branch")]
+    let named = vars.clone()
+    named.push(("hn", from.name.clone()))
+    let first: Result<std.json.Value, ApiError> = try ask(.Graph { query: "query($$o:String!,$$n:String!,$$bq:String!,$$ho:String!,$$hn:String!,$$hq:String!){$BASE_END head:repository(owner:$$ho,name:$$hn){...H}} $HEAD_END", vars: named })
+    match first {
+        .Ok(v) => if at(v, "data.repository") is .Some(b) && at(v, "data.head") is .Some(h) && (is_sure || flag(h, "isFork") || is_same_name(text(b, "parent.nameWithOwner"), from.slug())) { return read_ends(b, h)? }
+        .Err(e) => if is_sure || !(e is .NotFound) { fail e.clone() }
+    }
+    if is_sure { fail .NotFound }
+    let after = ""
+    for _ in 0..MAX_FORK_PAGES {
+        let v = ask(.Graph { query: "query($$o:String!,$$n:String!,$$bq:String!,$$ho:String!,$$hq:String!){$BASE_END repositoryOwner(login:$$ho){repositories(first:100,isFork:true,ownerAffiliations:[OWNER]${if after.is_empty() { "" } else { ",after:${quoted(after)}" }}){pageInfo{hasNextPage endCursor} nodes{...H}}}} $HEAD_END", vars: vars.clone() })?
+        let (.Some(b), .Some(list)) = (at(v, "data.repository"), at(v, "data.repositoryOwner.repositories")) else { break }
+        let parent = text(b, "parent.nameWithOwner")
+        for i in 0..size(list, "nodes") {
+            let .Some(nodes) = at(list, "nodes") else { break }
+            let .Some(h) = nodes.at_view(i) else { continue }
+            let of = text(h, "parent.nameWithOwner")
+            if !of.is_empty() && (is_same_name(of, repo.slug()) || is_same_name(of, parent)) { return read_ends(b, h)? }
+        }
+        after = text(list, "pageInfo.endCursor")
+        if !flag(list, "pageInfo.hasNextPage") || after.is_empty() { break }
+    }
+    fail .NotFound
+}
+
+priv fn read_ends(b: std.json.Value, h: std.json.Value) -> Ends fails { ApiError } {
+    let .Some(from) = RepoId.parse(text(h, "nameWithOwner")) else { fail .NotFound }
+    Ends { id: text(b, "id"), has_base: has(b, "base.name"), from, from_id: text(h, "id"), has_head: has(h, "head.name"), can_push: can_write(text(h, "viewerPermission")) }
+}
+
+/// The open pull request from a branch into another. GitHub finds those of the head's owner, who may have several forks:
+/// `from` is the one that is meant, where that is known.
+priv fn find_open_pull(repo: RepoId, base: str, owner: str, branch: str, from: Option<RepoId>) -> Option<OpenPull> needs { GitHub } fails { ApiError } {
+    let (b, h) = ("", "")
+    std.url.encode_component(mut b, base)
+    std.url.encode_component(mut h, "$owner:$branch")
+    let list = ask(rest("repos/${repo.slug()}/pulls?state=open&base=$b&head=$h&per_page=100"))?
+    for p in each(list, "", { p => (OpenPull { number: count(p, "number"), title: text(p, "title"), is_draft: flag(p, "draft") }, text(p, "head.ref"), text(p, "head.repo.full_name"), text(p, "head.repo.owner.login")) }) {
+        let is_it = if from is .Some(x) { is_same_name(p.2, x.slug()) } else { is_same_name(p.3, owner) }
+        if !is_it || p.1 != branch || p.0.number == 0 { continue }
+        // The list doesn't say whether there are conflicts. It is there also when that can't be told.
+        let more: Result<std.json.Value, ApiError> = try ask(graph(repo, "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:${p.0.number}){mergeable}}}"))
+        return .Some(OpenPull { mergeable: if more is .Ok(v) { text(v, "data.repository.pullRequest.mergeable") } else { "" }, ..p.0.clone() })
+    }
+    .None
+}
 
 priv fn run_offer(repo: RepoId, base: str, head: str) -> Answer needs { GitHub } fails { ApiError } {
-    let (from, branch) = head_repo(repo, head)
-    let v = ask(.Graph { query: OFFER, vars: [("o", repo.owner.clone()), ("n", repo.name.clone()), ("b", base.clone()), ("h", branch.clone()), ("bq", "refs/heads/$base"), ("hq", "refs/heads/$branch")] })?
-    let .Some(r) = at(v, "data.repository") else { fail .NotFound }
-    let is_named = HeadRef.parse(head) is .Some(h) && (h.owner.is_empty() || !h.name.is_empty())
-    let out = PullOffer { has_base: has(r, "base.name"), has_head: !is_same_name(from.slug(), repo.slug()) || has(r, "head.name") }
-    // GitHub finds the branches of that name in every fork.
-    for x in each(r, "pullRequests.nodes", { p => (text(p, "headRepository.nameWithOwner"), text(p, "headRepositoryOwner.login"), OpenPull { number: count(p, "number"), title: text(p, "title"), is_draft: flag(p, "isDraft"), mergeable: text(p, "mergeable") }) }) {
-        let is_it = if is_named { is_same_name(x.0, from.slug()) } else { is_same_name(x.1, from.owner) }
-        if is_it && out.existing is .None { out.existing = .Some(x.2.clone()) }
+    let (guess, branch) = head_repo(repo, head)
+    let found: Result<Ends, ApiError> = try find_ends(repo, base, head)
+    match found {
+        .Ok(e) => .PullOffer { offer: PullOffer { existing: find_open_pull(repo, base, e.from.owner, branch, .Some(e.from.clone()))?, has_base: e.has_base, has_head: e.has_head, can_push: e.can_push, from: .Some(e.from.clone()) } }
+        // Nobody can open one from a repository that isn't there for them, but there may be one.
+        .Err(.NotFound) => .PullOffer { offer: PullOffer { existing: find_open_pull(repo, base, guess.owner, branch, .None)?, has_head: false, can_push: false } }
+        .Err(e) => fail e.clone()
     }
-    .PullOffer { offer: out }
 }
 
 priv const NETWORK: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){...N mine:forks(first:20,affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){nodes{...N}} top:forks(first:50,orderBy:{field:STARGAZERS,direction:DESC}){nodes{...N}} parent{...N mine:forks(first:20,affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){nodes{...N}} top:forks(first:50,orderBy:{field:STARGAZERS,direction:DESC}){nodes{...N}}}}} fragment N on Repository{nameWithOwner defaultBranchRef{name}}"
@@ -239,19 +305,14 @@ priv const PULL_UNSURE: str = "GitHub didn't say whether the pull request was cr
 /// stays when they fail.
 pub fn create_pull(d: PullDraft) -> CreatedPull needs { GitHub } fails { ApiError } {
     if d.title.trim().is_empty() { fail .Refused { why: "The title can't be empty." } }
-    let .Some(head) = HeadRef.parse(d.head) else { fail .Refused { why: "Missing branch to compare." } }
+    if HeadRef.parse(d.head) is .None { fail .Refused { why: "Missing branch to compare." } }
     if d.base.trim().is_empty() { fail .Refused { why: "Missing base branch." } }
-    let is_fork = !head.owner.is_empty()
-    let is_named = is_fork && !head.name.is_empty()
-    let (from, branch) = head_repo(d.repo, d.head)
-    // Another repository of the same owner can't be told by the owner's name, so it is told by its ID.
-    let ids = if is_named {
-        ask(.Graph { query: "query($$o:String!,$$n:String!,$$ho:String!,$$hn:String!){repository(owner:$$o,name:$$n){id} head:repository(owner:$$ho,name:$$hn){id}}", vars: [("o", d.repo.owner.clone()), ("n", d.repo.name.clone()), ("ho", from.owner.clone()), ("hn", from.name.clone())] })?
-    } else { ask(graph(d.repo, "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){id}}"))? }
-    let id = text(ids, "data.repository.id")
-    if id.is_empty() || is_named && text(ids, "data.head.id").is_empty() { fail .NotFound }
-    let vars = "{\"input\":{\"repositoryId\":${quoted(id)},\"baseRefName\":${quoted(d.base)},\"headRefName\":${quoted(if is_fork && !is_named { "${head.owner}:$branch" } else { branch })}"
-    if is_named { vars.push(",\"headRepositoryId\":${quoted(text(ids, "data.head.id"))}") }
+    let e = find_ends(d.repo, d.base, d.head)?
+    if e.id.is_empty() || e.from_id.is_empty() { fail .NotFound }
+    let vars = "{\"input\":{\"repositoryId\":${quoted(e.id)},\"baseRefName\":${quoted(d.base)},\"headRefName\":${quoted(head_repo(d.repo, d.head).1)}"
+    let is_fork = e.from_id != e.id
+    // By its ID, as `owner:branch` can't tell two repositories of an organization apart.
+    if is_fork { vars.push(",\"headRepositoryId\":${quoted(e.from_id)}") }
     vars.push(",\"title\":${quoted(d.title.trim())},\"body\":${quoted(d.body)},\"draft\":${d.is_draft}")
     if is_fork { vars.push(",\"maintainerCanModify\":${d.can_modify}") }
     vars.push("}}")
