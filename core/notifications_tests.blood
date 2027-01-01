@@ -202,9 +202,9 @@ test "GitHub-compatible /notifications?query=... URL generation, round-tripping,
         assert patch.Page.parse(url) == .Some(c.0.clone())
     }
 
-    // Page 2 does NOT export bogus ?page=2 in github.com URL
+    // A later page is at the offset GitHub has for it, never at ?page=2
     let p2 = patch.Page.Notifications { read: .Unread, repo: "acme/app", page: 2 }
-    assert p2.url() == "https://github.com/notifications?query=is%3Aunread%20repo%3Aacme%2Fapp"
+    assert p2.url() == "https://github.com/notifications?after=Y3Vyc29yOjI1&query=is%3Aunread%20repo%3Aacme%2Fapp" && patch.Page.parse(p2.url()) == .Some(p2)
 
     // Live search tokens in Page.Notifications.search export exact GitHub ?query=... without duplicates (M4)
     let live_q = patch.Page.Notifications { search: "is:unread reason:mention repo:acme/app crash" }
@@ -539,4 +539,96 @@ test "Query.Notifications supports record_run and replay_query across multiple p
     assert ans is .Notifications { items, has_more: false } && items.len() == 2 && items[0].id == "55" && items[1].id == "56"
     let replayed = patch.replay_query(q, replies)
     assert replayed is .Some(.Notifications { items, has_more: false }) && items.len() == 2 && items[0].subject_number == 9 && items[1].subject_number == 10
+}
+
+fn page_at(url: str) -> u64 { if patch.Page.parse(url) is .Some(.Notifications { page, .. }) { page } else { 0 } }
+
+test "pages of the inbox are at GitHub's offsets" {
+    let site = "https://github.com/notifications"
+    for n in 1..6u64 {
+        for page in [patch.Page.Notifications { page: n }, .Notifications { folder: .Saved, page: n }, .Notifications { read: .Unread, reason: .Mentioned, repo: "a/b", search: "crash", page: n }] {
+            let url = page.url()
+            assert url.contains("after=") == (n > 1) && !url.contains("page=")
+            let .Some(back) = patch.Page.parse(url) else { assert false; return }
+            assert back.url() == url && back is .Notifications { page: m, .. } && m == n
+        }
+    }
+    assert page_at("$site?after=Y3Vyc29yOjI1") == 2 && page_at("$site?after=Y3Vyc29yOjI1&before=Y3Vyc29yOjc2") == 2
+    // Before the 26th is the first page, and before the 51st the second.
+    for x in [(26u64, 1u64), (51, 2), (76, 3), (1, 1)] { assert page_at("$site?before=${std.enc.base64_str("cursor:${x.0}", .Standard)}") == x.1 }
+    for odd in ["%21%21", "Y3Vyc29yOg%3D%3D", "abc", ""] { assert page_at("$site?after=$odd") == 1 && page_at("$site?before=$odd") == 1 }
+    let .Some(p) = patch.Page.parse("$site?after=Y3Vyc29yOjI1&query=is%3Aunread+crash") else { assert false; return }
+    assert p == patch.Page.Notifications { read: .Unread, search: "crash", page: 2 }
+}
+
+fn about(reason: str, kind: patch.NotificationSubjectKind, owner: str) -> patch.Notification {
+    patch.Notification { id: "1", repo: patch.RepoId { owner: owner.clone(), name: "app" }, title: "Something", subject_kind: kind, reason: reason.clone(), unread: true, updated_at: 1 }
+}
+
+fn finds(query: str, n: patch.Notification) -> bool {
+    let q = patch.parse_notification_query(query)
+    (q.reason ?? .All).matches(n.reason) && patch.notification_matches_terms(n, q.terms)
+}
+
+test "notifications are filtered by any reason, owner and kind" {
+    for r in ["author", "assign", "mention", "team_mention", "review_requested", "subscribed", "comment", "state_change", "ci_activity", "manual", "invitation", "security_alert", "approval_requested"] {
+        for q in ["reason:$r", "REASON:${r.replace("_", "-")}"] { assert finds(q, about(r, .Issue, "acme")) && !finds(q, about("other", .Issue, "acme")) }
+    }
+    assert finds("reason:participating", about("author", .Issue, "acme")) && !finds("reason:participating", about("subscribed", .Issue, "acme"))
+    for x in [("issue", patch.NotificationSubjectKind.Issue), ("pr", .PullRequest), ("pull-request", .PullRequest), ("discussion", .Discussion), ("release", .Release), ("commit", .Commit)] {
+        for k in [patch.NotificationSubjectKind.Issue, .PullRequest, .Discussion, .Release, .Commit] { assert finds("is:${x.0}", about("author", k, "acme")) == (k == x.1) }
+    }
+    assert finds("org:ACME", about("author", .Issue, "acme")) && !finds("org:acm", about("author", .Issue, "acme"))
+    // One of each kind of qualifier is enough, and every kind has to fit, like the words.
+    let n = about("state_change", .PullRequest, "acme")
+    assert finds("reason:author reason:state_change is:issue is:pr org:acme some", n) && !finds("reason:author is:pr", n) && !finds("is:pr org:other", n) && !finds("is:pr nothing", n)
+    // They stay in the address and lead back.
+    for q in ["reason:state-change", "org:acme is:pr", "author:octocat", "reason:author reason:mention"] {
+        let p = patch.Page.Notifications { search: q.clone() }
+        let .Some(back) = patch.Page.parse(p.url()) else { assert false; return }
+        assert back.url() == p.url() && back is .Notifications { search, .. } && patch.parse_notification_query(search).terms == patch.parse_notification_query(q).terms
+    }
+}
+
+test "what only GitHub can filter notifications by is known to be that, and matches nothing" {
+    let n = about("author", .Issue, "acme")
+    for q in ["author:octocat", "is:nonsense", "reason:nonsense", "label:bug", "-author:x"] {
+        assert patch.unsupported_notification_terms(patch.parse_notification_query(q).terms) == [q.clone()] && !finds(q, n)
+    }
+    // Words with a colon are words.
+    for q in ["fix:", "fix: typo", "author:", "std:io", "reason:author is:issue", "org:acme"] { assert patch.unsupported_notification_terms(patch.parse_notification_query(q).terms).len() == 0 }
+    assert patch.without_reason_terms(["reason:author", "crash", "is:pr"]) == ["crash", "is:pr"]
+}
+
+test "a qualifier with a minus leaves out what fits it" {
+    let n = about("author", .Issue, "acme")
+    for x in [("-org:ACME", false), ("-org:other", true), ("-repo:Acme/App", false), ("-repo:acme/other", true), ("-is:issue", false), ("-is:pr", true), ("-is:issue-or-pull-request", false),
+        ("-reason:author", false), ("-reason:ci_activity", true), ("-reason:participating", false), ("-reason:team-mentioned", true)] {
+        let terms = patch.parse_notification_query(x.0).terms
+        assert terms == [x.0.clone()] && patch.unsupported_notification_terms(terms).len() == 0 && finds(x.0, n) == x.1
+    }
+    // None of them may fit, beside what has to.
+    assert !finds("-is:pr -is:issue", n) && finds("-is:pr -is:release", n) && finds("org:acme -is:pr some", n) && !finds("org:acme -is:issue some", n) && !finds("org:other -is:pr", n)
+    assert finds("reason:author -repo:acme/web", n) && !finds("reason:author -repo:acme/app", n)
+    assert patch.parse_notification_query("-is:unread").read == .Some(.Read) && patch.parse_notification_query("-is:read").read == .Some(.Unread)
+    // A minus before a word is part of it, and what can't be asked for can't be left out.
+    assert !finds("-some", n) && finds("-5", patch.Notification { title: "Off by -5", ..n.clone() })
+    for q in ["-repo:nonsense", "-is:saved", "-label:bug", "-reason:nonsense"] { assert patch.unsupported_notification_terms(patch.parse_notification_query(q).terms) == [q.clone()] }
+    assert patch.without_reason_terms(["-reason:author", "-is:pr"]) == ["-is:pr"]
+    let p = patch.Page.Notifications { search: "-org:acme -is:pr -repo:a/b -reason:author" }
+    let .Some(back) = patch.Page.parse(p.url()) else { assert false; return }
+    assert back.url() == p.url() && back is .Notifications { search, .. } && search == "-org:acme -is:pr -repo:a/b -reason:author"
+}
+
+test "a cursor works without the padding at its end" {
+    let site = "https://github.com/notifications"
+    for c in ["Y3Vyc29yOjEwMA", "Y3Vyc29yOjEwMA==", "Y3Vyc29yOjEwMA%3D%3D"] { assert page_at("$site?after=$c") == 5 }
+    // One `=` is left out of this, and none of the other.
+    for offset in [1_000u64, 25] {
+        let whole = std.enc.base64_str("cursor:$offset", .Standard)
+        assert page_at("$site?after=${whole.replace("=", "")}") == offset / 25 + 1
+    }
+    assert page_at("$site?before=${std.enc.base64_str("cursor:101", .Standard).replace("=", "")}") == 4
+    assert page_at("$site?after=Y3Vyc") == 1
+    assert patch.Page.parse("https://github.com/octo?after=Y3Vyc29yOjMwMA&q=db&tab=stars") is .Some(.Profile { page: 11, .. })
 }
