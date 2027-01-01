@@ -13,9 +13,13 @@ priv fn App.is_bar_tight(a: App) -> bool { a.diff_w() < 720.0 }
 priv fn App.diffs_id(a: App) -> ui.Id { a.thread_id().child("cols").child("diffs") }
 
 pub fn App.review_panel_id(a: App) -> ui.Id {
+    if a.is_menu_pinned() { return pinned_id().child("review").child("panel").child("body") }
     let bar = a.diffs_id().child("review-bar")
     (if a.is_bar_tight() { bar.child("b") } else { bar }).child("review").child("panel")
 }
+
+/// The bar with the review that stays at the top of the window.
+pub fn pinned_id() -> ui.Id { ui.key("root").child("sticky").child("at").child("files") }
 
 /// Where the answer to a conversation is written on this page, if it is.
 pub fn App.reply_id(a: App) -> ui.Id {
@@ -40,7 +44,7 @@ pub fn App.line_note_id(a: App) -> ui.Id {
     let at = a.notes.line.line
     if a.notes.line.key.is_empty() || a.line_oid().is_empty() { return ui.Id.none() }
     let shows = false
-    a.store.each_file(a.page) { f => if f.path == at.path && !a.is_shut(f) { for r in f.rows { if is_line(r, at.line, at.is_old) { shows = true } } } }
+    a.each_shown_file { f => if f.path == at.path && !a.is_shut(f) { if at.line == 0 { shows = true }; for r in f.rows { if is_line(r, at.line, at.is_old) { shows = true } } } }
     if shows { a.diffs_id().child("long").child(at.path).child("note").child("w").child("card").child("in").child("reply").child("write") } else { ui.Id.none() }
 }
 
@@ -57,15 +61,22 @@ pub fn App.write_h(a: App, target: PadTarget) -> f32 {
 }
 
 /// Why something failed, in `w`. Its words are taken to be wide, so that they always fit.
-priv fn trouble_h(why: str, w: f32) -> f32 { 50.0 + patch.rows_for(why, columns(w - 96.0, 7.8)).to_f32() * 21.0 }
+pub fn trouble_h(why: str, w: f32) -> f32 { 50.0 + patch.rows_for(why, columns(w - 96.0, 7.8)).to_f32() * 21.0 }
 
-priv fn trouble_box(mut v: ui.View<Do>, l: Look, title: str, why: str, w: f32, move close: Option<Do> = .None) needs { Pictures, Targets } {
+pub fn trouble_box(mut v: ui.View<Do>, l: Look, title: str, why: str, w: f32, move close: Option<Do> = .None) needs { Pictures, Targets } {
     v.col("trouble", ui.Box { w: .Fixed(w), h: .Fixed(trouble_h(why, w)) }) { mut v => banner(mut v, l, title, why, move close) }
+}
+
+/// What a text can have, under the box that it is written in.
+priv const HINT_H: f32 = 16.0
+
+priv fn write_hint(mut v: ui.View<Do>, l: Look, w: f32) needs { Pictures, Targets } {
+    v.row("hint", ui.Box { h: .Fixed(HINT_H), align: .Center }) { mut v => line(mut v, "n", if w < 320.0 { "Markdown is supported" } else { "Markdown is supported. Paste images to attach them." }, regular(12.0), l.muted, .Fill) }
 }
 
 priv fn App.note_h(a: App, target: PadTarget, w: f32) -> f32 {
     let n = a.note(target)
-    a.write_h(target) + 40.0 + if n.error.is_empty() { 0.0 } else { trouble_h(n.why, w) + 8.0 }
+    a.write_h(target) + 40.0 + HINT_H + 8.0 + if n.error.is_empty() { 0.0 } else { trouble_h(n.why, w) + 8.0 }
 }
 
 pub fn App.line_note_h(a: App) -> f32 { 75.0 + a.note_h(.LineNote, std.num.max(80.0, a.inline_w() - 34.0)) }
@@ -118,34 +129,59 @@ pub fn talk_end(a: App, l: Look, k: u64, t: patch.ReviewThread, here: ReplyPlace
     }
 }
 
-/// An answer or a comment on a line, and the buttons to send and to leave it.
+priv const DRAFT_LOADS: str = "Checking for a pending review…"
+priv const DRAFT_FAILED: str = "Couldn't check for a pending review"
+
+/// An answer or a comment on a line, and the buttons to send and to leave it. While there is a review that isn't sent, it
+/// can only go in that.
 priv fn note_box(a: App, l: Look, target: PadTarget, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let n = a.note(target)
+    let draft = a.draft_here()
+    // The buttons stay as they are while GitHub is asked again.
+    let in_review = draft is .Present { .. } || draft == .Loading && a.last_draft_here() is .Present { .. }
+    // Until it is known where it would go, it goes nowhere.
+    let can = n.is_ready() && is_draft_known(draft)
     v.col("reply", ui.Box { w: .Fixed(w), gap: 8.0 }) { mut v =>
         write_box(a, l, target, mut v)
+        write_hint(mut v, l, w)
         if !n.error.is_empty() { trouble_box(mut v, l, n.error, n.why, w) }
         v.row("end", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
-            line(mut v, "uploads", n.text.upload_note(), regular(12.0), l.muted, .Fill)
+            let note = n.text.upload_note()
+            if draft is .Failed { .. } { note = DRAFT_FAILED } else if note.is_empty() && draft == .Loading { note = DRAFT_LOADS }
+            line(mut v, "uploads", note, regular(12.0), l.muted, .Fill)
             act_button(mut v, l, "Cancel", .None, "Cancel", .Plain, n.out == 0, .CancelNote { target })
-            let label = if n.out != 0 { "Commenting…" } else if target == .LineNote { "Add a single comment" } else { "Comment" }
-            act_button(mut v, l, "Send", .None, label, .Primary, n.is_ready(), .SendNote { target })
+            if draft is .Failed { .. } && n.out == 0 { act_button(mut v, l, "Retry", .None, "Retry", .Primary, true, .Refresh); return }
+            if n.out != 0 { act_button(mut v, l, "Send", .None, "Commenting…", .Primary, false, .SendNote { target }); return }
+            if !in_review { act_button(mut v, l, "Send", .None, if w < 380.0 { "Comment" } else { "Add single comment" }, .Plain, can, .SendNote { target }) }
+            act_button(mut v, l, "Review", .None, if in_review { "Add review comment" } else { "Start a review" }, .Primary, can, .SendNote { target, how: .InReview })
         }
     }
 }
 
-/// The comment that is being written on a line, under that line.
-pub fn line_note(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+/// The comment that is being written on a line, under that line, or on a file, under its head. `x` is how far in it starts.
+pub fn line_note(a: App, l: Look, x: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let at = a.notes.line.line
     let w = std.num.max(80.0, a.inline_w() - 34.0)
-    v.col("note", ui.Box { h: .Fixed(a.line_note_h()), pad: ui.Insets.all(8.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
-        v.col("w", ui.Box { max_w: INLINE_W }) { mut v =>
+    v.col("note", ui.Box { h: .Fixed(a.line_note_h()), pad: ui.Insets { left: 8.0 + x, right: 8.0, top: 8.0, bottom: 8.0, specified: true }, style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+        v.col("w", ui.Box { w: .Fixed(a.inline_w()) }) { mut v =>
             v.col("card", ui.Box { pad: ui.Insets.all(1.0), style: v.style(ui.Style { bg: .Some(l.canvas), border: .Some(l.border), border_w: 1.0, radius: 6.0 }) }) { mut v =>
-                v.row("range", ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle), radii: .Some(FRAME_TOP) }) }) { mut v => say(mut v, "Comment on line ${line_name(at)}", medium(12.0), l.muted) }
+                v.row("range", ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets { left: 16.0, right: 4.0, top: 0.0, bottom: 0.0, specified: true }, style: v.style(ui.Style { bg: .Some(l.subtle), radii: .Some(FRAME_TOP) }) }) { mut v =>
+                    say(mut v, note_heading_of(at), medium(12.0), l.muted)
+                    if at.line == 0 { return }
+                    v.space()
+                    for (key, sign, more) in [("Start one line earlier", Icon.ChevronUp, true), ("Start one line later", .ChevronDown, false)] {
+                        if a.can_stretch(more) { round_button(mut v, l, key, sign, true, .Plain { act: .StretchNote { more } }) } else { round_face(mut v, l, key, sign, false) }
+                    }
+                }
                 rule(mut v, "r", l.soft)
                 v.col("in", ui.Box { pad: ui.Insets.xy(16.0, 12.0) }) { mut v => note_box(a, l, .LineNote, w, mut v) }
             }
         }
     }
+}
+
+priv fn note_heading_of(at: LineAt) -> str {
+    if at.line == 0 { "Comment on file" } else if at.start == 0 { "Comment on line ${line_name(at)}" } else { "Comment on lines ${if at.start_is_old { "L" } else { "R" }}${at.start} to ${line_name(at)}" }
 }
 
 priv fn line_name(at: LineAt) -> str { "${if at.is_old { "L" } else { "R" }}${at.line}" }
@@ -186,7 +222,9 @@ priv fn add_button(l: Look, at: Option<LineAt>, w: f32, mut v: ui.View<Do>) need
     let .Some(to) = at else { return }
     let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.accent_fill), inherit_hover: true, radius: 4.0 })
     v.row("add", ui.Box { w: .Fixed(w), h: .Fixed(18.0), align: .Center, justify: .Center, style: st }) { mut v => icon_in(mut v, .Plus, 12.0, ui.Color.clear(), rgb(0xFFFFFF)) }
-    on_act(mut v, .CommentOn { line: to.clone() })
+    v.on_click(.CommentOn { line: to.clone() })
+    // With Shift, the comment that is being written goes on to here, or starts here.
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e => if e.kind is .Down { button: .Left, .. } && e.mods.shift { .Send(.ExtendNote { line: to.clone() }) } else { .Pass } }
     v.describe_click_label("Comment on line ${line_name(to)}")
     v.describe_traversal(-1)
 }
@@ -198,6 +236,10 @@ priv const VIEWED_W: f32 = 84.0
 /// Whether a file was seen, on its head, and the way to change that.
 pub fn viewed_pill(a: App, l: Look, path: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let .Some(at) = a.viewed_place() else { return }
+    if a.page is .Thread { commit, .. } && !commit.is_empty() && !a.store.is_in_pull(at.repo, at.number, path) {
+        outline_pill(mut v, "past", if a.diff_w() < 720.0 { "Outdated" } else { "Not in the latest changes" }, l.muted, l.border)
+        return
+    }
     let state = a.viewed_state(at, path)
     let on = state == .Viewed
     if state == .Dismissed {
@@ -235,7 +277,7 @@ pub fn review_bar(a: App, l: Look, repo: patch.RepoId, number: u64, p: patch.Pul
             v.row("b", ui.Box { h: .Fixed(32.0), gap: 12.0, align: .Center }) { mut v =>
                 progress(a, l, p, mut v)
                 v.space()
-                review_button(a, l, mut v)
+                review_button(a, l, false, mut v)
             }
         }
         return
@@ -245,11 +287,11 @@ pub fn review_bar(a: App, l: Look, repo: patch.RepoId, number: u64, p: patch.Pul
         v.space()
         progress(a, l, p, mut v)
         v.spacer("gap", .Fixed(8.0), .Hug)
-        review_button(a, l, mut v)
+        review_button(a, l, false, mut v)
     }
 }
 
-priv fn progress(a: App, l: Look, p: patch.Pull, mut v: ui.View<Do>) needs { Pictures, Targets } {
+pub fn progress(a: App, l: Look, p: patch.Pull, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let .Some(at) = a.viewed_place() else { return }
     if p.files == 0 { return }
     let n = std.num.min(a.viewed_count(at), p.files)
@@ -269,9 +311,15 @@ priv fn files_of(repo: patch.RepoId, number: u64, commit: str) -> Link { .Page {
 /// The commits to choose from, and the way from the chosen one to those beside it.
 priv fn commit_pick(a: App, l: Look, repo: patch.RepoId, number: u64, p: patch.Pull, commit: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let q = patch.Query.PullCommits { repo: repo.clone(), number }
-    let list: Vec<patch.Commit> = if a.store.look(q) is .Some(.Commits { commits, .. }) { commits.clone() } else { [] }
-    let at = commit_index(list, commit)
-    let label = if commit.is_empty() { if a.diff_w() < 400.0 { "All commits" } else { "Changes from all commits" } } else { "Changes from ${patch.short_sha(commit)}" }
+    let (list, is_cut): (Vec<patch.Commit>, bool) = if a.store.look(q) is .Some(.Commits { commits, more }) { (commits.clone(), more) } else { ([], false) }
+    let shown = commits_shown(list, commit, p.base_oid)
+    let at: Option<u64> = if shown is .Some((i, k)) && i == k { .Some(i) } else { .None }
+    let since = a.since_review(repo, number)
+    let label = if commit.is_empty() { if a.diff_w() < 400.0 { "All commits" } else { "Changes from all commits" } }
+        else if since == .Some(commit.clone()) && !a.is_range_apart(repo, commit) { if a.diff_w() < 400.0 { "Since your review" } else { "Changes since your last review" } }
+        else if patch.commit_range(commit) is .Some((from, _)) && from == patch.NO_COMMIT { if a.diff_w() < 400.0 { "Rewritten" } else { "Rewritten since your review" } }
+        else if patch.commit_range(commit) is .Some((from, to)) { if shown is .Some((i, k)) { "Changes from ${patch.plural(k - i + 1, "commit", "commits")}" } else { "${patch.short_sha(from)}..${patch.short_sha(to)}" } }
+        else { "Changes from ${patch.short_sha(commit)}" }
     let w = button_w(mut v, .Some(.GitCommit), label, .Some(.TriangleDown), .Plain)
     // No wider than the button, so that the menu moves nothing.
     v.col("commits", ui.Box { w: .Fixed(w), h: .Fixed(32.0) }) { mut v =>
@@ -279,13 +327,38 @@ priv fn commit_pick(a: App, l: Look, repo: patch.RepoId, number: u64, p: patch.P
         if a.menu != .PullCommits || !a.menu_visible() { return }
         v.col("menu", ui.Box { w: .Fixed(std.num.min(420.0, a.diff_w())), style: menu_style(mut v, l) }) { mut v =>
             v.scroll("list", ui.Box { max_h: 340.0, h: .Hug, pad: ui.Insets.all(8.0) }) { mut v =>
-                commit_item(l, "all", "All commits (${patch.commas(p.commits)})", "", commit.is_empty(), files_of(repo, number, ""), mut v)
+                commit_item(l, "all", "Show all changes", "", "", commit.is_empty(), files_of(repo, number, ""), mut v)
+                if since is .Some(to) { commit_item(l, "since", "Changes since your last review", "", "", commit == to, files_of(repo, number, to), mut v) }
+                rule(mut v, "r", l.soft)
+                v.spacer("gap", .Fill, .Fixed(4.0))
                 if list.len() == 0 { v.row("wait", ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => say(mut v, if a.store.error(q) is .Some(e) { e.message() } else { "Loading…" }, regular(14.0), l.muted) } }
-                for i in 0..list.len() { commit_item(l, list[i].sha, list[i].title, patch.short_sha(list[i].sha), at == .Some(i), files_of(repo, number, list[i].sha), mut v) }
+                let picked = a.picked_commits(list)
+                for i in 0..list.len() {
+                    v.row("c$i", ui.Box { align: .Center }) { mut v =>
+                        let on = picked is .Some((from, to)) && i >= from && i <= to
+                        commit_tick(l, list[i], on, mut v)
+                        commit_item(l, list[i].sha, list[i].title, author_line(list[i], a.now), patch.short_sha(list[i].sha), shown is .Some((from, to)) && i >= from && i <= to, files_of(repo, number, list[i].sha), mut v)
+                    }
+                }
+            }
+            if is_cut {
+                rule(mut v, "cut-r", l.border)
+                v.row("cut", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+                    line(mut v, "n", "Showing the first ${list.len()} commits", regular(12.0), l.fg, .Fill)
+                    link(mut v, "all", "View all on GitHub", medium(12.0), l.accent, l.fg, .Hug, .Web { url: "https://github.com/${repo.slug()}/pull/$number/commits" })
+                }
+            }
+            if list.len() < 2 { return }
+            rule(mut v, "end-r", l.border)
+            v.row("end", ui.Box { h: .Fixed(48.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                let picked = a.picked_commits(list)
+                let n = if picked is .Some((from, to)) { to - from + 1 } else { 0 }
+                line(mut v, "n", if n == 0 { "Pick the first and last commit of a range" } else { "${patch.plural(n, "commit", "commits")} picked" }, regular(12.0), l.muted, .Fill)
+                if picked is .Some((from, to)) { button(mut v, l, "Show range", .None, "Show range", .None, .SmallPrimary, .Link { to: files_of(repo, number, range_of(list, from, to, p.base_oid, p.commits)) }) } else { button_face(mut v, l, "Show range", .None, "Show range", .None, .SmallPrimary, false) }
             }
         }
     }
-    if commit.is_empty() { return }
+    if commit.is_empty() || at is .None && patch.commit_range(commit) is .Some(_) { return }
     let before: Option<u64> = if at is .Some(i) && i > 0 { .Some(i - 1) } else { .None }
     let after: Option<u64> = if at is .Some(i) && i + 1 < list.len() { .Some(i + 1) } else { .None }
     for (name, sign, to) in [("Previous commit", Icon.ChevronLeft, before), ("Next commit", .ChevronRight, after)] {
@@ -293,65 +366,150 @@ priv fn commit_pick(a: App, l: Look, repo: patch.RepoId, number: u64, p: patch.P
     }
 }
 
-priv fn commit_item(l: Look, key: str, name: str, sha: str, on: bool, move to: Link, mut v: ui.View<Do>) needs { Pictures, Targets } {
+/// Who made a commit, and when.
+priv fn author_line(c: patch.Commit, now: i64) -> str {
+    let all = c.all_authors()
+    let who = if all.len() == 0 { "" } else if all.len() == 1 { all[0].login.clone() } else if all.len() == 2 { "${all[0].login} and ${all[1].login}" } else { "${all[0].login} and ${all.len() - 1} others" }
+    let at = patch.when(c.at, now)
+    if who.is_empty() { at } else if at.is_empty() { who } else { "$who · $at" }
+}
+
+priv const COMMIT_H: f32 = 48.0
+
+priv fn commit_item(l: Look, key: str, name: str, about: str, sha: str, on: bool, move to: Link, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
-    v.row(key, ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: item }) { mut v =>
+    v.row(key, ui.Box { h: .Fixed(if sha.is_empty() { 32.0 } else { COMMIT_H }), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: item }) { mut v =>
         v.col("tick", ui.Box { w: .Fixed(16.0) }) { mut v => if on { icon(mut v, .Check, 16.0, l.fg) } }
-        line(mut v, "n", name, if sha.is_empty() { medium(14.0) } else { regular(14.0) }, l.fg, .Fill)
+        if sha.is_empty() { line(mut v, "n", name, medium(14.0), l.fg, .Fill); return }
+        v.col("t", ui.Box {}) { mut v =>
+            line(mut v, "n", name, regular(14.0), l.fg, .Fill)
+            line(mut v, "a", about, regular(12.0), l.muted, .Fill)
+        }
         if !sha.is_empty() { line(mut v, "sha", sha, mono(12.0), l.muted, .Hug) }
     }
     on_link(mut v, move to)
 }
 
+/// The first and the last of the commits that are picked.
+priv fn App.picked_commits(a: App, list: Vec<patch.Commit>) -> Option<(u64, u64)> {
+    if commit_index(list, a.view.from) is .Some(i) && commit_index(list, a.view.to) is .Some(k) { .Some((i, k)) } else { .None }
+}
+
+/// The box before a commit that picks it as an end of a range.
+priv fn commit_tick(l: Look, c: patch.Commit, on: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.row("pick-${c.sha}", ui.Box { w: .Fixed(28.0), h: .Fixed(COMMIT_H), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 }) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(if on { l.accent_fill } else { l.canvas }), border: .Some(if on { l.accent_fill } else { l.border }), border_w: 1.0, radius: 3.0 })
+        v.row("box", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center, style: st }) { mut v => if on { icon(mut v, .Check, 10.0, rgb(0xFFFFFF)) } }
+    }
+    on_act(mut v, .PickCommit { sha: c.sha.clone() })
+    v.describe_click_label("Pick ${patch.short_sha(c.sha)} for a range")
+    v.describe_switch(on)
+}
+
 /// Says that the files aren't all of the pull request's.
-pub fn commit_scope(l: Look, repo: patch.RepoId, number: u64, commit: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+pub fn commit_scope(a: App, l: Look, repo: patch.RepoId, number: u64, commit: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(l.accent_tint), border: .Some(l.accent), border_w: 1.0, radius: 6.0 })
     v.row("scope", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 10.0), style: st }) { mut v =>
         icon(mut v, .GitCommit, 16.0, l.accent)
-        line(mut v, "n", "Showing changes from 1 commit (${patch.short_sha(commit)}) ·", regular(14.0), l.fg, .Hug)
+        line(mut v, "n", "${a.scope_words(repo, number, commit)} ·", regular(14.0), l.fg, .Hug)
         link(mut v, "all", "Show all changes", medium(14.0), l.accent, l.fg, .Hug, files_of(repo, number, ""))
     }
 }
 
-priv const OWN_PULL: str = "Pull request authors can't approve their own pull request"
-
-priv fn review_button(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+/// The button that opens the review, and the review. One of both hangs from the bar at the top of the window, where the
+/// panel has `room` under the bar.
+pub fn review_button(a: App, l: Look, pinned: bool, mut v: ui.View<Do>, room: f32 = 0.0) needs { Pictures, Targets } {
     if !a.can_review() { return }
-    let label = if a.notes.review.out != 0 { "Submitting review…" } else { "Review changes" }
+    let n = a.pending_here().comments
+    let begun = !a.pending_here().id.is_empty()
+    let label = if a.notes.review.out != 0 { "Submitting review…" } else if !begun { if pinned && a.diff_w() < 480.0 { "Review" } else { "Review changes" } } else if a.diff_w() < (if pinned { 760.0 } else { 480.0 }) { "Review ($n)" } else { "Review changes ($n pending)" }
     // A size of its own, so that the panel hangs from its right edge and moves nothing.
     v.col("review", ui.Box { w: .Fixed(button_w(mut v, .None, label, .Some(.TriangleDown), .Primary)), h: .Fixed(32.0), align: .End }) { mut v =>
         button(mut v, l, "Review changes", .None, label, .Some(.TriangleDown), .Primary, .Plain { act: .Pop { menu: .Review } })
-        if a.menu != .Review || !a.menu_visible() { return }
-        let n = a.notes.review
-        let w = a.review_w() - 32.0
+        if a.menu != .Review || !a.menu_visible() || a.is_menu_pinned() != pinned { return }
         v.col("panel", ui.Box { w: .Fixed(a.review_w()), gap: 12.0, pad: ui.Insets.all(16.0), style: v.style(ui.Style { bg: .Some(l.canvas), border: .Some(l.border), border_w: 1.0, radius: 12.0, overlay: true, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if l.dark { 0.6 } else { 0.2 } }) }) { mut v =>
-            say(mut v, "Finish your review", bold(14.0), l.fg)
-            if a.is_review_old() {
-                v.col("old", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(l.subtle), border: .Some(l.warn), border_w: 1.0, radius: 6.0 }) }) { mut v =>
-                    prose(mut v, "why", "New commits were pushed since you started this review", medium(13.0), l.fg, w - 26.0)
-                    act_button(mut v, l, "latest", .None, "Review latest commits", .Small, true, .ReviewLatest)
-                }
+            if !pinned { review_form(a, l, mut v) } else {
+                // The buttons stay in the window, however much there is over them and however small it gets.
+                let most = room - 32.0 - 12.0 - if a.notes.discards { DISCARD_H } else { 32.0 }
+                v.scroll("body", ui.Box { h: .Hug, max_h: std.num.max(most, 24.0), gap: 12.0 }) { mut v => review_form(a, l, mut v) }
             }
-            write_box(a, l, .Review, mut v)
-            let is_own = a.is_own_pull()
-            v.col("events", ui.Box { gap: 4.0 }) { mut v =>
-                for (event, name, about) in [
-                    (patch.ReviewEvent.Comment, "Comment", "Submit general feedback without explicit approval."),
-                    (.Approve, "Approve", "Submit feedback and approve merging these changes."),
-                    (.RequestChanges, "Request changes", "Submit feedback that must be addressed before merging."),
-                ] {
-                    let can = n.out == 0 && (event == .Comment || !is_own)
-                    let note = if event == .Approve && is_own { OWN_PULL } else { about }
-                    event_item(l, name, note, a.notes.event == event, can, event, w, mut v)
-                }
-            }
-            if !n.error.is_empty() { trouble_box(mut v, l, n.error, n.why, w) }
-            v.row("end", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
-                line(mut v, "uploads", n.text.upload_note(), regular(12.0), l.muted, .Fill)
-                act_button(mut v, l, "Cancel", .None, "Cancel", .Plain, n.out == 0, .CancelNote { target: .Review })
-                act_button(mut v, l, "Submit", .None, if n.out != 0 { "Submitting…" } else { "Submit review" }, .Primary, a.is_review_ready(), .SubmitReview)
+            review_end(a, l, mut v)
+        }
+    }
+}
+
+/// How tall the question is whether the review should be thrown away.
+priv const DISCARD_H: f32 = 84.0
+
+/// The most that the panel can be tall.
+pub fn App.review_panel_h(a: App) -> f32 {
+    let w = a.review_w() - 32.0
+    // The edges, the heading, the events and the buttons, with the gaps between them.
+    let h = 32.0 + 21.0 + 12.0 + a.write_h(.Review) + 12.0 + HINT_H + 12.0 + 188.0 + 12.0 + 32.0
+    if a.is_review_old() || !is_draft_known(a.draft_here()) { h += 130.0 }
+    if a.notes.discards { h += DISCARD_H }
+    if a.notes.review.error.is_empty() { h } else { h + trouble_h(a.notes.review.why, w) + 12.0 }
+}
+
+priv fn review_form(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let n = a.notes.review
+    let w = a.review_w() - 32.0
+    let begun = a.pending_here()
+    v.row("h", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        say(mut v, "Finish your review", bold(14.0), l.fg)
+        v.space()
+        if !begun.id.is_empty() { outline_pill(mut v, "pending", patch.plural(begun.comments, "pending comment", "pending comments"), l.warn, l.warn) }
+        if a.draft_here() == .Loading { say(mut v, DRAFT_LOADS, regular(12.0), l.muted) }
+    }
+    let warning = v.style(ui.Style { bg: .Some(l.subtle), border: .Some(l.warn), border_w: 1.0, radius: 6.0 })
+    if a.draft_here() is .Failed { error } {
+        v.col("unknown", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style: warning }) { mut v =>
+            prose(mut v, "why", "$DRAFT_FAILED. ${error.message()}", medium(13.0), l.fg, w - 26.0)
+            act_button(mut v, l, "retry", .None, "Retry", .Small, true, .Refresh)
+        }
+    } else if a.is_review_old() {
+        v.col("old", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style: warning }) { mut v =>
+            let other = a.is_review_other()
+            prose(mut v, "why", if other { "$REVIEW_CHANGED. ${draft_news(n.draft, a.draft_here())}" } else { "New commits were pushed since you started this review" }, medium(13.0), l.fg, w - 26.0)
+            act_button(mut v, l, "latest", .None, if other { "Continue" } else { "Review latest commits" }, .Small, true, .ReviewLatest)
+        }
+    }
+    write_box(a, l, .Review, mut v)
+    write_hint(mut v, l, w)
+    v.col("events", ui.Box { gap: 4.0 }) { mut v =>
+        for (event, name, about) in [
+            (patch.ReviewEvent.Comment, "Comment", "Submit general feedback without explicit approval."),
+            (.Approve, "Approve", "Submit feedback and approve merging these changes."),
+            (.RequestChanges, "Request changes", "Submit feedback suggesting changes."),
+        ] {
+            let trouble = a.event_trouble(event)
+            event_item(l, name, if trouble.is_empty() { about } else { trouble }, a.notes.event == event, n.out == 0 && trouble.is_empty(), event, w, mut v)
+        }
+    }
+    if !n.error.is_empty() { trouble_box(mut v, l, n.error, n.why, w) }
+}
+
+/// The review's buttons, or in their place the question whether it should be thrown away.
+priv fn review_end(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let n = a.notes.review
+    let begun = a.pending_here()
+    if a.notes.discards {
+        v.col("discard", ui.Box { h: .Fixed(DISCARD_H), gap: 8.0, pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(l.subtle), border: .Some(l.danger), border_w: 1.0, radius: 6.0 }) }) { mut v =>
+            line(mut v, "why", "Discard this review and ${patch.plural(begun.comments, "pending comment", "pending comments")}?", medium(13.0), l.fg, .Fill)
+            v.row("acts", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+                act_button(mut v, l, "Keep", .None, "Keep", .Small, true, .AskDiscard { on: false })
+                act_button(mut v, l, "Confirm", .None, "Discard review", .SmallDanger, true, .DiscardReview)
             }
         }
+        return
+    }
+    v.row("end", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+        if !begun.id.is_empty() { act_button(mut v, l, "Discard", .None, "Discard review", .Ghost, n.out == 0, .AskDiscard { on: true }) }
+        // Why it can't be sent may be further up, out of sight.
+        let note = match a.draft_here() { .Loading => DRAFT_LOADS, .Failed { .. } => DRAFT_FAILED, _ => if a.is_review_other() { REVIEW_CHANGED } else if a.is_review_old() { "There are new commits" } else { n.text.upload_note() } }
+        line(mut v, "uploads", note, regular(12.0), l.muted, .Fill)
+        act_button(mut v, l, "Cancel", .None, "Cancel", .Plain, n.out == 0, .CancelNote { target: .Review })
+        act_button(mut v, l, "Submit", .None, if n.out != 0 { "Submitting…" } else { "Submit review" }, .Primary, a.is_review_ready(), .SubmitReview)
     }
 }
 
@@ -374,38 +532,4 @@ priv fn event_item(l: Look, name: str, about: str, on: bool, can: bool, event: p
     if can { on_act(mut v, .PickEvent { event }) }
     v.describe_label(name)
     v.describe_radio(on)
-}
-
-// The checks of one commit.
-
-/// Under a commit: everything that checked it. It opens in the list, which would cut what floats.
-pub fn commit_checks(a: App, l: Look, repo: patch.RepoId, sha: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    if a.menu != .CommitChecks || a.menu_on != sha || !a.menu_visible() { return }
-    v.col("checks", ui.Box { pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 12.0, specified: true } }) { mut v =>
-        v.col("menu", ui.Box { w: .Fixed(std.num.min(560.0, a.full() - 34.0)), style: v.style(ui.Style { bg: .Some(l.canvas), border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true, overlay: true }) }) { mut v =>
-            let q = patch.Query.CommitStatus { repo: repo.clone(), sha: sha.clone() }
-            let .Some(answer) = a.store.look(q) else {
-                v.row("wait", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => say(mut v, if a.store.error(q) is .Some(e) { e.message() } else { "Loading checks…" }, regular(14.0), l.muted) }
-                return
-            }
-            let .Checks { checks, is_cut } = answer else { return }
-            let (good, bad, live, other) = patch.tally_checks(checks)
-            v.row("head", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
-                line(mut v, "n", if is_cut { "First ${checks.len()} checks: ${patch.checks_words(good, bad, live, other)}" } else { patch.checks_words(good, bad, live, other) }, bold(14.0), l.fg, .Fill)
-            }
-            v.scroll("list", ui.Box { h: .Hug, max_h: 320.0 }) { mut v =>
-                for i in 0..checks.len() {
-                    let c = checks[i]
-                    let (sign, ink) = check_sign(l, c.check)
-                    rule(mut v, "r$i", l.soft)
-                    v.row("c$i", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-                        icon(mut v, sign, 16.0, ink)
-                        line(mut v, "n", if c.group.is_empty() { c.name } else { "${c.group} / ${c.name}" }, medium(14.0), l.fg, .Hug)
-                        line(mut v, "a", if c.about.is_empty() { c.check.word() } else { c.about }, regular(12.0), l.muted, .Fill)
-                        if !c.url.is_empty() { link(mut v, "details", "Details", medium(12.0), l.accent, l.fg, .Hug, .Web { url: c.url.clone() }) }
-                    }
-                }
-            }
-        }
-    }
 }

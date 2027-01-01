@@ -2,9 +2,18 @@
 /// review, and keeping track of the files that were seen. What is here changes the app; `review_draw.blood` draws it.
 namespace patch_gui
 
-/// A line of a diff on GitHub. `is_old` is whether the number is of the old file.
+/// A line of a diff on GitHub. `is_old` is whether the number is of the old file. Line 0 is the whole file. It may be the
+/// last of several, which then start at `start`.
 @derive(Eq)
-pub struct LineAt { pub path: str = "", pub line: u64 = 0, pub is_old: bool = false }
+pub struct LineAt { pub path: str = "", pub line: u64 = 0, pub is_old: bool = false, pub start: u64 = 0, pub start_is_old: bool = false }
+
+/// Whether what is written shows at once, or goes in the review that isn't sent yet. That begins when there is none.
+@derive(Copy, Eq, Show)
+pub enum SendAs { Now, InReview }
+
+/// The same for GitHub, which has to be told which review.
+@derive(Eq)
+pub enum Into { Now, New, Pending { id: str } }
 
 /// Something being written for a pull request's review.
 pub struct Note {
@@ -15,12 +24,17 @@ pub struct Note {
     pub in_panel: bool = false
     /// The commit that the person was looking at.
     pub oid: str = ""
+    /// The review that isn't sent yet as it was known then. What is written goes in no other one unasked.
+    pub draft: patch.Draft = .Loading
     pub text: Writing = Writing {}
     /// The errand that sends it, or 0.
     pub out: u64 = 0
     pub error: str = ""
     pub why: str = ""
 }
+
+/// Whether the person began to write it, so that nothing about it may change without them.
+priv fn Note.is_begun(n: Note) -> bool { n.out != 0 || n.text.is_waiting() || !n.text.body.text.trim().is_empty() || !n.error.is_empty() }
 
 pub fn Note.is_ready(n: Note) -> bool { !n.key.is_empty() && n.out == 0 && !n.text.is_waiting() && !n.text.body.text.trim().is_empty() }
 
@@ -33,6 +47,10 @@ pub struct Notes {
     pub line: Note = Note {}
     pub review: Note = Note {}
     pub event: patch.ReviewEvent = patch.ReviewEvent.Comment
+    /// Whether it is asked if the review should be thrown away.
+    pub discards: bool = false
+    /// The review that isn't sent yet, and the newest commit that the person took for it when it was begun at another one.
+    pub taken: str = ""
     /// Those that made room for another of their kind. They come back when they are opened again.
     pub kept: Vec<Note> = []
     /// The one whose preview was turned to last. The keys send it.
@@ -42,15 +60,18 @@ pub struct Notes {
 /// Something to do about a pull request's review on GitHub.
 @derive(Eq)
 pub enum ReviewAct {
-    Reply { thread: str, body: str }
+    Reply { thread: str, body: str, pull: str, oid: str, into: Into }
     Resolve { thread: str, on: bool }
-    Submit { pull: str, oid: str, event: patch.ReviewEvent, body: str }
-    Line { pull: str, oid: str, line: LineAt, body: str }
+    /// `review` is the one that was begun, if any.
+    Submit { pull: str, oid: str, event: patch.ReviewEvent, body: str, review: patch.PendingReview }
+    Discard { review: str }
+    Line { pull: str, oid: str, line: LineAt, body: str, into: Into }
+    Suggest { pull: str, oid: str, picks: Vec<patch.Pick>, title: str, about: str }
     View { pull: str, path: str, on: bool }
 }
 
 /// What GitHub said to it.
-pub enum ReviewAnswer { Done, Comment { comment: patch.Comment }, Resolved { on: bool } }
+pub enum ReviewAnswer { Done, Comment { comment: patch.Comment }, Resolved { on: bool }, Begun { review: patch.PendingReview, comment: Option<patch.Comment> } }
 
 /// A conversation that is on its way to be resolved or opened again. It shows as if it had arrived. `by` is who had
 /// resolved it before.
@@ -73,10 +94,23 @@ pub fn run_review(at: Place, act: ReviewAct) -> Outcome needs { patch.GitHub } {
 
 priv fn do_review(act: ReviewAct) -> ReviewAnswer needs { patch.GitHub } fails { patch.ApiError } {
     match act {
-        .Reply { thread, body } => .Comment { comment: patch.reply_review_thread(thread, body)? }
+        .Reply { thread, body, pull, oid, into } => match into {
+            .Now => .Comment { comment: patch.reply_review_thread(thread, body)? }
+            .Pending { id } => .Comment { comment: patch.reply_review_thread(thread, body, id)? }
+            .New => { let (review, comment) = patch.start_review_with_reply(pull, oid, thread, body)?; .Begun { review, comment: .Some(comment) } }
+        }
         .Resolve { thread, on } => .Resolved { on: patch.set_review_thread_resolved(thread, on)? }
-        .Submit { pull, oid, event, body } => { patch.submit_pull_review(pull, oid, event, body)?; .Done }
-        .Line { pull, oid, line, body } => { patch.add_diff_comment(pull, oid, line.path, line.line.to_u32(), if line.is_old { "LEFT" } else { "RIGHT" }, body)?; .Done }
+        .Submit { pull, oid, event, body, review } => { if review.id.is_empty() { patch.submit_pull_review(pull, oid, event, body)? } else { patch.submit_pending_review(pull, oid, review, event, body)? }; .Done }
+        .Discard { review } => { patch.delete_pull_review(review)?; .Done }
+        .Line { pull, oid, line, body, into } => {
+            let t = patch.DraftThread { path: line.path.clone(), line: line.line, is_old: line.is_old, start_line: line.start, start_is_old: line.start_is_old, body: body.clone() }
+            match into {
+                .Now => { patch.add_diff_comment(pull, oid, t)?; .Done }
+                .Pending { id } => { patch.add_to_review(pull, oid, id, t)?; .Done }
+                .New => .Begun { review: patch.start_pull_review(pull, oid, .Some(t))?, comment: .None }
+            }
+        }
+        .Suggest { pull, oid, picks, title, about } => { let _ = patch.commit_suggestions(pull, oid, picks, title, about)?; .Done }
         .View { pull, path, on } => { patch.set_file_viewed(pull, path, on)?; .Done }
     }
 }
@@ -106,6 +140,69 @@ pub fn App.start_notes(mut a: App, repo: patch.RepoId, number: u64) {
     }
     if a.notes.repo is .Some(r) && r == repo && a.notes.number == number { return }
     a.notes = Notes { repo: .Some(repo.clone()), number }
+    a.suggest = Suggest {}
+}
+
+/// Whether it is known if there is a review that isn't sent yet, and which.
+pub fn is_draft_known(d: patch.Draft) -> bool { d is .Absent | .Present { .. } }
+
+/// The review of the pull request on this page that isn't sent yet.
+pub fn App.draft_here(a: App) -> patch.Draft { if a.page is .Thread { repo, number, .. } { a.store.draft(repo, number) } else { .Loading } }
+
+/// The same as GitHub last said, which may not be so any more.
+pub fn App.last_draft_here(a: App) -> patch.Draft { if a.page is .Thread { repo, number, .. } { a.store.last_draft(repo, number) } else { .Loading } }
+
+/// The commit that a review is about: the one it was begun at, until the person took a newer one for it.
+priv fn App.oid_of(a: App, d: patch.Draft, head: str) -> str {
+    if d is .Present { id, oid } && !oid.is_empty() && a.notes.taken != "$id $head" { oid.clone() } else { head.clone() }
+}
+
+/// Has what is being written know of the review that isn't sent yet, once GitHub has said. A review that the person is
+/// writing already doesn't become another one by itself: see `App.is_review_old`.
+pub fn App.meet_draft(mut a: App) {
+    let .Some(repo) = a.notes.repo.clone() else { return }
+    let now = a.store.draft(repo, a.notes.number)
+    if !is_draft_known(now) { return }
+    if !is_draft_known(a.notes.reply.draft) { a.notes.reply.draft = now.clone() }
+    if !is_draft_known(a.notes.line.draft) { a.notes.line.draft = now.clone() }
+    for n in mut a.notes.kept { if !is_draft_known(n.draft) { n.draft = now.clone() } }
+    if a.notes.review.key.is_empty() || a.notes.review.out != 0 { return }
+    if !is_draft_known(a.notes.review.draft) {
+        if !a.notes.review.is_begun() && a.notes.event == .Comment {
+            let oid = a.oid_of(now, a.notes.review.oid)
+            a.notes.review.oid = oid
+            a.notes.review.draft = now
+        } else {
+            // They wrote it before anybody knew of comments that would go with it.
+            a.notes.review.draft = .Absent
+        }
+    }
+    if a.is_review_other() { a.notes.discards = false }
+    a.mark_layout_dirty()
+}
+
+/// Keeps what came of something that the person did to the review that isn't sent yet. What is being written here goes on
+/// with that, as they know of it.
+priv fn App.keep_pending(mut a: App, at: Place, pending: Option<patch.PendingReview>) {
+    // GitHub is asked again after this, but what it just said is what they know.
+    let was = a.store.last_draft(at.repo, at.number)
+    a.store.set_pending(at.repo, at.number, pending)
+    if !(a.notes.repo is .Some(r) && r == at.repo && a.notes.number == at.number) { return }
+    let now = a.store.last_draft(at.repo, at.number)
+    if a.notes.reply.draft == was { a.notes.reply.draft = now.clone() }
+    if a.notes.line.draft == was { a.notes.line.draft = now.clone() }
+    for n in mut a.notes.kept { if n.draft == was { n.draft = now.clone() } }
+    if a.notes.review.draft == was { a.notes.review.draft = now }
+}
+
+pub const REVIEW_CHANGED: str = "Your pending review changed"
+
+/// What is new about the review that isn't sent yet, for somebody who knew it as `was`.
+pub fn draft_news(was: patch.Draft, now: patch.Draft) -> str {
+    match now {
+        .Present { .. } => if was is .Present { .. } { "It was replaced by another one since you started writing." } else { "You have a pending review that you started somewhere else." }
+        _ => "It was submitted or discarded somewhere else since you started writing."
+    }
 }
 
 /// Opens a note for writing in place of another one of its kind. That is put aside when there is anything to it.
@@ -151,7 +248,7 @@ pub fn App.cancel_note(mut a: App, target: PadTarget) {
     if a.note(target).out != 0 { return }
     a.forget_mention(target)
     let _ = a.swap_note(target, Note {})
-    if target == .Review { a.notes.event = .Comment; if a.menu == .Review { a.set_menu(.None) } }
+    if target == .Review { a.notes.event = .Comment; a.notes.discards = false; if a.menu == .Review { a.set_menu(.None) } }
     a.mark_layout_dirty()
     a.ask()
 }
@@ -242,7 +339,14 @@ pub fn App.is_resolving(a: App, id: str) -> bool { a.resolving.any { x => x.thre
 /// Whether conversation `k` is open in the list of them on Files changed.
 pub fn App.panel_talk_open(a: App, repo: patch.RepoId, number: u64, k: u64, t: patch.ReviewThread) -> bool {
     a.open.contains("files-talks/${repo.slug()}/$number") && a.open.contains("files-talk-item/$k") != (!t.is_resolved && !a.is_thread_attached(t))
-        && !(t.is_resolved && a.open.contains("files-talks-open-only/${repo.slug()}/$number"))
+        && a.talk_filter().takes(t)
+}
+
+/// Where Files changed shows the comments of conversation `k`, which is in the diff when that is so there and in the list
+/// of them. What isn't shown anywhere can't be written in, and nothing of it is sent.
+pub fn App.talk_place(a: App, k: u64, t: patch.ReviewThread) -> ReplyPlace {
+    let .Thread { repo, number, tab: .Files, commit: "", .. } = a.page else { return .None }
+    if a.talk_open(k, t) && a.is_talk_shown(t) { .Inline } else if a.panel_talk_open(repo, number, k, t) { .Panel } else { .None }
 }
 
 /// Where the answer to conversation `k` is written. One may be on the page twice, and this is where it was asked for,
@@ -252,23 +356,21 @@ pub fn App.reply_place(a: App, k: u64, t: patch.ReviewThread) -> ReplyPlace {
     if t.id.is_empty() || a.notes.reply.key != t.id || !a.can_reply(repo, number, t) { return .None }
     if tab == .Talk { return if a.talk_open(k, t) { .Talk } else { .None } }
     if tab != .Files || !commit.is_empty() { return .None }
-    let in_panel = a.panel_talk_open(repo, number, k, t)
-    let in_diff = a.talk_open(k, t) && a.is_talk_shown(t)
-    if in_panel && (a.notes.reply.in_panel || !in_diff) { .Panel } else if in_diff { .Inline } else { .None }
+    if a.notes.reply.in_panel && a.panel_talk_open(repo, number, k, t) { .Panel } else { a.talk_place(k, t) }
 }
 
 /// Whether the file that a conversation is on shows its lines.
 priv fn App.is_talk_shown(a: App, t: patch.ReviewThread) -> bool {
     let shows = false
-    a.store.each_file(a.page) { f => if f.path == t.path && !a.is_shut(f) { shows = true } }
-    shows && a.is_thread_attached(t)
+    a.each_shown_file { f => if f.path == t.path && !a.is_shut(f) { shows = true } }
+    shows && !a.hides_talks() && a.is_thread_attached(t)
 }
 
 pub fn App.reply_to(mut a: App, thread: str, in_panel: bool) {
     let .Some(at) = a.thread_place() else { return }
     let .Some(x) = a.talk_by_id(at, thread) else { return }
     if !a.can_reply(at.repo, at.number, x.1) { return }
-    a.open_note(.TalkReply, thread, Note { key: thread.clone(), in_panel })
+    a.open_note(.TalkReply, thread, Note { key: thread.clone(), in_panel, draft: a.draft_here() })
 }
 
 /// Whether a note is open on this page, to write in or to look at.
@@ -281,19 +383,102 @@ pub fn App.is_note_open(a: App, target: PadTarget) -> bool {
     }
 }
 
-/// Sends the answer to a conversation, or the comment on a line.
-pub fn App.send_note(mut a: App, target: PadTarget) {
+/// The review of the pull request on this page that the person began and didn't send. It has no id when there is none.
+pub fn App.pending_here(a: App) -> patch.PendingReview {
+    if a.page is .Thread { repo, number, .. } && a.store.own_review(repo, number) is .Some(r) { r.pending.clone() } else { patch.PendingReview {} }
+}
+
+/// Sends the answer to a conversation, or the comment on a line. While there is a review that isn't sent, it goes in that.
+pub fn App.send_note(mut a: App, target: PadTarget, how: SendAs = .Now) {
     let .Some(at) = a.thread_place() else { return }
     if !a.note(target).is_ready() || !a.is_note_open(target) { return }
     let n = a.note(target)
     let body = n.text.body.text.clone()
+    let pull = if a.store.thread(at.repo, at.number) is .Some(t) { t.id.clone() } else { return }
+    // Until it is known whether there is such a review, this could go to everybody by mistake.
+    let draft = a.draft_here()
+    if !is_draft_known(draft) { return }
+    if n.draft != draft {
+        let news = draft_news(n.draft, draft)
+        a.bind_note(target, n.oid.clone(), draft)
+        a.fail_note(target, REVIEW_CHANGED, "$news Nothing was sent yet.")
+        return
+    }
+    // A line may be somewhere else by now. Whoever was told of that has seen where it is, once the new lines are here.
+    let head = a.head_of(at.repo, at.number)
+    if target == .LineNote && n.oid != head {
+        let is_shown = a.is_diff_of(at, n.line.path, head)
+        if n.why != patch.NEW_COMMITS || !is_shown {
+            a.fail_note(target, "Couldn't add your comment", if !is_shown && a.is_diff_failed(at) { FILES_OLD } else { patch.NEW_COMMITS })
+            if !is_shown { a.match_files(at) }
+            return
+        }
+        a.bind_note(target, head, draft)
+    }
+    let n = a.note(target)
+    let into: Into = if draft is .Present { id, .. } { .Pending { id: id.clone() } } else if how == .InReview { .New } else { .Now }
     let act: ReviewAct = match target {
-        .TalkReply => .Reply { thread: n.key.clone(), body }
-        .LineNote => .Line { pull: if a.store.thread(at.repo, at.number) is .Some(t) { t.id.clone() } else { return }, oid: n.oid.clone(), line: n.line.clone(), body }
+        .TalkReply => .Reply { thread: n.key.clone(), body, pull, oid: a.head_of(at.repo, at.number), into }
+        .LineNote => .Line { pull, oid: n.oid.clone(), line: n.line.clone(), body, into }
         _ => return
     }
     let errand = a.run(.Review { at, act })
     a.sent_note(target, errand)
+}
+
+pub const FILES_OLD: str = "New commits were pushed, but their changes couldn't be loaded. Refresh the page, then look at them and try again."
+
+/// The questions for the files of a pull request.
+priv fn App.file_queries(a: App, at: Place) -> Vec<patch.Query> {
+    let .Some(t) = a.store.thread(at.repo, at.number) else { return [] }
+    let .Some(p) = t.pull else { return [] }
+    [patch.Query.PullFiles { repo: at.repo.clone(), number: at.number, page } for page in 1..=patch.file_pages(p)]
+}
+
+/// Whether the files of the pull request couldn't be loaded again. Then they show the old lines.
+priv fn App.is_diff_failed(a: App, at: Place) -> bool { a.file_queries(at).any { q => !a.store.is_loading(q) && a.store.refresh_error(q) is .Some(_) } }
+
+/// Asks again for the pull request and its files when both are here but are of different commits, as somebody pushed
+/// between the two answers.
+priv fn App.match_files(mut a: App, at: Place) {
+    let all = a.file_queries(at)
+    if all.any({ q => !a.store.is_settled(q) }) { return }
+    a.store.outdate(.Thread { repo: at.repo.clone(), number: at.number })
+    for q in all { a.store.outdate(q) }
+    a.ask()
+}
+
+/// Whether the files are here as they are at the commit `head`, and so what they show of `path`. They show the old lines
+/// while they are on their way again, as after a push, and go on to when that fails.
+priv fn App.is_diff_of(a: App, at: Place, path: str, head: str) -> bool {
+    let all = a.file_queries(at)
+    for q in all {
+        if !a.store.is_settled(q) { return false }
+        if a.store.look(q) is .Some(.Files { files }) {
+            let said = patch.files_commit(files)
+            if !said.is_empty() && said != head { return false }
+        }
+    }
+    a.lines_oid(at, path, head) == head
+}
+
+/// The commit that the lines of `path` are shown of, or nothing where that isn't known. GitHub says so for most files. For
+/// the others it is `head` when there is nothing newer to come.
+priv fn App.lines_oid(a: App, at: Place, path: str, head: str) -> str {
+    for q in a.file_queries(at) {
+        let .Some(.Files { files }) = a.store.look(q) else { continue }
+        if !files.any({ f => f.path == path }) { continue }
+        let said = patch.files_commit(files)
+        return if !said.is_empty() { said } else if a.store.is_settled(q) { head.clone() } else { "" }
+    }
+    ""
+}
+
+priv fn App.bind_note(mut a: App, target: PadTarget, oid: str, draft: patch.Draft) {
+    let n = a.swap_note(target, Note {})
+    n.oid = oid.clone()
+    n.draft = draft.clone()
+    let _ = a.swap_note(target, move n)
 }
 
 /// Shows a conversation's comments, or only that it is there. In the list it opens by itself as in the diff, except
@@ -329,12 +514,13 @@ pub fn App.hush_review(mut a: App) { a.review_trouble = ReviewTrouble {}; a.mark
 
 // A comment on a line.
 
-/// The commit that a line of the diff on this page can be commented on at, or nothing where it can't.
+/// The commit that a line of the diff on this page can be commented on at, or nothing where it can't. One that is merged
+/// or closed can still be talked about.
 pub fn App.line_oid(a: App) -> str {
     let .Thread { repo, number, tab: .Files, commit: "", .. } = a.page else { return "" }
     let .Some(t) = a.store.thread(repo, number) else { return "" }
     let .Some(p) = t.pull else { return "" }
-    if t.state is .Open | .Draft && a.can_talk(repo, number) { p.head_oid.clone() } else { "" }
+    if a.can_talk(repo, number) { p.head_oid.clone() } else { "" }
 }
 
 /// Whether a row of a diff is this line of GitHub's.
@@ -343,13 +529,103 @@ pub fn is_line(r: patch.DiffRow, line: u64, is_old: bool) -> bool {
 }
 
 pub fn App.comment_on(mut a: App, line: LineAt) {
-    let oid = a.line_oid()
-    if oid.is_empty() { return }
+    let head = a.line_oid()
+    if head.is_empty() { return }
+    let .Some(at) = a.thread_place() else { return }
     let known = false
-    a.store.each_file(a.page) { f => if f.path == line.path { for r in f.rows { if is_line(r, line.line, line.is_old) { known = true } } } }
+    let shut = false
+    a.each_diff_file { f => if f.path == line.path { shut = a.is_shut(f); if line.line == 0 { known = true }; for r in f.rows { if is_line(r, line.line, line.is_old) { known = true } } } }
     if !known { return }
-    let key = "${if line.is_old { "L" } else { "R" }}${line.line} ${line.path}"
-    a.open_note(.LineNote, key, Note { key: key.clone(), line: line.clone(), oid })
+    // A comment on a file is written under its head, which has to be open for that.
+    if shut { a.act(.Flip { key: a.file_fold(line.path).0 }) }
+    let key = line_key(line)
+    // These may be the lines of an older commit than the last, which then has to be said before it is sent.
+    let oid = a.lines_oid(at, line.path, head)
+    a.open_note(.LineNote, key, Note { key: key.clone(), line: line.clone(), oid, draft: a.draft_here() })
+}
+
+/// What the comment on a line is known by, however many lines come before it.
+priv fn line_key(at: LineAt) -> str { if at.line == 0 { "F ${at.path}" } else { "${if at.is_old { "L" } else { "R" }}${at.line} ${at.path}" } }
+
+/// The lines that a comment which ends at row `end` of a file can start at: those before it in the same hunk. A line that
+/// was deleted can't come after one that is new.
+priv fn starts_before(rows: Vec<patch.DiffRow>, end: u64, is_old: bool) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    let i = end
+    while i > 0 {
+        i -= 1
+        let r = rows[i]
+        if r.kind == .Hunk { break }
+        if !r.is_code() || is_old && r.kind == .Added { continue }
+        out.push(if r.kind == .Removed || is_old { (r.old, true) } else { (r.new, false) })
+    }
+    out
+}
+
+/// The lines before the one that is commented on, nearest first, where the comment may start.
+priv fn App.note_starts(a: App, at: LineAt) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    a.each_diff_file { f => if f.path == at.path && at.line != 0 { for i in 0..f.rows.len() { if is_line(f.rows[i], at.line, at.is_old) { out = starts_before(f.rows, i, at.is_old); break } } } }
+    // Beside each other, the two sides have nothing to do with each other.
+    if a.split { [x for x in out if x.1 == at.is_old] } else { out }
+}
+
+/// How many lines more or fewer the comment that is being written can be on.
+pub fn App.can_stretch(a: App, more: bool) -> bool {
+    let at = a.notes.line.line
+    if a.notes.line.out != 0 || at.line == 0 { return false }
+    if more { a.note_starts(at).len() > a.note_lines() - 1 } else { at.start != 0 }
+}
+
+/// How many lines the comment that is being written is on.
+pub fn App.note_lines(a: App) -> u64 {
+    let at = a.notes.line.line
+    if at.start == 0 { return 1 }
+    let list = a.note_starts(at)
+    for i in 0..list.len() { if list[i] == (at.start, at.start_is_old) { return i + 2 } }
+    1
+}
+
+/// Has the comment start a line earlier, or later.
+pub fn App.stretch_note(mut a: App, more: bool) {
+    if !a.can_stretch(more) { return }
+    let list = a.note_starts(a.notes.line.line)
+    let n = if more { a.note_lines() + 1 } else { a.note_lines() - 1 }
+    let (start, start_is_old) = if n <= 1 { (0u64, false) } else { list[n - 2] }
+    a.notes.line.line.start = start
+    a.notes.line.line.start_is_old = start_is_old
+    a.mark_layout_dirty()
+}
+
+/// Has the comment that is being written go on to `line`, or start there, whichever comes last in the file being the line
+/// it hangs from. Where that can't be, a comment on `line` alone is begun.
+pub fn App.extend_note(mut a: App, line: LineAt) {
+    let n = a.notes.line
+    let was = n.line.clone()
+    if n.key.is_empty() || n.out != 0 || was.path != line.path || was.line == 0 || a.line_note_id().is_none() { a.comment_on(line); return }
+    if was.line == line.line && was.is_old == line.is_old { return }
+    let up = a.note_starts(was)
+    let next: Option<LineAt> = if up.contains((line.line, line.is_old)) { .Some(LineAt { start: line.line, start_is_old: line.is_old, ..was }) } else {
+        let from = if was.start == 0 { (was.line, was.is_old) } else { (was.start, was.start_is_old) }
+        if a.note_starts(line).contains(from) { .Some(LineAt { start: from.0, start_is_old: from.1, ..line.clone() }) } else { .None }
+    }
+    let .Some(to) = next else { a.comment_on(line); return }
+    // What is written goes along.
+    a.notes.line.key = line_key(to)
+    a.notes.line.line = to
+    a.mark_layout_dirty()
+}
+
+/// Whether a row of a file is among the lines that the comment being written is on.
+pub fn App.note_rows(a: App, f: patch.FileDiff) -> (u64, u64) {
+    let at = a.notes.line.line
+    if a.notes.line.key.is_empty() || at.path != f.path || at.start == 0 { return (0, 0) }
+    let (from, to) = (f.rows.len(), 0u64)
+    for i in 0..f.rows.len() {
+        if from == f.rows.len() && is_line(f.rows[i], at.start, at.start_is_old) { from = i }
+        if is_line(f.rows[i], at.line, at.is_old) { to = i + 1 }
+    }
+    if from < to { (from, to) } else { (0, 0) }
 }
 
 // The review.
@@ -359,7 +635,17 @@ pub fn App.can_review(a: App) -> bool {
     let .Thread { repo, number, tab: .Files, .. } = a.page else { return false }
     let .Some(t) = a.store.thread(repo, number) else { return false }
     let .Some(p) = t.pull else { return false }
-    t.state is .Open | .Draft && !p.head_oid.is_empty() && a.can_talk(repo, number)
+    !p.head_oid.is_empty() && a.can_talk(repo, number)
+}
+
+/// Why the person can't approve the pull request on this page or ask for changes, or nothing.
+pub fn App.event_trouble(a: App, event: patch.ReviewEvent) -> str {
+    if event == .Comment { return "" }
+    if a.page is .Thread { repo, number, .. } && a.store.thread(repo, number) is .Some(t) && !(t.state is .Open | .Draft) {
+        let how = if t.state == .Merged { "merged" } else { "closed" }
+        return if event == .Approve { "This pull request is $how, so it can't be approved" } else { "This pull request is $how, so changes can't be requested" }
+    }
+    if !a.is_own_pull() { "" } else if event == .Approve { "Pull request authors can't approve their own pull request" } else { "Pull request authors can't request changes on their own pull request" }
 }
 
 /// Whether the person opened the pull request, and so can only comment on it.
@@ -369,62 +655,91 @@ pub fn App.is_own_pull(a: App) -> bool { a.page is .Thread { repo, number, .. } 
 pub fn App.start_review(mut a: App) {
     let .Thread { repo, number, .. } = a.page else { return }
     if !a.can_review() { a.set_menu(.None); return }
-    let oid = a.head_of(repo, number)
+    let head = a.head_of(repo, number)
+    // The comments in it are about the commits that were there when it was begun.
+    let draft = a.draft_here()
+    let oid = a.oid_of(draft, head)
+    a.notes.discards = false
     if a.notes.review.key.is_empty() {
         let text = a.new_writing()
-        a.notes.review = Note { key: "review", oid, text }
+        a.notes.review = Note { key: "review", oid, draft, text }
     } else {
-        // What was begun is about the commits that were there then. The panel says when there are others.
-        let n = a.notes.review
-        let is_begun = n.out != 0 || n.text.is_waiting() || !n.text.body.text.trim().is_empty() || !n.error.is_empty() || a.notes.event != .Comment
-        if !is_begun { a.notes.review.oid = oid }
+        // What was begun is about the commits that were there then, and the review. The panel says when there are others.
+        if !a.notes.review.is_begun() && a.notes.event == .Comment { a.notes.review.oid = oid; a.notes.review.draft = draft }
     }
     if !a.notes.review.text.preview { a.focus = .Pad { target: .Review } }
 }
 
 /// The newest commit of a pull request, if it is known.
-priv fn App.head_of(a: App, repo: patch.RepoId, number: u64) -> str { if a.store.thread(repo, number) is .Some(t) && t.pull is .Some(p) { p.head_oid.clone() } else { "" } }
+pub fn App.head_of(a: App, repo: patch.RepoId, number: u64) -> str { if a.store.thread(repo, number) is .Some(t) && t.pull is .Some(p) { p.head_oid.clone() } else { "" } }
 
-/// Whether the pull request has other commits than when the review was begun. It isn't sent until the person takes them.
+/// Whether the review isn't the one that the panel was opened for, which it then has to be told.
+pub fn App.is_review_other(a: App) -> bool {
+    let n = a.notes.review
+    let now = a.draft_here()
+    !n.key.is_empty() && n.out == 0 && is_draft_known(now) && is_draft_known(n.draft) && n.draft != now
+}
+
+/// Whether the pull request has other commits than when the review was begun, or it is another review. It isn't sent
+/// until the person takes them.
 pub fn App.is_review_old(a: App) -> bool {
     let .Thread { repo, number, .. } = a.page else { return false }
     let n = a.notes.review
-    !n.key.is_empty() && n.out == 0 && n.oid != a.head_of(repo, number)
+    !n.key.is_empty() && n.out == 0 && (n.oid != a.head_of(repo, number) || a.is_review_other())
 }
 
 pub fn App.review_latest(mut a: App) {
     let .Thread { repo, number, .. } = a.page else { return }
     if a.menu != .Review || !a.can_review() || !a.is_review_old() { return }
     let oid = a.head_of(repo, number)
+    let draft = a.draft_here()
+    a.notes.taken = if draft is .Present { id, .. } { "$id $oid" } else { "" }
     a.notes.review.oid = oid
+    a.notes.review.draft = draft
 }
 
 pub fn App.pick_event(mut a: App, event: patch.ReviewEvent) {
-    if a.notes.review.out != 0 || event != .Comment && a.is_own_pull() { return }
+    if a.notes.review.out != 0 || !a.event_trouble(event).is_empty() { return }
     a.notes.event = event
 }
 
-/// Whether the review can be sent: only an approval goes without words.
+/// Whether the review can be sent: only an approval goes without words, or one that has comments.
 pub fn App.is_review_ready(a: App) -> bool {
     let n = a.notes.review
-    if n.key.is_empty() || n.out != 0 || n.text.is_waiting() || a.is_review_old() || a.notes.event != .Comment && a.is_own_pull() { return false }
-    !a.notes.event.needs_body() || !n.text.body.text.trim().is_empty()
+    if n.key.is_empty() || n.out != 0 || n.text.is_waiting() || a.is_review_old() || n.draft != a.draft_here() || !is_draft_known(n.draft) || !a.event_trouble(a.notes.event).is_empty() { return false }
+    !a.notes.event.needs_body() || a.pending_here().comments > 0 || !n.text.body.text.trim().is_empty()
 }
 
 pub fn App.submit_review(mut a: App) {
     let .Some(at) = a.thread_place() else { return }
     if a.menu != .Review || !a.can_review() || !a.is_review_ready() { return }
     let .Some(t) = a.store.thread(at.repo, at.number) else { return }
-    let errand = a.run(.Review { at, act: .Submit { pull: t.id.clone(), oid: a.notes.review.oid.clone(), event: a.notes.event, body: a.notes.review.text.body.text.clone() } })
+    let errand = a.run(.Review { at, act: .Submit { pull: t.id.clone(), oid: a.notes.review.oid.clone(), event: a.notes.event, body: a.notes.review.text.body.text.clone(), review: a.pending_here() } })
+    a.notes.discards = false
+    a.sent_note(.Review, errand)
+}
+
+/// Asks whether the review that isn't sent yet should be thrown away, or not any more.
+pub fn App.ask_discard(mut a: App, on: bool) { if a.notes.review.out == 0 { a.notes.discards = on && !a.pending_here().id.is_empty() } }
+
+/// Throws it away, with the comments in it and what was written for it.
+pub fn App.discard_review(mut a: App) {
+    let .Some(at) = a.thread_place() else { return }
+    let begun = a.pending_here()
+    if a.menu != .Review || !a.notes.discards || a.notes.review.out != 0 || begun.id.is_empty() { return }
+    // They were asked about another one.
+    if a.is_review_other() { a.notes.discards = false; return }
+    let errand = a.run(.Review { at, act: .Discard { review: begun.id } })
+    a.notes.discards = false
     a.sent_note(.Review, errand)
 }
 
 // The files that were seen.
 
-/// The pull request whose files show whether they were seen. Those of one commit don't: GitHub only knows that of the
-/// whole change.
+/// The pull request whose files show whether they were seen. GitHub only knows that of the whole change, so of some
+/// commits it's the files that are in that too: see `Store.is_in_pull`.
 pub fn App.viewed_place(a: App) -> Option<Place> {
-    if a.page is .Thread { repo, number, tab: .Files, commit: "", .. } && !a.is_signed_out() && a.store.knows_viewed(repo, number) { .Some(Place { repo: repo.clone(), number }) } else { .None }
+    if a.page is .Thread { repo, number, tab: .Files, .. } && !a.is_signed_out() && a.store.knows_viewed(repo, number) { .Some(Place { repo: repo.clone(), number }) } else { .None }
 }
 
 /// Whether a file was seen, as it will be once GitHub has answered for those on their way.
@@ -489,6 +804,8 @@ priv fn ReviewAct.failed(x: ReviewAct) -> str {
         .Reply { .. } => "Couldn't add your reply"
         .Resolve { on, .. } => if on { "Couldn't resolve the conversation" } else { "Couldn't unresolve the conversation" }
         .Submit { .. } => "Couldn't submit your review"
+        .Discard { .. } => "Couldn't discard your review"
+        .Suggest { picks, .. } => if picks.len() == 1 { "Couldn't commit the suggestion" } else { "Couldn't commit the suggestions" }
         .Line { .. } => "Couldn't add your comment"
         .View { on, .. } => if on { "Couldn't mark this file as viewed" } else { "Couldn't mark this file as not viewed" }
     }
@@ -500,16 +817,33 @@ pub fn App.report_review(mut a: App, id: u64, at: Place, act: ReviewAct, move re
     let why = if result is .Err(e) { e.message() } else { "" }
     let error = if result is .Err(_) { act.failed() } else { "" }
     match act {
-        .Reply { thread, .. } => {
+        .Reply { thread, into, .. } => {
             a.settle_note(.TalkReply, id, error, why)
-            if move result is .Ok(.Comment { comment }) { let _ = a.store.apply_review_reply(at.repo, at.number, thread, comment) }
+            match move result {
+                .Ok(.Comment { comment }) => {
+                    if into is .Pending { .. } { a.store.count_pending(at.repo, at.number) }
+                    let _ = a.store.apply_review_reply(at.repo, at.number, thread, comment)
+                }
+                .Ok(.Begun { review, comment }) => {
+                    a.keep_pending(at, .Some(review))
+                    if comment is .Some(c) { let _ = a.store.apply_review_reply(at.repo, at.number, thread, c) }
+                }
+                _ => {}
+            }
             if error.is_empty() { a.renew(at, false) } else { a.doubt(at, false) }
         }
-        .Line { .. } => {
+        .Line { into, .. } => {
             a.settle_note(.LineNote, id, error, why)
+            // Until GitHub is asked again: the next comment may be there before that.
+            if result is .Ok(.Begun { review, .. }) { a.keep_pending(at, .Some(review.clone())) } else if result is .Ok(_) && into is .Pending { .. } { a.store.count_pending(at.repo, at.number) }
             if error.is_empty() { a.renew(at, false) } else { a.doubt(at, false) }
         }
-        .Submit { .. } => {
+        .Suggest { picks, .. } => {
+            a.settle_suggest(id, picks, error, why)
+            if error.is_empty() { a.renew(at, false) } else { a.doubt(at, false) }
+        }
+        .Submit { .. } | .Discard { .. } => {
+            if error.is_empty() { a.keep_pending(at, .None) }
             let is_mine = a.notes.review.out == id
             a.settle_note(.Review, id, error, why)
             if is_mine && error.is_empty() {
@@ -518,6 +852,7 @@ pub fn App.report_review(mut a: App, id: u64, at: Place, act: ReviewAct, move re
             }
             // Somebody who closed it meanwhile would never learn of that.
             if is_mine && !error.is_empty() && a.menu == .None && a.is_at(at) && a.can_review() { a.set_menu(.Review) }
+            if is_mine && !error.is_empty() && a.menu == .Review && a.is_menu_pinned() { a.chores.push(.Reveal { id: a.review_panel_id().child("trouble") }) }
             if error.is_empty() { a.renew(at, false) } else { a.doubt(at, false) }
         }
         .Resolve { thread, on } => {
@@ -558,6 +893,8 @@ pub fn App.review_menu_visible(a: App) -> bool {
     let .Thread { repo, number, tab, .. } = a.page else { return false }
     match a.menu {
         .Review => a.can_review()
+        .DiffSettings => tab == .Files
+        .FileTree => tab == .Files && a.w < 1100.0 && a.is_menu_pinned()
         .PullCommits => tab == .Files && a.store.thread(repo, number) is .Some(t) && t.pull is .Some(_)
         .CommitChecks => {
             if tab != .Commits { return false }
@@ -572,6 +909,7 @@ pub fn App.review_menu_visible(a: App) -> bool {
 pub fn App.push_review_wants(a: App, mut out: Vec<patch.Query>) {
     let .Thread { repo, number, tab, commit, .. } = a.page else { return }
     if tab == .Files && (a.menu == .PullCommits || !commit.is_empty()) { out.push(.PullCommits { repo: repo.clone(), number }) }
+    for q in move a.sizes_queries() { out.push(move q) }
     if a.menu == .CommitChecks && a.review_menu_visible() { out.push(.CommitStatus { repo: repo.clone(), sha: a.menu_on.clone() }) }
 }
 
