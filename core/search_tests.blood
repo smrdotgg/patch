@@ -147,13 +147,18 @@ test "Labels are added to each other, and taken out one by one" {
     assert s == "is:open label:\"good first issue\""
     assert patch.toggle_label("label:bug,\"help wanted\",ui x", "help wanted") == "label:\"bug\",\"ui\" x"
     assert patch.toggle_label("is:open no:label", "bug") == "is:open label:\"bug\""
-    assert patch.toggle_label("-label:bug", "bug") == "-label:bug label:\"bug\""
+    // What keeps the same label out goes, as nothing has it and doesn't. The rest of what is kept out stays.
+    for s in ["-label:bug", "-label:\"bug\"", "-LABEL:Bug", "-label:bug -label:\"bug\""] { need(patch.toggle_label(s, "bug") == "label:\"bug\"", s) }
+    assert patch.toggle_label("-label:\"good first issue\" x", "Good First Issue") == "x label:\"Good First Issue\""
+    assert patch.toggle_label("is:open -label:bug,\"help wanted\" -label:ui", "bug") == "is:open -label:\"help wanted\" -label:ui label:\"bug\""
+    assert patch.toggle_label("-label:bug", "ui") == "-label:bug label:\"ui\"" && patch.toggle_label("NOT label:bug", "bug") == "NOT label:bug label:\"bug\""
 }
 
 test "Filters leave alone what belongs to an expression, and what not to find" {
     assert patch.pick_qualifier("(author:mona OR author:hubot) is:open", "author:x") == "(author:mona OR author:hubot) is:open author:x"
     assert patch.pick_qualifier("author:mona OR author:hubot", "author:x") == "author:mona OR author:hubot author:x"
     assert patch.pick_qualifier("NOT author:mona -author:hubot", "author:x") == "NOT author:mona -author:hubot author:x"
+    assert patch.pick_qualifier("is:open -author:hubot", "author:hubot") == "is:open author:hubot"
     assert !patch.has_qualifier("-author:hubot", "author:hubot") && !patch.has_qualifier("(author:mona OR author:x)", "author:mona")
     assert patch.pick_qualifier("\"author:mona said\"", "author:x") == "\"author:mona said\" author:x"
 }
@@ -207,7 +212,7 @@ test "A list has no more pages than the first 1,000 results fill" {
 }
 
 fn pull_json(n: u64, state: str, review: str, more: str) -> str {
-    "{\"__typename\":\"PullRequest\",\"id\":\"PR_$n\",\"number\":$n,\"title\":\"T\",\"state\":\"$state\",\"isDraft\":false,\"createdAt\":\"2026-01-02T03:04:05Z\",\"updatedAt\":\"2026-01-02T03:04:05Z\",\"closedAt\":null,\"author\":{\"__typename\":\"User\",\"login\":\"mona\",\"avatarUrl\":\"\"},\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"reviewDecision\":$review,\"closingIssuesReferences\":{\"totalCount\":2}$more}"
+    "{\"__typename\":\"PullRequest\",\"id\":\"PR_$n\",\"repository\":{\"nameWithOwner\":\"a/b\"},\"number\":$n,\"title\":\"T\",\"state\":\"$state\",\"isDraft\":false,\"createdAt\":\"2026-01-02T03:04:05Z\",\"updatedAt\":\"2026-01-02T03:04:05Z\",\"closedAt\":null,\"author\":{\"__typename\":\"User\",\"login\":\"mona\",\"avatarUrl\":\"\"},\"labels\":{\"nodes\":[]},\"assignees\":{\"nodes\":[]},\"reviewDecision\":$review,\"closingIssuesReferences\":{\"totalCount\":2}$more}"
 }
 
 fn list_json(nodes: str) -> str { "{\"data\":{\"found\":{\"issueCount\":3,\"nodes\":[$nodes]},\"open\":{\"issueCount\":1},\"closed\":{\"issueCount\":2}}}" }
@@ -230,24 +235,111 @@ test "A list is in the order it was asked for, or else has the newest first" {
     let (sent, _) = ask(.Tickets { repo: repo(), pulls: false, search: "is:open crash", page: 1 }, list_json(""))
     need(sent.contains("q=repo:a/b is:issue is:open crash sort:created-desc|"), sent)
     let (sent, _) = ask(.Tickets { repo: repo(), pulls: true, search: "is:open sort:comments-asc crash", page: 1 }, list_json(""))
-    need(sent.contains("q=repo:a/b is:pr is:open sort:comments-asc crash|"), sent)
+    need(sent.contains("q=repo:a/b is:pr is:open crash sort:comments-asc|"), sent)
     // The counts of both states are of everything else that was searched for.
     need(sent.contains("repo:a/b is:pr crash state:open") && sent.contains("repo:a/b is:pr crash state:closed"), sent)
 }
 
+/// The value of a variable in what was sent.
+fn part(sent: str, name: str) -> str {
+    let from = (sent.find("$name=") ?? 0) + name.len() + 1
+    let rest = sent[from..sent.len()].clone()
+    rest[0..(rest.find("|") ?? rest.len())].clone()
+}
+
+/// What GitHub is asked for a search: the list, and the count of the open ones.
+fn asked_for(search: str, pulls: bool = false) -> (str, str) {
+    let (sent, _) = ask(.Tickets { repo: repo(), pulls, search: search.clone(), page: 1 }, list_json(""))
+    (part(sent, " q"), part(sent, "|a"))
+}
+
+test "A list looks in its own repository, whatever the search says" {
+    for s in ["repo:x/y", "-repo:a/b", "REPO:x/y", "repo:\"x/y\"", "org:x", "user:x -org:a", "repo:x/y repo:z/w"] {
+        let (q, a) = asked_for("is:open $s crash")
+        need(q == "repo:a/b is:issue is:open crash sort:created-desc" && a == "repo:a/b is:issue crash state:open", "$s: $q / $a")
+    }
+    // Words that only look like it stay.
+    assert asked_for("\"repo:x/y\" label:\"repo:x\"").0 == "repo:a/b is:issue label:\"repo:x\" \"repo:x/y\" sort:created-desc"
+}
+
+test "An expression can't reach past the repository or the filters beside it" {
+    let cases: Vec<(str, str)> = [
+        ("is:open (label:bug OR label:ui)", "is:open ((label:bug OR label:ui))"),
+        ("is:open label:bug OR label:ui sort:comments-desc", "is:open (label:bug OR label:ui) sort:comments-desc"),
+        ("crash is:open label:bug OR repo:x/y author:mona", "is:open author:mona (crash label:bug OR repo:x/y)"),
+        ("crash AND panic", "(crash AND panic)"),
+        // Parentheses without another half close nothing, and open nothing.
+        (") OR (label:bug", "(OR label:bug)"),
+        ("x) OR (repo:x/y) OR (y", "(x OR (repo:x/y) OR y)"),
+        ("\"a\\\" \") OR repo:x/y OR (\" \"", "\"a\" \") OR repo:x/y OR (\""),
+        // Without an operator they say nothing, and GitHub would find nothing with them.
+        ("main() is:open", "is:open main"),
+        ("(label:bug repo:x/y)", "label:bug"),
+        ("\"main()\" (x", "\"main()\" x"),
+        // A quote that nothing closes.
+        ("is:open \"crash", "is:open crash"),
+        ("label:bug\" OR x", "(label:bug OR x)"),
+    ]
+    for c in cases {
+        let (q, _) = asked_for(c.0)
+        let want = "repo:a/b is:issue ${c.1}${if c.1.contains("sort:") { "" } else { " sort:created-desc" }}"
+        need(q == want, "${c.0}: $q")
+        // Whatever it is, nothing closes the parentheses around it.
+        let depth: i64 = 0
+        let in_quotes = false
+        for i in 0..q.len() {
+            let x = q.byte(i)
+            if x == '"' { in_quotes = !in_quotes }
+            if in_quotes { continue }
+            if x == '(' { depth += 1 }
+            if x == ')' { depth -= 1 }
+            need(depth >= 0, "${c.0}: $q")
+        }
+        need(depth == 0 && !in_quotes, "${c.0}: $q")
+    }
+    // Both states are counted of the same.
+    assert asked_for("is:open label:bug OR label:ui").1 == "repo:a/b is:issue (label:bug OR label:ui) state:open"
+}
+
+test "What a search finds elsewhere isn't in the list" {
+    let here = pull_json(1, "OPEN", "null", "")
+    let there = here.replace("a/b", "x/y")
+    let nowhere = here.replace("\"repository\":{\"nameWithOwner\":\"a/b\"},", "")
+    let (sent, res) = ask(.Tickets { repo: repo(), pulls: true, search: "", page: 1 }, list_json("$there,$here,$nowhere,${here.replace("a/b", "A/B").replace("PR_1", "PR_9")}"))
+    assert res is .Ok(.Tickets { tickets: list, .. }) && [t.id.clone() for t in list] == ["PR_1", "PR_9"]
+    // Both kinds are asked for it.
+    assert sent.split("repository{nameWithOwner}").len() == 3
+}
+
+test "A list is asked for with the advanced search, and with every label and person" {
+    let labels = std.text.join(["{\"name\":\"l$i\",\"color\":\"ff0000\"}" for i in 0..100], ",")
+    let people = std.text.join(["{\"login\":\"p$i\",\"name\":null,\"avatarUrl\":\"\"}" for i in 0..10], ",")
+    let reply = pull_json(1, "OPEN", "null", "").replace("\"labels\":{\"nodes\":[]}", "\"labels\":{\"nodes\":[$labels]}").replace("\"assignees\":{\"nodes\":[]}", "\"assignees\":{\"nodes\":[$people]}")
+    let (sent, res) = ask(.Tickets { repo: repo(), pulls: true, search: "", page: 1 }, list_json(reply))
+    // The list and both counts: one of another kind would count something else.
+    assert sent.split("type:ISSUE_ADVANCED,").len() == 4 && !sent.contains("type:ISSUE,")
+    assert sent.split("labels(first:100)").len() == 3 && sent.split("assignees(first:10)").len() == 3
+    assert res is .Ok(.Tickets { tickets: list, .. }) && list[0].labels.len() == 100 && list[0].labels[99].name == "l99" && list[0].assignees.len() == 10
+}
+
 test "People who may triage can change what others wrote, and readers can't" {
-    for x in ["ADMIN", "MAINTAIN", "WRITE", "TRIAGE"] { assert patch.can_triage(x) }
+    for x in ["ADMIN", "MAINTAIN", "WRITE", "MODERATE", "TRIAGE_PLUS", "TRIAGE"] { assert patch.can_triage(x) }
+    // Those who moderate edit issues and pull requests, and can't push.
+    assert !patch.can_write("MODERATE")
     for x in ["READ", "", "NONE"] { assert !patch.can_triage(x) }
 }
+
+const V1: str = "{\"milestone\":{\"number\":7}}"
+const NOBODY: str = "{\"assignees\":[]}"
 
 test "Several are changed one after another, and one that fails doesn't keep the others from it" {
     let items: Vec<(u64, str)> = [(1, "I_1"), (2, "PR_2"), (3, "I_3")]
     let (sent, r) = change(items, .Labels { add: ["bug"], remove: [] }, [ok("[]"), .Err { err: .Refused { why: "No" } }, ok("[]")])
     assert sent.len() == 3 && sent[0].contains("repos/a/b/issues/1/labels") && sent[1].contains("repos/a/b/issues/2/labels") && sent[2].contains("repos/a/b/issues/3/labels")
     assert r.done == [1, 3] && r.failed.len() == 1 && r.failed[0].0 == 2 && r.failed[0].1 is .Refused { .. }
-    let (sent, r) = change(items, .Milestone { to: .Some(patch.MilestoneRef { id: "MI_7", number: 7, title: "v1" }) }, [ok("{}"), ok("{}"), ok("{}")])
+    let (sent, r) = change(items, .Milestone { to: .Some(patch.MilestoneRef { id: "MI_7", number: 7, title: "v1" }) }, [ok(V1), ok(V1), ok(V1)])
     assert sent.len() == 3 && sent[1].starts_with("PATCH repos/a/b/issues/2") && sent[1].contains("\"milestone\":7") && r.done.len() == 3
-    let (sent, _) = change(items, .Assignees { add: [], remove: ["mona"] }, [ok("{}"), ok("{}"), ok("{}")])
+    let (sent, _) = change(items, .Assignees { add: [], remove: ["mona"] }, [ok(NOBODY), ok(NOBODY), ok(NOBODY)])
     assert sent.len() == 3 && sent[0].starts_with("DELETE repos/a/b/issues/1/assignees")
 }
 
@@ -264,5 +356,47 @@ test "Nothing more is tried once nothing more can work" {
     for e in [patch.ApiError.RateLimited, .Offline, .SignedOut] {
         let (sent, r) = change(items, .Labels { add: ["bug"], remove: [] }, [ok("[]"), .Err { err: e.clone() }])
         assert sent.len() == 2 && r.done == [1] && [x.0 for x in r.failed] == [2, 3, 4]
+        // Only the second was asked for: the others are as they were.
+        assert r.tried == [2]
     }
+}
+
+test "One that fails halfway is told from those that nothing was asked for" {
+    let items: Vec<(u64, str)> = [(1, "I_1"), (2, "I_2")]
+    let (sent, r) = change(items, .Labels { add: ["bug"], remove: ["ui"] }, [ok("[]"), .Err { err: .Refused { why: "No" } }, ok("[]"), ok("[]")])
+    assert sent.len() == 4 && sent[1].starts_with("DELETE repos/a/b/issues/1/labels/ui") && r.done == [2] && r.tried == [1] && r.failed.len() == 1
+}
+
+/// An issue with these people assigned, and one in this milestone.
+fn who(list: Vec<str>) -> patch.RecordedReply { ok("{\"number\":1,\"assignees\":[${std.text.join(["{\"login\":\"$x\"}" for x in list], ",")}]}") }
+fn mile(words: str) -> patch.RecordedReply { ok("{\"number\":1,\"milestone\":$words}") }
+
+test "A change that GitHub drops without a word is a refusal" {
+    let v1 = patch.BulkChange.Milestone { to: .Some(patch.MilestoneRef { id: "MI_7", number: 7, title: "v1" }) }
+    let add = patch.BulkChange.Assignees { add: ["mona", "hubot"], remove: [] }
+    let remove = patch.BulkChange.Assignees { add: [], remove: ["mona"] }
+    let cases: Vec<(patch.BulkChange, patch.RecordedReply, str)> = [
+        (add.clone(), who(["Mona", "zed", "hubot[bot]"]), ""),
+        (add.clone(), who(["mona"]), "didn't assign hubot."),
+        (add.clone(), who([]), "didn't assign mona, hubot."),
+        (add, ok("{}"), "didn't confirm who is assigned"),
+        (remove.clone(), who(["zed"]), ""),
+        (remove.clone(), who(["zed", "MONA"]), "didn't unassign mona."),
+        (remove, ok("<html>"), "couldn't be read"),
+        (v1.clone(), mile("{\"number\":7}"), ""),
+        (v1.clone(), mile("null"), "didn't change the milestone"),
+        (v1, mile("{\"number\":6}"), "didn't change the milestone"),
+        (.Milestone { to: .None }, mile("null"), ""),
+        (.Milestone { to: .None }, mile("{\"number\":7}"), "didn't change the milestone"),
+        (.Milestone { to: .None }, ok("{}"), "didn't confirm the milestone"),
+    ]
+    for i in 0..cases.len() {
+        let (what, reply, want) = cases[i].clone()
+        let (_, r) = change([(1, "I_1")], what, [reply])
+        if want.is_empty() { need(r.done == [1] && r.failed.is_empty(), "case $i worked"); continue }
+        need(r.done.is_empty() && r.tried == [1] && r.failed.len() == 1 && r.failed[0].1 is .Refused { why } && why.contains(want), "case $i: ${if r.failed.len() > 0 { r.failed[0].1.message() } else { "done" }}")
+    }
+    // Who couldn't be added keeps the others from being taken off.
+    let (sent, r) = change([(1, "I_1")], .Assignees { add: ["hubot"], remove: ["mona"] }, [who(["mona"])])
+    assert sent.len() == 1 && r.tried == [1]
 }

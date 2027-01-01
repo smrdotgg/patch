@@ -116,7 +116,26 @@ pub fn has_qualifier(search: str, word: str) -> bool {
 
 /// The search with a qualifier in place of whatever else it says about the same thing, and the rest as it is. One
 /// that it has already is taken out.
-pub fn pick_qualifier(search: str, word: str) -> str { set_group(search, group_of(word), if has_qualifier(search, word) { "" } else { word }) }
+pub fn pick_qualifier(search: str, word: str) -> str {
+    if has_qualifier(search, word) { set_group(search, group_of(word), "") } else { set_group(without_exclusion(search, word), group_of(word), word) }
+}
+
+/// The search without what keeps out just what `word` asks for, like `-label:bug` for `label:bug`: with both it would
+/// find nothing.
+priv fn without_exclusion(search: str, word: str) -> str {
+    let (key, want) = said(word)
+    let out: Vec<str> = []
+    for w in search_words(search) {
+        let positive = if w.text.starts_with("-") { w.text[1..w.text.len()].clone() } else { "" }
+        let (k, low) = said(positive)
+        if w.fixed || k.is_empty() || k != key || !low.contains(want[0]) { out.push(w.text.clone()); continue }
+        let .Some((name, values)) = qualifier(positive) else { continue }
+        let left: Vec<str> = []
+        for i in 0..values.len() { if low[i] != want[0] { left.push("\"${values[i]}\"") } }
+        if left.len() > 0 { out.push("-$name:${std.text.join(left, ",")}") }
+    }
+    join_words(out)
+}
 
 /// Puts `word` where the first word about `group` is, and takes out the others. Without any, it goes to the end.
 priv fn set_group(search: str, group: str, word: str) -> str {
@@ -130,13 +149,14 @@ priv fn set_group(search: str, group: str, word: str) -> str {
     join_words(out)
 }
 
-/// The search with a label more, or without one that it has. Other labels stay.
+/// The search with a label more, or without one that it has. Other labels stay, and so does what is kept out, unless
+/// it is this label.
 pub fn toggle_label(search: str, name: str) -> str {
     let word = quoted_qualifier("label", name)
     let has = has_qualifier(search, word)
     let (_, want) = said(word)
     let out: Vec<str> = []
-    for w in search_words(search) {
+    for w in search_words(if has { search.clone() } else { without_exclusion(search, word) }) {
         if w.fixed || group_of(w.text) != "label" { out.push(w.text.clone()); continue }
         let .Some((key, values)) = qualifier(w.text) else { continue }
         // Nothing has both a label and none.
@@ -154,8 +174,76 @@ pub fn with_state(search: str, state: str) -> str {
     if rest.is_empty() { state.clone() } else { "$state $rest" }
 }
 
-/// A search without its state and its order, for counting both states.
-priv fn without_state(search: str) -> str { set_group(set_group(search, "state", ""), "sort", "") }
+/// A search with a space in place of every parenthesis outside quotes for which `drop` says so. It is given the place.
+priv fn without_parens(search: str, drop: u64 -> bool from { drop }) -> str {
+    let out: Vec<u8> = []
+    let in_quotes = false
+    for i in 0..search.len() {
+        let c = search.byte(i)
+        if c == '"' { in_quotes = !in_quotes }
+        out.push(if !in_quotes && (c == '(' || c == ')') && drop(i) { ' ' } else { c })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The parentheses outside quotes that have no other half.
+priv fn lone_parens(search: str) -> Vec<u64> {
+    let opened: Vec<u64> = []
+    let lone: Vec<u64> = []
+    let in_quotes = false
+    for i in 0..search.len() {
+        let c = search.byte(i)
+        if c == '"' { in_quotes = !in_quotes }
+        if in_quotes { continue }
+        if c == '(' { opened.push(i) }
+        if c == ')' { if opened.len() > 0 { opened.truncate(opened.len() - 1) } else { lone.push(i) } }
+    }
+    lone.append_cloned(opened)
+    lone
+}
+
+/// A search as GitHub can read it: what a quote or a parenthesis without its other half is in finds nothing at all.
+/// The second is whether it has `OR`, `AND` or `NOT`. Without them parentheses only say to look for a word with them.
+priv fn readable(search: str) -> (str, bool) {
+    // GitHub would take a quote after a backslash for a letter, and have the words after it end elsewhere than here.
+    let s = search.replace("\\\"", "\"")
+    let quotes: u64 = 0
+    let last: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == '"' { quotes += 1; last = i } }
+    if quotes % 2 == 1 { s = "${s[0..last]} ${s[(last + 1)..s.len()]}" }
+    let bare = without_parens(s) { _ => true }
+    if !(search_tokens(bare).any { w => is_operator(w) }) { return (if s.contains("-(") { s } else { bare }, false) }
+    let lone = lone_parens(s)
+    (without_parens(s) { i => lone.contains(i) }, true)
+}
+
+/// What to ask GitHub for to list what `search` finds in a repository, and to count it without regard to its state.
+///
+/// Only this repository is looked in, whatever the search says: `repo:` and its like are left out, and an expression is
+/// in parentheses, as `OR` binds less than the space between words and would reach past the repository. The filters
+/// that stand beside an expression hold for all of it, as they show on the page.
+priv fn repo_search(repo: RepoId, pulls: bool, search: str) -> (str, str) {
+    let (s, is_expression) = readable(search)
+    let scope = "repo:${repo.slug()} ${if pulls { "is:pr" } else { "is:issue" }}"
+    // As on github.com. By itself the search would put what fits best first.
+    let order = if has_sort_qualifier(s) { "" } else { "sort:created-desc" }
+    let states: Vec<str> = []
+    let held: Vec<str> = []
+    let rest: Vec<str> = []
+    for w in search_words(s) {
+        if w.fixed { rest.push(w.text.clone()); continue }
+        if is_scope(w.text) { continue }
+        match group_of(w.text) {
+            "sort" => order = w.text.clone()
+            "state" => states.push(w.text.clone())
+            "" => rest.push(w.text.clone())
+            _ => held.push(w.text.clone())
+        }
+    }
+    let words = join_words(rest)
+    if is_expression && !words.is_empty() { words = "($words)" }
+    (join_words([scope.clone(), join_words(states), join_words(held), words.clone(), order]), join_words([scope, join_words(held), words]))
+}
 
 /// The order a search asks for, like `created-desc`, which is also what it is without one.
 pub fn ticket_sort(search: str) -> str {

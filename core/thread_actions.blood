@@ -332,15 +332,33 @@ pub fn update_thread_title(is_pull: bool, id: str, title: str) needs { GitHub } 
     fail fail_mutation(v, "GitHub didn't return the updated title.")
 }
 
-priv fn patch_thread(repo: RepoId, number: u64, body: str) needs { GitHub } fails { ApiError } {
-    let _ = change(.Patch { path: "repos/${repo.slug()}/issues/$number", body: body.clone(), accept: "" })?
+/// The issue that GitHub answers a change with.
+priv fn changed_issue(r: Request) -> std.json.Value needs { GitHub } fails { ApiError } {
+    std.json.Value.parse_bytes(change(r)?) catch { _ => fail .Refused { why: "GitHub's answer couldn't be read." } }
+}
+
+/// How a login is compared. REST adds to a bot's name what GraphQL leaves out.
+priv fn plain_login(login: str) -> str {
+    let low = std.text.ascii_lower_str(login)
+    if low.ends_with("[bot]") { low[0..(low.len() - 5)].clone() } else { low }
+}
+
+/// Fails unless `v` has all of these people assigned, or none of them. GitHub says that all went well also when it
+/// left out someone who can't be assigned, or everyone because of who asked.
+priv fn expect_assignees(v: std.json.Value, logins: Vec<str>, assigned: bool) fails { ApiError } {
+    if !(at(v, "assignees") is .Some(list) && list.is_array()) { fail .Refused { why: "GitHub didn't confirm who is assigned." } }
+    let now = each(v, "assignees") { x => plain_login(text(x, "login")) }
+    let wrong = [x.clone() for x in logins if now.contains(plain_login(x)) != assigned]
+    if wrong.is_empty() { return }
+    let who = std.text.join(wrong, ", ")
+    fail .Refused { why: if assigned { "GitHub didn't assign $who. They can't be assigned here, or you don't have permission." } else { "GitHub didn't unassign $who. You may not have permission." } }
 }
 
 /// Assigns people to an issue or a pull request, and takes others off it. Everybody else stays.
 pub fn set_thread_assignees(repo: RepoId, number: u64, add: Vec<str>, remove: Vec<str>) needs { GitHub } fails { ApiError } {
     let path = "repos/${repo.slug()}/issues/$number/assignees"
-    if add.len() > 0 { let _ = change(.Post { path: path.clone(), body: "{\"assignees\":${names_json(add)}}", accept: "" })? }
-    if remove.len() > 0 { let _ = change(.Delete { path, accept: "", body: "{\"assignees\":${names_json(remove)}}" })? }
+    if add.len() > 0 { expect_assignees(changed_issue(.Post { path: path.clone(), body: "{\"assignees\":${names_json(add)}}", accept: "" })?, add, true)? }
+    if remove.len() > 0 { expect_assignees(changed_issue(.Delete { path, accept: "", body: "{\"assignees\":${names_json(remove)}}" })?, remove, false)? }
 }
 
 /// Puts labels on an issue or a pull request, and takes others off. All others stay, also those that were never loaded.
@@ -358,7 +376,12 @@ pub fn set_thread_labels(repo: RepoId, number: u64, add: Vec<str>, remove: Vec<s
 
 /// Puts an issue or a pull request in a milestone, or in none.
 pub fn set_thread_milestone(repo: RepoId, number: u64, milestone_number: Option<u64>) needs { GitHub } fails { ApiError } {
-    patch_thread(repo, number, "{\"milestone\":${if milestone_number is .Some(n) { "$n" } else { "null" }}}")?
+    let body = "{\"milestone\":${if milestone_number is .Some(n) { "$n" } else { "null" }}}"
+    let v = changed_issue(.Patch { path: "repos/${repo.slug()}/issues/$number", body, accept: "" })?
+    // As with people, GitHub may leave it as it was and not say so. Null is an answer here: it is in no milestone.
+    let .Some(now) = v.get_view("milestone") else { fail .Refused { why: "GitHub didn't confirm the milestone." } }
+    let is_set = if milestone_number is .Some(n) { count(now, "number") == n } else { now.is_null() }
+    if !is_set { fail .Refused { why: "GitHub didn't change the milestone. You may not have permission." } }
 }
 
 /// Asks people to review a pull request, and takes back what was asked of others.
@@ -523,9 +546,10 @@ pub enum BulkChange {
 @derive(Eq)
 pub struct BulkStep { pub number: u64, pub id: str, pub is_pull: bool, pub change: BulkChange }
 
-/// Which of them worked, and why the others didn't.
+/// Which of them worked, and why the others didn't. Those of `tried` failed after GitHub was asked, and may have
+/// changed in part.
 @derive(Eq)
-pub struct BulkReport { pub done: Vec<u64>, pub failed: Vec<(u64, ApiError)> }
+pub struct BulkReport { pub done: Vec<u64>, pub failed: Vec<(u64, ApiError)>, pub tried: Vec<u64> = [] }
 
 /// Changes several, one after another. One that fails doesn't keep the rest from it, unless it would only fail for
 /// them too.
@@ -538,6 +562,7 @@ pub fn change_all(repo: RepoId, steps: Vec<BulkStep>) -> BulkReport needs { GitH
             .Ok(_) => out.done.push(x.number)
             .Err(e) => {
                 if e is .NoCli | .SignedOut | .RateLimited | .Offline { stop = .Some(e.clone()) }
+                out.tried.push(x.number)
                 out.failed.push((x.number, e))
             }
         }
