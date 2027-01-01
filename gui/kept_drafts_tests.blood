@@ -188,6 +188,183 @@ test "a picture that was pasted in an issue that is left gets there, and it only
     }
 }
 
+/// The same repository, with its name written in another way.
+fn shouted() -> patch.RepoId { patch.RepoId { owner: "A", name: "B" } }
+
+test "a draft is the repository's however its name is written" {
+    let elsewhere = patch.Page.NewIssue { repo: patch.RepoId { owner: "a", name: "c" } }
+    // Right from the one address to the other, and with another repository's form between them.
+    for is_kept in [false, true] {
+        let d = open_at(start("bug_report.md"), mine())
+        d.a.act(.Type { field: .Title, text: "First" })
+        d.a.act(.Attach { target: .NewIssue })
+        d.work_all()
+        let seq = d.a.draft.text.seq
+        if is_kept { d.a.act(.Go { page: elsewhere.clone() }); d.load(); assert d.a.drafts.len() == 1 }
+        d.a.act(.Go { page: .NewIssue { repo: shouted(), template: "bug_report.md" } })
+        d.load()
+        assert d.a.draft.title == "First" && d.a.draft.text.seq == seq && d.a.draft.is_waiting() && !d.a.draft.is_ready() && d.a.drafts.len() == 0
+        d.work_all()
+        assert d.body().contains(patch_gui.upload_tests.TAG) && d.a.draft.is_ready()
+        // On its way, it is the same one too, and isn't sent again.
+        d.a.act(.Create)
+        assert d.creating() == 1
+        if is_kept { d.a.act(.Go { page: elsewhere.clone() }); d.load() }
+        d.a.act(.Go { page: start("bug_report.md") })
+        d.load()
+        assert d.a.draft.sending && d.a.draft.title == "First" && d.says("Creating…")
+        d.a.act(.Create)
+        d.a.act(.Type { field: .Title, text: "Other" })
+        assert d.creating() == 1 && d.a.draft.title == "First" && d.a.drafts.len() == 0
+        d.answer(.Ok(made(12)))
+        assert d.a.page == .Thread { repo: repo(), number: 12, tab: .Talk } && !d.a.back.any({ p => p is .NewIssue { repo: r, .. } && r.is_same(repo()) })
+    }
+}
+
+test "the next issue is for the address that is open" {
+    let d = open_at(start("bug_report.md"), mine())
+    d.a.act(.Issue { act: .More })
+    d.a.act(.Create)
+    d.a.act(.Go { page: .NewIssue { repo: shouted(), template: "bug_report.md" } })
+    d.load()
+    d.answer(.Ok(made(12)))
+    assert d.a.page == .NewIssue { repo: shouted(), template: "bug_report.md" } && d.a.draft.created == 12 && d.a.draft.title == "[Bug] " && d.says("#12")
+}
+
+test "an issue that is created while another page is open makes the lists of issues out of date" {
+    for shown in [repo(), shouted()] {
+        let tickets = patch.Query.Tickets { repo: shown.clone(), pulls: false, search: patch.OPEN, page: 1 }
+        let d = open_on(.Tickets { repo: shown.clone(), pulls: false, search: patch.OPEN, page: 1 }, 1280.0, .Mine, mine(), .Some(meta(true)))
+        d.a.act(.Go { page: start("bug_report.md") })
+        d.load()
+        d.a.act(.Type { field: .Title, text: "First" })
+        d.a.act(.Create)
+        // Its form isn't on the page, and neither is it the last draft.
+        d.a.act(.Go { page: start("display.yml") })
+        d.load()
+        d.a.act(.Go { page: .Tickets { repo: shown.clone(), pulls: false, search: patch.OPEN, page: 1 } })
+        d.load()
+        assert d.a.drafts.len() == 1 && d.a.store.look(tickets) is .Some(_) && d.a.store.take_jobs().len() == 0
+        for e in std.mem.take(mut d.a.errands) { let r = provide { Saying(.Ok(made(12))), patch_gui.upload_tests.Holding(.Empty) } { e.run() }; d.a.report(move r) }
+        let jobs = [q.key() for q in d.a.store.take_jobs()]
+        assert d.a.drafts.len() == 0 && jobs.contains(tickets.key()) && jobs.contains(patch.Query.Repo { repo: shown.clone() }.key())
+        // One that failed changes nothing.
+        let d = open_at(start("bug_report.md"), mine())
+        d.a.act(.Create)
+        d.a.act(.Go { page: start("display.yml") })
+        d.load()
+        d.a.act(.Go { page: list() })
+        d.load()
+        d.answer(.Err(.Refused { why: "No" }))
+        assert d.a.store.look(.Tickets { repo: repo(), pulls: false, search: patch.OPEN, page: 1 }) is .Some(_) && d.a.drafts.len() == 1
+    }
+}
+
+// An issue about a comment.
+
+const LINK: str = "https://github.com/a/b/issues/7#issuecomment-41"
+const ABOUT: str = "Second\n\n_Originally posted by @hubot in https://github.com/a/b/issues/7#issuecomment-41_"
+
+/// Starts an issue from a comment in a thread of `of`.
+fn Desk.refer(mut d: Desk, of: patch.RepoId = repo()) {
+    d.a.act(.Go { page: .Thread { repo: of.clone(), number: 7, tab: .Talk } })
+    d.a.act(.Refer { comment: patch.CommentRef { raw: "Second", login: "hubot", link: LINK } })
+}
+
+test "an issue about a comment needs no template, and is there before anybody knows of any" {
+    for is_known in [false, true] {
+        for setup in [mine(), patch.IssueSetup {}, patch.IssueSetup { starter: "What happened?" }] {
+            let d = if is_known { open_at(start(), setup) } else { open_at(list(), setup) }
+            d.refer()
+            assert d.a.draft.title == "Second" && d.body() == ABOUT
+            d.load()
+            assert d.a.draft.title == "Second" && d.body() == ABOUT && d.a.draft.is_begun && d.find("main", ["Title"]) is .Some(_) && d.a.focus == .None
+            assert d.a.page == start(if setup.has_choices() { patch.BLANK_TEMPLATE } else { "" })
+            // It is still there after looking at a template.
+            if setup.has_choices() {
+                d.tap(["heading", "change"])
+                d.load()
+                d.tap(["templates", "display.yml", "go", "b"])
+                d.load()
+                assert d.a.draft.title == "[Fixture] "
+                d.a.act(.Back)
+                d.load()
+                d.a.act(.Back)
+                d.load()
+                assert d.body() == ABOUT
+            }
+            d.a.act(.Create)
+            assert d.sent() is .Some(x) && x.body == ABOUT && x.template == ""
+        }
+    }
+}
+
+test "an issue about a comment goes on with the one that is being written, whatever it started from" {
+    for of in [repo(), shouted()] {
+        // It may be on no page any more, behind one for another repository or from another template.
+        for behind in [Option<patch.Page>.None, .Some(patch.Page.NewIssue { repo: patch.RepoId { owner: "a", name: "c" } }), .Some(start("display.yml"))] {
+            let d = open_at(start("bug_report.md"), mine())
+            d.a.act(.Type { field: .Title, text: "Mine" })
+            d.a.act(.Attach { target: .NewIssue })
+            d.work_all()
+            let was = d.body()
+            let seq = d.a.draft.text.seq
+            if behind is .Some(page) {
+                d.a.act(.Go { page: page.clone() })
+                d.load()
+                d.a.act(.Type { field: .Title, text: "Another" })
+            }
+            d.refer(of)
+            d.load()
+            assert d.a.page == .NewIssue { repo: of.clone(), template: "bug_report.md" } && d.a.draft.title == "Mine" && d.a.draft.text.seq == seq && d.a.draft.text.is_uploading() && !d.a.draft.is_ready()
+            assert d.body().starts_with(was.trim_end()) && d.body().ends_with("\n\n$ABOUT") && d.a.draft.labels == ["Bug"] && d.a.drafts.len() == (if behind is .Some(_) { 1 } else { 0 })
+            d.work_all()
+            assert d.body().contains(patch_gui.upload_tests.TAG) && !d.body().contains(patch_gui.upload_tests.MARK) && d.body().ends_with(ABOUT) && d.a.draft.is_ready()
+            if behind is .Some(_) { assert d.a.drafts[0].title == "Another" }
+        }
+    }
+}
+
+test "an issue about a comment leaves a form and one on its way as they are" {
+    // A form has no place for it.
+    let d = open_at(start("display.yml"), mine())
+    d.a.act(.Type { field: .Title, text: "A form" })
+    d.a.write(.Area { i: 3 }, .Insert { text: "Sample" })
+    d.refer()
+    d.load()
+    assert d.a.page == start(patch.BLANK_TEMPLATE) && d.body() == ABOUT && d.a.draft.title == "Second" && d.a.drafts.len() == 1
+    d.a.act(.Go { page: start("display.yml") })
+    d.load()
+    assert d.a.draft.title == "A form" && d.a.writing(.Area { i: 3 }).body.text == "Sample"
+    // Nor has one that GitHub has by now.
+    for file in ["bug_report.md", patch.BLANK_TEMPLATE] {
+        let d = open_at(start(file), mine())
+        d.a.act(.Type { field: .Title, text: "Sent" })
+        d.a.act(.Create)
+        d.refer()
+        d.load()
+        assert !d.a.draft.sending && d.body() == ABOUT && d.a.drafts.len() == 1 && d.a.drafts[0].sending && !d.a.drafts[0].text.body.text.contains("Second") && d.creating() == 1
+        d.answer(.Ok(made(12)))
+        assert d.body() == ABOUT && d.a.drafts.len() == 0 && d.a.page == start(patch.BLANK_TEMPLATE)
+    }
+}
+
+test "an issue about a comment goes in a template where a blank one isn't allowed" {
+    for is_known in [false, true] {
+        let setup = patch.IssueSetup { is_blank_enabled: false, ..mine() }
+        for file in ["bug_report.md", "display.yml"] {
+            let d = if is_known { open_at(start(), setup) } else { open_at(list(), setup) }
+            d.refer()
+            d.load()
+            assert d.a.page == start() && d.says("Get started") && d.find("main", ["Title"]) is .None
+            d.tap(["templates", file.clone(), "go", "b"])
+            d.load()
+            assert d.a.page == start(file) && d.a.draft.title == "Second" && d.a.draft.is_begun && d.a.draft.labels == ["Bug"] && d.a.drafts.len() == 0
+            if file == "display.yml" { assert d.a.writing(.Area { i: 3 }).body.text == ABOUT && d.a.draft.parts.len() == 6 } else { assert d.body() == ABOUT }
+        }
+    }
+}
+
 // What is sent.
 
 test "what somebody may no longer set isn't sent" {
@@ -241,6 +418,35 @@ test "someone who may only read is told what GitHub's API leaves out of a form" 
         let plain = patch.read_form_template("x.yml", words.replace("labels: [Bug]\nassignees: [hubot]\ntype: Bug\n", ""))
         for can_triage in [true, false] { assert open_at(start("x.yml"), patch.IssueSetup { templates: [plain.clone()] }, w, can_triage).find("side", ["note", "browser"]) is .None }
         assert open_at(start("x y.yml"), patch.IssueSetup { templates: [patch.read_form_template("x y.yml", words)] }, w, true).find("side", ["note", "browser"]) is .None
+    }
+}
+
+test "what GitHub's API leaves out is known without the repository's labels and people" {
+    let words = "name: X\nlabels: [Bug]\nassignees: [hubot]\ntype: Bug\nbody:\n  - type: input\n    attributes:\n      label: One\n"
+    for w in [1280.0f32, 680.0] {
+        for role in ["READ", "TRIAGE", "WRITE", ""] {
+            let a = patch_gui.App.new(start("x.yml"), true, NOW)
+            a.w = w
+            a.h = 1600.0
+            let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(4096, w, 1600.0), sh: ui.FakeShell {}, kind: .Mine, t: 1 }
+            d.w.prefer(.Instant)
+            let setup = patch.IssueSetup { permission: role.clone(), templates: [patch.read_form_template("x.yml", words)] }
+            let _ = d.a.store.take_jobs()
+            d.a.land(patch.Landed { key: patch.Query.Repo { repo: repo() }.key(), result: .Ok(.Repo { info: about(.Mine) }) })
+            d.a.land(patch.Landed { key: patch.Query.IssueSetup { repo: repo() }.key(), result: .Ok(.IssueSetup { setup }) })
+            d.show()
+            assert d.find("side", ["bones"]) is .Some(_) && d.find("side", ["note"]) is .None
+            d.a.land(patch.Landed { key: patch.Query.IssueMeta { repo: repo() }.key(), result: .Err(.Refused { why: "Not today" }) })
+            d.show()
+            assert d.find("side", ["failed"]) is .Some(_) && d.find("side", ["note", "lost"]) is .Some(_) && !d.says("hubot") && !d.says("Bug")
+            d.click("side", ["note", "browser"])
+            let chores = std.mem.take(mut d.a.chores)
+            assert chores.any({ c => c is .Browse { url } && url == "$URL?template=x.yml" })
+            // Without them nothing is sent of it, and that is no reason not to send the rest.
+            d.a.act(.Type { field: .Title, text: "x" })
+            d.a.act(.Create)
+            assert d.sent() is .Some(x) && x.labels.len() == 0 && x.assignees.len() == 0 && x.template == ""
+        }
     }
 }
 

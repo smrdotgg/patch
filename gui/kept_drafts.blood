@@ -23,17 +23,93 @@ pub fn App.take_draft(mut a: App, repo: patch.RepoId, file: str, fill: patch.Iss
     let i = a.drafts.len()
     while i > 0 {
         i -= 1
-        if !(a.drafts[i].repo is .Some(r) && r == repo && a.drafts[i].is_from(file, fill)) { continue }
-        let .Ok(d) = move (try a.drafts.remove(i)) else { return false }
-        a.draft = move d
-        a.draft.created = 0
-        // The window may have another size by now, and its previews are called the same as the last draft's.
-        a.laid.clear()
-        a.rows.clear()
-        a.settle_pads()
+        if !(a.drafts[i].repo is .Some(r) && r.is_same(repo) && a.drafts[i].is_from(file, fill)) { continue }
+        a.take_kept(i)
         return true
     }
     false
+}
+
+/// Puts one that was kept in the draft's place. What is there has to be kept before.
+priv fn App.take_kept(mut a: App, i: u64) {
+    let .Ok(d) = move (try a.drafts.remove(i)) else { return }
+    a.draft = move d
+    a.draft.created = 0
+    // The window may have another size by now, and its previews are called the same as the last draft's.
+    a.laid.clear()
+    a.rows.clear()
+    a.settle_pads()
+}
+
+// Words that come from elsewhere, as a comment that an issue is about.
+
+/// Whether it has something in it, and hasn't yet started from a template or from none: nobody knew what there is.
+priv fn Draft.is_early(d: Draft) -> bool { !d.is_begun && (d.is_written() || d.is_waiting()) }
+
+/// Has a draft for `repo` in place that more text can go under: the one that is there, or the last that was kept. A form
+/// has no place for it, and one on its way to GitHub stays as it is, so beside those it is a new one.
+pub fn App.open_draft(mut a: App, repo: patch.RepoId) {
+    if a.draft.takes_words(repo) { return }
+    let found: Option<u64> = .None
+    for i in 0..a.drafts.len() { if a.drafts[i].takes_words(repo) { found = .Some(i) } }
+    // It goes after the others, so that they stay where they are.
+    a.keep_draft()
+    if found is .Some(i) { a.take_kept(i) } else { a.new_draft(repo.clone()) }
+}
+
+priv fn Draft.takes_words(d: Draft, repo: patch.RepoId) -> bool { d.repo is .Some(r) && r.is_same(repo) && !d.sending && d.parts.len() == 0 && (d.is_written() || d.is_waiting()) }
+
+/// The page that the draft is on. Before it is known what `repo` has to start from, that is the plain one.
+pub fn App.draft_page(a: App, repo: patch.RepoId) -> patch.Page {
+    let d = a.draft
+    let is_plain = !d.is_begun || a.store.issue_setup(repo) is .Some(s) && !s.has_choices()
+    .NewIssue { repo: repo.clone(), template: if !d.template.is_empty() { d.template.clone() } else if is_plain { "" } else { patch.BLANK_TEMPLATE }, fill: d.fill.clone() }
+}
+
+/// On a plain address, what is written already needs no template, where that is allowed.
+pub fn App.settle_early(mut a: App) {
+    let .NewIssue { repo, choose: false, template, fill } = a.page else { return }
+    if !template.is_empty() || !fill.is_empty() || !a.draft.is_early() { return }
+    if a.store.issue_setup(repo) is .Some(s) && s.is_blank_enabled && s.has_choices() { a.page = .NewIssue { repo: repo.clone(), template: patch.BLANK_TEMPLATE } }
+}
+
+/// Starts from `file`, or from nothing, with what was written before. False when there is no such thing, or no place for it.
+pub fn App.adopt_draft(mut a: App, repo: patch.RepoId, file: str, fill: patch.IssueFill) -> bool {
+    if !a.draft.is_early() || !fill.is_empty() { return false }
+    let title = ""
+    let place: Option<u64> = .None
+    let is_form = false
+    if a.store.issue_setup(repo) is .Some(s) && s.template(file) is .Some(t) {
+        title = t.title.clone()
+        if t.body is .Form { parts } {
+            is_form = true
+            for i in 0..parts.len() { if place is .None && parts[i].kind == .Area && parts[i].render.is_empty() { place = .Some(i) } }
+        }
+    }
+    if !is_form {
+        if a.draft.title.trim().is_empty() { a.draft.title = title }
+        a.draft.template = file.clone()
+        a.draft.is_begun = true
+        return true
+    }
+    // A picture would look for its text in the old place.
+    let .Some(i) = place else { return false }
+    if a.draft.is_waiting() { return false }
+    let (said, text) = (a.draft.title.clone(), a.draft.text.body.text.clone())
+    a.new_draft(repo.clone())
+    a.fill_draft(repo.clone(), file.clone(), patch.IssueFill {})
+    if !said.trim().is_empty() { a.draft.title = said }
+    a.write_under(.Area { i }, text)
+    true
+}
+
+/// Writes at the end of a pad, under what is there.
+pub fn App.write_under(mut a: App, target: PadTarget, text: str) {
+    // It is written into the editor that is there, which may still wait for pictures.
+    let was = a.writing(target).body
+    let gap = if was.is_waiting() { "\n\n" } else if was.text.trim().is_empty() || was.text.ends_with("\n\n") { "" } else if was.text.ends_with("\n") { "\n" } else { "\n\n" }
+    a.write(target, .Climb { down: true, by: .All, extend: false })
+    a.write(target, .Insert { text: "$gap$text" })
 }
 
 // What workers come back with.
@@ -90,6 +166,6 @@ priv fn App.turn_over(mut a: App, i: u64) {
 /// Takes the form that an issue was created from out of the pages to go back and forward to, unless something else is
 /// being written in it.
 pub fn App.forget_form(mut a: App, repo: patch.RepoId, file: str) {
-    if a.drafts.any({ d => d.repo is .Some(r) && r == repo && d.template == file }) || a.draft.repo is .Some(r) && r == repo && a.draft.is_begun && a.draft.template == file { return }
-    a.drop_pages({ p => p is .NewIssue { repo: r, choose: false, template, .. } && r == repo && template_file(template) == file })
+    if a.drafts.any({ d => d.repo is .Some(r) && r.is_same(repo) && d.template == file }) || a.draft.repo is .Some(r) && r.is_same(repo) && a.draft.is_begun && a.draft.template == file { return }
+    a.drop_pages({ p => p is .NewIssue { repo: r, choose: false, template, .. } && r.is_same(repo) && template_file(template) == file })
 }
