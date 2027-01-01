@@ -175,6 +175,8 @@ pub struct IssueDraft {
     pub milestone: str = ""
     pub issue_type: str = ""
     pub template: str = ""
+    /// The step of the workflow that it starts in, by its node ID. Without one, GitHub chooses. It has to be an open one.
+    pub status: str = ""
 }
 
 pub struct ReleaseBrief { pub name: str, pub tag: str, pub at: i64 }
@@ -357,6 +359,12 @@ pub struct TicketRef {
     pub repo: str = ""
 }
 
+/// Which of issues and pull requests to look for.
+@derive(Copy, Eq, Show)
+pub enum TicketKinds { All, Issues, Pulls }
+
+fn TicketKinds.has(k: TicketKinds, x: TicketRef) -> bool { k == .All || (k == .Pulls) == x.is_pull }
+
 /// How it is written: `#12`, or `owner/name#12` when it is elsewhere.
 pub fn TicketRef.name(x: TicketRef) -> str { "${x.repo}#${x.number}" }
 
@@ -490,6 +498,11 @@ pub struct Comment {
     /// Whether the person may hide it, and show it again to everyone.
     pub can_minimize: bool = false
     pub can_unminimize: bool = false
+    /// Whether it is pinned to the top of its issue, and whether the person may pin it and take it from there. GitHub says that
+    /// one may be unpinned also when it isn't pinned.
+    pub is_pinned: bool = false
+    pub can_pin: bool = false
+    pub can_unpin: bool = false
     /// Seconds since 1970 when the body was last edited, or 0 when unedited.
     pub edited_at: i64 = 0
     /// Who last edited the body, when known.
@@ -531,6 +544,10 @@ pub fn HideReason.label(r: HideReason) -> str {
 /// Whether a comment is hidden after it was hidden or shown again, and what the person may do about it then.
 @derive(Eq, Show)
 pub struct HiddenState { pub is_minimized: bool, pub reason: str, pub can_minimize: bool, pub can_unminimize: bool }
+
+/// Whether a comment is pinned after it was pinned or taken from there, and what the person may do about it then.
+@derive(Copy, Eq, Show)
+pub struct PinState { pub is_pinned: bool, pub can_pin: bool, pub can_unpin: bool }
 
 /// How a pull request's commits get into its base branch.
 @derive(Copy, Eq, Show)
@@ -576,9 +593,10 @@ pub enum Tally {
     Mention { from: Linked }
 }
 
-/// What another issue is to the one it is listed on.
+/// What another issue is to the one it is listed on. One that it relates to neither holds it up nor is part of it, and has
+/// this one in its own list.
 @derive(Copy, Eq, Show)
-pub enum RelationKind { SubIssue, Parent, BlockedBy, Blocking }
+pub enum RelationKind { SubIssue, Parent, BlockedBy, Blocking, RelatesTo }
 
 /// A review that no longer counts, and what it said while it did.
 @derive(Copy, Eq, Show)
@@ -636,6 +654,14 @@ pub struct Thread {
     /// How many open issues block it. `blocked_by` has only the first ones, closed or not.
     pub blocked_by_open: u64 = 0
     pub blocking: Vec<Linked> = []
+    pub related: Vec<Linked> = []
+    /// Branches that were made or linked for this issue.
+    pub branches: Vec<LinkedBranch> = []
+    /// Those of `linked` that someone linked by hand, by node ID. The others are named in the text of a pull request, and only
+    /// an edit of that takes them off.
+    pub by_hand: Vec<str> = []
+    /// The comment that is pinned to the top of it.
+    pub pinned_comment: Option<PinnedComment> = .None
     /// What the person may change. `opening.can_edit` is for the title and the text.
     pub can_assign: bool = false
     pub can_label: bool = false
@@ -663,6 +689,49 @@ pub const MAX_PINS: u64 = 3
 /// where GitHub wasn't asked.
 @derive(Eq, Show)
 pub struct Linked { pub number: u64, pub title: str, pub state: TicketState, pub is_pull: bool, pub repo: str = "", pub id: str = "" }
+
+/// A branch for an issue. `id` is what GitHub calls the link, and `repo` is where the branch is.
+@derive(Eq, Show)
+pub struct LinkedBranch { pub id: str, pub name: str, pub repo: str = "" }
+
+/// The comment that is pinned to an issue: its node ID, its number in addresses, and who wrote it.
+@derive(Eq, Show)
+pub struct PinnedComment { pub id: str, pub database_id: u64, pub by: str }
+
+/// What a branch for an issue is called before anyone says otherwise, as on GitHub: `12-a-title-like-this`.
+pub fn branch_name_for(number: u64, title: str) -> str {
+    let out = "$number"
+    let is_apart = true
+    for i in 0..title.len() {
+        let c = title.byte(i)
+        let low = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if low >= 'a' && low <= 'z' || low >= '0' && low <= '9' {
+            if is_apart {
+                if out.len() >= MOST_BRANCH_WORDS { break }
+                out.push("-")
+                is_apart = false
+            }
+            out.push(std.text.ascii_lower_str(title[i..(i + 1)].clone()))
+        } else { is_apart = true }
+    }
+    out
+}
+
+/// The name of a branch doesn't start another word past this.
+priv const MOST_BRANCH_WORDS: u64 = 50
+
+/// Why Git wouldn't take a name for a branch, or nothing when it would.
+pub fn branch_name_trouble(name: str) -> str {
+    if name.trim().is_empty() { return "The branch needs a name." }
+    let is_bad = name.starts_with("-") || name.starts_with("/") || name.ends_with("/") || name.ends_with(".") || name.contains("..") || name.contains("//") || name.contains("@{") || name == "@"
+        || name.split("/").any({ p => p.starts_with(".") || p.ends_with(".lock") })
+    if is_bad { return "Git doesn't allow “$name” as the name of a branch." }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c <= ' ' || c == 127 || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' { return "Git doesn't allow “$name” as the name of a branch." }
+    }
+    ""
+}
 
 /// Reads `owner/name#12`. None for anything else, and for what can't be the name of a repository or the number of an issue.
 pub fn read_issue_name(s: str) -> Option<(RepoId, u64)> {

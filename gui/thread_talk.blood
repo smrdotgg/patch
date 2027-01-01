@@ -62,6 +62,9 @@ pub struct Editing { pub errand: u64, pub id: str }
 /// A comment that is on its way to be hidden, or shown again, by the number of its errand.
 pub struct Hiding { pub errand: u64, pub id: str, pub hides: bool }
 
+/// A comment that is about to be pinned, or taken from there.
+pub struct Pinning { pub errand: u64, pub id: str, pub on: bool }
+
 /// A thread that is on its way to be closed or reopened, by the number of its errand.
 pub struct Turning { pub errand: u64, pub at: Place, pub turn: Turn, pub duplicate: Option<patch.TicketRef> = .None }
 
@@ -518,10 +521,25 @@ pub fn App.is_hiding(a: App, id: str) -> Option<bool> {
     .None
 }
 
+/// Whether the person may pin a comment to its issue, and take it from there. GitHub says that one may be unpinned also when
+/// it isn't pinned. On a pull request nothing can be pinned.
+pub fn App.can_pin_comment(a: App, c: patch.Comment, target: patch.CommentTarget) -> bool { a.is_pinnable(c, target) && !c.is_pinned && c.can_pin }
+pub fn App.can_unpin_comment(a: App, c: patch.Comment, target: patch.CommentTarget) -> bool { a.is_pinnable(c, target) && c.is_pinned && c.can_unpin }
+
+priv fn App.is_pinnable(a: App, c: patch.Comment, target: patch.CommentTarget) -> bool {
+    target == .IssueComment && !c.id.is_empty() && a.open_thread() is .Some(at) && a.store.thread(at.repo, at.number) is .Some(t) && t.pull is .None
+}
+
+/// What is on its way for a comment: whether it is to be pinned.
+pub fn App.is_pinning(a: App, id: str) -> Option<bool> {
+    for p in a.pinning { if p.id == id { return .Some(p.on) } }
+    .None
+}
+
 /// Whether a comment's `...` menu has at least one read or write action available.
 pub fn App.has_comment_menu(a: App, c: patch.Comment, target: patch.CommentTarget, quotes: bool, tucked: bool = false) -> bool {
     let (quote, edit, delete) = comment_actions(c, target, quotes, tucked)
-    !a.comment_permalink(target, c.database_id).is_empty() || !c.raw.is_empty() || quote || edit || delete || can_hide(c) || can_unhide(c)
+    !a.comment_permalink(target, c.database_id).is_empty() || !c.raw.is_empty() || quote || edit || delete || can_hide(c) || can_unhide(c) || a.can_pin_comment(c, target) || a.can_unpin_comment(c, target)
 }
 
 pub fn can_react(c: patch.Comment) -> bool { c.can_react && !c.id.is_empty() }
@@ -543,8 +561,8 @@ pub fn App.thread_menu_visible(a: App) -> bool {
             let tucked = a.is_tucked(c, s.key())
             shows = match menu {
                 .React => !tucked && can_react(c)
-                .Hide => can_hide(c) && !a.deleting.contains(c.id) && a.is_hiding(c.id) is .None
-                _ => a.has_comment_menu(c, target, quotes, tucked) && !a.deleting.contains(c.id) && a.is_hiding(c.id) is .None
+                .Hide => can_hide(c) && !a.deleting.contains(c.id) && a.is_hiding(c.id) is .None && a.is_pinning(c.id) is .None
+                _ => a.has_comment_menu(c, target, quotes, tucked) && !a.deleting.contains(c.id) && a.is_hiding(c.id) is .None && a.is_pinning(c.id) is .None
             }
         }
     }
@@ -720,6 +738,20 @@ pub fn App.hide_comment(mut a: App, id: str, reason: Option<patch.HideReason>) {
     a.hiding.push(Hiding { errand, id: id.clone(), hides: reason is .Some(_) })
 }
 
+/// Pins a comment to the top of its issue, in place of the one that is there, or takes it from there.
+pub fn App.pin_comment(mut a: App, id: str, on: bool) {
+    a.menu = .None
+    let .Some(at) = a.thread_place() else { return }
+    // Two at once could leave either pinned.
+    if id.is_empty() || a.pinning.len() > 0 || a.deleting.contains(id) || a.is_hiding(id) is .Some(_) { return }
+    let may = false
+    a.each_comment(at.repo, at.number) { c => if c.id == id { may = if on { a.can_pin_comment(c, .IssueComment) } else { a.can_unpin_comment(c, .IssueComment) } } }
+    if !may { return }
+    a.forget_trouble(id)
+    let errand = a.run(.PinComment { at, id: id.clone(), on })
+    a.pinning.push(Pinning { errand, id: id.clone(), on })
+}
+
 // Closing an issue as a duplicate of another one. Its relationships are picked from the same search.
 
 /// How many issues are listed to choose from.
@@ -752,10 +784,13 @@ priv fn App.picker_words(a: App) -> str {
 pub fn App.sought_elsewhere(a: App) -> Option<(patch.RepoId, u64)> { if a.menu is .Relate { .. } { patch.read_issue_name(a.picker_words()) } else { .None } }
 
 /// The issues that are known here or were found, and match what is typed. Never this one, and no pull requests.
-pub fn App.duplicates(a: App, repo: patch.RepoId, number: u64) -> Vec<patch.TicketRef> {
+pub fn App.duplicates(a: App, repo: patch.RepoId, number: u64) -> Vec<patch.TicketRef> { a.sought(repo, number, false) }
+
+/// The same, or only pull requests.
+pub fn App.sought(a: App, repo: patch.RepoId, number: u64, pulls: bool) -> Vec<patch.TicketRef> {
     let all = [x.clone() for x in a.dup.found if x.repo.is_empty()]
     for x in a.store.known_ticket_refs(repo) { all.push(x.clone()) }
-    let some = [x.clone() for x in all if !x.is_pull && x.number != number]
+    let some = [x.clone() for x in all if x.is_pull == pulls && x.number != number]
     patch.rank_ticket_refs(some, a.picker_words(), number, [], MOST_DUPLICATES)
 }
 
@@ -782,7 +817,7 @@ pub fn App.search_duplicate(mut a: App) -> bool {
     let query = a.dup.words.clone()
     if a.sought_elsewhere() is .Some((there, n)) { repo = there; query = "$n" }
     a.dup.asked = true
-    a.dup.id = a.run(.FindTicketRefs { repo, query, issues_only: true })
+    a.dup.id = a.run(.FindTicketRefs { repo, query, of: if a.menu == .LinkPull { .Pulls } else { .Issues } })
     true
 }
 
@@ -1019,6 +1054,21 @@ pub fn App.report_thread(mut a: App, id: u64, move outcome: Outcome) {
                         if !hides { let _ = a.open.insert(fold); a.mark_layout_dirty() }
                         a.trouble = Trouble { id: comment, title: if hides { "Couldn't hide the comment" } else { "Couldn't unhide the comment" }, why: e.message() }
                     }
+                    a.doubt(at, false)
+                }
+            }
+        }
+        .CommentPinned { at, id: comment, on, result } => {
+            a.pinning.retain { p => p.errand != id }
+            match move result {
+                .Ok(state) => {
+                    let _ = a.store.apply_pinned(at.repo, at.number, comment, state)
+                    a.mark_layout_dirty()
+                    a.renew(at, false)
+                }
+                .Err(e) => {
+                    // It shows below the comment, so one that is folded up opens.
+                    if a.is_at(at) { let _ = a.open.insert("min/$comment"); a.mark_layout_dirty(); a.trouble = Trouble { id: comment, title: if on { "Couldn't pin the comment" } else { "Couldn't unpin the comment" }, why: e.message() } }
                     a.doubt(at, false)
                 }
             }

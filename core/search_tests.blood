@@ -194,8 +194,9 @@ test "Active issues are a state like the others, in the words of github.com" {
 }
 
 test "A list that nothing was searched for is where the pinned issues are, in whatever order" {
-    for s in ["is:open", "state:open", "is:open sort:created-asc", "sort:comments-desc is:open"] { need(patch.is_unfiltered(false, false, s), s) }
-    for s in ["", "is:closed", "is:open x", "is:open label:bug", patch.ACTIVE] { need(!patch.is_unfiltered(false, false, s), s) }
+    for s in ["is:open", "state:open", "is:open sort:created-asc", "sort:comments-desc is:open", patch.ACTIVE, "${patch.ACTIVE} sort:created-asc", "(category:started OR category:planned)"] { need(patch.is_unfiltered(false, false, s), s) }
+    for s in ["", "is:closed", "is:open x", "is:open label:bug", "${patch.ACTIVE} x", "${patch.ACTIVE} label:bug", "is:open ${patch.ACTIVE}", "is:closed ${patch.ACTIVE}"] { need(!patch.is_unfiltered(false, false, s), s) }
+    assert !patch.is_unfiltered(true, false, patch.ACTIVE) && !patch.is_unfiltered(false, true, patch.ACTIVE)
     assert !patch.is_unfiltered(true, false, "is:open") && !patch.is_unfiltered(false, true, "is:open")
 }
 
@@ -336,13 +337,50 @@ test "A state that stands beside the active ones is asked for too" {
         for s in ["$state $active", "$active $state"] {
             let (sent, _) = ask(.Tickets { repo: repo(), pulls: false, search: s.clone(), page: 1 }, list_json(""))
             need(part(sent, " q") == "repo:a/b is:issue $active $state sort:created-desc", "$s: $sent")
-            // The counts are of each state by itself.
-            need(part(sent, "|a") == "repo:a/b is:issue state:open" && part(sent, "|c") == "repo:a/b is:issue $active", sent)
+            // It is a filter there, which every count has.
+            need(part(sent, "|a") == "repo:a/b is:issue $active state:open" && part(sent, "|b") == "repo:a/b is:issue $active state:closed" && part(sent, "|c") == "repo:a/b is:issue $active", sent)
         }
     }
-    // Its address keeps both words, and only the button for active issues takes the other one out.
+    // Its address keeps both words, and another state leaves the filter where it is.
     let p = patch.tickets_page(repo(), false, "is:issue state:closed $active", 1)
-    assert p == at(false, "state:closed $active", 1) && patch.with_active("state:closed $active") == active && patch.with_state("state:closed $active", "is:open") == "is:open"
+    assert p == at(false, "state:closed $active", 1)
+    assert patch.with_state("state:closed $active", "is:open") == "is:open $active" && patch.with_state("$active label:bug is:open", "is:closed") == "is:closed $active label:bug"
+    // Only the button for active issues takes the state out, and it says the filter once.
+    assert patch.with_active("state:closed $active") == active && patch.with_active("is:open $active label:bug") == "$active label:bug"
+}
+
+test "A list is of one state at a time" {
+    let active = patch.ACTIVE
+    for (s, want) in [("is:open", patch.ListState.Open), ("state:closed", .Closed), ("is:merged", .Closed), (active.clone(), .Active), ("label:bug $active", .Active), ("state:closed $active", .Closed), ("$active is:closed", .Closed), ("state:open $active", .Open), ("is:open is:closed", .Open), ("", .Any), ("label:bug", .Any)] {
+        need(patch.list_state(s) == want, s)
+        assert patch.is_active(s) == (want == .Active)
+    }
+}
+
+test "The order by a reaction is one that GitHub's search knows" {
+    for s in ["reactions-desc", "reactions-+1-desc", "reactions-thinking_face-desc", "reactions-eyes-asc"] {
+        need(patch.ticket_sort("is:open sort:$s") == s, s)
+        need(asked_for("is:open sort:$s").0 == "repo:a/b is:issue is:open sort:$s", s)
+        assert patch.Page.typed(at(false, "is:open sort:$s", 1).url()) == .Some(at(false, "is:open sort:$s", 1))
+    }
+    assert patch.ticket_sort("sort:reactions") == "reactions-desc"
+    // GitHub's search would take this name for no order at all.
+    assert patch.ticket_sort("sort:reactions-confused-asc") == "reactions-thinking_face-asc" && asked_for("sort:reactions-confused-desc").0 == "repo:a/b is:issue sort:reactions-thinking_face-desc"
+}
+
+test "An address for GitHub asks for the order by 😕 with the name that GitHub takes" {
+    for (typed, sent) in [
+        ("is:open sort:reactions-confused-desc", "is:open sort:reactions-thinking_face-desc"), ("sort:reactions-confused", "sort:reactions-thinking_face"),
+        ("sort:Reactions-Confused-asc (label:a OR label:b)", "sort:reactions-thinking_face-asc (label:a OR label:b)"),
+    ] {
+        for (pulls, mixed) in [(false, false), (true, false), (false, true)] {
+            let (page, want) = (patch.Page.Tickets { repo: repo(), pulls, mixed, search: typed.clone(), page: 1 }, patch.Page.Tickets { repo: repo(), pulls, mixed, search: sent.clone(), page: 1 })
+            need(page.url() == want.url(), page.url())
+        }
+        assert patch.Page.typed(at(false, typed, 1).url()) == .Some(at(false, sent, 1))
+    }
+    // Words that are only looked for stay, and so does whatever else was typed.
+    for s in ["reactions-confused", "\"sort:reactions-confused\"", "is:open  sort:reactions-heart-desc", "-sort:reactions-confused"] { need(patch.search_sent(s) == s, s) }
 }
 
 /// An issue with everything that a row can say about it.
@@ -373,7 +411,9 @@ test "The pinned issues and the active ones come with the list, in the same requ
     let .Ok(.Tickets { active, pinned, open, .. }) = res else { assert false; return }
     assert active == 13 && open == 30 && pinned.len() == 1 && pinned[0].number == 3 && pinned[0].comments == 4 && pinned[0].author.login == "mona"
     // Only where they show.
-    for (search, page) in [("is:open", 2u64), ("is:closed", 1u64), ("is:open label:bug", 1u64)] {
+    let (sent, _) = ask(.Tickets { repo: repo(), pulls: false, search: patch.ACTIVE, page: 1 }, list_json(""))
+    need(sent.contains("pinnedIssues(first:3)"), sent)
+    for (search, page) in [("is:open", 2u64), (patch.ACTIVE, 2u64), ("is:closed", 1u64), ("is:open label:bug", 1u64), ("is:closed ${patch.ACTIVE}", 1u64)] {
         let (sent, _) = ask(.Tickets { repo: repo(), pulls: false, search: search.clone(), page }, list_json(""))
         need(!sent.contains("pinnedIssues") && !sent.contains("|o="), search)
     }

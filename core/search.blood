@@ -168,12 +168,17 @@ pub fn toggle_label(search: str, name: str) -> str {
     join_words(out)
 }
 
-/// The search with its state changed and the rest kept. Active issues are a state too.
-pub fn with_state(search: str, state: str) -> str {
-    let (inactive, _) = split_active(search)
-    let rest = set_group(inactive, "state", "")
+/// The search with its state changed and the rest kept. Active issues are a state too, unless the search names another
+/// one beside them: then they are a filter like any other, and stay.
+pub fn with_state(search: str, state: str) -> str { put_state(if is_active(search) { split_active(search).0 } else { search.clone() }, state) }
+
+priv fn put_state(search: str, state: str) -> str {
+    let rest = set_group(search, "state", "")
     if rest.is_empty() { state.clone() } else { "$state $rest" }
 }
+
+/// Whether a search names a state of its own, as `is:open` does.
+priv fn has_state(search: str) -> bool { search_words(search).any { w => !w.fixed && group_of(w.text) == "state" } }
 
 /// What finds the issues that someone has planned or works on, in the words of github.com.
 pub const ACTIVE: str = "(category:planned OR category:started)"
@@ -209,11 +214,21 @@ priv fn is_active_words(a: str, or: str, b: str) -> bool {
     first == "(category:planned" && last == "category:started)" || first == "(category:started" && last == "category:planned)"
 }
 
-/// Whether a search is for active issues only.
-pub fn is_active(search: str) -> bool { split_active(search).1 }
+/// Whether a search is for active issues in place of a state. With a state beside it, that is what its list is of.
+pub fn is_active(search: str) -> bool { split_active(search).1 && !has_state(search) }
 
 /// The search for the active ones of what it finds, in place of its state.
-pub fn with_active(search: str) -> str { with_state(search, ACTIVE) }
+pub fn with_active(search: str) -> str { put_state(split_active(search).0, ACTIVE) }
+
+/// Which of the lists that GitHub counts a search is for. It is one of them at most.
+@derive(Copy, Eq, Show)
+pub enum ListState { Any, Open, Active, Closed }
+
+pub fn list_state(search: str) -> ListState {
+    if is_active(search) { return .Active }
+    if has_qualifier(search, OPEN) { return .Open }
+    if has_qualifier(search, "is:closed") || has_qualifier(search, "is:merged") { .Closed } else { .Any }
+}
 
 /// The milestone that a search is about, or nothing when it names none or several. Its words may have another case than the title.
 pub fn searched_milestone(search: str) -> str {
@@ -277,7 +292,8 @@ priv fn readable(search: str) -> (str, bool) {
 /// in parentheses, as `OR` binds less than the space between words and would reach past the repository. The filters
 /// that stand beside an expression hold for all of it, as they show on the page.
 ///
-/// With `mixed` both issues and pull requests are looked for. The count is without `ACTIVE` as well, which is a state.
+/// With `mixed` both issues and pull requests are looked for. The count is without `ACTIVE` as well where that is in place of
+/// a state. Beside one it is a filter, and counts like the others.
 priv fn repo_search(repo: RepoId, pulls: bool, mixed: bool, search: str) -> (str, str) {
     let (inactive, only_active) = split_active(search)
     let (s, is_expression) = readable(inactive)
@@ -291,7 +307,7 @@ priv fn repo_search(repo: RepoId, pulls: bool, mixed: bool, search: str) -> (str
         if w.fixed { rest.push(w.text.clone()); continue }
         if is_scope(w.text) { continue }
         match group_of(w.text) {
-            "sort" => order = w.text.clone()
+            "sort" => order = sort_sent(w.text)
             "state" => states.push(w.text.clone())
             "" => rest.push(w.text.clone())
             _ => held.push(w.text.clone())
@@ -299,16 +315,37 @@ priv fn repo_search(repo: RepoId, pulls: bool, mixed: bool, search: str) -> (str
     }
     let words = join_words(rest)
     if is_expression && !words.is_empty() { words = "($words)" }
-    let either = join_words([scope.clone(), join_words(held), words.clone()])
+    let either = join_words([scope.clone(), if only_active && states.len() > 0 { ACTIVE } else { "" }, join_words(held), words.clone()])
     // Both where someone asks for both: `with_active` is what puts one in the other's place.
     (join_words([scope, if only_active { ACTIVE } else { "" }, join_words(states), join_words(held), words, order]), either)
 }
+
+/// What counts the active ones among those that `either` finds, which may be only those already.
+priv fn active_search(either: str) -> str { if split_active(either).1 { either.clone() } else { "$either $ACTIVE" } }
+
+/// What GitHub's search calls the reaction that its API calls `CONFUSED`. It takes the other name for no order at all.
+pub const CONFUSED_ORDER: str = "reactions-thinking_face"
+
+/// The word that asks for an order, as GitHub knows it.
+priv fn sort_sent(word: str) -> str {
+    let low = std.text.ascii_lower_str(word)
+    if low.contains("reactions-confused") { low.replace("reactions-confused", CONFUSED_ORDER) } else { word.clone() }
+}
+
+/// A search for GitHub's own page. What someone typed stays as it is, but for an order that GitHub calls something else.
+pub fn search_sent(search: str) -> str {
+    let words = search_words(search)
+    if !words.any({ w => is_renamed_sort(w) }) { return search.clone() }
+    join_words([if is_renamed_sort(w) { sort_sent(w.text) } else { w.text.clone() } for w in words])
+}
+
+priv fn is_renamed_sort(w: SearchWord) -> bool { !w.fixed && group_of(w.text) == "sort" && sort_sent(w.text) != w.text }
 
 /// The order a search asks for, like `created-desc`, which is also what it is without one.
 pub fn ticket_sort(search: str) -> str {
     let out = ""
     for w in search_words(search) {
-        if !w.fixed && qualifier(w.text) is .Some((key, values)) && key == "sort" { out = std.text.ascii_lower_str(values[0]) }
+        if !w.fixed && qualifier(w.text) is .Some((key, values)) && key == "sort" { out = sort_sent(std.text.ascii_lower_str(values[0])) }
     }
     if out.is_empty() { return "created-desc" }
     // GitHub's own names for what fits best.
@@ -328,9 +365,13 @@ pub fn is_default_search(search: str) -> bool {
     words.len() == 1 && !words[0].fixed && has_qualifier(search, OPEN)
 }
 
-/// Whether an issue list shows what it does when nothing was searched for, in whatever order. That is where GitHub has
-/// the pinned issues.
-pub fn is_unfiltered(pulls: bool, mixed: bool, search: str) -> bool { !pulls && !mixed && is_default_search(set_group(search, "sort", "")) }
+/// Whether an issue list shows all that are open, or all that are active, in whatever order. That is where GitHub has the
+/// pinned issues.
+pub fn is_unfiltered(pulls: bool, mixed: bool, search: str) -> bool {
+    if pulls || mixed { return false }
+    let rest = set_group(search, "sort", "")
+    is_default_search(rest) || is_active(rest) && split_active(rest).0.is_empty()
+}
 
 /// A list of issues, of pull requests or of both, from a whole search, as github.com has it. Its `is:pr` or `is:issue`
 /// decides which of them, and isn't kept: the page has that already. Without either it is both. `pulls` is the tab that it
