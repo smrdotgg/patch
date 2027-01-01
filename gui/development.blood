@@ -1,0 +1,185 @@
+/// What is being done about an issue: the branches that were made for it, and the pull requests that close it once they are
+/// merged. `thread_change.blood` sends what is changed here.
+namespace patch_gui
+
+/// Something to do about them.
+@derive(Eq)
+pub enum DevelopAct {
+    /// Write the name of a new branch, create it, or leave it.
+    StartBranch
+    CancelBranch
+    CreateBranch
+    /// Start it from another branch.
+    PickBase { name: str }
+    UnlinkBranch { branch: patch.LinkedBranch }
+    LinkPull { pull: patch.TicketRef }
+    UnlinkPull { pull: patch.Linked }
+}
+
+/// A branch that is about to be created. Without a `base` it starts from the repository's default branch.
+@derive(Eq)
+pub struct NewBranch { pub name: str, pub base: str = "" }
+
+/// Where its section is on the page.
+priv fn App.development_id(a: App) -> ui.Id { a.thread_id().child("cols").child("side").child("Development") }
+
+/// Whether the person may change what is linked to the issue, and nothing of it is on its way.
+priv fn App.can_develop_now(a: App, repo: patch.RepoId, number: u64) -> bool {
+    a.store.thread(repo, number) is .Some(t) && a.can_relate(repo, t) && a.changing(repo, number, .Development) is .None
+}
+
+/// Whether the list of pull requests to link, or that of branches to start from, is open and drawn.
+pub fn App.develop_menu_visible(a: App) -> bool {
+    let .Thread { repo, number, tab: .Talk, .. } = a.page else { return false }
+    a.can_develop_now(repo, number) && (a.menu == .LinkPull || a.menu == .BranchBase && a.form.new_branch is .Some(_))
+}
+
+/// Gives the keyboard to the field of the list that was just opened.
+pub fn App.start_develop(mut a: App) {
+    a.dup = TicketSearch {}
+    if !a.develop_menu_visible() { return }
+    a.focus = .At { id: a.development_id().child(if a.menu == .LinkPull { "link" } else { "bases" }).child("list").child("find").child("q").child("f") }
+}
+
+/// The pull requests to pick from. Those that are linked already aren't among them.
+pub fn App.linkable_pulls(a: App, repo: patch.RepoId, t: patch.Thread) -> Vec<patch.TicketRef> {
+    let has = [x.number for x in t.linked if x.home(repo).is_same(repo)]
+    [x.clone() for x in a.sought(repo, t.number, true) if !has.contains(x.number)]
+}
+
+/// Whether someone linked a pull request by hand, which is all that can be taken back here.
+pub fn is_by_hand(t: patch.Thread, x: patch.Linked) -> bool { !x.id.is_empty() && t.by_hand.contains(x.id) }
+
+pub fn App.develop(mut a: App, act: DevelopAct) {
+    let .Some(at) = a.open_thread() else { return }
+    if !a.can_develop_now(at.repo, at.number) { return }
+    let .Some(t) = a.store.thread(at.repo, at.number) else { return }
+    match act {
+        .StartBranch => {
+            a.set_menu(.None)
+            if a.form.new_branch is .None { a.form.new_branch = .Some(NewBranch { name: patch.branch_name_for(t.number, t.title) }) }
+            a.change_troubles.retain { x => x.part != .Development }
+            a.focus = .At { id: a.development_id().child("new").child("field") }
+        }
+        .CancelBranch => {
+            a.set_menu(.None)
+            a.form.new_branch = .None
+            a.change_troubles.retain { x => x.part != .Development }
+        }
+        .CreateBranch => {
+            let .Some(b) = a.form.new_branch.clone() else { return }
+            if !patch.branch_name_trouble(b.name.trim()).is_empty() { return }
+            a.set_menu(.None)
+            a.change(at, .NewBranch { name: b.name.trim().clone(), base: b.base })
+        }
+        .PickBase { name } => {
+            if !a.develop_menu_visible() { return }
+            if a.form.new_branch is .Some(b) { a.form.new_branch = .Some(NewBranch { name: b.name.clone(), base: name.clone() }) }
+            a.set_menu(.None)
+        }
+        .UnlinkBranch { branch } => a.change(at, .UnlinkBranch { branch: branch.clone() })
+        .LinkPull { pull } => {
+            if a.menu != .LinkPull { return }
+            let is_new = a.linkable_pulls(at.repo, t).any { x => x.number == pull.number }
+            a.set_menu(.None)
+            if is_new { a.change(at, .LinkPull { pull: as_linked(pull), on: true }) }
+        }
+        .UnlinkPull { pull } => if is_by_hand(t, pull) { a.change(at, .LinkPull { pull: pull.clone(), on: false }) }
+    }
+}
+
+/// What is typed as the name of the new branch.
+pub fn App.type_branch(mut a: App, move name: str) {
+    let .Some(at) = a.open_thread() else { return }
+    if a.changing(at.repo, at.number, .Development) is .Some(_) { return }
+    if a.form.new_branch is .Some(b) { a.form.new_branch = .Some(NewBranch { name, base: b.base.clone() }) }
+}
+
+/// Links a pull request on GitHub, or takes that back. One that was picked from a list is known only by its number.
+pub fn run_link_pull(repo: patch.RepoId, subject: str, pull: patch.Linked, on: bool) -> patch.Linked needs { patch.GitHub } fails { patch.ApiError } {
+    let id = if pull.id.is_empty() { patch.pull_node_id(pull.home(repo), pull.number)? } else { pull.id.clone() }
+    patch.set_closing_pull(subject, id, on)?
+    patch.Linked { number: pull.number, title: pull.title.clone(), state: pull.state, is_pull: true, repo: pull.repo.clone(), id }
+}
+
+/// Shows a pull request as linked by hand, or not at all.
+pub fn link_pull_in(mut t: patch.Thread, here: patch.RepoId, pull: patch.Linked, on: bool) {
+    turn_linked(mut t.linked, pull, here, on)
+    t.by_hand.retain { x => x != pull.id }
+    if on { t.by_hand.push(pull.id.clone()) }
+}
+
+// How it is drawn.
+
+/// The issues that a pull request closes, or what there is for an issue.
+pub fn side_development_part(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    side_part(mut v, l, "Development", true) { mut v =>
+        if t.pull is .Some(_) {
+            if t.linked.len() == 0 { say(mut v, "No linked issues", regular(12.0), l.muted) }
+            for x in t.linked { linked_side_row(mut v, l, "d${x.repo}#${x.number}", repo, x) }
+            return
+        }
+        let can = a.can_relate(repo, t)
+        let out = a.changing(repo, t.number, .Development)
+        let on = out is .None
+        if t.linked.len() == 0 && t.branches.len() == 0 { say(mut v, "No branches or pull requests", regular(12.0), l.muted) }
+        for b in t.branches { branch_side_row(mut v, l, repo, b, can, on) }
+        for x in t.linked {
+            let key = "d${x.repo}#${x.number}"
+            if !can || !is_by_hand(t, x) { linked_side_row(mut v, l, key, repo, x); continue }
+            v.row("$key-row", ui.Box { h: .Fixed(24.0), gap: 4.0, align: .Center }) { mut v =>
+                linked_side_row(mut v, l, key, repo, x)
+                round_button(mut v, l, "Unlink pull request ${x.name(repo)}", .X, on, .Plain { act: .Develop { act: .UnlinkPull { pull: x.clone() } } })
+            }
+        }
+        if !can { return }
+        if t.linked.any({ x => !is_by_hand(t, x) }) { prose(mut v, "by-text", "A pull request that says it closes this issue is unlinked by editing its description.", regular(12.0), l.muted) }
+        if a.form.new_branch is .Some(b) { new_branch(a, l, repo, b, out, mut v) } else {
+            act_button(mut v, l, "branch", .Some(.GitBranch), "Create a branch", .Small, on, .Develop { act: .StartBranch }, true)
+        }
+        act_button(mut v, l, "pull", .Some(.GitPullRequest), "Link a pull request", .Small, on, .Pop { menu: .LinkPull }, true)
+        if a.menu == .LinkPull && a.menu_visible() {
+            v.col("link", ui.Box { style: v.style(ui.Style { bg: .Some(l.canvas), radius: 6.0, overlay: true }) }) { mut v =>
+                pick_list(a, l, "Title or number", mut v) { mut v => found_issues(a, l, repo, a.linkable_pulls(repo, t), .None, mut v) }
+            }
+        }
+        if a.change_trouble(repo, t.number, .Development) is .Some(x) { side_trouble(mut v, l, x) }
+        // A branch of another repository, or one that is there already, can only be linked there.
+        link(mut v, "github", "Manage on GitHub", regular(12.0), l.accent, l.fg, .Hug, .Web { url: "https://github.com/${repo.slug()}/issues/${t.number}" })
+    }
+}
+
+/// A branch, and the way to its files. One that is elsewhere says where.
+priv fn branch_side_row(mut v: ui.View<Do>, l: Look, repo: patch.RepoId, b: patch.LinkedBranch, can: bool, on: bool) needs { Pictures, Targets } {
+    let home = patch.RepoId.parse(b.repo) ?? repo.clone()
+    let words = if home.is_same(repo) { b.name.clone() } else { "${home.slug()}:${b.name}" }
+    v.row("branch-${b.id}", ui.Box { h: .Fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
+        icon(mut v, .GitBranch, 16.0, l.muted)
+        link(mut v, "n", words, mono(12.0), l.fg, l.accent, .Fill, .Page { page: .Code { repo: home, rev: b.name.clone(), path: "" } })
+        if can { round_button(mut v, l, "Unlink branch ${b.name}", .X, on, .Plain { act: .Develop { act: .UnlinkBranch { branch: b.clone() } } }) }
+    }
+}
+
+/// The name of a branch that is about to be created, and what it starts from. `develop` looks for its field here.
+priv fn new_branch(a: App, l: Look, repo: patch.RepoId, b: NewBranch, out: Option<ThreadChange>, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let is_sent = out is .Some(.NewBranch { .. })
+    let on = out is .None
+    let why = patch.branch_name_trouble(b.name.trim())
+    let first = if a.store.repo(repo) is .Some(info) { info.branch.clone() } else { "" }
+    let base = if !b.base.is_empty() { b.base.clone() } else if !first.is_empty() { first } else { "default branch" }
+    v.col("new", ui.Box { gap: 8.0 }) { mut v =>
+        edit_field(mut v, l, "field", "Branch name", b.name, .BranchName, on, 12.0)
+        if !why.is_empty() && !b.name.trim().is_empty() { prose(mut v, "why", why, regular(12.0), l.danger) }
+        act_button(mut v, l, "base", .None, "from: $base", .Small, on, .Pop { menu: .BranchBase }, true)
+    }
+    // Beside it and not in it, where the keyboard finds its field as it does in the other lists.
+    if a.menu == .BranchBase && a.menu_visible() {
+        v.col("bases", ui.Box { style: v.style(ui.Style { bg: .Some(l.canvas), radius: 6.0, overlay: true }) }) { mut v =>
+            pick_list(a, l, "Find a branch…", mut v) { mut v => branch_rows(a, l, repo, base, mut v) { name => .Develop { act: .PickBase { name: name.clone() } } } }
+        }
+    }
+    v.row("new-end", ui.Box { gap: 8.0 }) { mut v =>
+        act_button(mut v, l, "create", .None, if is_sent { "Creating…" } else { "Create branch" }, .SmallPrimary, on && why.is_empty(), .Develop { act: .CreateBranch })
+        act_button(mut v, l, "cancel", .None, "Cancel", .Small, on, .Develop { act: .CancelBranch })
+    }
+}

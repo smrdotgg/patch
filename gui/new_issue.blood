@@ -19,6 +19,8 @@ pub struct Draft {
     pub create_id: u64 = 0
     pub milestone: Option<patch.MilestoneRef> = .None
     pub issue_type: Option<patch.IssueType> = .None
+    /// Where in the workflow it starts, when the person says so.
+    pub status: Option<patch.IssueStatus> = .None
     /// Whether what it starts with is in it, which is from the template in this file, or from none, and from the address.
     pub is_begun: bool = false
     pub template: str = ""
@@ -88,6 +90,7 @@ pub enum Work {
     React { at: Place, subject: str, kind: patch.ReactionKind, add: bool }
     /// Hides a comment for a reason, or shows it again without one.
     Hide { at: Place, id: str, reason: Option<patch.HideReason> }
+    PinComment { at: Place, id: str, on: bool }
     Change { at: Place, subject: str, change: ThreadChange }
     Review { at: Place, act: ReviewAct }
     MarkNotificationRead { id: str }
@@ -105,7 +108,7 @@ pub enum Work {
     UploadImage { target: PadTarget, seq: u64, repo: patch.RepoId, name: str, bytes: Vec<u8> }
     Follow { login: str, org_id: str = "", on: bool }
     /// Looks for the issues and pull requests that a `#` may mean.
-    FindTicketRefs { repo: patch.RepoId, query: str, issues_only: bool = false }
+    FindTicketRefs { repo: patch.RepoId, query: str, of: patch.TicketKinds = patch.TicketKinds.All }
     /// Changes several issues or pull requests. `turns` is whether it closes or reopens them.
     ChangeAll { repo: patch.RepoId, steps: Vec<patch.BulkStep>, turns: bool }
 }
@@ -124,6 +127,7 @@ pub enum Outcome {
     Deleted { at: Place, id: str, result: Result<(), patch.ApiError> }
     Reacted { at: Place, subject: str, kind: patch.ReactionKind, add: bool, result: Result<Vec<patch.Reaction>, patch.ApiError> }
     Hidden { at: Place, id: str, hides: bool, result: Result<patch.HiddenState, patch.ApiError> }
+    CommentPinned { at: Place, id: str, on: bool, result: Result<patch.PinState, patch.ApiError> }
     Changed { at: Place, change: ThreadChange, result: Result<(), patch.ApiError> }
     Reviewed { at: Place, act: ReviewAct, result: Result<ReviewAnswer, patch.ApiError> }
     NotificationRead { id: str, result: Result<(), patch.ApiError> }
@@ -146,7 +150,7 @@ pub enum Outcome {
 pub fn Outcome.error(o: Outcome) -> Option<patch.ApiError> {
     match o {
         .Created { result: .Err(e), .. } | .PullCreated { result: .Err(e), .. } | .Drawn { result: .Err(e), .. } | .Commented { result: .Err(e), .. } | .Turned { result: .Err(e), .. }
-            | .Edited { result: .Err(e), .. } | .Deleted { result: .Err(e), .. } | .Reacted { result: .Err(e), .. } | .Followed { result: .Err(e), .. } | .Hidden { result: .Err(e), .. } | .Changed { result: .Err(e), .. } | .Reviewed { result: .Err(e), .. }
+            | .Edited { result: .Err(e), .. } | .Deleted { result: .Err(e), .. } | .Reacted { result: .Err(e), .. } | .Followed { result: .Err(e), .. } | .Hidden { result: .Err(e), .. } | .CommentPinned { result: .Err(e), .. } | .Changed { result: .Err(e), .. } | .Reviewed { result: .Err(e), .. }
             | .NotificationRead { result: .Err(e), .. } | .NotificationDone { result: .Err(e), .. }
             | .AllNotificationsRead { result: .Err(e) } | .RepoNotificationsRead { result: .Err(e), .. }
             | .NotificationUnsubscribed { result: .Err(e), .. } | .NotificationResubscribed { result: .Err(e), .. }
@@ -208,6 +212,7 @@ pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub, Clipboard } {
         .Delete { at, target, id } => .Deleted { at: at.clone(), id: id.clone(), result: try patch.delete_comment(target, id) }
         .React { at, subject, kind, add } => .Reacted { at: at.clone(), subject: subject.clone(), kind, add, result: try patch.toggle_reaction(subject, kind, add) }
         .Hide { at, id, reason } => .Hidden { at: at.clone(), id: id.clone(), hides: reason is .Some(_), result: try patch.set_comment_hidden(id, reason) }
+        .PinComment { at, id, on } => .CommentPinned { at: at.clone(), id: id.clone(), on, result: try patch.set_comment_pinned(id, on) }
         .Change { at, subject, change } => run_change(at, subject, change)
         .Review { at, act } => run_review(at, act)
         .MarkNotificationRead { id } => .NotificationRead { id: id.clone(), result: try patch.mark_notification_read(id) }
@@ -224,7 +229,7 @@ pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub, Clipboard } {
             on,
             result: if org_id.is_empty() { try patch.set_following(login, on) } else { try patch.set_org_following(org_id, on) },
         }
-        .FindTicketRefs { repo, query, issues_only } => .FoundTicketRefs { repo: repo.clone(), query: query.clone(), result: patch.find_ticket_refs(repo, query, issues_only) }
+        .FindTicketRefs { repo, query, of } => .FoundTicketRefs { repo: repo.clone(), query: query.clone(), result: patch.find_ticket_refs(repo, query, of) }
         .ChangeAll { repo, steps, turns } => .ChangedAll { repo: repo.clone(), turned: turns, report: patch.change_all(repo, steps) }
     }
     Report { id: e.id, gen: e.gen, outcome }
@@ -372,9 +377,8 @@ pub fn App.report(mut a: App, move r: Report) {
 /// the first one.
 priv fn App.start_next(mut a: App, repo: patch.RepoId, number: u64) {
     let file = a.draft.template.clone()
-    // Without what it said, the address of a blank one would ask what to start from.
-    let asks = a.store.issue_setup(repo) is .Some(s) && s.has_choices()
-    a.page = .NewIssue { repo: repo.clone(), template: if file.is_empty() && asks { patch.BLANK_TEMPLATE } else { file.clone() } }
+    let template = if a.page is .NewIssue { template: x, .. } { x.clone() } else { file.clone() }
+    a.page = .NewIssue { repo: repo.clone(), template }
     a.new_draft(repo.clone())
     a.draft.wants_more = true
     a.fill_draft(repo.clone(), file, patch.IssueFill {})
@@ -666,14 +670,28 @@ priv fn pickers(a: App, l: Look, repo: patch.RepoId, w: f32, mut v: ui.View<Do>)
             n
         }) { mut v => if d.issue_type is .Some(t) { v.row("chosen", ui.Box {}) { mut v => issue_type_pill(mut v, l, "t", t.name, t.color) } } else { say(mut v, "No type", regular(12.0), l.muted) } }
     }
-    issue_part(a, l, .Milestone, "Find a milestone…", mut v, { mut v =>
-        let n: u64 = 0
-        for m in meta.milestones {
-            if !std.text.ascii_lower_str(m.title).contains(low) { continue }
-            pick_row(mut v, l, n, d.milestone is .Some(x) && x.id == m.id, .Issue { act: .Milestone { milestone: m.clone() } }) { mut v => line(mut v, "n", m.title, medium(12.0), l.fg, .Fill) }
-            n += 1
+    let steps = open_statuses(meta)
+    if steps.len() > 0 {
+        issue_part(a, l, .Status, "Find a status…", mut v, { mut v =>
+            let n: u64 = 0
+            for s in steps {
+                if !std.text.ascii_lower_str(s.name).contains(low) { continue }
+                pick_row(mut v, l, n, d.status is .Some(x) && x.id == s.id, .Issue { act: .Status { status: s.clone() } }) { mut v =>
+                    status_dot(mut v, l, s)
+                    line(mut v, "n", s.name, medium(12.0), l.fg, .Fill)
+                }
+                n += 1
+            }
+            n
+        }) { mut v =>
+            if d.status is .Some(s) { v.row("chosen", ui.Box { gap: 8.0, align: .Center }) { mut v => status_dot(mut v, l, s); line(mut v, "n", s.name, bold(12.0), l.fg, .Fill) } } else { say(mut v, "Default status", regular(12.0), l.muted) }
         }
-        n
+    }
+    issue_part(a, l, .Milestone, "Find a milestone…", mut v, { mut v =>
+        // With those that GitHub found for what is typed.
+        let all = a.known_meta(repo)
+        let n = milestone_rows(mut v, l, [all.milestones.clone(), all.closed_milestones.clone()], low, { m => d.milestone is .Some(x) && x.id == m.id }) { m => .Issue { act: .Milestone { milestone: m.clone() } } }
+        n + find_rows(a, l, repo, mut v)
     }) { mut v => if d.milestone is .Some(m) { line(mut v, "chosen", m.title, bold(12.0), l.fg, .Fill) } else { say(mut v, "No milestone", regular(12.0), l.muted) } }
 }
 
