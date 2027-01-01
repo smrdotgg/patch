@@ -2,11 +2,15 @@
 /// commenting, editing, deleting, quoting, closing/reopening, and reacting.
 namespace patch
 
-priv const REACTION_GROUPS_FIELDS: str = "reactionGroups{content viewerHasReacted reactors{totalCount}}"
-priv const THREAD_COMMENT_FIELDS: str = "id author{...A} authorAssociation createdAt lastEditedAt editor{...A} body bodyHTML viewerCanUpdate viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}}"
-priv const DELETABLE_COMMENT_FIELDS: str = "id databaseId author{...A} authorAssociation createdAt lastEditedAt editor{...A} body bodyHTML isMinimized minimizedReason viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}}"
-priv const REVIEW_COMMENT_FIELDS: str = "id databaseId author{...A} authorAssociation state createdAt submittedAt lastEditedAt editor{...A} body bodyHTML isMinimized minimizedReason viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}}"
-priv const PULL_REVIEW_COMMENT_FIELDS: str = "id state author{...A} databaseId authorAssociation createdAt lastEditedAt editor{...A} body bodyHTML isMinimized minimizedReason viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}} pullRequestReview{state}"
+/// The first few who reacted come along, so that saying who did takes no request of its own.
+priv const REACTION_GROUPS_FIELDS: str = "reactionGroups{content viewerHasReacted reactors(first:10){totalCount nodes{...on User{login} ...on Bot{login} ...on Organization{login} ...on Mannequin{login}}}}"
+/// The same without names. A page of conversations may have 5000 comments, and naming who reacted to each would cost 51
+/// of the 5000 points that GitHub gives an hour instead of 1.
+priv const REACTION_COUNTS_FIELDS: str = "reactionGroups{content viewerHasReacted reactors{totalCount}}"
+priv const THREAD_COMMENT_FIELDS: str = "id author{...A} authorAssociation createdAt lastEditedAt editor{...A} body bodyHTML viewerCanUpdate viewerCanReact viewerDidAuthor $REACTION_GROUPS_FIELDS"
+priv const DELETABLE_COMMENT_FIELDS: str = "id databaseId author{...A} authorAssociation createdAt lastEditedAt editor{...A} body bodyHTML isMinimized minimizedReason viewerCanMinimize viewerCanUnminimize viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor $REACTION_GROUPS_FIELDS"
+priv const REVIEW_COMMENT_FIELDS: str = "id databaseId author{...A} authorAssociation state createdAt submittedAt lastEditedAt editor{...A} body bodyHTML isMinimized minimizedReason viewerCanMinimize viewerCanUnminimize viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor $REACTION_GROUPS_FIELDS"
+priv const PULL_REVIEW_COMMENT_FIELDS: str = "id state author{...A} databaseId authorAssociation createdAt lastEditedAt editor{...A} body bodyHTML isMinimized minimizedReason viewerCanMinimize viewerCanUnminimize viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor $REACTION_GROUPS_FIELDS pullRequestReview{state}"
 
 /// Converts raw Markdown into a Markdown blockquote (`> ` prefix on each line, `\r\n`/`\r`
 /// normalized to `\n`, blank lines as `>`, plus a trailing `\n\n`). Returns `""` when blank.
@@ -151,15 +155,47 @@ pub fn delete_comment(target: CommentTarget, id: str) needs { GitHub } fails { A
     fail fail_mutation(v, "GitHub didn't confirm deleting this comment.")
 }
 
-/// Closes an issue as completed or not planned and returns its updated state and viewer permissions.
-pub fn close_issue(issue_id: str, reason: CloseReason) -> ThreadStateUpdate needs { GitHub } fails { ApiError } {
+/// The node ID of the issue `number`, for another one to be closed as its duplicate. A pull request or a number that
+/// nobody has is refused, and so is `not`, which is the issue that is to be closed.
+pub fn find_issue_id(repo: RepoId, number: u64, not: str = "") -> str needs { GitHub } fails { ApiError } {
+    if number == 0 { fail .Refused { why: "Choose the issue that this one duplicates." } }
+    let v = ask(graph(repo, "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){issue(number:$number){id}}}")) catch {
+        ApiError.NotFound => fail .Refused { why: "There is no issue #$number in ${repo.slug()}." }
+        _ => ?
+    }
+    let id = text(v, "data.repository.issue.id").trim()
+    if id.is_empty() {
+        if at(v, "errors") is .Some(errs) && errs.is_array() && errs.len() > 0 {
+            let e = graphql_error(errs)
+            if !(e is .NotFound) { fail e }
+        }
+        fail .Refused { why: "There is no issue #$number in ${repo.slug()}." }
+    }
+    if id == not { fail .Refused { why: "An issue can't be a duplicate of itself." } }
+    id
+}
+
+/// Closes an issue and returns its updated state and viewer permissions. `duplicate_id` is the issue that it duplicates,
+/// which only `.Duplicate` has.
+pub fn close_issue(issue_id: str, reason: CloseReason, duplicate_id: str = "") -> ThreadStateUpdate needs { GitHub } fails { ApiError } {
     if issue_id.trim().is_empty() { fail .Refused { why: "Missing issue ID." } }
     let reason_str = match reason {
         .Completed => "COMPLETED"
         .NotPlanned => "NOT_PLANNED"
+        .Duplicate => "DUPLICATE"
     }
-    let query = "mutation($$issueId:ID!,$$reason:IssueClosedStateReason){closeIssue(input:{issueId:$$issueId,stateReason:$$reason}){issue{state stateReason viewerCanClose viewerCanReopen}}}"
-    let vars = "{\"issueId\":${quoted(issue_id)},\"reason\":${quoted(reason_str)}}"
+    if reason == .Duplicate && duplicate_id.trim().is_empty() { fail .Refused { why: "Choose the issue that this one duplicates." } }
+    let (query, vars): (str, str) = if reason == .Duplicate {
+        (
+            "mutation($$issueId:ID!,$$reason:IssueClosedStateReason,$$duplicateIssueId:ID){closeIssue(input:{issueId:$$issueId,stateReason:$$reason,duplicateIssueId:$$duplicateIssueId}){issue{state stateReason viewerCanClose viewerCanReopen}}}",
+            "{\"issueId\":${quoted(issue_id)},\"reason\":${quoted(reason_str)},\"duplicateIssueId\":${quoted(duplicate_id)}}",
+        )
+    } else {
+        (
+            "mutation($$issueId:ID!,$$reason:IssueClosedStateReason){closeIssue(input:{issueId:$$issueId,stateReason:$$reason}){issue{state stateReason viewerCanClose viewerCanReopen}}}",
+            "{\"issueId\":${quoted(issue_id)},\"reason\":${quoted(reason_str)}}",
+        )
+    }
     let v = mutate_raw(query, vars)?
     if at(v, "data.closeIssue.issue") is .Some(node) && read_thread_state_update(node) is .Some(upd) {
         return upd
@@ -339,6 +375,67 @@ pub fn update_subscription(subscribable_id: str, subscribe: bool) needs { GitHub
     let v = mutate_raw(query, "{\"id\":${quoted(subscribable_id)},\"state\":${quoted(if subscribe { "SUBSCRIBED" } else { "UNSUBSCRIBED" })}}")?
     if at(v, "data.updateSubscription.subscribable") is .Some(node) && node.is_object() { return }
     fail fail_mutation(v, "GitHub didn't return the updated subscription.")
+}
+
+/// Lets only those who can write to the repository comment on a thread.
+pub fn lock_thread(id: str, reason: LockReason) needs { GitHub } fails { ApiError } {
+    if id.trim().is_empty() { fail .Refused { why: "Missing thread ID." } }
+    let why = if reason == .None { "null" } else { quoted(reason.api()) }
+    let v = mutate_raw("mutation($$id:ID!,$$reason:LockReason){lockLockable(input:{lockableId:$$id,lockReason:$$reason}){lockedRecord{locked activeLockReason}}}", "{\"id\":${quoted(id)},\"reason\":$why}")?
+    if at(v, "data.lockLockable.lockedRecord") is .Some(node) && flag(node, "locked") { return }
+    fail fail_mutation(v, "GitHub didn't confirm locking this conversation.")
+}
+
+pub fn unlock_thread(id: str) needs { GitHub } fails { ApiError } {
+    if id.trim().is_empty() { fail .Refused { why: "Missing thread ID." } }
+    let v = mutate_raw("mutation($$id:ID!){unlockLockable(input:{lockableId:$$id}){unlockedRecord{locked}}}", "{\"id\":${quoted(id)}}")?
+    if at(v, "data.unlockLockable.unlockedRecord") is .Some(node) && has(node, "locked") && !flag(node, "locked") { return }
+    fail fail_mutation(v, "GitHub didn't confirm unlocking this conversation.")
+}
+
+/// Pins an issue to the top of the repository's list, or takes it from there.
+pub fn set_issue_pinned(id: str, pinned: bool) needs { GitHub } fails { ApiError } {
+    if id.trim().is_empty() { fail .Refused { why: "Missing issue ID." } }
+    let name = if pinned { "pinIssue" } else { "unpinIssue" }
+    let v = mutate_raw("mutation($$issueId:ID!){$name(input:{issueId:$$issueId}){issue{isPinned}}}", "{\"issueId\":${quoted(id)}}")?
+    if at(v, "data.$name.issue") is .Some(node) && has(node, "isPinned") && flag(node, "isPinned") == pinned { return }
+    fail fail_mutation(v, if pinned { "GitHub didn't confirm pinning this issue." } else { "GitHub didn't confirm unpinning this issue." })
+}
+
+/// Gives an issue a type, or none.
+pub fn set_issue_type(id: str, type_id: Option<str>) needs { GitHub } fails { ApiError } {
+    if id.trim().is_empty() { fail .Refused { why: "Missing issue ID." } }
+    let to = if type_id is .Some(x) { quoted(x) } else { "null" }
+    let v = mutate_raw("mutation($$issueId:ID!,$$issueTypeId:ID){updateIssueIssueType(input:{issueId:$$issueId,issueTypeId:$$issueTypeId}){issue{issueType{id}}}}", "{\"issueId\":${quoted(id)},\"issueTypeId\":$to}")?
+    if at(v, "data.updateIssueIssueType.issue") is .Some(node) && node.is_object() { return }
+    fail fail_mutation(v, "GitHub didn't return the updated issue type.")
+}
+
+priv const KEPT: str = "isMinimized minimizedReason viewerCanMinimize viewerCanUnminimize"
+
+/// Hides a comment from everyone for a reason, or shows it again without one.
+pub fn set_comment_hidden(id: str, reason: Option<HideReason>) -> HiddenState needs { GitHub } fails { ApiError } {
+    if id.trim().is_empty() { fail .Refused { why: "Missing comment ID." } }
+
+    let (query, vars, path): (str, str, str) = if reason is .Some(r) {
+        (
+            "mutation($$subjectId:ID!,$$classifier:ReportedContentClassifiers!){minimizeComment(input:{subjectId:$$subjectId,classifier:$$classifier}){minimizedComment{$KEPT}}}",
+            "{\"subjectId\":${quoted(id)},\"classifier\":${quoted(r.api())}}",
+            "data.minimizeComment.minimizedComment",
+        )
+    } else {
+        (
+            "mutation($$subjectId:ID!){unminimizeComment(input:{subjectId:$$subjectId}){unminimizedComment{$KEPT}}}",
+            "{\"subjectId\":${quoted(id)}}",
+            "data.unminimizeComment.unminimizedComment",
+        )
+    }
+    let v = mutate_raw(query, vars)?
+    if at(v, path) is .Some(node) && has(node, "isMinimized") {
+        let on = flag(node, "isMinimized")
+        return HiddenState { is_minimized: on, reason: if on { text(node, "minimizedReason") } else { "" }, can_minimize: flag(node, "viewerCanMinimize"), can_unminimize: flag(node, "viewerCanUnminimize") }
+    }
+    fail fail_mutation(v, if reason is .Some(_) { "GitHub didn't confirm hiding this comment." } else { "GitHub didn't confirm showing this comment." })
 }
 
 /// Runs a workflow run again: all of it, or only what failed.

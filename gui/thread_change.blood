@@ -18,13 +18,18 @@ pub enum ThreadChange {
     Milestone { to: Option<patch.MilestoneRef> }
     Reviewers { add: Vec<str>, remove: Vec<str> }
     Subscribe { on: bool }
+    Type { to: Option<patch.IssueType> }
+    /// Lets only those who can write to the repository comment, or everyone again. `reason` is for the first.
+    Lock { on: bool, reason: patch.LockReason }
+    /// Keeps an issue at the top of the repository's list, or no longer.
+    Pin { on: bool }
     /// Runs the jobs of a workflow run again.
     Rerun { run: u64, failed_only: bool }
 }
 
 /// Where on the page a change is made, which is where it says what went wrong. Each makes one at a time.
 @derive(Copy, Eq, Show)
-pub enum ThreadPart { Merge, Title, Reviewers, Assignees, Labels, Milestone, Notifications, Checks }
+pub enum ThreadPart { Merge, Title, Reviewers, Assignees, Labels, Type, Milestone, Notifications, Checks, Lock, Pin }
 
 /// The name of its section beside the conversation, for those that have one.
 pub fn ThreadPart.label(p: ThreadPart) -> str {
@@ -37,6 +42,9 @@ pub fn ThreadPart.label(p: ThreadPart) -> str {
         .Milestone => "Milestone"
         .Notifications => "Notifications"
         .Checks => "Checks"
+        .Type => "Type"
+        .Lock => "Lock"
+        .Pin => "Pin"
     }
 }
 
@@ -74,6 +82,8 @@ pub struct ThreadForm {
     pub polls: u64 = 0
     /// The heads with what their checks came to that the thread was asked for again after.
     pub settled: Vec<str> = []
+    /// Why the conversation is about to be locked.
+    pub lock_reason: patch.LockReason = patch.LockReason.None
 }
 
 /// What was chosen in an open list, and for each whether the thread is to have it. That holds also when the thread
@@ -93,6 +103,9 @@ pub fn ThreadChange.part(c: ThreadChange) -> ThreadPart {
         .Reviewers { .. } => .Reviewers
         .Subscribe { .. } => .Notifications
         .Rerun { .. } => .Checks
+        .Type { .. } => .Type
+        .Lock { .. } => .Lock
+        .Pin { .. } => .Pin
     }
 }
 
@@ -110,6 +123,9 @@ priv fn ThreadChange.failed(c: ThreadChange) -> str {
         .Reviewers { .. } => "Couldn't change the reviewers"
         .Subscribe { on } => if on { "Couldn't subscribe" } else { "Couldn't unsubscribe" }
         .Rerun { .. } => "Couldn't re-run the jobs"
+        .Type { .. } => "Couldn't change the type"
+        .Lock { on, .. } => if on { "Couldn't lock the conversation" } else { "Couldn't unlock the conversation" }
+        .Pin { on } => if on { "Couldn't pin the issue" } else { "Couldn't unpin the issue" }
     }
 }
 
@@ -127,6 +143,9 @@ pub fn run_change(at: Place, subject: str, change: ThreadChange) -> Outcome need
         .Reviewers { add, remove } => try patch.set_pull_reviewers(at.repo, at.number, add, remove)
         .Subscribe { on } => try patch.update_subscription(subject, on)
         .Rerun { run, failed_only } => try patch.rerun_jobs(at.repo, run, failed_only)
+        .Type { to } => try patch.set_issue_type(subject, if to is .Some(x) { .Some(x.id.clone()) } else { .None })
+        .Lock { on, reason } => if on { try patch.lock_thread(subject, reason) } else { try patch.unlock_thread(subject) }
+        .Pin { on } => try patch.set_issue_pinned(subject, on)
     }
     .Changed { at: at.clone(), change: change.clone(), result }
 }
@@ -201,7 +220,7 @@ pub fn App.save_title(mut a: App) {
 
 /// Which part of a thread a list is for, if any.
 pub fn Menu.part(m: Menu) -> Option<ThreadPart> {
-    match m { .Reviewers => .Some(.Reviewers), .Assignees => .Some(.Assignees), .Labels => .Some(.Labels), .Milestone => .Some(.Milestone), _ => .None }
+    match m { .Reviewers => .Some(.Reviewers), .Assignees => .Some(.Assignees), .Labels => .Some(.Labels), .Milestone => .Some(.Milestone), .Type => .Some(.Type), _ => .None }
 }
 
 /// Whether the person may change a part of a thread. Only those who triage have a say in milestones, as in labels.
@@ -210,15 +229,20 @@ pub fn can_pick(t: patch.Thread, part: ThreadPart) -> bool {
         .Reviewers => t.can_assign && t.pull is .Some(_) && t.state is .Open | .Draft
         .Assignees => t.can_assign
         .Labels | .Milestone => t.can_label
+        .Type => t.can_type && t.pull is .None
         _ => false
     }
 }
+
+/// Whether the person may lock the conversation, and pin it when it is an issue. GitHub has no field that says so.
+pub fn App.can_moderate(a: App, repo: patch.RepoId, t: patch.Thread) -> bool { patch.can_write(t.permission) && !t.id.is_empty() && !a.is_archived(repo) }
 
 /// Whether the open menu, one of those that change a thread, is drawn.
 pub fn App.change_menu_visible(a: App) -> bool {
     let .Thread { repo, number, tab: .Talk, .. } = a.page else { return false }
     let .Some(t) = a.store.thread(repo, number) else { return false }
     if a.menu == .MergeMethod { return a.merge_offer(repo, t) is .Some(o) && o.methods.len() > 1 && !a.form.merging && !o.is_busy }
+    if a.menu == .Lock { return a.can_moderate(repo, t) && !t.locked && a.changing(repo, number, .Lock) is .None }
     if a.menu.part() is .Some(part) { can_pick(t, part) && a.changing(repo, number, part) is .None } else { false }
 }
 
@@ -232,6 +256,7 @@ priv fn had(t: patch.Thread, part: ThreadPart) -> Vec<str> {
         .Assignees => [x.login.clone() for x in t.assignees]
         .Labels => [x.name.clone() for x in t.labels]
         .Milestone => if t.milestone.is_empty() { [] } else { [t.milestone.clone()] }
+        .Type => if t.issue_type.is_empty() { [] } else { [t.issue_type.clone()] }
         _ => []
     }
 }
@@ -250,6 +275,7 @@ pub fn App.picked(a: App, repo: patch.RepoId, t: patch.Thread, part: ThreadPart)
     if a.changing(repo, t.number, part) is .Some(c) {
         match c {
             .Milestone { to } => return if to is .Some(m) { [m.title.clone()] } else { [] }
+            .Type { to } => return if to is .Some(x) { [x.name.clone()] } else { [] }
             .Reviewers { add, remove } | .Assignees { add, remove } | .Labels { add, remove } => apply(mut out, add, remove)
             _ => {}
         }
@@ -284,6 +310,16 @@ pub fn App.pick_milestone(mut a: App, m: patch.MilestoneRef) {
     let .Some(t) = a.store.thread(at.repo, at.number) else { return }
     let is_on = t.milestone == m.title
     a.change(at, .Milestone { to: if is_on { .None } else { .Some(m.clone()) } })
+}
+
+/// The same with what kind of issue it is.
+pub fn App.pick_type(mut a: App, kind: patch.IssueType) {
+    if a.picks.menu != .Type { return }
+    let .Some(at) = std.mem.replace(mut a.picks, Picks {}).at else { return }
+    a.set_menu(.None)
+    let .Some(t) = a.store.thread(at.repo, at.number) else { return }
+    let is_on = t.issue_type == kind.name
+    a.change(at, .Type { to: if is_on { .None } else { .Some(kind.clone()) } })
 }
 
 /// Sends what was picked in a list that closes.
@@ -331,6 +367,22 @@ pub fn App.shown_reviewers(a: App, repo: patch.RepoId, t: patch.Thread) -> Vec<p
 }
 
 pub fn App.set_subscribed(mut a: App, on: bool) { if a.open_thread() is .Some(at) { a.change(at, .Subscribe { on }) } }
+
+/// Locks the conversation for the reason that was chosen, or unlocks it.
+pub fn App.set_locked(mut a: App, on: bool) {
+    let .Some(at) = a.open_thread() else { return }
+    let .Some(t) = a.store.thread(at.repo, at.number) else { return }
+    if !a.can_moderate(at.repo, t) || t.locked == on { return }
+    let reason = a.form.lock_reason
+    a.set_menu(.None)
+    a.change(at, .Lock { on, reason })
+}
+
+pub fn App.set_pinned(mut a: App, on: bool) {
+    let .Some(at) = a.open_thread() else { return }
+    let .Some(t) = a.store.thread(at.repo, at.number) else { return }
+    if a.can_moderate(at.repo, t) && t.pull is .None && t.pinned != on { a.change(at, .Pin { on }) }
+}
 
 pub fn App.rerun(mut a: App, run: u64, failed_only: bool) { if a.open_thread() is .Some(at) { a.change(at, .Rerun { run, failed_only }) } }
 
@@ -645,6 +697,17 @@ pub fn App.report_change(mut a: App, id: u64, at: Place, change: ThreadChange, r
             }
         }
         .Subscribe { on } => { let _ = a.store.change_thread(at.repo, at.number, false) { mut t => t.subscription = .Some(if on { .Subscribed } else { .Unsubscribed }) } }
+        .Type { to } => {
+            let _ = a.store.change_thread(at.repo, at.number, false) { mut t =>
+                t.issue_type = if to is .Some(x) { x.name.clone() } else { "" }
+                t.issue_type_color = if to is .Some(x) { x.color.clone() } else { "" }
+            }
+        }
+        .Lock { on, reason } => {
+            if is_mine { a.form.lock_reason = .None }
+            let _ = a.store.change_thread(at.repo, at.number, false) { mut t => t.locked = on; t.lock_reason = if on { reason.api() } else { "" } }
+        }
+        .Pin { on } => { let _ = a.store.change_thread(at.repo, at.number, false) { mut t => t.pinned = on } }
         .Rerun { run, failed_only } => {
             // GitHub has them as they were for a moment longer. That they wait now has them asked for again soon.
             a.store.requeue_checks(at.repo, at.number, run, failed_only)

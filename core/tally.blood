@@ -1,0 +1,90 @@
+/// Events that say one thing together: someone who sets three labels in a row makes three events, and GitHub's page has
+/// one line for them.
+namespace patch
+
+/// Events further apart than this, in seconds, aren't one.
+pub const TALLY_WINDOW: i64 = 300
+
+/// A run of events that reads as one. `first` is where it starts in `Store.each_event`, and there are `n` of them, one
+/// right after the other. `at` is when the last of them happened.
+pub struct TallyRun { pub first: u64, pub n: u64, pub by: Actor, pub at: i64, pub text: Vec<Inline> }
+
+/// What it is laid out as. It may still grow when more of the timeline comes, and reads differently then.
+pub fn TallyRun.key(r: TallyRun) -> str { "e${r.first}+${r.n}" }
+
+/// A run that is still being read.
+priv struct Open { first: u64, by: Actor, from: i64, at: i64, items: Vec<Tally> }
+
+/// The runs of two events or more in a thread, in order. An event that isn't in one stands for itself.
+pub fn Store.tally_runs(s: Store, repo: RepoId, number: u64) -> Vec<TallyRun> {
+    let out: Vec<TallyRun> = []
+    let open: Option<Open> = .None
+    s.each_event(repo, number) { i, e =>
+        if e is .Note { by, at, tally: .Some(x), .. } {
+            if open is .Some(o) && o.takes(by, at, x) {
+                let items = o.items.clone()
+                items.push(x.clone())
+                open = .Some(Open { first: o.first, by: o.by.clone(), from: o.from, at, items: move items })
+                return
+            }
+            close_run(mut out, open)
+            open = .Some(Open { first: i, by: by.clone(), from: at, at, items: [x.clone()] })
+            return
+        }
+        close_run(mut out, open)
+        open = .None
+    }
+    close_run(mut out, open)
+    out
+}
+
+/// Whether another event goes on with what the run says. Nobody knows who a ghost was, so two of them may be two people.
+priv fn Open.takes(o: Open, by: Actor, at: i64, x: Tally) -> bool {
+    let who = std.text.ascii_lower_str(by.login)
+    if who.is_empty() || who == "ghost" || who != std.text.ascii_lower_str(o.by.login) { return false }
+    if at < o.from || at - o.from > TALLY_WINDOW { return false }
+    (o.items[0] is .Label { .. }) == (x is .Label { .. })
+}
+
+priv fn close_run(mut out: Vec<TallyRun>, open: Option<Open>) {
+    let .Some(o) = open else { return }
+    if o.items.len() < 2 { return }
+    out.push(TallyRun { first: o.first, n: o.items.len(), by: o.by.clone(), at: o.at, text: tally_words(o.by, o.items) })
+}
+
+/// `added the bug and ui labels and removed the wip label`, or `assigned bob and carol`.
+priv fn tally_words(by: Actor, items: Vec<Tally>) -> Vec<Inline> {
+    let s = Say {}
+    for add in [true, false] {
+        let some: Vec<Inline> = []
+        let seen: Set<str> = Set.new()
+        let own = false
+        let labels = false
+        for x in items {
+            match x {
+                .Label { add: on, name, color } => if on == add {
+                    labels = true
+                    if seen.insert(name.clone()) { some.push(.Chip { name: name.clone(), color }) }
+                }
+                .Assignee { add: on, who } => if on == add && seen.insert(std.text.ascii_lower_str(who.login)) {
+                    if std.text.ascii_lower_str(who.login) == std.text.ascii_lower_str(by.login) { own = true; continue }
+                    let one = Say {}
+                    one.actor_link(who)
+                    for p in one.text { some.push(p.clone()) }
+                }
+            }
+        }
+        if some.is_empty() && !own { continue }
+        if !s.text.is_empty() { s.plain(" and ") }
+        if own { s.plain(if add { "self-assigned this" } else { "removed their assignment" }); if !some.is_empty() { s.plain(" and ") } }
+        if some.is_empty() { continue }
+        s.plain(if labels { if add { "added the " } else { "removed the " } } else if add { "assigned " } else { "unassigned " })
+        let n = some.len()
+        for i in 0..n {
+            if i > 0 { s.plain(if i + 1 < n { ", " } else if n > 2 { ", and " } else { " and " }) }
+            s.text.push(some[i].clone())
+        }
+        if labels { s.plain(if n == 1 { " label" } else { " labels" }) }
+    }
+    s.text
+}
