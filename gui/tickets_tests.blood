@@ -310,7 +310,6 @@ test "the filters that are about the person stay with pull requests on their tab
         for c in [("Everything assigned to you", "assignee:@me"), ("Everything mentioning you", "mentions:@me"), ("Everything involving you", "involves:@me"), ("Your review requests", "review-requested:@me"), ("Your pull requests", "author:@me"), ("Open pull requests", ""), ("Closed", "")] {
             // Also where the search was for both.
             for from in [at(true, "x"), patch.Page.Tickets { repo: repo(), pulls: true, mixed: true, search: "x", page: 2 }] {
-                if c.0 == "Closed" && from is .Tickets { mixed: true, .. } { continue }
                 let d = open(from, World { list: [pull(1)] }, w)
                 d.click("find/Filters/b")
                 d.choose("find/Filters", c.0)
@@ -320,7 +319,8 @@ test "the filters that are about the person stay with pull requests on their tab
                 need(d.asks.any { k => k == patch.Query.Tickets { repo: repo(), pulls: true, search: want.clone(), page: 1 }.key() }, "asked for only pull requests: ${std.text.join(d.asks, "; ")}")
                 assert d.has("find/new") && d.says("find/new", "New pull request")
                 // It is ticked there.
-                if c.0 != "Closed" { d.click("find/Filters/b"); assert d.a.choices(.Presets).any({ x => x.name == c.0 && x.state == 1 }) }
+                d.click("find/Filters/b")
+                assert d.a.choices(.Presets).any { x => x.name == c.0 && x.state == 1 }
             }
         }
     }
@@ -468,23 +468,53 @@ test "issues aren't archived, also not along with pull requests" {
     assert !d.says("$p/menu", "Archived")
 }
 
+/// A pull request with `n` checks on the commit `c<number>`.
+fn checked(number: u64, check: patch.Check, good: u64, n: u64) -> patch.Ticket { patch.Ticket { check, checks: n, checks_good: good, checks_oid: "c$number", ..pull(number) } }
+
 test "a list counts only the latest runs once it knows them, and doesn't wait for that" {
-    let runs = patch.Ticket { check: .Passed, checks: 40, checks_good: 40, ..pull(1) }
-    let d = open(at(true), World { list: [runs.clone(), patch.Ticket { check: .Failed, checks: 50, checks_good: 47, ..pull(2) }, patch.Ticket { check: .Passed, checks: 707, checks_good: 707, ..pull(3) }, patch.Ticket { check: .Passed, checks: 1, checks_good: 1, ..pull(4) }] })
+    let runs = checked(1, .Passed, 40, 40)
+    let d = open(at(true), World { list: [runs.clone(), checked(2, .Failed, 47, 50), checked(3, .Passed, 707, 707), checked(4, .Passed, 1, 1)] })
     let asked = [k.clone() for k in d.asks if k.starts_with("ticket-checks")]
-    need(asked == ["ticket-checks a/b PR_1 40/40 Success\nPR_2 47/50 Failure"], std.text.join(asked, ";"))
+    need(asked == ["ticket-checks a/b PR_1 c1 40/40 Success\nPR_2 c2 47/50 Failure"], std.text.join(asked, ";"))
     assert d.says("list/0/t/about", "40/40") && d.says("list/1/t/about", "47/50")
-    let counts: Map<str, (u64, u64)> = Map.new()
-    counts.insert("PR_1", (21, 21))
-    counts.insert("PR_2", (16, 19))
+    let counts: Map<str, patch.ListedChecks> = Map.new()
+    counts.insert("PR_1", patch.ListedChecks { oid: "c1", state: .Passed, good: 21, all: 21 })
+    counts.insert("PR_2", patch.ListedChecks { oid: "c2", state: .Failed, good: 16, all: 19 })
     d.a.land(patch.Landed { key: asked[0].clone(), result: .Ok(.TicketChecks { counts }) })
     d.show()
     for x in [(0u64, "21/21"), (1, "16/19"), (2, "707/707"), (3, "1/1")] { need(d.says("list/${x.0}/t/about", x.1), x.1) }
-    // A list with other counts asks anew.
-    d.world.list = [patch.Ticket { checks: 41, ..runs }]
-    d.a.act(.Refresh)
-    d.load()
-    assert d.asks.any { k => k == "ticket-checks a/b PR_1 40/41 Success" }
+    // A list with other counts asks anew, and so does one with the same counts of another commit.
+    for (t, says) in [(patch.Ticket { checks: 41, ..runs.clone() }, "c1 40/41"), (patch.Ticket { checks_oid: "c9", ..runs.clone() }, "c9 40/40")] {
+        d.world.list = [t.clone()]
+        d.a.act(.Refresh)
+        d.load()
+        need(d.asks.any { k => k == "ticket-checks a/b PR_1 $says Success" }, says)
+        // Until that is there nothing of the other commit shows.
+        assert !d.says("list/0/t/about", "21/21")
+    }
+}
+
+test "counts of another commit than the list's, or of another moment, aren't put beside its sign" {
+    for (oid, state, says) in [("c1", patch.Check.Passed, "21/21"), ("c2", .Passed, "40/40"), ("", .Passed, "40/40"), ("c1", .Failed, "40/40"), ("c1", .Running, "40/40")] {
+        let d = open(at(true), World { list: [checked(1, .Passed, 40, 40)] })
+        let counts: Map<str, patch.ListedChecks> = Map.new()
+        counts.insert("PR_1", patch.ListedChecks { oid: oid.clone(), state, good: 21, all: 21 })
+        d.a.land(patch.Landed { key: "ticket-checks a/b PR_1 c1 40/40 Success", result: .Ok(.TicketChecks { counts }) })
+        d.show()
+        need(d.says("list/0/t/about", says) && (says == "21/21" || !d.says("list/0/t/about", "21/21")), "$oid ${state.word()}")
+    }
+    // A list that doesn't say which commit it is about asks for nothing that it couldn't compare.
+    let d = open(at(true), World { list: [patch.Ticket { checks_oid: "", ..checked(1, .Passed, 40, 40) }] })
+    assert !d.asks.any { k => k.starts_with("ticket-checks") } && d.says("list/0/t/about", "40/40")
+}
+
+test "checks that GitHub still waits for never say that all went well" {
+    for (check, good, all, says) in [(patch.Check.Running, 5u64, 5u64, ""), (.Queued, 5, 5, ""), (.Failed, 5, 5, ""), (.Running, 4, 5, "4/5"), (.Passed, 5, 5, "5/5")] {
+        let d = open(at(true), World { list: [checked(1, check, good, all)] })
+        assert d.a.listed_checks(checked(1, check, good, all)) == (if says.is_empty() { (0u64, 0u64) } else { (good, all) })
+        need(!d.says("list/0/t/about", "5/5") || says == "5/5", "${check.word()} $good/$all")
+        assert says.is_empty() || d.says("list/0/t/about", says)
+    }
 }
 
 test "merged pull requests can't be reopened" {

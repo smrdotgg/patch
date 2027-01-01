@@ -100,7 +100,10 @@ test "a comparison says which commits and files differ" {
     let (_, same) = ask(.Compare { repo: repo(), base: "main", head: "main" }, [said("identical", 0, 0, "", "")])
     assert same is .Ok(.Comparison { comparison }) && comparison.status == .Identical && comparison.commits.len() == 0
     let (_, older) = ask(.Compare { repo: repo(), base: "main", head: "old" }, [said("behind", 0, 4, "", "")])
-    assert older is .Ok(.Comparison { comparison }) && comparison.status == .Behind && comparison.behind == 4
+    assert older is .Ok(.Comparison { comparison }) && comparison.status == .Behind && comparison.behind == 4 && comparison.merge_base.is_empty()
+    // Where the two parted, once the base has gone on.
+    let (_, apart) = ask(.Compare { repo: repo(), base: "main", head: "x" }, ["{\"merge_base_commit\":{\"sha\":\"left1234\"},${said("diverged", 1, 3, "", "")[1..]}"])
+    assert apart is .Ok(.Comparison { comparison }) && comparison.status == .Diverged && comparison.merge_base == "left1234"
     let (_, odd) = ask(.Compare { repo: repo(), base: "main", head: "x" }, ["{}"])
     assert odd is .Err(.Refused { .. })
 }
@@ -337,8 +340,8 @@ test "the answers about a comparison come back from the disk as they were" {
 }
 
 /// A check as GitHub lists it: its name, how it ended, the run it is of, the workflow and what started that.
-fn a_check(name: str, run: u64, ended: str = "SUCCESS", workflow: u64 = 1, event: str = "push") -> str {
-    "{\"__typename\":\"CheckRun\",\"name\":\"$name\",\"status\":\"COMPLETED\",\"conclusion\":\"$ended\",\"startedAt\":null,\"checkSuite\":{\"app\":{\"name\":\"GitHub Actions\"},\"workflowRun\":{\"databaseId\":$run,\"event\":\"$event\",\"workflow\":{\"databaseId\":$workflow,\"name\":\"CI\"}}}}"
+fn a_check(name: str, run: u64, ended: str = "SUCCESS", workflow: u64 = 1, event: str = "push", need: bool = false) -> str {
+    "{\"__typename\":\"CheckRun\",\"name\":\"$name\",\"status\":\"${if ended.is_empty() { "IN_PROGRESS" } else { "COMPLETED" }}\",\"conclusion\":${if ended.is_empty() { "null" } else { "\"$ended\"" }},\"isRequired\":$need,\"startedAt\":null,\"checkSuite\":{\"app\":{\"name\":\"GitHub Actions\"},\"workflowRun\":{\"databaseId\":$run,\"event\":\"$event\",\"workflow\":{\"databaseId\":$workflow,\"name\":\"CI\"}}}}"
 }
 
 test "the checks of a list are counted without the runs that others came after" {
@@ -350,19 +353,34 @@ test "the checks of a list are counted without the runs that others came after" 
         ("FAILURE", false, [a_check("build", 5), a_check("build", 6, "FAILURE"), a_check("docs", 6, "SKIPPED"), "{\"__typename\":\"StatusContext\",\"context\":\"cla\",\"state\":\"SUCCESS\"}"], .Some((2, 3))),
         // GitHub says that it failed, which only the earlier run tells why.
         ("FAILURE", false, [a_check("old", 5, "FAILURE"), a_check("build", 6)], .Some((1, 2))),
+        // One that the rules need and that failed stays, also beside what else failed, until one that they need comes after it.
+        ("FAILURE", false, [a_check("gate", 5, "FAILURE", 1, "push", true), a_check("old", 5, "FAILURE"), a_check("build", 6), a_check("extra", 6, "FAILURE")], .Some((1, 3))),
+        ("FAILURE", false, [a_check("gate", 5, "FAILURE", 1, "push", true), a_check("gate", 6), a_check("extra", 6, "FAILURE")], .Some((1, 3))),
+        ("SUCCESS", false, [a_check("gate", 5, "FAILURE", 1, "push", true), a_check("gate", 6, "SUCCESS", 1, "push", true)], .Some((1, 1))),
+        ("SUCCESS", false, [a_check("gate", 5, "SUCCESS", 1, "push", true), a_check("build", 6)], .Some((1, 1))),
+        // What still runs is among them, also in an earlier run.
+        ("PENDING", false, [a_check("build", 5), a_check("lint", 5, "")], .Some((1, 2))),
+        ("PENDING", false, [a_check("slow", 5, ""), a_check("build", 6), a_check("lint", 6)], .Some((2, 3))),
+        // GitHub waits for one that isn't there yet, or has another reason that isn't here: there is no saying that all went well.
+        ("PENDING", false, [a_check("build", 5), a_check("lint", 5)], .None),
+        ("EXPECTED", false, [a_check("build", 5)], .None),
+        ("FAILURE", false, [a_check("build", 5)], .None),
         // More than GitHub gives at once can't be counted, and nothing isn't counted.
         ("SUCCESS", true, [a_check("build", 5)], .None),
         ("SUCCESS", false, [], .None),
     ]
     for (state, more, list, want) in cases {
-        let q = patch.Query.TicketChecks { repo: repo(), pulls: [("PR_1", "4/4 Success"), ("PR_2", "")] }
-        let answer = "{\"data\":{\"nodes\":[{\"id\":\"PR_1\",\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"$state\",\"contexts\":{\"pageInfo\":{\"hasNextPage\":$more},\"nodes\":[${std.text.join(list, ",")}]}}}}]}},{\"id\":\"PR_2\",\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":null}}]}},null]}}"
+        let q = patch.Query.TicketChecks { repo: repo(), pulls: [("PR_1", "c1 4/4 Success"), ("PR_2", "")] }
+        let answer = "{\"data\":{\"p0\":{\"commits\":{\"nodes\":[{\"commit\":{\"oid\":\"c1\",\"statusCheckRollup\":{\"state\":\"$state\",\"contexts\":{\"pageInfo\":{\"hasNextPage\":$more},\"nodes\":[${std.text.join(list, ",")}]}}}}]}},\"p1\":{\"commits\":{\"nodes\":[{\"commit\":{\"oid\":\"c2\",\"statusCheckRollup\":null}}]}}}}"
         let (asked, got) = ask(q, [answer])
-        assert asked.len() == 1 && asked[0].contains("nodes(ids:[\"PR_1\",\"PR_2\"])")
+        // Whether one is needed is another question for each pull request.
+        assert asked.len() == 1 && asked[0].contains("p0:node(id:\"PR_1\")") && asked[0].contains("p1:node(id:\"PR_2\")") && asked[0].split("isRequired(pullRequestId:\"PR_1\")").len() == 3 && asked[0].split("isRequired(pullRequestId:\"PR_2\")").len() == 3 && asked[0].contains("commit{oid ")
         let .Ok(.TicketChecks { counts }) = got else { assert false; return }
-        assert counts.lookup("PR_1") == want && counts.lookup("PR_2") is .None
+        let found = if counts.lookup("PR_1") is .Some(n) { assert n.oid == "c1" && n.state == patch.Check.read(state, ""); Option.Some((n.good, n.all)) } else { Option<(u64, u64)>.None }
+        if found != want { std.r#test.fail_msg("$state: $found for $want in ${std.text.join(list, " ")}") }
+        assert counts.lookup("PR_2") is .None
     }
     // It is another question once the list says something else of them.
-    let (one, two) = (patch.Query.TicketChecks { repo: repo(), pulls: [("PR_1", "1/2 Running")] }.key(), patch.Query.TicketChecks { repo: repo(), pulls: [("PR_1", "2/2 Success")] }.key())
+    let (one, two) = (patch.Query.TicketChecks { repo: repo(), pulls: [("PR_1", "c1 1/2 Running")] }.key(), patch.Query.TicketChecks { repo: repo(), pulls: [("PR_1", "c1 2/2 Success")] }.key())
     assert one != two && one.starts_with("ticket-checks a/b ")
 }
