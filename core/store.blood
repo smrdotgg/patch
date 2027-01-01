@@ -1404,6 +1404,7 @@ pub fn Store.requeue_checks(mut s: Store, repo: RepoId, number: u64, run: u64, f
     let .Some(ans) = s.answers.remove(key) else { return }
     let next: Answer = match move ans {
         .Checks { checks, is_cut } => {
+            // Those that come after it are left as they are: GitHub is asked again soon.
             for c in mut checks { if c.run == run && (!failed_only || c.check is .Failed | .Cancelled) { c.check = .Queued; c.about = ""; c.started = 0; c.ended = 0 } }
             .Checks { checks: move checks, is_cut }
         }
@@ -2157,6 +2158,17 @@ pub fn Store.issue_meta(s: Store, repo: RepoId) -> Option<view IssueMeta> {
     if a is .IssueMeta { meta } { .Some(meta) } else { .None }
 }
 
+/// What GitHub found of one kind, or nothing until it did.
+pub fn Store.found_meta(s: Store, repo: RepoId, kind: MetaKind, words: str) -> Option<view IssueMeta> {
+    let .Some(a) = s.look(.FindMeta { repo: repo.clone(), kind, words: words.clone() }) else { return .None }
+    if a is .IssueMeta { meta } { .Some(meta) } else { .None }
+}
+
+pub fn Store.stack(s: Store, repo: RepoId, number: u64) -> Option<view Vec<StackEntry>> {
+    let .Some(a) = s.look(.Stack { repo: repo.clone(), number }) else { return .None }
+    if a is .Stack { entries } { .Some(entries) } else { .None }
+}
+
 pub fn Store.ticket_refs(s: Store, repo: RepoId) -> Option<view Vec<TicketRef>> {
     let .Some(a) = s.look(.TicketRefs { repo: repo.clone() }) else { return .None }
     if a is .TicketRefs { items } { .Some(items) } else { .None }
@@ -2588,10 +2600,65 @@ pub fn Store.each_file(s: Store, page: Page, f: FileDiff -> () from { f }) {
     }
 }
 
+/// Everything that is known of a commit's checks: the answer to `q`, and those to the questions after it as far as they
+/// were asked. `rollup` counts all of them when some aren't here, and `next` is the question for those.
+pub struct CheckList { pub checks: Vec<CheckRun>, pub is_cut: bool, pub rollup: Option<Rollup>, pub next: Option<Query> }
+
+pub fn Store.check_list(s: Store, number: u64, q: Query) -> Option<CheckList> {
+    let repo = match q { .PullChecks { repo, .. } | .CommitStatus { repo, .. } => repo.clone(), _ => return .None }
+    if !(s.look(q) is .Some(.Checks { .. })) { return .None }
+    let out = CheckList { checks: [], is_cut: false, rollup: .None, next: .None }
+    let at = q.clone()
+    let seen: Set<str> = Set.new()
+    while seen.insert(at.key()) {
+        let .Some(.Checks { checks, is_cut }) = s.look(at) else { out.next = .Some(at); break }
+        for c in checks { out.checks.push(c.clone()) }
+        out.is_cut = is_cut
+        let n = checks.len()
+        if !is_cut || n == 0 { break }
+        let .Some(o) = checks[n - 1].onward else { break }
+        out.rollup = .Some(o.rollup)
+        at = .MoreChecks { repo: repo.clone(), number, sha: o.sha.clone(), after: o.after.clone() }
+    }
+    .Some(out)
+}
+
+/// What the page shows that changes by itself, like `Page.live`, and what it only found out it has.
+pub fn Store.live_queries(s: Store, p: Page) -> Vec<Query> {
+    let out = p.live()
+    let .Thread { repo, number, tab: .Checks, job, .. } = p else { return out }
+    for i in 0..out.len() {
+        let at = out[i].clone()
+        let seen: Set<str> = Set.new()
+        while seen.insert(at.key()) && s.look(at) is .Some(.Checks { checks, is_cut: true }) && checks.len() > 0 && checks[checks.len() - 1].onward is .Some(o) {
+            at = .MoreChecks { repo: repo.clone(), number, sha: o.sha.clone(), after: o.after.clone() }
+            if s.look(at) is .Some(_) { out.push(at.clone()) }
+        }
+    }
+    if job > 0 && s.check_of(p) is .Some(c) && c.run > 0 { out.push(.RunJobs { repo: repo.clone(), id: c.run }) }
+    out
+}
+
+/// The checks that the Checks tab of a pull request shows: those of its last commit, or of another one.
+pub fn Page.checks_query(p: Page) -> Option<Query> {
+    let .Thread { repo, number, commit, .. } = p else { return .None }
+    if commit.is_empty() { .Some(.PullChecks { repo: repo.clone(), number }) } else { .Some(.CommitStatus { repo: repo.clone(), sha: commit.clone() }) }
+}
+
+/// The check that the Checks tab has open, if it is among those that are here.
+pub fn Store.check_of(s: Store, p: Page) -> Option<CheckRun> {
+    let .Thread { number, job, .. } = p else { return .None }
+    let .Some(q) = p.checks_query() else { return .None }
+    if job == 0 { return .None }
+    let .Some(list) = s.check_list(number, q) else { return .None }
+    for c in list.checks { if c.job == job { return .Some(c.clone()) } }
+    .None
+}
+
 /// Whether something on the page is still running, so its answer goes stale. An answer that the page
 /// doesn't show, like one that was prefetched for another tab, isn't followed.
 pub fn Store.is_live(s: Store, p: Page) -> bool {
-    for q in p.live() {
+    for q in s.live_queries(p) {
         let key = q.key()
         if !s.active.contains(key) || s.errors.contains(key) { continue }
         let .Some(answer) = s.look(q) else { continue }

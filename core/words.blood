@@ -34,6 +34,73 @@ pub fn tally_checks(list: Vec<CheckRun>) -> (u64, u64, u64, u64) {
     (good, bad, live, other)
 }
 
+/// The checks without those that another attempt came after. Each push to a pull request, and each label on it, may run
+/// a workflow again on the same commit, and GitHub's merge box only counts the last of these runs.
+///
+/// Jobs of one run stay, also when they have the same name: those are of a matrix.
+pub fn latest_checks(list: Vec<CheckRun>) -> Vec<CheckRun> {
+    // By what is the same in all attempts: the highest run, or when it started for a check from elsewhere.
+    let last: Map<str, i64> = Map.new()
+    for c in list {
+        if c.is_status { continue }
+        let (key, turn) = c.attempt()
+        if last.lookup(key) is .Some(old) && old >= turn { continue }
+        last.insert(key, turn)
+    }
+    let out: Vec<CheckRun> = []
+    let seen: Set<str> = Set.new()
+    for c in list {
+        if !c.is_status {
+            let (key, turn) = c.attempt()
+            if last.lookup(key) is .Some(newest) && newest > turn { continue }
+            // Nothing tells two of these apart that started at once.
+            if c.run == 0 && !seen.insert(key) { continue }
+        }
+        out.push(c.clone())
+    }
+    out
+}
+
+/// What a check is an attempt at, and which one.
+priv fn CheckRun.attempt(c: CheckRun) -> (str, i64) {
+    if c.run == 0 { return ("app\n${c.group}\n${c.name}", c.started) }
+    ("run\n${if c.workflow > 0 { "${c.workflow}" } else { c.group.clone() }}\n${c.event}\n${c.name}", c.run.to_i64())
+}
+
+/// What the reviews of a pull request come to. Only approvals and requests for changes by people who can write to the
+/// repository count for its rules. What others say is advice.
+pub struct Verdicts { pub approvals: Vec<Actor>, pub changes: Vec<Actor>, pub advice: Vec<Reviewer>, pub waiting: Vec<Actor> }
+
+pub fn Pull.verdicts(p: Pull) -> Verdicts {
+    let out = Verdicts { approvals: [], changes: [], advice: [], waiting: [] }
+    for r in (if p.opinions.len() > 0 { p.opinions.clone() } else { p.reviewers.clone() }) {
+        match r.state {
+            .Some(.Approved) => if r.is_writer { out.approvals.push(r.who.clone()) } else { out.advice.push(r.clone()) }
+            .Some(.ChangesRequested) => if r.is_writer { out.changes.push(r.who.clone()) } else { out.advice.push(r.clone()) }
+            _ => {}
+        }
+    }
+    for r in p.reviewers { if r.state is .None { out.waiting.push(r.who.clone()) } }
+    out
+}
+
+/// `Part of stack #12 (position 2 of 4)`.
+pub fn StackPlace.words(s: StackPlace) -> str {
+    if s.position == 0 || s.size == 0 { return "Part of stack #${s.number}" }
+    "Part of stack #${s.number} (position ${s.position} of ${s.size})"
+}
+
+/// The first open pull request of a stack that has to be merged before the one at `position`, and can't be yet.
+pub fn first_blocked(entries: Vec<StackEntry>, position: u64) -> Option<StackEntry> {
+    for e in entries { if e.position < position && e.is_open() && !e.is_ready() { return .Some(e.clone()) } }
+    .None
+}
+
+pub fn StackEntry.is_open(e: StackEntry) -> bool { e.state is .Open | .Draft }
+
+/// Whether GitHub would merge it by itself, as far as it says.
+pub fn StackEntry.is_ready(e: StackEntry) -> bool { e.state == .Open && e.merge_state is "CLEAN" | "UNSTABLE" | "HAS_HOOKS" }
+
 priv fn expected_checks_inner(required: Vec<str>, reported: Vec<CheckRun>) -> Vec<str> {
     let have: Set<str> = Set.new()
     for c in reported {
@@ -77,8 +144,7 @@ pub fn merge_blockers(p: Pull, reported: Vec<CheckRun>, unresolved: u64) -> Vec<
     }
     match p.decision {
         "CHANGES_REQUESTED" => {
-            let n: u64 = 0
-            for r in p.reviewers { if r.state == .Some(.ChangesRequested) { n += 1 } }
+            let n = p.verdicts().changes.len()
             if n == 1 { out.push("1 review requesting changes by reviewers with write access.") }
             else if n > 1 { out.push("$n reviews requesting changes by reviewers with write access.") }
             else { out.push("Reviewers with write access have requested changes.") }
@@ -234,7 +300,8 @@ pub fn Job.about(j: Job, now: i64) -> str {
 /// The sentence of a one-line event: who, what, when. The name is a link, but not GitHub's for deleted accounts.
 pub fn note_words(by: Actor, text: Vec<Inline>, at: i64, now: i64) -> Vec<Inline> {
     let link = if by.login == "ghost" { "" } else { by.url() }
-    let out: Vec<Inline> = [.Text { text: by.login.clone(), marks: BOLD, link }, .Text { text: " ", marks: BOLD, link: "" }]
+    // What GitHub did by itself has nobody to name.
+    let out: Vec<Inline> = if by.login.is_empty() { [] } else { [.Text { text: by.login.clone(), marks: BOLD, link }, .Text { text: " ", marks: BOLD, link: "" }] }
     for t in text { out.push(t.clone()) }
     out.push(.Text { text: " ${when(at, now)}", marks: 0, link: "" })
     out

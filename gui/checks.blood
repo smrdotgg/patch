@@ -1,0 +1,271 @@
+/// The Checks tab of a pull request: what checked its last commit or another one, and a job of those with its log.
+namespace patch_gui
+
+/// The job whose log is on this page: that of a workflow run, or the one that is open on a pull request's Checks tab.
+pub fn App.open_job(a: App) -> Option<(patch.RepoId, u64)> {
+    match a.page {
+        .Run { repo, job, .. } if job != 0 => .Some((repo.clone(), job))
+        .Thread { repo, tab: .Checks, job, .. } if job != 0 => .Some((repo.clone(), job))
+        _ => .None
+    }
+}
+
+/// The key under which it is kept that the person wants more of the checks.
+priv fn more_key(q: patch.Query) -> str { "more/${q.key()}" }
+
+/// What the checks on this page need beyond the first of them: those that were asked for, and the commits to choose from.
+pub fn App.push_checks_wants(a: App, mut out: Vec<patch.Query>) {
+    let .Thread { repo, number, tab: .Checks, commit, .. } = a.page else { return }
+    if a.menu == .CheckCommits || !commit.is_empty() { out.push(.PullCommits { repo: repo.clone(), number }) }
+    let .Some(first) = a.page.checks_query() else { return }
+    for q in a.later_checks(repo, number, first) { out.push(q.clone()) }
+}
+
+/// The questions for more checks that the person has asked, in order. Each is only known from the answer before it.
+priv fn App.later_checks(a: App, repo: patch.RepoId, number: u64, first: patch.Query) -> Vec<patch.Query> {
+    let out: Vec<patch.Query> = []
+    let at = first.clone()
+    while a.store.look(at) is .Some(.Checks { checks, is_cut: true }) && checks.len() > 0 && checks[checks.len() - 1].onward is .Some(o) {
+        at = .MoreChecks { repo: repo.clone(), number, sha: o.sha.clone(), after: o.after.clone() }
+        if !a.open.contains(more_key(at)) || out.any({ q => q == at }) { break }
+        out.push(at.clone())
+    }
+    out
+}
+
+/// What the open job reported.
+pub fn App.job_notes(a: App) -> Vec<patch.Annotation> {
+    let .Some(c) = a.store.check_of(a.page) else { return [] }
+    let .Some((repo, job)) = a.open_job() else { return [] }
+    if a.store.look(.Annotations { repo, job, name: c.name.clone() }) is .Some(.Annotations { notes }) { notes.clone() } else { [] }
+}
+
+/// The Checks tab: every check run, by workflow and trigger event. Commit statuses are only in the merge box, as on GitHub.
+pub fn checks(a: App, l: Look, repo: patch.RepoId, number: u64, p: Option<patch.Pull>, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let .Thread { commit, job, .. } = a.page else { return }
+    let .Some(q) = a.page.checks_query() else { return }
+    checks_head(a, l, repo, number, p, commit, mut v)
+    let .Some(all) = a.store.check_list(number, q) else { waiting(a, l, mut v, q, 8); return }
+    let list = patch.check_runs_only(all.checks)
+    if job != 0 { job_space(a, l, repo, number, commit, job, list, all, mut v); return }
+    let found = all.checks.len()
+    let url = patch.Page.Thread { repo: repo.clone(), number, tab: .Checks, commit: commit.clone() }.url()
+    if list.len() == 0 && all.is_cut {
+        let body = if found > 0 {
+            "No check runs found in the first $found check contexts. More checks may exist on GitHub."
+        } else {
+            "Check results are incomplete. More checks may exist on GitHub."
+        }
+        checks_cut(a, l, all, 0, url, mut v)
+        blank(mut v, l, "none", .Checklist, "No check runs in loaded results", body)
+        return
+    }
+    if list.len() == 0 {
+        blank(mut v, l, "none", .Checklist, "No checks", if commit.is_empty() { "No check runs on the latest commit." } else { "No check runs on this commit." })
+        return
+    }
+    if all.is_cut { checks_cut(a, l, all, list.len(), url, mut v) }
+    let (good, bad, live, other) = patch.tally_checks(list)
+    say(mut v, if all.is_cut { "Loaded so far: ${patch.checks_words(good, bad, live, other)}" } else { patch.checks_words(good, bad, live, other) }, regular(14.0), l.muted)
+    if a.change_trouble(repo, number, .Checks) is .Some(x) { banner(mut v, l, x.0, x.1) }
+    for g in check_groups(list) { check_group(a, l, repo, number, commit, g.0, g.1, list, mut v) }
+}
+
+/// The workflows that checked it, each with what started it, in order.
+priv fn check_groups(list: Vec<patch.CheckRun>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for c in list { if !out.any({ g => g.0 == c.group && g.1 == c.event }) { out.push((c.group.clone(), c.event.clone())) } }
+    out
+}
+
+/// Which commit the checks are of, and the way to those of another one.
+priv fn checks_head(a: App, l: Look, repo: patch.RepoId, number: u64, p: Option<patch.Pull>, commit: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let q = patch.Query.PullCommits { repo: repo.clone(), number }
+    let list: Vec<patch.Commit> = if a.store.look(q) is .Some(.Commits { commits, .. }) { commits.clone() } else { [] }
+    let head = if p is .Some(x) { x.head_oid.clone() } else { "" }
+    let shown = if commit.is_empty() { head.clone() } else { commit.clone() }
+    let label = if shown.is_empty() { "Latest commit" } else if commit.is_empty() { "Latest commit ${patch.short_sha(shown)}" } else { "Commit ${patch.short_sha(shown)}" }
+    let w = button_w(mut v, .Some(.GitCommit), label, .Some(.TriangleDown), .Plain)
+    v.row("which", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+        // No wider than the button, so that the menu moves nothing.
+        v.col("commits", ui.Box { w: .Fixed(w), h: .Fixed(32.0) }) { mut v =>
+            button(mut v, l, "pick", .Some(.GitCommit), label, .Some(.TriangleDown), .Plain, .Plain { act: .Pop { menu: .CheckCommits } })
+            v.describe_click_label("Choose the commit whose checks to show")
+            if a.menu != .CheckCommits || !a.menu_visible() { return }
+            v.col("menu", ui.Box { w: .Fixed(std.num.min(440.0, a.full())), style: menu_style(mut v, l) }) { mut v =>
+                v.scroll("list", ui.Box { max_h: 340.0, h: .Hug, pad: ui.Insets.all(8.0) }) { mut v =>
+                    commit_choice(l, "latest", "Latest commit", head, if list.len() > 0 { list[list.len() - 1].check } else { .None }, commit.is_empty(), checks_of(repo, number, ""), mut v)
+                    if list.len() == 0 { v.row("wait", ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => say(mut v, if a.store.error(q) is .Some(e) { e.message() } else { "Loading…" }, regular(14.0), l.muted) } }
+                    for k in 0..list.len() {
+                        // The latest ones are looked for more often.
+                        let c = list[list.len() - 1 - k]
+                        if c.sha == head { continue }
+                        commit_choice(l, c.sha, c.title, c.sha, c.check, !commit.is_empty() && c.sha.starts_with(commit), checks_of(repo, number, c.sha), mut v)
+                    }
+                }
+            }
+        }
+        for c in list { if c.sha == shown { line(mut v, "title", c.title, regular(14.0), l.muted, .Fill); return } }
+        v.space()
+    }
+}
+
+priv fn commit_choice(l: Look, key: str, name: str, sha: str, check: patch.Check, on: bool, move to: Link, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+    v.row(key, ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: item }) { mut v =>
+        v.col("tick", ui.Box { w: .Fixed(16.0) }) { mut v => if on { icon(mut v, .Check, 16.0, l.fg) } }
+        line(mut v, "n", name, if key == "latest" { medium(14.0) } else { regular(14.0) }, l.fg, .Fill)
+        if check != .None { let (sign, ink) = check_sign(l, check); icon(mut v, sign, 14.0, ink) }
+        if !sha.is_empty() { line(mut v, "sha", patch.short_sha(sha), mono(12.0), l.muted, .Hug) }
+    }
+    on_link(mut v, move to)
+}
+
+priv fn checks_of(repo: patch.RepoId, number: u64, commit: str, job: u64 = 0) -> Link { .Page { page: .Thread { repo: repo.clone(), number, tab: .Checks, commit: commit.clone(), job } } }
+
+/// A check from Actions opens its job beside the others of the pull request, and any other the page it gives.
+pub fn check_link(repo: patch.RepoId, number: u64, commit: str, c: patch.CheckRun) -> Link {
+    if c.job != 0 { checks_of(repo, number, commit, c.job) } else if c.run != 0 { .Page { page: .Run { repo: repo.clone(), id: c.run, job: 0 } } } else { .Web { url: c.url.clone() } }
+}
+
+/// Says above everything that not all checks are here, what GitHub counts in all of them, and gets more of them.
+priv fn checks_cut(a: App, l: Look, all: patch.CheckList, runs: u64, url: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let found = all.checks.len()
+    let total = if all.rollup is .Some(r) { r.total() } else { 0 }
+    let msg = if total > found {
+        "Showing first ${patch.commas(found)} of ${patch.commas(total)} checks"
+    } else if found == 0 {
+        "Check results are incomplete."
+    } else if found > runs {
+        "Showing $runs check runs from the first $found check contexts."
+    } else {
+        "Showing the first $runs check runs."
+    }
+    let is_bad = all.rollup is .Some(r) && r.bad > 0
+    let st = v.style(ui.Style { bg: .Some(l.subtle), border: .Some(if is_bad { l.danger } else { l.border }), border_w: 1.0, radius: 6.0 })
+    v.col("checks-cut", ui.Box { gap: 8.0, pad: ui.Insets.xy(12.0, 10.0), style: st }) { mut v =>
+        v.row("w", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            icon(mut v, if is_bad { .XCircleFill } else { .Info }, 16.0, if is_bad { l.danger } else { l.muted })
+            line(mut v, "msg", msg, medium(14.0), l.fg, .Fill)
+        }
+        if all.rollup is .Some(r) && total > 0 { prose(mut v, "all", "In all of them: ${patch.checks_words(r.good, r.bad, r.live, r.other)}", regular(13.0), if is_bad { l.danger } else { l.muted }, a.full() - 26.0) }
+        v.row("acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if all.next is .Some(q) {
+                let is_wanted = a.open.contains(more_key(q))
+                if is_wanted && a.store.error(q) is .Some(e) {
+                    say(mut v, "Couldn’t load more checks. ${e.message()}", regular(12.0), l.danger)
+                    button(mut v, l, "again", .Some(.Sync), "Retry", .None, .Small, .Plain { act: .Refresh })
+                } else {
+                    act_button(mut v, l, "more", .None, if is_wanted { "Loading more checks…" } else { "Load more checks" }, .Small, !is_wanted, .Flip { key: more_key(q) })
+                }
+            }
+            button(mut v, l, "gh", .Some(.LinkExternal), "View all checks on GitHub", .None, .Small, .Link { to: .Web { url: url.clone() } })
+        }
+    }
+}
+
+/// What one workflow did for one event. Its head folds it.
+priv fn check_group(a: App, l: Look, repo: patch.RepoId, number: u64, commit: str, group: str, event: str, list: Vec<patch.CheckRun>, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let jobs = [c.clone() for c in list if c.group == group && c.event == event]
+    let fold = "checks-shut/${repo.slug()}/$number/$group/$event"
+    let is_open = !a.is_open(fold)
+    let notes: u64 = 0
+    for c in jobs { notes += c.notes }
+    v.col(if event.is_empty() { "g-$group" } else { "g-$group-$event" }, ui.Box { style: frame(mut v, l) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+            v.row("fold", ui.Box { w: .Hug, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
+                icon(mut v, if is_open { .ChevronDown } else { .ChevronRight }, 16.0, l.muted)
+                say(mut v, if group.is_empty() { "Other checks" } else { group }, bold(14.0), l.fg)
+                if !event.is_empty() { say(mut v, "on: $event", regular(12.0), l.muted) }
+                counter(mut v, l, "n", "${jobs.len()}")
+            }
+            on_act(mut v, .Flip { key: fold })
+            v.describe_click_label(if is_open { "Hide the jobs of $group" } else { "Show the jobs of $group" })
+            if !is_open {
+                let (good, bad, live, other) = patch.tally_checks(jobs)
+                line(mut v, "tally", patch.checks_words(good, bad, live, other), regular(12.0), if bad > 0 { l.danger } else { l.muted }, .Hug)
+            }
+            if notes > 0 { say(mut v, patch.plural(notes, "annotation", "annotations"), regular(12.0), l.warn) }
+            // An older commit's jobs are over, and what they came to is no longer what counts.
+            if commit.is_empty() { rerun_buttons(a, l, repo, number, jobs, mut v) }
+        }
+        if !is_open { return }
+        for i in 0..list.len() {
+            let c = list[i]
+            if c.group != group || c.event != event { continue }
+            rule(mut v, "r$i", l.border)
+            v.row_ix(i, ui.Box { h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.subtle) }) }) { mut v =>
+                let (sign, ink) = check_sign(l, c.check)
+                icon(mut v, sign, 16.0, ink)
+                say(mut v, c.name, bold(14.0), l.fg)
+                line(mut v, "a", check_about(c), regular(14.0), l.muted, .Fill)
+                if c.notes > 0 { small_fact(mut v, l, "notes", .Alert, "${c.notes}") }
+                if c.ended > c.started && c.started > 0 { say(mut v, patch.duration(c.ended - c.started), regular(12.0), l.muted) }
+                icon(mut v, if c.run != 0 { .ChevronRight } else { .LinkExternal }, 16.0, l.muted)
+            }
+            on_link(mut v, check_link(repo, number, commit, c))
+        }
+    }
+}
+
+/// Runs the jobs of a group again, for those who can write to the repository. GitHub takes that once they are all over.
+priv fn rerun_buttons(a: App, l: Look, repo: patch.RepoId, number: u64, jobs: Vec<patch.CheckRun>, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    if !(a.store.thread(repo, number) is .Some(t) && patch.can_write(t.permission)) || a.is_archived(repo) { return }
+    let out = a.changing(repo, number, .Checks)
+    // The same workflow may have run more than once: the last one is meant.
+    let run: u64 = 0
+    for c in jobs { run = std.num.max(run, c.run) }
+    if run == 0 { return }
+    let has_failed = false
+    for c in jobs {
+        if c.run != run { continue }
+        if c.check.is_live() { return }
+        if c.check == .Failed { has_failed = true }
+    }
+    v.space()
+    if out is .Some(.Rerun { run: r, .. }) && r == run { say(mut v, "Re-running…", regular(12.0), l.muted); return }
+    if has_failed { act_button(mut v, l, "rerun-failed", .None, "Re-run failed jobs", .Small, out is .None, .Rerun { run, failed_only: true }) }
+    act_button(mut v, l, "rerun-all", .Some(.Sync), "Re-run all jobs", .Small, out is .None, .Rerun { run, failed_only: false })
+}
+
+/// One job: the others of the commit on the left where there is room, and its annotations, steps and log.
+priv fn job_space(a: App, l: Look, repo: patch.RepoId, number: u64, commit: str, job: u64, list: Vec<patch.CheckRun>, all: patch.CheckList, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.row("back", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        icon_in(mut v, .ArrowLeft, 14.0, l.muted, l.accent)
+        words_in(mut v, "w", "All checks", ui.Style { font: regular(12.0), color: .Some(l.muted), hover_color: .Some(l.accent), inherit_hover: true })
+    }
+    on_link(mut v, checks_of(repo, number, commit))
+    let here: Option<patch.CheckRun> = .None
+    for c in list { if c.job == job { here = .Some(c.clone()) } }
+    v.row("cols", ui.Box { gap: 24.0, align: .Start }) { mut v =>
+        if a.is_wide() {
+            v.col("side", ui.Box { w: .Fixed(256.0), gap: 2.0 }) { mut v =>
+                for g in check_groups(list) {
+                    // Those of its own workflow, as a commit may have hundreds.
+                    if here is .Some(c) && (c.group != g.0 || c.event != g.1) { continue }
+                    v.col("h-${g.0}-${g.1}", ui.Box { h: .Fixed(32.0), justify: .End, pad: ui.Insets.xy(8.0, 4.0) }) { mut v => line(mut v, "n", if g.1.is_empty() { g.0 } else { "${g.0} (${g.1})" }, bold(12.0), l.muted, .Fill) }
+                    for i in 0..list.len() {
+                        let c = list[i]
+                        if c.group != g.0 || c.event != g.1 { continue }
+                        side_item(mut v, l, "j$i", .Some(check_sign(l, c.check)), c.name, c.job == job && job != 0, check_link(repo, number, commit, c))
+                    }
+                }
+            }
+        }
+        v.col("main", ui.Box { w: .Fixed(a.log_w()), gap: 24.0 }) { mut v =>
+            let .Some(c) = here else {
+                blank(mut v, l, "none", .Play, "Job not found", if all.is_cut { "This job isn’t among the checks that are loaded." } else { "This job is not among the checks of this commit." })
+                return
+            }
+            v.row("about", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                line(mut v, "what", if c.event.is_empty() { c.group } else { "${c.group} · on: ${c.event}" }, regular(12.0), l.muted, .Fill)
+                button(mut v, l, "run", .Some(.Workflow), "View workflow run", .None, .Small, .Link { to: .Page { page: .Run { repo: repo.clone(), id: c.run, job: 0 } } })
+            }
+            note_list(a, l, a.job_notes(), mut v)
+            let jobs_q = patch.Query.RunJobs { repo: repo.clone(), id: c.run }
+            let .Some(jobs) = a.store.run_jobs(repo, c.run) else { waiting(a, l, mut v, jobs_q, 10); return }
+            for j in jobs { if j.id == job { job_log(a, l, repo, j, mut v); return } }
+            blank(mut v, l, "none", .Play, "Job not found", "Another attempt has replaced this job in its run.")
+        }
+    }
+}
