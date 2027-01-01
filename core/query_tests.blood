@@ -629,3 +629,125 @@ test "find_ticket_refs accepts exact:null partial responses with valid search.no
     let (_, res_missing) = run_find_ticket_refs(r, "zebra", [ok_str(missing_search)])
     assert res_missing == .Err(.Refused { why: "Internal search failure" })
 }
+
+test "find_ticket_refs handles non-ASCII UTF-8 queries without trapping" {
+    let r = repo("patch")
+    let empty_search = "{\"data\":{\"search\":{\"nodes\":[]}}}"
+    let cases: Vec<(str, str)> = [
+        ("ሰላ", "repo:smrdotgg/patch in:title \"ሰላ\""),
+        ("日本", "repo:smrdotgg/patch in:title \"日本\""),
+        ("café", "repo:smrdotgg/patch in:title \"café\""),
+        ("🚀", "repo:smrdotgg/patch in:title \"🚀\""),
+        ("café \"quoted\" \\test", "repo:smrdotgg/patch in:title \"café\" \"quoted\" \"test\""),
+    ]
+    for c in cases {
+        let (reqs, res) = run_find_ticket_refs(r.clone(), c.0, [ok_str(empty_search.clone())])
+        assert reqs.len() == 1
+        assert var_of(reqs[0], "q") == c.1
+        assert res == .Ok([])
+    }
+}
+
+test "Query.ResolveRef resolves slash-containing branches for Blob, Tree, and Commits" {
+    let r = repo()
+
+    // 1. Blob: ("sample", "diff/greet.py") -> ("sample/diff", "greet.py")
+    let q_blob = patch.Query.ResolveRef { repo: r.clone(), kind: .Blob, rev: "sample", path: "diff/greet.py" }
+    assert q_blob.key() == "resolve-ref smrdotgg/github-client-fixtures-public blob sample:diff/greet.py"
+    let (reqs_b, res_b) = run_scripted(q_blob, [ok_str("{\"data\":{\"repository\":{\"c0\":{\"__typename\":\"Blob\"}}}}")])
+    assert reqs_b.len() == 1
+    assert var_of(reqs_b[0], "e0") == "sample/diff:greet.py"
+    assert res_b is .Ok(.ResolvedRef { found: .Some((rev, path)) }) && rev == "sample/diff" && path == "greet.py"
+
+    // 2. Blob symlink: ("sample", "diff/greeting-link") -> ("sample/diff", "greeting-link")
+    let q_sym = patch.Query.ResolveRef { repo: r.clone(), kind: .Blob, rev: "sample", path: "diff/greeting-link" }
+    let (reqs_s, res_s) = run_scripted(q_sym, [ok_str("{\"data\":{\"repository\":{\"c0\":{\"__typename\":\"Blob\"}}}}")])
+    assert reqs_s.len() == 1 && var_of(reqs_s[0], "e0") == "sample/diff:greeting-link"
+    assert res_s is .Ok(.ResolvedRef { found: .Some((rev, path)) }) && rev == "sample/diff" && path == "greeting-link"
+
+    // 3. Multi-slash branch: ("release", "2026/v1/src/main.blood") picks longest matching ref.
+    let q_multi = patch.Query.ResolveRef { repo: r.clone(), kind: .Blob, rev: "release", path: "2026/v1/src/main.blood" }
+    let multi_reply = "{\"data\":{\"repository\":{\"c0\":{\"__typename\":\"Blob\"},\"c1\":{\"__typename\":\"Blob\"},\"c2\":null}}}"
+    let (reqs_m, res_m) = run_scripted(q_multi, [ok_str(multi_reply)])
+    assert reqs_m.len() == 1
+    assert var_of(reqs_m[0], "e0") == "release/2026:v1/src/main.blood"
+    assert var_of(reqs_m[0], "e1") == "release/2026/v1:src/main.blood"
+    assert var_of(reqs_m[0], "e2") == "release/2026/v1/src:main.blood"
+    assert res_m is .Ok(.ResolvedRef { found: .Some((rev, path)) }) && rev == "release/2026/v1" && path == "src/main.blood"
+
+    // 4. Tree: ("sample", "diff") -> ("sample/diff", "") and ("sample", "diff/sub") -> ("sample/diff", "sub")
+    let q_tree_root = patch.Query.ResolveRef { repo: r.clone(), kind: .Tree, rev: "sample", path: "diff" }
+    assert q_tree_root.key() == "resolve-ref smrdotgg/github-client-fixtures-public tree sample:diff"
+    let (reqs_tr, res_tr) = run_scripted(q_tree_root, [ok_str("{\"data\":{\"repository\":{\"c0\":{\"__typename\":\"Tree\"}}}}")])
+    assert reqs_tr.len() == 1 && var_of(reqs_tr[0], "e0") == "sample/diff:"
+    assert res_tr is .Ok(.ResolvedRef { found: .Some((rev, path)) }) && rev == "sample/diff" && path == ""
+
+    let q_tree_sub = patch.Query.ResolveRef { repo: r.clone(), kind: .Tree, rev: "sample", path: "diff/sub" }
+    let (reqs_ts, res_ts) = run_scripted(q_tree_sub, [ok_str("{\"data\":{\"repository\":{\"c0\":{\"__typename\":\"Tree\"},\"c1\":null}}}")])
+    assert reqs_ts.len() == 1 && var_of(reqs_ts[0], "e0") == "sample/diff:sub" && var_of(reqs_ts[0], "e1") == "sample/diff/sub:"
+    assert res_ts is .Ok(.ResolvedRef { found: .Some((rev, path)) }) && rev == "sample/diff" && path == "sub"
+
+    // 5. Commits: ("sample", "diff") -> ("sample/diff", "")
+    let q_com_root = patch.Query.ResolveRef { repo: r.clone(), kind: .Commits, rev: "sample", path: "diff" }
+    assert q_com_root.key() == "resolve-ref smrdotgg/github-client-fixtures-public commits sample:diff"
+    let (reqs_cr, res_cr) = run_scripted(q_com_root, [ok_str("{\"data\":{\"repository\":{\"c0\":{\"__typename\":\"Commit\"}}}}")])
+    assert reqs_cr.len() == 1 && var_of(reqs_cr[0], "e0") == "sample/diff^{commit}"
+    assert res_cr is .Ok(.ResolvedRef { found: .Some((rev, path)) }) && rev == "sample/diff" && path == ""
+
+    // 6. Commits with path: ("sample", "diff/greet.py") matches via p0 non-null or history.nodes non-empty.
+    let q_com_path = patch.Query.ResolveRef { repo: r.clone(), kind: .Commits, rev: "sample", path: "diff/greet.py" }
+    let com_path_reply = "{\"data\":{\"repository\":{\"c0\":{\"__typename\":\"Commit\",\"history\":{\"nodes\":[]}},\"p0\":{\"__typename\":\"Blob\"},\"c1\":null}}}"
+    let (reqs_cp, res_cp) = run_scripted(q_com_path.clone(), [ok_str(com_path_reply)])
+    assert reqs_cp.len() == 1
+    assert var_of(reqs_cp[0], "e0") == "sample/diff^{commit}" && var_of(reqs_cp[0], "p0") == "sample/diff:greet.py"
+    assert var_of(reqs_cp[0], "e1") == "sample/diff/greet.py^{commit}"
+    assert res_cp is .Ok(.ResolvedRef { found: .Some((rev, path)) }) && rev == "sample/diff" && path == "greet.py"
+
+    // Deleted file still has commit history -> matches even when p0 is null.
+    let com_hist_reply = "{\"data\":{\"repository\":{\"c0\":{\"__typename\":\"Commit\",\"history\":{\"nodes\":[{\"oid\":\"abc123\"}]}},\"p0\":null,\"c1\":null}}}"
+    let (_, res_ch) = run_scripted(q_com_path.clone(), [ok_str(com_hist_reply)])
+    assert res_ch is .Ok(.ResolvedRef { found: .Some((rev, path)) }) && rev == "sample/diff" && path == "greet.py"
+
+    // Commit exists, but neither p0 nor history matches -> None.
+    let com_miss_reply = "{\"data\":{\"repository\":{\"c0\":{\"__typename\":\"Commit\",\"history\":{\"nodes\":[]}},\"p0\":null,\"c1\":null}}}"
+    let (_, res_cm) = run_scripted(q_com_path, [ok_str(com_miss_reply)])
+    assert res_cm is .Ok(.ResolvedRef { found: .None })
+
+    // 7. Genuinely missing blob returns .None.
+    let q_miss = patch.Query.ResolveRef { repo: r.clone(), kind: .Blob, rev: "main", path: "no/such/file.py" }
+    let (reqs_miss, res_miss) = run_scripted(q_miss, [ok_str("{\"data\":{\"repository\":{\"c0\":null,\"c1\":null}}}")])
+    assert reqs_miss.len() == 1 && res_miss is .Ok(.ResolvedRef { found: .None })
+
+    // 7b. Intermediate trailing dots ("feature./branch") are allowed by git check-ref-format,
+    // while a trailing dot on the full ref name ("feature/branch.") is rejected with 0 requests.
+    let q_mid_dot = patch.Query.ResolveRef { repo: r.clone(), kind: .Blob, rev: "feature.", path: "branch/app.py" }
+    let (reqs_md, res_md) = run_scripted(q_mid_dot, [ok_str("{\"data\":{\"repository\":{\"c0\":{\"__typename\":\"Blob\"}}}}")])
+    assert reqs_md.len() == 1 && var_of(reqs_md[0], "e0") == "feature./branch:app.py"
+    assert res_md is .Ok(.ResolvedRef { found: .Some((rev, path)) }) && rev == "feature./branch" && path == "app.py"
+
+    let q_end_dot = patch.Query.ResolveRef { repo: r.clone(), kind: .Tree, rev: "feature", path: "branch." }
+    let (reqs_ed, res_ed) = run_scripted(q_end_dot, [])
+    assert reqs_ed.len() == 0 && res_ed is .Ok(.ResolvedRef { found: .None })
+
+    // 8. Short-circuit with 0 network requests for empty rev, 40-char SHA, single-segment Blob path, or invalid ref names.
+    let sha40 = "0123456789abcdef0123456789abcdef01234567"
+    let zero_cases: Vec<patch.Query> = [
+        .ResolveRef { repo: r.clone(), kind: .Blob, rev: "", path: "a/b.py" },
+        .ResolveRef { repo: r.clone(), kind: .Blob, rev: sha40.clone(), path: "a/b.py" },
+        .ResolveRef { repo: r.clone(), kind: .Tree, rev: sha40, path: "a" },
+        .ResolveRef { repo: r.clone(), kind: .Blob, rev: "main", path: "only-file.py" },
+        .ResolveRef { repo: r.clone(), kind: .Blob, rev: "a..b", path: "c/d.py" },
+        .ResolveRef { repo: r.clone(), kind: .Blob, rev: "a", path: "b~1/c.py" },
+        .ResolveRef { repo: r.clone(), kind: .Blob, rev: "a", path: "b^2/c.py" },
+        .ResolveRef { repo: r.clone(), kind: .Blob, rev: "a", path: "b:c/d.py" },
+        .ResolveRef { repo: r.clone(), kind: .Blob, rev: "a", path: "b@{0}/c.py" },
+        .ResolveRef { repo: r.clone(), kind: .Blob, rev: "a", path: "b c/d.py" },
+        .ResolveRef { repo: r.clone(), kind: .Tree, rev: "a", path: "b.lock" },
+        .ResolveRef { repo: r.clone(), kind: .Tree, rev: "a", path: ".hidden" },
+        .ResolveRef { repo: r, kind: .Tree, rev: "a", path: "trail." },
+    ]
+    for zq in zero_cases {
+        let (reqs_z, res_z) = run_scripted(zq, [])
+        assert reqs_z.len() == 0 && res_z is .Ok(.ResolvedRef { found: .None })
+    }
+}

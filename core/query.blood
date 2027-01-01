@@ -1,6 +1,17 @@
 /// Every question the screens ask GitHub, and how each is asked and read.
 namespace patch
 
+@derive(Copy, Eq, Hash, Show)
+pub enum ResolveKind { Blob, Tree, Commits }
+
+pub fn ResolveKind.name(k: ResolveKind) -> str {
+    match k {
+        .Blob => "blob"
+        .Tree => "tree"
+        .Commits => "commits"
+    }
+}
+
 @derive(Eq, Hash)
 pub enum Query {
     Me
@@ -63,6 +74,8 @@ pub enum Query {
     Notifications { all: bool = false, participating: bool = false, repo: str = "", pages: u64 = MAX_NOTIFICATION_PAGES }
     /// Batched GraphQL enrichment for one visible page of notifications (Issue/PR state, comments, participants, Release tags).
     NotificationDetails { items: Vec<NotificationSubjectRef> }
+    /// Disambiguates a `/blob/`, `/tree/`, or `/commits/` URL when the branch or tag name contains `/`.
+    ResolveRef { repo: RepoId, kind: ResolveKind, rev: str, path: str }
 }
 
 pub enum Answer {
@@ -101,6 +114,7 @@ pub enum Answer {
     Picture { bytes: Vec<u8> }
     Notifications { items: Vec<Notification>, has_more: bool }
     NotificationDetails { details: Vec<NotificationDetail> }
+    ResolvedRef { found: Option<(str, str)> }
 }
 
 /// Names the question; equal questions share an answer.
@@ -161,6 +175,7 @@ pub fn Query.key(q: Query) -> str {
             }
             "notif-details ${std.text.join(parts, ",")}"
         }
+        .ResolveRef { repo, kind, rev, path } => "resolve-ref ${repo.slug()} ${kind.name()} $rev:$path"
     }
 }
 
@@ -204,7 +219,7 @@ pub const MAX_ALL_REPOS_PAGES: u64 = 20
 /// How long an answer stays fresh before revisiting or refocusing asks again.
 pub fn Query.stale_time_ms(q: Query) -> u64 {
     match q {
-        .Me | .Repo { .. } | .Notifications { .. } | .NotificationDetails { .. } | .Profile { .. } => APP_STALE_MS
+        .Me | .Repo { .. } | .Notifications { .. } | .NotificationDetails { .. } | .Profile { .. } | .ResolveRef { .. } => APP_STALE_MS
         .AllMyRepos => ALL_REPOS_STALE_MS
         .TicketRefs { .. } => TICKET_REFS_STALE_MS
         _ => 0
@@ -831,7 +846,105 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
         .NotificationDetails { items } => {
             .NotificationDetails { details: fetch_notification_details(items)? }
         }
+        .ResolveRef { repo, kind, rev, path } => {
+            .ResolvedRef { found: run_resolve_ref(repo, kind, rev, path)? }
+        }
     }
+}
+
+priv const MAX_REF_SPLITS: u64 = 12
+
+/// Whether `name` is a plausible git ref name (branch or tag), rejecting characters and patterns
+/// forbidden by `git check-ref-format`.
+priv fn is_plausible_ref_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    if name.byte(0) == '.' || name.byte(name.len() - 1) == '.' { return false }
+    if name.byte(0) == '/' || name.byte(name.len() - 1) == '/' { return false }
+    if name.contains("..") || name.contains("@{") || name.contains("//") { return false }
+    if name.ends_with(".lock") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 { return false }
+        if b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' { return false }
+    }
+    for seg in name.split("/") {
+        if seg.is_empty() || seg.starts_with(".") || seg.ends_with(".lock") { return false }
+    }
+    true
+}
+
+/// Checks candidate `(rev, path)` splits in one batched GraphQL query and returns the longest
+/// matching git ref (GitHub's longest-ref-first precedence), or `.None` if no split matches.
+priv fn run_resolve_ref(repo: RepoId, kind: ResolveKind, rev: str, path: str) -> Option<(str, str)> needs { GitHub } fails { ApiError } {
+    if rev.is_empty() || (rev.len() == 40 && is_hex_sha(rev)) { return .None }
+    let segs = [s.clone() for s in path.split("/") if !s.is_empty()]
+    let max_k: u64 = match kind {
+        .Blob => if segs.len() > 1 { segs.len() - 1 } else { 0 }
+        .Tree | .Commits => segs.len()
+    }
+    let limit = std.num.min(max_k, MAX_REF_SPLITS)
+    if limit == 0 { return .None }
+    let candidates: Vec<(str, str)> = []
+    let cand_rev = rev.clone()
+    for k in 1..=limit {
+        cand_rev.push("/")
+        cand_rev.push(segs[k - 1])
+        if !is_plausible_ref_name(cand_rev) { continue }
+        let cand_path = if k < segs.len() { std.text.join(segs.slice(k, segs.len()), "/") } else { "" }
+        candidates.push((cand_rev.clone(), cand_path))
+    }
+    if candidates.len() == 0 { return .None }
+
+    let vars: Vec<(str, str)> = [("o", repo.owner.clone()), ("n", repo.name.clone())]
+    let decl = "$$o:String!,$$n:String!"
+    let fields = ""
+    for i in 0..candidates.len() {
+        let (cr, cp) = candidates[i]
+        if i > 0 { fields.push(" ") }
+        match kind {
+            .Blob | .Tree => {
+                decl.push(",$$e$i:String!")
+                vars.push(("e$i", "$cr:$cp"))
+                fields.push("c$i:object(expression:$$e$i){__typename}")
+            }
+            .Commits => {
+                decl.push(",$$e$i:String!")
+                vars.push(("e$i", commit_expr(cr)))
+                if cp.is_empty() {
+                    fields.push("c$i:object(expression:$$e$i){__typename}")
+                } else {
+                    decl.push(",$$p$i:String!")
+                    vars.push(("p$i", "$cr:$cp"))
+                    fields.push("c$i:object(expression:$$e$i){__typename ...on Commit{history(first:1,path:${quoted(cp)}){nodes{oid}}}} p$i:object(expression:$$p$i){__typename}")
+                }
+            }
+        }
+    }
+    let query = "query($decl){repository(owner:$$o,name:$$n){$fields}}"
+    let v = ask(.Graph { query, vars })?
+    let .Some(r) = at(v, "data.repository") else { return .None }
+
+    let found: Option<(str, str)> = .None
+    for i in 0..candidates.len() {
+        let (cr, cp) = candidates[i]
+        let matched = match kind {
+            .Blob => text(r, "c$i.__typename") == "Blob"
+            .Tree => text(r, "c$i.__typename") == "Tree"
+            .Commits => {
+                if text(r, "c$i.__typename") != "Commit" {
+                    false
+                } else if cp.is_empty() {
+                    true
+                } else {
+                    has(r, "p$i") || size(r, "c$i.history.nodes") > 0
+                }
+            }
+        }
+        if matched {
+            found = .Some((cr.clone(), cp.clone()))
+        }
+    }
+    found
 }
 
 /// Whether an image is on a host of GitHub's. Documents only point at those: GitHub serves everyone
@@ -1339,15 +1452,16 @@ priv fn parse_positive_graphql_int(s: str) -> Option<u64> {
 /// control characters, quotes, and backslashes with spaces and quoting each remaining whitespace-separated
 /// token so multi-word searches work while qualifier injection (e.g. `repo:other/repo`, `org:`, `OR`) is neutralized.
 priv fn sanitize_ticket_search(query: str) -> str {
-    let clean = ""
+    let clean_bytes = std.bytes.Bytes.new()
     for i in 0..query.len() {
         let b = query.byte(i)
         if b < 0x20u8 || b == 0x7Fu8 || b == '"' || b == '\\' {
-            clean.push(" ")
+            clean_bytes.push_byte(' ')
         } else {
-            clean.push_byte(b)
+            clean_bytes.push_byte(b)
         }
     }
+    let clean = clean_bytes.to_str() ?? ""
     let parts: Vec<str> = []
     for tok in clean.split(" ") {
         if !tok.is_empty() { parts.push("\"$tok\"") }

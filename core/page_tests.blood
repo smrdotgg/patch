@@ -597,3 +597,56 @@ test "the address of a link to a profile stays as it was written" {
     assert list.resolve_url("?tab=repositories&type=fork#x") == "https://github.com/octo?tab=repositories&type=fork#x"
     assert list.resolve_url("#x") == "https://github.com/octo?tab=repositories&q=cli&page=2#x"
 }
+
+test "Page.wants requests ResolveRef lazily only after primary NotFound on slash-ref candidates" {
+    let r = patch.RepoId { owner: "smrdotgg", name: "github-client-fixtures-public" }
+    let sha40 = "0123456789abcdef0123456789abcdef01234567"
+
+    // 1. Normal File/Code without NotFound do NOT ask ResolveRef (nor does prefetch_wants).
+    let file_slash = patch.Page.File { repo: r.clone(), rev: "sample", path: "diff/greet.py" }
+    let s0 = patch.Store.new()
+    assert ![q.key() for q in file_slash.wants(s0)].contains("resolve-ref smrdotgg/github-client-fixtures-public blob sample:diff/greet.py")
+    assert ![q.key() for q in file_slash.prefetch_wants(s0)].contains("resolve-ref smrdotgg/github-client-fixtures-public blob sample:diff/greet.py")
+
+    let code_slash = patch.Page.Code { repo: r.clone(), rev: "sample", path: "diff" }
+    assert ![q.key() for q in code_slash.wants(s0)].contains("resolve-ref smrdotgg/github-client-fixtures-public tree sample:diff")
+
+    // 2. File with slash in path asks ResolveRef after Blob returns NotFound (still omitted from prefetch_wants).
+    let s1 = patch.Store.new()
+    s1.sync(file_slash.wants(s1), 1, 0)
+    let _ = s1.take_jobs()
+    let q_blob = patch.Query.Blob { repo: r.clone(), rev: "sample", path: "diff/greet.py" }
+    s1.land(patch.Landed { key: q_blob.key(), result: .Err(.NotFound) }, 10)
+    assert [q.key() for q in file_slash.wants(s1)].contains("resolve-ref smrdotgg/github-client-fixtures-public blob sample:diff/greet.py")
+    assert ![q.key() for q in file_slash.prefetch_wants(s1)].contains("resolve-ref smrdotgg/github-client-fixtures-public blob sample:diff/greet.py")
+
+    // 3. File without slash in path ("main", "missing.py") NEVER asks ResolveRef even after Blob NotFound.
+    let file_plain = patch.Page.File { repo: r.clone(), rev: "main", path: "missing.py" }
+    assert file_plain.resolve_ref_query() is .None
+    let s2 = patch.Store.new()
+    s2.sync(file_plain.wants(s2), 1, 0)
+    let _ = s2.take_jobs()
+    s2.land(patch.Landed { key: patch.Query.Blob { repo: r.clone(), rev: "main", path: "missing.py" }.key(), result: .Err(.NotFound) }, 10)
+    assert ![q.key() for q in file_plain.wants(s2)].any({ k => k.starts_with("resolve-ref ") })
+
+    // 4. Code ("sample", "diff") asks ResolveRef after Dir returns NotFound.
+    let s3 = patch.Store.new()
+    s3.sync(code_slash.wants(s3), 1, 0)
+    let _ = s3.take_jobs()
+    s3.land(patch.Landed { key: patch.Query.Dir { repo: r.clone(), rev: "sample", path: "diff" }.key(), result: .Err(.NotFound) }, 10)
+    assert [q.key() for q in code_slash.wants(s3)].contains("resolve-ref smrdotgg/github-client-fixtures-public tree sample:diff")
+
+    // 5. Commits ("sample", "diff") asks ResolveRef after Commits returns NotFound.
+    let com_slash = patch.Page.Commits { repo: r.clone(), rev: "sample", path: "diff", page: 1 }
+    let s4 = patch.Store.new()
+    s4.sync(com_slash.wants(s4), 1, 0)
+    let _ = s4.take_jobs()
+    s4.land(patch.Landed { key: patch.Query.Commits { repo: r.clone(), rev: "sample", path: "diff", page: 1 }.key(), result: .Err(.NotFound) }, 10)
+    assert [q.key() for q in com_slash.wants(s4)].contains("resolve-ref smrdotgg/github-client-fixtures-public commits sample:diff")
+
+    // 6. 40-char SHA and empty rev never produce a ResolveRef query.
+    assert patch.Page.File { repo: r.clone(), rev: sha40.clone(), path: "a/b.py" }.resolve_ref_query() is .None
+    assert patch.Page.Code { repo: r.clone(), rev: sha40, path: "a" }.resolve_ref_query() is .None
+    assert patch.Page.File { repo: r.clone(), rev: "", path: "a/b.py" }.resolve_ref_query() is .None
+    assert patch.Page.Code { repo: r, rev: "main", path: "" }.resolve_ref_query() is .None
+}

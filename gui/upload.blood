@@ -15,8 +15,9 @@ pub layer Clipboard.Tools(move env: Vec<(str, str)>): Clipboard needs { std.sys.
 /// A picture on its way to GitHub, by the number of its errand, and what stands for it in the text.
 pub struct Upload { pub errand: u64, pub placeholder: str }
 
-/// Somebody looking at the clipboard for a picture, by the number of the errand, and what they found.
-pub struct Reading { pub errand: u64, pub found: Option<patch.ClipboardRead> = .None }
+/// Somebody looking at the clipboard for a picture, by the number of the errand, and what they found. `fallback` is
+/// the text to paste when there is none.
+pub struct Reading { pub errand: u64, pub found: Option<patch.ClipboardRead> = .None, pub fallback: str = "" }
 
 /// What the banner over a failed one says.
 pub const UPLOAD_FAILED: str = "Couldn't upload the image"
@@ -51,15 +52,55 @@ pub fn App.writing_repo(a: App, target: PadTarget) -> Option<patch.RepoId> {
     if target == .NewIssue { a.draft.repo.clone() } else { a.compose.repo.clone() }
 }
 
-/// Has a worker look for a picture on the clipboard, for the first slot of a pad that nobody looks for yet.
-pub fn App.look_for_image(mut a: App, target: PadTarget, seq: u64) -> bool {
-    if a.writing_repo(target) is .None { a.drop_slot(target, 0); return false }
+/// Whether the clipboard's text may be a picture's bytes: some tools, as xclip 0.13, hand those out when they are asked
+/// for text. It has control characters in it, or starts as a PNG or a JPEG does once it was read as UTF-8.
+pub fn looks_like_binary_paste(s: str) -> bool { has_control(s) || starts_as_image(s) }
+
+/// Whether the clipboard's text is surely a picture's bytes, and nothing that anybody wants in a pad. Other text may
+/// have control characters in it, too.
+pub fn is_binary_image_payload(s: str) -> bool {
+    if starts_as_image(s) { return true }
+    if s.starts_with("GIF87a") || s.starts_with("GIF89a") { return has_control(s) }
+    if !s.starts_with("RIFF") { return false }
+    // The four bytes of the size are before this. Each that isn't UTF-8 became three.
+    for at in 8..17u64 { if is_at(s, at, "WEBP") { return has_control(s) } }
+    false
+}
+
+priv fn has_control(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i); if b < 32 && b != '\t' && b != '\n' && b != '\r' || b == 127 { return true } }
+    false
+}
+
+/// Whether it starts as a PNG or a JPEG does once it was read as UTF-8.
+priv fn starts_as_image(s: str) -> bool { s.starts_with("\u{FFFD}PNG") || s.starts_with("\u{FFFD}\u{FFFD}\u{FFFD}") }
+
+priv fn is_at(s: str, at: u64, what: str) -> bool {
+    if at + what.len() > s.len() { return false }
+    for i in 0..what.len() { if s.byte(at + i) != what.byte(i) { return false } }
+    true
+}
+
+/// Has a worker look for a picture on the clipboard, for the first slot of a pad that nobody looks for yet. `fallback`
+/// goes there when there is no picture, unless it is the bytes of one.
+pub fn App.look_for_image(mut a: App, target: PadTarget, seq: u64, move fallback: str = "") -> bool {
+    if a.writing_repo(target) is .None {
+        if fallback.is_empty() || is_binary_image_payload(fallback) { a.drop_slot(target, 0); return false }
+        a.fill_slot(target, 0, move fallback)
+        return true
+    }
     let errand = a.run(.ReadClipboardImage { target, seq })
     let w = a.swap_writing(target, Writing {})
     w.body.name_slot(errand)
-    w.readings.push(Reading { errand })
+    w.readings.push(Reading { errand, fallback: move fallback })
     let _ = a.swap_writing(target, move w)
     true
+}
+
+/// Puts text in a pad's slot, and in its preview when that is what shows.
+pub fn App.fill_slot(mut a: App, target: PadTarget, key: u64, move text: str) {
+    a.write(target, .Fill { key, text: move text })
+    if a.writing(target).preview { a.preview(target, true) }
 }
 
 /// Has a pad wait for nothing more at a slot.
@@ -79,25 +120,26 @@ pub fn App.take_image(mut a: App, target: PadTarget, seq: u64, errand: u64, move
     while w.readings.len() > 0 && w.readings[0].found is .Some(_) { if (try w.readings.remove(0)).ok() is .Some(r) { ready.push(move r) } }
     let _ = a.swap_writing(target, move w)
     for r in move ready {
-        let Reading { errand: key, found } = move r
-        if move found is .Some(read) { a.place_image(target, seq, key, move read) }
+        let Reading { errand: key, found, fallback } = move r
+        if move found is .Some(read) { a.place_image(target, seq, key, move read, move fallback) }
     }
 }
 
-/// Puts what stands for a picture where it was pasted, and sends the picture to GitHub.
-priv fn App.place_image(mut a: App, target: PadTarget, seq: u64, key: u64, move read: patch.ClipboardRead) {
+/// Puts what stands for a picture where it was pasted, and sends the picture to GitHub. Without one, `fallback` goes there,
+/// unless it is a picture's bytes: the clipboard may have had them for only one look.
+priv fn App.place_image(mut a: App, target: PadTarget, seq: u64, key: u64, move read: patch.ClipboardRead, move fallback: str) {
     // It still has its slot here when nothing was put there.
     defer a.drop_slot(target, key)
     if a.is_locked(target) { return }
-    let .Some(repo) = a.writing_repo(target) else { return }
     match move read {
-        .Empty => return
+        .Empty => if !fallback.is_empty() && !is_binary_image_payload(fallback) { a.fill_slot(target, key, move fallback) }
         .TooLarge { .. } => {
             a.forget_upload_error(target)
             a.fail_upload(target, "Image is larger than 10 MB.")
             return
         }
         .Image { image: img } => {
+            let .Some(repo) = a.writing_repo(target) else { return }
             a.forget_upload_error(target)
             let patch.ClipboardImage { name, bytes, .. } = move img
             if bytes.len() > patch.MAX_UPLOAD_IMAGE_BYTES { a.fail_upload(target, "Image is larger than 10 MB."); return }
