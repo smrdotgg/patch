@@ -1,0 +1,191 @@
+/// Changes that somebody suggests in a comment on a pull request, and committing them to its branch.
+namespace patch
+
+/// The lines that each ```` ```suggestion ```` block of a comment puts in place of those it is on. A block without lines
+/// takes them away.
+pub fn suggestions_in(raw: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    // The fence that a block opened with, and whether the block is a suggestion.
+    let fence = ""
+    let is_one = false
+    let lines: Vec<str> = []
+    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        let indent = line.len() - line.trim_start().len()
+        let t = line.trim()
+        if fence.is_empty() {
+            let mark = fence_of(t)
+            if indent > 3 || mark.is_empty() { continue }
+            let info = t[mark.len()..t.len()].trim()
+            // A backtick after a fence of them makes it inline code.
+            if mark.starts_with("`") && info.contains("`") { continue }
+            fence = mark
+            let word = info.split(" ")[0]
+            is_one = std.text.ascii_lower_str(word) == "suggestion"
+            continue
+        }
+        let mark = fence_of(t)
+        if indent <= 3 && !mark.is_empty() && mark.len() == t.len() && mark.byte(0) == fence.byte(0) && mark.len() >= fence.len() {
+            if is_one { out.push(move lines) }
+            lines = []
+            fence = ""
+            is_one = false
+            continue
+        }
+        if is_one { lines.push(line.clone()) }
+    }
+    // One that is never closed goes on to the end.
+    if is_one { out.push(move lines) }
+    out
+}
+
+/// The backticks or tildes that a line starts with, if there are enough of them for a block of code.
+priv fn fence_of(t: str) -> str {
+    if t.is_empty() || t.byte(0) != '`' && t.byte(0) != '~' { return "" }
+    let n: u64 = 0
+    while n < t.len() && t.byte(n) == t.byte(0) { n += 1 }
+    if n < 3 { "" } else { t[0..n].clone() }
+}
+
+/// A suggestion to commit: which block of which comment, and the lines that the person saw in it.
+@derive(Eq, Show)
+pub struct Pick {
+    /// GitHub's ids of the conversation and the comment.
+    pub thread: str
+    pub comment: str
+    pub index: u64 = 0
+    pub lines: Vec<str>
+}
+
+/// The most suggestions that go in one commit.
+pub const MAX_PICKS: u64 = 50
+
+/// Lines `from..=to` of a file become `lines`.
+priv struct Swap { path: str, from: u64, to: u64, lines: Vec<str> }
+
+/// Puts suggestions in place of the lines they are on, in the bytes of a file. Its line ends stay as they are.
+priv fn swap_lines(bytes: [u8], swaps: Vec<Swap>) -> Vec<u8> fails { ApiError } {
+    // Where each line starts, and where the last one ends.
+    let starts: Vec<u64> = []
+    if bytes.len() > 0 { starts.push(0) }
+    for i in 0..bytes.len() { if bytes[i] == '\n' && i + 1 < bytes.len() { starts.push(i + 1) } }
+    let all = starts.len()
+    starts.push(bytes.len())
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let last: u64 = 0
+    for s in swaps {
+        if s.from == 0 || s.from > s.to || s.to > all { fail .Refused { why: "The lines of a suggestion in ${s.path} aren't there anymore." } }
+        if s.from <= last { fail .Refused { why: "Two of the suggestions change the same lines of ${s.path}. Commit them one after the other." } }
+        last = s.to
+        let (from, to) = (starts[s.from - 1], starts[s.to])
+        for i in at..from { out.push(bytes[i]) }
+        let has_end = to > 0 && bytes[to - 1] == '\n'
+        // As the first of the lines ends, or the one before it where that is the last of the file.
+        let first_end = starts[s.from]
+        let is_crlf = if first_end >= 2 && bytes[first_end - 1] == '\n' { bytes[first_end - 2] == '\r' } else { from >= 2 && bytes[from - 1] == '\n' && bytes[from - 2] == '\r' }
+        for i in 0..s.lines.len() {
+            for b in std.bytes.of_str(s.lines[i]) { out.push(b) }
+            if i + 1 == s.lines.len() && !has_end { continue }
+            if is_crlf { out.push('\r') }
+            out.push('\n')
+        }
+        at = to
+    }
+    for i in at..bytes.len() { out.push(bytes[i]) }
+    out
+}
+
+priv const PICKED: str = "query($$pull:ID!,$$threads:[ID!]!){pull:node(id:$$pull){...on PullRequest{state headRefOid headRefName viewerCanApplySuggestion headRepository{nameWithOwner}}} nodes(ids:$$threads){...on PullRequestReviewThread{id path line startLine diffSide startDiffSide isOutdated subjectType comments(first:100){nodes{id body viewerDidAuthor author{login ...on User{databaseId}}}}}}}"
+
+/// The line at the end of a commit's message that credits somebody.
+priv fn credit_of(c: std.json.Value) -> str {
+    let login = text(c, "author.login")
+    let id = count(c, "author.databaseId")
+    if flag(c, "viewerDidAuthor") || login.is_empty() || id == 0 { return "" }
+    "Co-authored-by: $login <$id+$login@users.noreply.github.com>"
+}
+
+/// Commits suggestions to the branch of a pull request, all in one commit, and returns that commit. GitHub is asked for
+/// everything anew first: nothing happens unless the branch still is at `head_oid`, and each suggestion says what the
+/// person saw.
+pub fn commit_suggestions(pull_id: str, head_oid: str, picks: Vec<Pick>, title: str, message: str) -> str needs { GitHub } fails { ApiError } {
+    if pull_id.trim().is_empty() { fail .Refused { why: "Missing pull request ID." } }
+    if head_oid.trim().is_empty() { fail .Refused { why: "Missing head commit." } }
+    if title.trim().is_empty() { fail .Refused { why: "The commit message can't be empty." } }
+    if picks.len() == 0 || picks.len() > MAX_PICKS { fail .Refused { why: "Pick between 1 and $MAX_PICKS suggestions." } }
+    let ids: Vec<str> = []
+    for p in picks { if !ids.contains(p.thread) { ids.push(p.thread.clone()) } }
+    let v = mutate_raw(PICKED, "{\"pull\":${quoted(pull_id)},\"threads\":${names_json(ids)}}")?
+    let .Some(pull) = at(v, "data.pull") else { fail fail_mutation(v, "GitHub didn't return the pull request.") }
+    if text(pull, "state") != "OPEN" { fail .Refused { why: "Suggestions can only be committed while the pull request is open." } }
+    if text(pull, "headRefOid") != head_oid { fail .Refused { why: NEW_COMMITS } }
+    let .Some(from) = RepoId.parse(text(pull, "headRepository.nameWithOwner")) else { fail .Refused { why: "The branch of this pull request is gone." } }
+    let branch = text(pull, "headRefName")
+    if !flag(pull, "viewerCanApplySuggestion") || branch.is_empty() { fail .Refused { why: "You can't commit to the branch of this pull request." } }
+
+    let swaps: Vec<Swap> = []
+    let credits: Vec<str> = []
+    for p in picks {
+        let found = false
+        for i in 0..size(v, "data.nodes") {
+            let .Some(nodes) = at(v, "data.nodes") else { break }
+            let .Some(t) = nodes.at_view(i) else { continue }
+            if text(t, "id") != p.thread { continue }
+            let line = count(t, "line")
+            if flag(t, "isOutdated") || line == 0 || text(t, "subjectType") == "FILE" { fail .Refused { why: "A suggestion is outdated, as its lines changed since." } }
+            if text(t, "diffSide") == "LEFT" || text(t, "startDiffSide") == "LEFT" { fail .Refused { why: "A suggestion is on lines that were deleted." } }
+            for k in 0..size(t, "comments.nodes") {
+                let .Some(comments) = at(t, "comments.nodes") else { break }
+                let .Some(c) = comments.at_view(k) else { continue }
+                if text(c, "id") != p.comment { continue }
+                let all = suggestions_in(text(c, "body"))
+                if p.index >= all.len() || all[p.index] != p.lines { fail .Refused { why: "A suggestion was edited since you opened it. Look at it again first." } }
+                let start = count(t, "startLine")
+                swaps.push(Swap { path: text(t, "path"), from: if start == 0 { line } else { start }, to: line, lines: p.lines.clone() })
+                let who = credit_of(c)
+                if !who.is_empty() && !credits.contains(who) { credits.push(who) }
+                found = true
+            }
+        }
+        if !found { fail .Refused { why: "A suggestion isn't there anymore." } }
+    }
+    swaps.sort_by { x, y => if x.path == y.path { x.from.cmp(y.from) } else { x.path.cmp(y.path) } }
+
+    let files = ""
+    let i: u64 = 0
+    while i < swaps.len() {
+        let path = swaps[i].path.clone()
+        let here: Vec<Swap> = []
+        while i < swaps.len() && swaps[i].path == path { here.push(Swap { path: path.clone(), from: swaps[i].from, to: swaps[i].to, lines: swaps[i].lines.clone() }); i += 1 }
+        let bytes = file_bytes(from, head_oid, path)?
+        let next = swap_lines(bytes, here)?
+        if next == bytes { continue }
+        if !files.is_empty() { files.push(",") }
+        files.push("{\"path\":${quoted(path)},\"contents\":\"${std.enc.base64_str(next, .Standard)}\"}")
+    }
+    if files.is_empty() { fail .Refused { why: "The file already says what is suggested." } }
+    let words = message.trim()
+    if credits.len() > 0 { words = "$words${if words.is_empty() { "" } else { "\n\n" }}${std.text.join(credits, "\n")}" }
+    let input = "{\"branch\":{\"repositoryNameWithOwner\":${quoted(from.slug())},\"branchName\":${quoted(branch)}},\"expectedHeadOid\":${quoted(head_oid)},\"message\":{\"headline\":${quoted(title.trim())},\"body\":${quoted(words)}},\"fileChanges\":{\"additions\":[$files]}}"
+    let done = mutate_raw("mutation($$input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$$input){commit{oid}}}", "{\"input\":$input}")?
+    let oid = text(done, "data.createCommitOnBranch.commit.oid")
+    if oid.is_empty() { fail fail_mutation(done, "GitHub didn't return the new commit.") }
+    oid
+}
+
+/// Every byte of a file as it was at `oid`. A link or a submodule has no lines to change.
+priv fn file_bytes(repo: RepoId, oid: str, path: str) -> Vec<u8> needs { GitHub } fails { ApiError } {
+    let v = ask(.Graph {
+        query: "query($$o:String!,$$n:String!,$$e:String!,$$p:String!){repository(owner:$$o,name:$$n){blob:object(expression:$$e){...on Blob{oid isBinary}} tree:object(expression:$$p){...on Tree{entries{name mode}}}}}",
+        vars: [("o", repo.owner.clone()), ("n", repo.name.clone()), ("e", "$oid:$path"), ("p", "$oid:${dir_name(path)}")],
+    })?
+    let blob = text(v, "data.repository.blob.oid")
+    if blob.is_empty() || !is_hex_sha(blob) { fail .Refused { why: "$path isn't there anymore." } }
+    if flag(v, "data.repository.blob.isBinary") { fail .Refused { why: "$path isn't a text file." } }
+    let modes = each(v, "data.repository.tree.entries") { e => (text(e, "name"), count(e, "mode")) }
+    let is_file = false
+    // 100644 and 100755 in octal.
+    for m in modes { if m.0 == base_name(path) && (m.1 == 33_188 || m.1 == 33_261) { is_file = true } }
+    if !is_file { fail .Refused { why: "$path isn't an ordinary file." } }
+    GitHub.send(.Rest { path: "repos/${repo.slug()}/git/blobs/$blob", accept: RAW, head: false })?
+}

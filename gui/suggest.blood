@@ -1,0 +1,179 @@
+/// Committing the changes that somebody suggests in a comment on a diff: one by itself, or several together.
+namespace patch_gui
+
+/// What the person is about to commit. It belongs to the pull request that `Notes` is of.
+pub struct Suggest {
+    /// Those that go in one commit together.
+    pub picks: Vec<patch.Pick> = []
+    /// The one that is committed by itself.
+    pub one: Option<patch.Pick> = .None
+    /// Whether the message of a commit is being written, and if that is for all of `picks`.
+    pub is_open: bool = false
+    pub is_batch: bool = false
+    pub title: str = ""
+    pub about: str = ""
+    /// The newest commit there was when the message was begun. With another one nothing is committed.
+    pub oid: str = ""
+    /// The errand that commits, or 0.
+    pub out: u64 = 0
+    pub error: str = ""
+    pub why: str = ""
+}
+
+@derive(Eq)
+pub enum SuggestAct {
+    /// Write the message for a suggestion in the file at `path`.
+    Open { pick: patch.Pick, path: str }
+    /// Put a suggestion with the others, or take it from them.
+    Batch { pick: patch.Pick, on: bool }
+    OpenBatch
+    Clear
+    Close
+    Commit
+}
+
+/// The suggestions of a comment that the person can commit.
+pub fn App.suggestions(a: App, t: patch.ReviewThread, c: patch.Comment) -> Vec<patch.Pick> {
+    let none: Vec<patch.Pick> = []
+    if t.id.is_empty() || c.id.is_empty() || t.is_outdated || t.is_resolved || t.is_file || t.line == 0 || t.is_old || t.start_line != 0 && t.start_is_old || c.is_pending { return none }
+    if !c.raw.contains("suggestion") { return none }
+    let .Thread { repo, number, tab: .Files, commit: "", .. } = a.page else { return none }
+    if a.store.thread(repo, number) is .Some(th) && !(th.state is .Open | .Draft) || a.is_signed_out() || a.is_archived(repo) { return none }
+    if !(a.store.own_review(repo, number) is .Some(r) && r.can_suggest) { return none }
+    let out: Vec<patch.Pick> = []
+    for lines in patch.suggestions_in(c.raw) { out.push(patch.Pick { thread: t.id.clone(), comment: c.id.clone(), index: out.len(), lines: lines.clone() }) }
+    out
+}
+
+/// Those of the batch that still can be committed.
+pub fn App.batch(a: App) -> Vec<patch.Pick> {
+    let out: Vec<patch.Pick> = []
+    if a.suggest.picks.len() == 0 { return out }
+    let .Thread { repo, number, .. } = a.page else { return out }
+    let .Some(.ReviewThreads { threads, .. }) = a.store.look(.ReviewThreads { repo: repo.clone(), number }) else { return out }
+    for p in a.suggest.picks { for t in threads { if t.id == p.thread { for c in t.comments { if c.id == p.comment { for x in a.suggestions(t, c) { if x == p { out.push(x.clone()) } } } } } } }
+    out
+}
+
+/// Whether the message for a suggestion by itself is being written under it.
+priv fn App.is_suggesting(a: App, p: patch.Pick) -> bool { a.suggest.is_open && !a.suggest.is_batch && a.suggest.one is .Some(x) && x == p }
+
+priv fn App.suggest_form_h(a: App, w: f32) -> f32 { 128.0 + if a.suggest.error.is_empty() { 0.0 } else { trouble_h(a.suggest.why, w) + 8.0 } }
+
+/// How tall the suggestions of a comment are, with the room over them.
+pub fn App.suggest_h(a: App, t: patch.ReviewThread, c: patch.Comment, w: f32) -> f32 {
+    let list = a.suggestions(t, c)
+    if list.len() == 0 { return 0.0 }
+    let h = 4.0 + list.len().to_f32() * 40.0
+    for p in list { if a.is_suggesting(p) { h += a.suggest_form_h(w) } }
+    h
+}
+
+pub fn suggestions(a: App, l: Look, t: patch.ReviewThread, c: patch.Comment, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let h = a.suggest_h(t, c, w)
+    if h == 0.0 { return }
+    let list = a.suggestions(t, c)
+    v.col("suggest", ui.Box { w: .Fixed(w), h: .Fixed(h - 12.0), gap: 8.0 }) { mut v =>
+        for i in 0..list.len() {
+            let p = list[i]
+            let on = a.suggest.out == 0
+            let in_batch = a.suggest.picks.contains(p)
+            v.row("s$i", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+                if list.len() > 1 { line(mut v, "n", "Suggestion ${i + 1}", medium(12.0), l.muted, .Hug) }
+                v.space()
+                act_button(mut v, l, "Batch", .None, if in_batch { "Remove from batch" } else if w < 400.0 { "Add to batch" } else { "Add suggestion to batch" }, .Small, on && (in_batch || a.suggest.picks.len() < patch.MAX_PICKS), .Suggest { act: .Batch { pick: p.clone(), on: !in_batch } })
+                act_button(mut v, l, "Commit", .None, "Commit suggestion", .Small, on && !a.is_suggesting(p), .Suggest { act: .Open { pick: p.clone(), path: t.path.clone() } })
+            }
+            if a.is_suggesting(p) { suggest_form(a, l, w, "Commit changes", mut v) }
+        }
+    }
+}
+
+/// The message of the commit, and the buttons to make it and to leave it.
+priv fn suggest_form(a: App, l: Look, w: f32, name: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let s = a.suggest
+    let on = s.out == 0
+    v.col("form", ui.Box { w: .Fixed(w), h: .Fixed(a.suggest_form_h(w) - 8.0), gap: 8.0 }) { mut v =>
+        edit_field(mut v, l, "Commit message", "Commit message", s.title, .SuggestTitle, on)
+        edit_field(mut v, l, "Extended description", "Add an optional extended description…", s.about, .SuggestAbout, on)
+        if !s.error.is_empty() { trouble_box(mut v, l, s.error, s.why, w) }
+        v.row("end", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            act_button(mut v, l, "Cancel", .None, "Cancel", .Plain, on, .Suggest { act: .Close })
+            act_button(mut v, l, "Confirm", .None, if on { name } else { "Committing…" }, .Primary, on && !s.title.trim().is_empty(), .Suggest { act: .Commit })
+        }
+    }
+}
+
+/// Over the files: the suggestions that go in one commit, once there are any.
+pub fn suggest_bar(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let n = a.batch().len()
+    if n == 0 { return }
+    let s = a.suggest
+    let w = a.diff_w() - 26.0
+    v.col("batch", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style: frame(mut v, l) }) { mut v =>
+        v.row("h", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+            line(mut v, "n", "${patch.plural(n, "suggestion", "suggestions")} in batch", medium(14.0), l.fg, .Fill)
+            if s.is_open && s.is_batch { return }
+            act_button(mut v, l, "Clear", .None, "Clear", .Ghost, s.out == 0, .Suggest { act: .Clear })
+            act_button(mut v, l, "Commit", .None, "Commit suggestions", .Primary, s.out == 0, .Suggest { act: .OpenBatch })
+        }
+        if s.is_open && s.is_batch { suggest_form(a, l, w, "Commit ${patch.plural(n, "suggestion", "suggestions")}", mut v) }
+    }
+}
+
+pub fn App.do_suggest(mut a: App, act: SuggestAct) {
+    if a.suggest.out != 0 { return }
+    match act {
+        .Open { pick, path } => a.open_suggest(.Some(pick.clone()), "Update ${patch.base_name(path)}")
+        .OpenBatch => if a.batch().len() > 0 { a.open_suggest(.None, "Apply suggestions from code review") }
+        .Batch { pick, on } => {
+            a.suggest.picks.retain { p => p != pick }
+            if on { a.suggest.picks.push(pick.clone()) }
+            if a.suggest.is_open && a.suggest.is_batch && a.batch().len() == 0 { a.close_suggest() }
+        }
+        .Clear => { a.suggest.picks.clear(); if a.suggest.is_batch { a.close_suggest() } }
+        .Close => a.close_suggest()
+        .Commit => a.commit_suggest()
+    }
+    a.mark_layout_dirty()
+}
+
+priv fn App.open_suggest(mut a: App, one: Option<patch.Pick>, title: str) {
+    let .Thread { repo, number, .. } = a.page else { return }
+    let oid = a.head_of(repo, number)
+    a.suggest.is_batch = one is .None
+    a.suggest.one = if one is .Some(p) { .Some(p.clone()) } else { .None }
+    a.suggest.is_open = true
+    a.suggest.title = title.clone()
+    a.suggest.about = ""
+    a.suggest.oid = oid
+    a.suggest.error = ""
+    a.suggest.why = ""
+}
+
+priv fn App.close_suggest(mut a: App) { a.suggest.is_open = false; a.suggest.one = .None; a.suggest.error = ""; a.suggest.why = "" }
+
+priv fn App.commit_suggest(mut a: App) {
+    let .Some(at) = a.thread_place() else { return }
+    if !a.suggest.is_open || a.suggest.title.trim().is_empty() { return }
+    let .Some(t) = a.store.thread(at.repo, at.number) else { return }
+    let pull = t.id.clone()
+    let picks: Vec<patch.Pick> = if a.suggest.is_batch { a.batch() } else if a.suggest.one is .Some(p) { [p.clone()] } else { [] }
+    if picks.len() == 0 { return }
+    let errand = a.run(.Review { at, act: .Suggest { pull, oid: a.suggest.oid.clone(), picks, title: a.suggest.title.clone(), about: a.suggest.about.clone() } })
+    a.suggest.out = errand
+    a.suggest.error = ""
+    a.suggest.why = ""
+}
+
+/// What came of it. Those that were committed are in the files from now on.
+pub fn App.settle_suggest(mut a: App, errand: u64, picks: Vec<patch.Pick>, error: str, why: str) {
+    if a.suggest.out != errand { return }
+    a.suggest.out = 0
+    if error.is_empty() {
+        a.suggest.picks.retain { p => !picks.contains(p) }
+        a.close_suggest()
+    } else { a.suggest.error = error.clone(); a.suggest.why = why.clone() }
+    a.mark_layout_dirty()
+}

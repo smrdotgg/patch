@@ -18,16 +18,31 @@ const NOTE: str = "diffs/long/one.rs/note/w/card/in/reply"
 /// GitHub: confirms what it is asked and writes that down, and refuses whatever has `not` in it.
 layer Hub(sent: std.sync.Channel<str>, not: str): patch.GitHub {
     fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        if r is .Graph { query, .. } && query.contains("tree:object") { return std.bytes.of_str("{\"data\":{\"repository\":{\"blob\":{\"oid\":\"${"a".repeat(40)}\",\"isBinary\":false},\"tree\":{\"entries\":[{\"name\":\"one.rs\",\"mode\":33188},{\"name\":\"two.rs\",\"mode\":33188}]}}}}") }
+        if r is .Rest { path, .. } && path.contains("/git/blobs/") { return std.bytes.of_str("let count = 2\nlet same = 3\nlet last = 4\n\n\n\n\nfn a() {}\nfn c() {}\n") }
         let .Post { body, .. } = r else { fail .NotFound }
         let _ = sent.try_send(body.clone())
+        // The pull request as it is by now: somebody may have pushed.
+        let head = if not == "moved" { NEWER } else { HEAD }
+        if body.contains("viewerCanApplySuggestion") { return std.bytes.of_str("{\"data\":{\"pull\":{\"state\":\"OPEN\",\"headRefOid\":\"$head\",\"headRefName\":\"twice\",\"viewerCanApplySuggestion\":true,\"headRepository\":{\"nameWithOwner\":\"a/b\"}},\"nodes\":[${suggested("RT_1", "one.rs", 1, "RC_1", SAYS_ONE)},${suggested("RT_2", "two.rs", 9, "RC_5", SAYS_TWO)}]}}") }
+        if body.contains("{headRefOid}") { return std.bytes.of_str("{\"data\":{\"node\":{\"headRefOid\":\"$head\"}}}") }
         if !not.is_empty() && body.contains(not) { fail .Refused { why: "Not today." } }
         let node = "{\"id\":\"RC_new\",\"author\":{\"__typename\":\"User\",\"login\":\"mona\",\"avatarUrl\":\"\"},\"createdAt\":\"2026-01-02T03:04:05Z\",\"body\":\"As you say\",\"bodyHTML\":\"<p>As you say</p>\",\"viewerCanUpdate\":true,\"viewerCanDelete\":true,\"viewerCanReact\":true}"
         for x in [
             ("addPullRequestReviewThreadReply", "\"comment\":$node"), ("unresolveReviewThread", "\"thread\":{\"isResolved\":false}"), ("resolveReviewThread", "\"thread\":{\"isResolved\":true}"),
-            ("addPullRequestReview", "\"pullRequestReview\":{\"id\":\"PRR_9\",\"state\":\"COMMENTED\"}"), ("unmarkFileAsViewed", "\"pullRequest\":{\"id\":\"PR_7\"}"), ("markFileAsViewed", "\"pullRequest\":{\"id\":\"PR_7\"}"),
+            ("addPullRequestReview", "\"pullRequestReview\":{\"id\":\"PRR_9\",\"state\":\"COMMENTED\",\"commit\":{\"oid\":\"$HEAD\"},\"comments\":{\"totalCount\":${if body.contains("\"threads\":[") { "1" } else { "0" }}}}"),
+            ("addPullRequestReviewThread", "\"thread\":{\"id\":\"RT_new\"}"), ("submitPullRequestReview", "\"pullRequestReview\":{\"id\":\"PRR_9\",\"state\":\"COMMENTED\"}"), ("deletePullRequestReview", "\"pullRequestReview\":{\"id\":\"PRR_9\"}"),
+            ("createCommitOnBranch", "\"commit\":{\"oid\":\"$NEWER\"}"), ("unmarkFileAsViewed", "\"pullRequest\":{\"id\":\"PR_7\"}"), ("markFileAsViewed", "\"pullRequest\":{\"id\":\"PR_7\"}"),
         ] { if body.contains("${x.0}(") { return std.bytes.of_str("{\"data\":{\"${x.0}\":{${x.1}}}}") } }
         std.bytes.of_str("<p>drawn</p>")
     }
+}
+
+/// What two comments suggest for the lines they are on, and how GitHub has such a conversation.
+const SAYS_ONE: str = "Three:\n```suggestion\nlet count = 3\n```"
+const SAYS_TWO: str = "```suggestion\nfn d() {}\n```"
+fn suggested(id: str, path: str, line: u64, comment: str, says: str) -> str {
+    "{\"id\":\"$id\",\"path\":\"$path\",\"line\":$line,\"startLine\":null,\"diffSide\":\"RIGHT\",\"isOutdated\":false,\"subjectType\":\"LINE\",\"comments\":{\"nodes\":[{\"id\":\"$comment\",\"body\":${patch.quoted(says)},\"viewerDidAuthor\":false,\"author\":{\"login\":\"lisa\",\"databaseId\":7}}]}}"
 }
 
 /// Nothing, or what was wrong.
@@ -64,20 +79,23 @@ fn commits() -> Vec<patch.Commit> {
 
 /// The app in a window that isn't there, on `tab`. What GitHub has is in `d` and beside it. With `big`, every commit has
 /// that many files.
-struct Bench { d: patch_gui.thread_actions_tests.Desk, seen: Map<str, patch.ViewedState>, asked: Vec<str>, deaf: str, big: u64 }
+struct Bench { d: patch_gui.thread_actions_tests.Desk, seen: Map<str, patch.ViewedState>, asked: Vec<str>, deaf: str, big: u64, own: patch.OwnReview, all: Vec<patch.FileDiff> }
 
 /// What a test starts from, where that isn't the usual.
-struct Want { tab: patch.ThreadTab = .Files, t: Option<patch.Thread> = .None, talks: Option<Vec<patch.ReviewThread>> = .None, w: f32 = 1400.0, archived: bool = false, commit: str = "", split: bool = false }
+struct Want { tab: patch.ThreadTab = .Files, t: Option<patch.Thread> = .None, talks: Option<Vec<patch.ReviewThread>> = .None, w: f32 = 1400.0, archived: bool = false, commit: str = "", split: bool = false, own: patch.OwnReview = patch.OwnReview {}, files: Option<Vec<patch.FileDiff>> = .None }
 
 fn open(want: Want = Want {}) -> Bench needs { ui.WindowHost } {
-    let Want { tab, t, talks, w, archived, commit, split } = want.clone()
+    let Want { tab, t, talks, w, archived, commit, split, own, files: all } = want.clone()
     let a = patch_gui.App.new(.Thread { repo: repo(), number: 7, tab, commit: commit.clone() }, true, NOW)
     a.w = w
     a.h = 2400.0
     a.split = split
     let d = patch_gui.thread_actions_tests.Desk { a, w: ui.Scene.open<patch_gui.Do>(8192, w, 2400.0), sh: ui.FakeShell {}, t: t ?? pull(), talks: talks ?? [talk()], archived, time: 1 }
     d.w.prefer(.Instant)
-    let b = Bench { d, seen: Map.new(), asked: [], deaf: "", big: 0 }
+    let seen: Map<str, patch.ViewedState> = Map.new()
+    let all = all ?? files()
+    for f in all { seen.insert(f.path.clone(), .Unviewed) }
+    let b = Bench { d, seen: seen, asked: [], deaf: "", big: 0, own, all: move all }
     b.load()
     b
 }
@@ -85,7 +103,11 @@ fn open(want: Want = Want {}) -> Bench needs { ui.WindowHost } {
 fn Bench.answer(b: Bench, q: patch.Query) -> Option<patch.Answer> {
     if !b.deaf.is_empty() && q.key().starts_with(b.deaf) { return .None }
     .Some(match q {
-        .PullFiles { .. } => .Files { files: files() }
+        .PullFiles { .. } => .Files { files: b.all.clone() }
+        .OwnReview { .. } => .OwnReview { review: b.own.clone() }
+        // What is between two commits is the second file, and one that the whole change doesn't have any more.
+        .Compare { .. } => .Comparison { comparison: patch.Comparison { status: .Ahead, ahead: 2, behind: 0, total: 2, commits: commits(), files: [files()[1].clone(), file("gone.rs", "@@ -1 +1 @@\n-a\n+b")] } }
+        .FileSizes { objects, .. } => { let sizes: Map<str, u64> = Map.new(); for o in objects { sizes.insert(o.clone(), 2_048) }; .FileSizes { sizes } }
         .PullViewed { .. } => .Viewed { files: b.seen.clone() }
         .PullCommits { .. } => .Commits { commits: commits(), more: false }
         .Commit { page, .. } if b.big > 0 => .Commit { commit: commits()[1].clone(), files: [file("f$i.rs", "@@ -1 +1 @@\n-a\n+b") for i in (page - 1) * 100..std.num.min(page * 100, b.big)], additions: 1, deletions: 1 }
@@ -343,7 +365,7 @@ test "a review says what it is, and is sent" {
             b.click("$BAR/review/Review changes")
             // It floats: nothing moves for it.
             assert b.d.a.menu == .Review && b.d.a.is_floating() && (b.box("diffs/long"), b.box("$BAR/review")) == before
-            assert b.says("Submit general feedback without explicit approval.") && b.says("Submit feedback and approve merging these changes.") && b.says("Submit feedback that must be addressed before merging.")
+            assert b.says("Submit general feedback without explicit approval.") && b.says("Submit feedback and approve merging these changes.") && b.says("Submit feedback suggesting changes.")
             let panel = b.box(PANEL)
             let col = b.box("diffs")
             assert panel.x >= col.x && panel.x + panel.w <= col.x + col.w + 0.5 && b.d.a.focused_pad() == .Some(.Review)
@@ -687,14 +709,11 @@ test "a review that can't be sent stays, and one that is left doesn't" {
     }
 }
 
-test "only an open pull request that can be written in is reviewed" {
+test "only a pull request that can be written in is reviewed" {
     provide { ui.WindowHost } {
-        for state in [patch.TicketState.Open, .Draft, .Closed, .Merged] {
-            let b = open(Want { t: .Some(pull(state)) })
-            assert b.has("$BAR/review") == (state is .Open | .Draft)
-        }
+        for state in [patch.TicketState.Open, .Draft, .Closed, .Merged] { assert open(Want { t: .Some(pull(state)) }).has("$BAR/review") }
         assert !open(Want { archived: true }).has("$BAR/review") && !open(Want { t: .Some(patch.Thread { locked: true, can_close: false, opening: patch.Comment { can_edit: false, ..pull().opening }, ..pull() }) }).has("$BAR/review")
-        let b = open(Want { t: .Some(pull(.Merged)) })
+        let b = open(Want { archived: true })
         b.act(.Pop { menu: .Review })
         b.act(.SubmitReview)
         assert b.d.a.menu == .None && b.d.a.errands.len() == 0
@@ -784,7 +803,7 @@ test "one line is commented on at a time" {
 
 test "no line is commented on where nobody can" {
     provide { ui.WindowHost } {
-        let shut: Vec<Bench> = [open(Want { archived: true }), open(Want { t: .Some(patch.Thread { locked: true, can_close: false, opening: patch.Comment { can_edit: false, ..pull().opening }, ..pull() }) }), open(Want { t: .Some(pull(.Merged)) }), open(Want { t: .Some(pull(.Closed)) }), open(Want { commit: SHAS[1] }), open(Want { t: .Some(headless()) })]
+        let shut: Vec<Bench> = [open(Want { archived: true }), open(Want { t: .Some(patch.Thread { locked: true, can_close: false, opening: patch.Comment { can_edit: false, ..pull().opening }, ..pull() }) }), open(Want { commit: SHAS[1] }), open(Want { t: .Some(headless()) })]
         for b in move shut {
             let b = move b
             assert b.has("diffs/long/two.rs") && !b.has("diffs/long/two.rs/part0/adds")
@@ -901,13 +920,13 @@ test "the changes of one commit" {
         assert b.says("Changes from all commits")
         b.click("$BAR/commits/pick")
         b.load()
-        assert b.d.a.menu == .PullCommits && b.says("All commits (3)") && b.says("Step 1") && b.says("Step 2") && b.says("Step 3") && b.says("1111111")
-        b.click("$BAR/commits/menu/list/${SHAS[1]}")
+        assert b.d.a.menu == .PullCommits && b.says("Show all changes") && b.says("Step 1") && b.says("Step 2") && b.says("Step 3") && b.says("1111111")
+        b.click("$BAR/commits/menu/list/c1/${SHAS[1]}")
         assert b.d.a.page == .Thread { repo: repo(), number: 7, tab: .Files, commit: SHAS[1] } && b.d.a.menu == .None
         b.load()
         assert b.says("Showing changes from 1 commit (2222222) ·") && b.says("Changes from 2222222") && b.has("diffs/long/two.rs") && !b.has("diffs/long/one.rs")
-        // What is about the whole change isn't there, but a review is.
-        assert !b.has("$BAR/progress") && !b.has("diffs/long/two.rs/head/viewed") && !b.has("diffs/long/two.rs/part0/adds") && b.has("$BAR/review")
+        // Its lines are commented on in the whole change, which is what is seen and reviewed.
+        assert b.has("$BAR/progress") && b.has("diffs/long/two.rs/head/viewed") && !b.has("diffs/long/two.rs/part0/adds") && b.has("$BAR/review")
         b.click("$BAR/Previous commit")
         assert b.d.a.page is .Thread { commit, .. } && commit == SHAS[0]
         b.load()

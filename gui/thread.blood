@@ -70,15 +70,17 @@ pub fn thread(a: App, l: Look, repo: patch.RepoId, number: u64, tab: patch.Threa
                     if a.w >= 1100.0 {
                         v.col("side", ui.Box { w: .Fixed(TREE), gap: 8.0 }) { mut v =>
                             say(mut v, "Files", bold(14.0), l.fg)
-                            diff_tree(a, l, mut v)
+                            // The one that stays in sight covers it by then.
+                            diff_tree(a, l, mut v, a.is_stuck())
                         }
                     }
                     // The review's panel floats from the top of it, and has to have room there to be scrolled to.
-                    v.col("diffs", ui.Box { w: .Fixed(a.diff_w()), gap: 16.0, min_h: if a.menu == .Review && a.can_review() { a.write_h(.Review) + 630.0 } else { 0.0 } }) { mut v =>
+                    v.col("diffs", ui.Box { w: .Fixed(a.diff_w()), gap: 16.0, min_h: if a.menu == .Review && a.can_review() && !a.is_menu_pinned() { a.review_panel_h() + 260.0 } else { 0.0 } }) { mut v =>
                         if t.pull is .Some(p) {
                             files_bar(a, l, a.scoped_pull(repo, p, commit), stats, panel_key, panel_open, narrow_tree, mut v)
                             review_bar(a, l, repo, number, p, commit, mut v)
-                            if !commit.is_empty() { commit_scope(l, repo, number, commit, mut v) }
+                            if !commit.is_empty() { commit_scope(a, l, repo, number, commit, mut v) }
+                            suggest_bar(a, l, mut v)
                         }
                         if narrow_tree {
                             v.col("narrow-tree", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style: frame(mut v, l) }) { mut v =>
@@ -120,9 +122,11 @@ pub fn thread(a: App, l: Look, repo: patch.RepoId, number: u64, tab: patch.Threa
                         if panel_open {
                             files_conversations_panel(a, l, repo, number, mut v)
                         }
-                        let first: patch.Query = if commit.is_empty() { .PullFiles { repo: repo.clone(), number, page: 1 } } else { .Commit { repo: repo.clone(), sha: commit.clone() } }
+                        let first: patch.Query = if patch.commit_range(commit) is .Some((base, head)) { .Compare { repo: repo.clone(), base, head } } else if commit.is_empty() { .PullFiles { repo: repo.clone(), number, page: 1 } } else { .Commit { repo: repo.clone(), sha: commit.clone() } }
                         if a.store.look(first) is .None { waiting(a, l, mut v, first, 12) } else {
-                            if !commit.is_empty() { commit_coverage(a, l, repo, commit, mut v) }
+                            if patch.commit_range(commit) is .Some((base, head)) {
+                                if a.store.comparison(repo, base, head) is .Some(c) && c.is_files_cut() { truncation_notice(mut v, l, "range-cut", "Showing the first ${patch.MAX_COMPARED_FILES} changed files.", "View all files on GitHub", a.page.url()) }
+                            } else if !commit.is_empty() { commit_coverage(a, l, repo, commit, mut v) }
                             diffs(a, l, mut v)
                             if commit.is_empty() && t.pull is .Some(p) {
                                 let pages = patch.file_pages(p)
@@ -145,10 +149,15 @@ pub fn thread(a: App, l: Look, repo: patch.RepoId, number: u64, tab: patch.Threa
 /// What the bar says of the files: those of a commit have tallies of their own, and no conversations.
 priv fn App.scoped_pull(a: App, repo: patch.RepoId, p: patch.Pull, commit: str) -> patch.Pull {
     if commit.is_empty() { return p.clone() }
+    if patch.commit_range(commit) is .Some((base, head)) {
+        let .Some(c) = a.store.comparison(repo, base, head) else { return patch.Pull { review_thread_count: 0, ..p.clone() } }
+        let (additions, deletions) = c.lines()
+        return patch.Pull { files: c.files.len(), additions, deletions, review_thread_count: 0, ..p.clone() }
+    }
     if a.store.look(.Commit { repo: repo.clone(), sha: commit.clone() }) is .Some(.Commit { additions, deletions, .. }) { patch.Pull { files: a.store.commit_files(repo, commit).n, additions, deletions, review_thread_count: 0, ..p.clone() } } else { patch.Pull { review_thread_count: 0, ..p.clone() } }
 }
 
-/// Toolbar above the pull request diff: file count, diffstat, narrow file-list toggle, Conversations toggle, and Unified/Split switch.
+/// Toolbar above the pull request diff: file count, diffstat, narrow file-list toggle, Conversations toggle, one file at a time, and the diff's settings.
 priv fn files_bar(a: App, l: Look, p: patch.Pull, stats: ReviewThreadStats, panel_key: str, panel_open: bool, narrow_tree: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let thread_total = if stats.total > 0 { stats.total } else { p.review_thread_count }
     let talks_label = if stats.unresolved > 0 {
@@ -158,9 +167,11 @@ priv fn files_bar(a: App, l: Look, p: patch.Pull, stats: ReviewThreadStats, pane
     }
     if a.diff_w() < 680.0 {
         v.col("changed", ui.Box { gap: 8.0 }) { mut v =>
-            v.row("top", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
                 say(mut v, "${patch.plural(p.files, "file", "files")} changed", bold(14.0), l.fg)
                 stat(l, p.additions, p.deletions, false, mut v)
+                v.space()
+                single_button(a, l, mut v)
             }
             v.row("acts", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
                 button(mut v, l, "files-btn", .Some(if narrow_tree { .SidebarCollapse } else { .SidebarExpand }), "Files", .None, if narrow_tree { .Small } else { .Ghost }, .Plain { act: .Flip { key: "files-tree" } })
@@ -168,9 +179,9 @@ priv fn files_bar(a: App, l: Look, p: patch.Pull, stats: ReviewThreadStats, pane
                     button(mut v, l, "talks-btn", .Some(.CommentDiscussion), talks_label, .None, if panel_open { .Small } else { .Ghost }, .Plain { act: .Flip { key: panel_key.clone() } })
                 }
                 v.space()
-                button(mut v, l, "Unified", .None, "Unified", .None, if a.split { .Ghost } else { .Small }, .Plain { act: .Split { on: false } })
-                button(mut v, l, "Split", .None, "Split", .None, if a.split { .Small } else { .Ghost }, .Plain { act: .Split { on: true } })
+                diff_settings(a, l, false, mut v)
             }
+            if a.is_single() { v.row("steps", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v => file_steps(a, l, mut v) } }
         }
         return
     }
@@ -184,8 +195,9 @@ priv fn files_bar(a: App, l: Look, p: patch.Pull, stats: ReviewThreadStats, pane
         if thread_total > 0 {
             button(mut v, l, "talks-btn", .Some(.CommentDiscussion), talks_label, .None, if panel_open { .Small } else { .Ghost }, .Plain { act: .Flip { key: panel_key.clone() } })
         }
-        button(mut v, l, "Unified", .None, "Unified", .None, if a.split { .Ghost } else { .Small }, .Plain { act: .Split { on: false } })
-        button(mut v, l, "Split", .None, "Split", .None, if a.split { .Small } else { .Ghost }, .Plain { act: .Split { on: true } })
+        file_steps(a, l, mut v)
+        single_button(a, l, mut v)
+        diff_settings(a, l, false, mut v)
     }
 }
 
@@ -392,7 +404,7 @@ pub fn sticky_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Pict
     let w = v.width() - BAR_W
     let top = top_bar_chrome(macos, a.scale).0 + TABS_H
     v.col("sticky", ui.Box { w: .Fill, h: .Fixed(0.0) }) { mut v =>
-        v.col("at", ui.Box { w: .Fixed(w), h: .Fixed(top + STICKY_H), pad: ui.Insets { left: 0.0, right: 0.0, top, bottom: 0.0, specified: true }, style: raised(mut v, true) }) { mut v =>
+        v.col("at", ui.Box { w: .Fixed(w), h: .Fixed(top + a.lid()), pad: ui.Insets { left: 0.0, right: 0.0, top, bottom: 0.0, specified: true }, style: raised(mut v, true) }) { mut v =>
             let st = v.style(ui.Style { bg: .Some(l.canvas), overlay: true })
             v.col("bar", ui.Box { w: .Fixed(w), h: .Fixed(STICKY_H), style: st }) { mut v =>
                 v.row("in", ui.Box { h: .Fixed(STICKY_H - 1.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
@@ -417,6 +429,7 @@ pub fn sticky_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Pict
                 }
                 rule(mut v, "r", l.border)
             }
+            if a.is_on_files() { files_pin(a, l, w, top, mut v) }
         }
     }
 }
