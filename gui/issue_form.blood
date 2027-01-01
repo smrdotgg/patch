@@ -1,0 +1,490 @@
+/// What a new issue starts from: choosing one of a repository's templates, and filling in a form.
+namespace patch_gui
+
+/// What the page of a new issue has on it.
+@derive(Eq, Show)
+pub enum IssueView {
+    Loading
+    /// Nobody knows what an issue here may start from, so it can't start from nothing.
+    Failed
+    /// `missing` is the template that the address names and the repository doesn't have.
+    Chooser { missing: str = "" }
+    Blank
+    Template
+    /// A form that Patch can't show.
+    Broken { why: str }
+}
+
+/// Something on that page.
+@derive(Eq)
+pub enum IssueAct {
+    /// Put the issue in a milestone, or give it a type. The one that it has is taken away.
+    Milestone { milestone: patch.MilestoneRef }
+    Type { kind: patch.IssueType }
+    /// Choose an option of a part of the form, or none.
+    Choose { part: u64, option: Option<u64> }
+    /// Check or uncheck one of a part's boxes.
+    Check { part: u64, option: u64 }
+    /// Whether to go on with another issue after this one.
+    More
+}
+
+/// Markdown of a form, and where it goes.
+pub struct FormDoc { pub key: str, pub doc: patch.Doc, pub inset: f32, pub size: f32 }
+
+/// How far the words of a checkbox are from its edge.
+priv const CHECK_INSET: f32 = 28.0
+
+pub fn App.issue_view(a: App) -> IssueView {
+    let .NewIssue { repo, choose, template, fill } = a.page else { return .Loading }
+    let .Some(setup) = a.store.issue_setup(repo) else { return if a.store.error(.IssueSetup { repo: repo.clone() }) is .Some(_) { .Failed } else { .Loading } }
+    if choose { return .Chooser {} }
+    if !template.is_empty() && template != patch.BLANK_TEMPLATE {
+        let .Some(t) = setup.template(template) else { return .Chooser { missing: template.clone() } }
+        return if t.body is .Broken { why } { .Broken { why: why.clone() } } else { .Template }
+    }
+    if !setup.is_blank_enabled { return .Chooser {} }
+    // An address that already says what the issue is doesn't ask what to start from, as on GitHub.
+    let is_said = !fill.get("title").is_empty() || !fill.get("body").is_empty()
+    if template.is_empty() && setup.has_choices() && !is_said { .Chooser {} } else { .Blank }
+}
+
+/// The template that the page's form is from.
+pub fn App.issue_template(a: App) -> Option<view patch.IssueTemplate> {
+    let .NewIssue { repo, template, .. } = a.page else { return .None }
+    let .Some(setup) = a.store.issue_setup(repo) else { return .None }
+    setup.template(template)
+}
+
+/// Whether the person may say who and what an issue is for. `IssueMeta` doesn't count those who only triage.
+pub fn App.can_tag(a: App, repo: patch.RepoId) -> bool {
+    let .Some(meta) = a.store.issue_meta(repo) else { return false }
+    meta.can_triage || a.store.issue_setup(repo) is .Some(s) && s.permission == "TRIAGE"
+}
+
+// Starting a draft.
+
+/// Fills in what the form starts with, once that is known. What was written in the same form stays, or comes back. What
+/// was written in another one is kept. `arrives` is whether the page was just opened.
+pub fn App.begin_draft(mut a: App, arrives: bool = false) {
+    a.settle_early()
+    let .NewIssue { repo, template, fill, .. } = a.page else { return }
+    let is_form = match a.issue_view() { .Blank => false, .Template => true, _ => return }
+    let (repo, file, fill) = (repo.clone(), if is_form { template.clone() } else { "" }, fill.clone())
+    let d = a.draft
+    if !(d.is_begun && d.is_from(file, fill)) {
+        let more = d.wants_more
+        let is_adopted = a.adopt_draft(repo, file, fill)
+        if !is_adopted { a.keep_draft() }
+        if !is_adopted && !a.take_draft(repo, file, fill) {
+            a.new_draft(repo.clone())
+            a.draft.wants_more = more
+            a.fill_draft(repo.clone(), file.clone(), fill.clone())
+        }
+        // One that was kept may be from before anybody knew what there is to start from.
+        if !a.draft.is_begun { let _ = a.adopt_draft(repo, file, fill) }
+        // Not from a menu that was opened meanwhile.
+        if arrives || !a.menu_visible() { a.focus = .Title }
+    } else if arrives { a.focus = .Title }
+    a.tag_draft(repo)
+}
+
+pub fn App.fill_draft(mut a: App, repo: patch.RepoId, move file: str, move fill: patch.IssueFill) {
+    let .Some(setup) = a.store.issue_setup(repo) else { return }
+    let title = fill.get("title")
+    let body = fill.get("body")
+    let parts: Vec<patch.FormPart> = []
+    if setup.template(file) is .Some(t) {
+        if title.is_empty() { title = t.title.clone() }
+        match t.body {
+            .Markdown { text } => if body.is_empty() { body = text.clone() }
+            .Form { parts: all } => parts = all.clone()
+            .Broken { .. } => {}
+        }
+    } else if body.is_empty() { body = setup.starter.clone() }
+    let answers = patch.first_answers(parts) { id => fill.get(id) }
+    a.draft.text = a.new_writing(Pad { text: pad_clean(body) })
+    let areas: Vec<Writing> = []
+    for i in 0..parts.len() { areas.push(if parts[i].kind == .Area { a.new_writing(Pad { text: pad_clean(answers[i].text) }) } else { Writing {} }) }
+    a.draft.docs = form_docs(repo, parts, a.draft.text.seq)
+    a.draft.areas = move areas
+    a.draft.was_title = title.clone()
+    a.draft.was_body = a.draft.text.body.text.clone()
+    a.draft.was_answers = a.draft.with_areas(answers)
+    a.draft.title = title
+    a.draft.parts = parts
+    a.draft.answers = answers
+    a.draft.template = file
+    a.draft.fill = fill
+    a.draft.is_begun = true
+    a.settle_pads()
+}
+
+/// Gives the draft the labels and people that its template and its address name, for those who may say so.
+pub fn App.tag_draft(mut a: App, repo: patch.RepoId) {
+    if a.draft.is_tagged || !a.draft.is_begun || !a.can_tag(repo) { return }
+    let (.Some(setup), .Some(meta)) = (a.store.issue_setup(repo), a.store.issue_meta(repo)) else { return }
+    let labels: Vec<str> = []
+    let people: Vec<str> = []
+    let kind = a.draft.fill.get("type")
+    let given = ""
+    if setup.template(a.draft.template) is .Some(t) {
+        labels = known_names(t.labels, [x.name.clone() for x in meta.labels])
+        people = known_names(t.assignees, [x.login.clone() for x in meta.assignees])
+        given = std.text.ascii_lower_str(t.issue_type)
+        if kind.is_empty() { kind = t.issue_type.clone() }
+    }
+    a.draft.given_labels = labels.clone()
+    a.draft.given_people = people.clone()
+    for x in known_names(patch.comma_list(a.draft.fill.get("labels")), [x.name.clone() for x in meta.labels]) { if !labels.contains(x) { labels.push(x.clone()) } }
+    for x in known_names(patch.comma_list(a.draft.fill.get("assignees")), [x.login.clone() for x in meta.assignees]) { if !people.contains(x) { people.push(x.clone()) } }
+    let (kind, place) = (std.text.ascii_lower_str(kind), a.draft.fill.get("milestone"))
+    let issue_type: Option<patch.IssueType> = .None
+    a.draft.given_type = ""
+    for x in meta.types {
+        let name = std.text.ascii_lower_str(x.name)
+        if name == kind { issue_type = .Some(x.clone()) }
+        if name == given { a.draft.given_type = x.id.clone() }
+    }
+    let milestone: Option<patch.MilestoneRef> = .None
+    for m in meta.milestones { if m.title == place { milestone = .Some(m.clone()) } }
+    a.draft.was_labels = labels.clone()
+    a.draft.was_people = people.clone()
+    a.draft.labels = labels
+    a.draft.assignees = people
+    a.draft.was_type = if issue_type is .Some(x) { x.id.clone() } else { "" }
+    a.draft.was_milestone = if milestone is .Some(m) { m.id.clone() } else { "" }
+    a.draft.issue_type = issue_type
+    a.draft.milestone = milestone
+    a.draft.is_tagged = true
+}
+
+/// How many labels or people `IssueMeta` lists at most.
+priv const MOST_LISTED: u64 = 100
+
+/// `names` as the repository writes them. Those it doesn't have are left out, unless it has more than are listed.
+priv fn known_names(names: Vec<str>, all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names {
+        let low = std.text.ascii_lower_str(n)
+        let found = all.len() >= MOST_LISTED
+        let name = n.clone()
+        for x in all { if std.text.ascii_lower_str(x) == low { name = x.clone(); found = true } }
+        if found && !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+/// Whether text is more than words, and has to be laid out.
+priv fn has_markdown(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) is '`' | '*' | '_' | '[' | '<' | '#' | '~' | '|' | '\n' | '&' | '\\' { return true } }
+    s.contains("://")
+}
+
+priv fn form_docs(repo: patch.RepoId, parts: Vec<patch.FormPart>, seq: u64) -> Vec<FormDoc> {
+    let out: Vec<FormDoc> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.kind == .Words { out.push(FormDoc { key: doc_key(seq, i, "words"), doc: patch.render_markdown_local(repo, p.value), inset: 0.0, size: 14.0 }) }
+        if has_markdown(p.about) { out.push(FormDoc { key: doc_key(seq, i, "about"), doc: patch.render_markdown_local(repo, p.about), inset: 0.0, size: 12.0 }) }
+        if p.kind == .Checks { for n in 0..p.options.len() { if has_markdown(p.options[n].label) { out.push(FormDoc { key: doc_key(seq, i, "check$n"), doc: patch.render_markdown_local(repo, p.options[n].label), inset: CHECK_INSET + 16.0, size: 14.0 }) } } }
+    }
+    out
+}
+
+/// The name of a laid out text. No two drafts share any.
+priv fn doc_key(seq: u64, part: u64, what: str) -> str { "form$seq-$part-$what" }
+
+// What was written.
+
+/// What is filled in, with the text of its pads.
+pub fn Draft.with_areas(d: Draft, answers: Vec<patch.FormAnswer>) -> Vec<patch.FormAnswer> {
+    let out = answers.clone()
+    for i in 0..out.len() { if i < d.parts_len() && d.areas[i].seq != 0 { out[i].text = d.areas[i].body.text.clone() } }
+    out
+}
+
+priv fn Draft.parts_len(d: Draft) -> u64 { d.areas.len() }
+
+/// What is wrong with a part of the form, or nothing.
+pub fn Draft.trouble(d: Draft, i: u64) -> str {
+    let all = d.with_areas(d.answers)
+    if i < all.len() && i < d.parts.len() { d.parts[i].trouble(all[i]) } else { "" }
+}
+
+/// The parts that can't be sent as they are.
+pub fn Draft.lacking(d: Draft) -> Vec<u64> {
+    let all = d.with_areas(d.answers)
+    [i for i in 0..d.parts.len() if !d.parts[i].trouble(all[i]).is_empty()]
+}
+
+/// The issue's text.
+pub fn Draft.issue_body(d: Draft) -> str { if d.parts.len() == 0 { d.text.body.text.clone() } else { patch.form_markdown(d.parts, d.with_areas(d.answers)) } }
+
+/// Whether the person changed anything from what it started as.
+pub fn Draft.is_written(d: Draft) -> bool {
+    if d.title != d.was_title || d.text.body.text != d.was_body || !d.text.body.composing.is_empty() { return true }
+    if d.labels != d.was_labels || d.assignees != d.was_people { return true }
+    if d.issue_id() != d.was_type || d.milestone_id() != d.was_milestone { return true }
+    d.with_areas(d.answers) != d.was_answers || d.areas.any({ w => !w.body.composing.is_empty() })
+}
+
+priv fn Draft.issue_id(d: Draft) -> str { if d.issue_type is .Some(x) { x.id.clone() } else { "" } }
+priv fn Draft.milestone_id(d: Draft) -> str { if d.milestone is .Some(m) { m.id.clone() } else { "" } }
+
+/// What is sent to GitHub. What the person may not say, or no longer, isn't: GitHub could refuse the issue for it.
+pub fn App.issue_draft(a: App, repo: patch.RepoId) -> patch.IssueDraft {
+    let d = a.draft
+    let out = patch.IssueDraft { repo: repo.clone(), title: d.title.trim(), body: d.issue_body(), labels: [], assignees: [] }
+    let name = if a.store.issue_setup(repo) is .Some(s) && s.template(d.template) is .Some(t) { t.api_name.clone() } else { "" }
+    if !a.can_tag(repo) { out.template = name; return out }
+    out.labels = d.labels.clone()
+    out.assignees = d.assignees.clone()
+    out.milestone = d.milestone_id()
+    out.issue_type = d.issue_id()
+    // Without the template when the person took something of it away. GitHub would add it back.
+    let is_whole = !d.given_labels.any({ x => !d.labels.contains(x) }) && !d.given_people.any({ x => !d.assignees.contains(x) }) && (d.given_type.is_empty() || d.given_type == out.issue_type)
+    if is_whole { out.template = name }
+    out
+}
+
+pub fn App.issue_act(mut a: App, move act: IssueAct) {
+    if a.draft.sending { return }
+    match move act {
+        .Milestone { milestone: m } => { a.draft.milestone = if a.draft.milestone_id() == m.id { .None } else { .Some(m) }; a.set_menu(.None) }
+        .Type { kind } => { a.draft.issue_type = if a.draft.issue_id() == kind.id { .None } else { .Some(kind) }; a.set_menu(.None) }
+        .Choose { part: i, option } => {
+            if i >= a.draft.answers.len() { return }
+            if option is .Some(n) && a.draft.parts[i].is_many { turn(mut a.draft.answers[i].picks, n); return }
+            a.draft.answers[i].picks = if option is .Some(n) { [n] } else { [] }
+            a.set_menu(.None)
+        }
+        .Check { part: i, option: n } => if i < a.draft.answers.len() { turn(mut a.draft.answers[i].picks, n) }
+        .More => a.draft.wants_more = !a.draft.wants_more
+    }
+}
+
+priv fn turn(mut list: Vec<u64>, n: u64) {
+    let had = list.len()
+    list.retain { x => x != n }
+    if list.len() == had { list.push(n) }
+}
+
+/// Shows what is missing, and goes to the first of it.
+pub fn App.point_at_lacking(mut a: App, i: u64) {
+    a.draft.is_checked = true
+    let at = a.in_form("part$i")
+    a.chores.push(.Reveal { id: at })
+    match a.draft.parts[i].kind {
+        .Input => a.focus = .At { id: at.child("field") }
+        .Area => if !a.draft.areas[i].preview { a.focus = .Pad { target: .Area { i } } }
+        _ => {}
+    }
+}
+
+/// Whether a list on the page of a new issue can be open.
+pub fn App.issue_menu_visible(a: App) -> bool {
+    let .NewIssue { repo, .. } = a.page else { return false }
+    if a.is_signed_out() || a.draft.sending || !a.is_form_drawn(repo) { return false }
+    match a.menu {
+        .Assignees | .Labels | .Milestone | .Type => a.can_tag(repo)
+        .Choice { part } => part < a.draft.parts.len()
+        _ => false
+    }
+}
+
+// Choosing.
+
+/// What an issue here can start from.
+pub fn issue_starts(a: App, l: Look, repo: patch.RepoId, missing: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let .Some(s) = a.store.issue_setup(repo) else { return }
+    let .NewIssue { fill, .. } = a.page else { return }
+    let w = a.full()
+    if !missing.is_empty() { banner(mut v, l, "That template isn't here", "This repository has no “$missing”.") }
+    let some = s.templates.any({ t => t.is_listed })
+    if some {
+        v.col("templates", ui.Box { style: frame(mut v, l) }) { mut v =>
+            let first = true
+            for t in s.templates {
+                if !t.is_listed { continue }
+                if !first { rule(mut v, "${t.file}-r", l.soft) }
+                first = false
+                let page = patch.Page.NewIssue { repo: repo.clone(), template: t.file.clone(), fill: fill.clone() }
+                start_row(mut v, l, t.file, t.name, t.about, w, "Get started", .None, .SmallPrimary, .Page { page })
+            }
+        }
+    }
+    if s.links.len() > 0 {
+        v.col("links", ui.Box { style: frame(mut v, l) }) { mut v =>
+            for i in 0..s.links.len() {
+                let x = s.links[i]
+                if i > 0 { rule(mut v, "link$i-r", l.soft) }
+                start_row(mut v, l, "link$i", x.name, x.about, w, "Open", .Some(.LinkExternal), .Small, .Web { url: x.url.clone() })
+            }
+        }
+    }
+    if s.is_blank_enabled {
+        let page = patch.Page.NewIssue { repo: repo.clone(), template: patch.BLANK_TEMPLATE, fill: fill.clone() }
+        v.row("blank", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            if some || s.links.len() > 0 { say(mut v, "None of these?", regular(14.0), l.muted) }
+            link(mut v, "open", "Open a blank issue", regular(14.0), l.accent, l.accent, .Hug, .Page { page })
+        }
+    } else if !some && s.links.len() == 0 {
+        blank(mut v, l, "none", .IssueOpened, "This repository doesn't take blank issues", "Patch found no templates to start from either.")
+        elsewhere(a, l, "GitHub may have some", mut v)
+    }
+}
+
+/// One thing to start from, and the way there.
+priv fn start_row(mut v: ui.View<Do>, l: Look, key: str, name: str, about: str, w: f32, label: str, tail: Option<Icon>, kind: ButtonKind, move to: Link) needs { Pictures, Targets } {
+    let side = std.f32.ceil(button_w(mut v, .None, label, tail, kind))
+    v.row(key, ui.Box { gap: 16.0, align: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+        let room = w - side - 50.0
+        v.col("t", ui.Box { w: .Fixed(room), gap: 2.0 }) { mut v =>
+            prose_in(mut v, "n", name, bold(14.0), l.fg, room)
+            if !about.is_empty() { prose_in(mut v, "a", about, regular(14.0), l.muted, room) }
+        }
+        v.col("go", ui.Box { w: .Fixed(side) }) { mut v =>
+            button(mut v, l, "b", .None, label, tail, kind, .Link { to })
+            v.describe_click_label("$label: $name")
+        }
+    }
+}
+
+/// The way to the same page on GitHub.
+priv fn elsewhere(a: App, l: Look, key: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.row(key, ui.Box { gap: 8.0, justify: .Center }) { mut v =>
+        if a.issue_view() == .Failed { button(mut v, l, "again", .Some(.Sync), "Try again", .None, .Plain, .Plain { act: .Refresh }) }
+        button(mut v, l, "browser", .None, "Open in browser", .Some(.LinkExternal), .Plain, .Link { to: .Web { url: a.page.url() } })
+    }
+}
+
+/// In place of a form that Patch can't show, and when nobody knows what there is to start from.
+pub fn no_form(a: App, l: Look, repo: patch.RepoId, view_: IssueView, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    match view_ {
+        .Failed => waiting(a, l, mut v, .IssueSetup { repo: repo.clone() }, 1)
+        .Broken { why } => blank(mut v, l, "broken", .Alert, "Patch can't show this form", why)
+        _ => { bones(mut v, l, "bones", 6); return }
+    }
+    elsewhere(a, l, "elsewhere", mut v)
+}
+
+/// What the page is for, what its form is from, and the way to another one.
+pub fn issue_heading(a: App, l: Look, repo: patch.RepoId, view_: IssueView, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let can_change = view_ is .Blank | .Template | .Broken { .. } && a.store.issue_setup(repo) is .Some(s) && s.has_choices()
+    v.row("heading", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+        say(mut v, "Create new issue", bold(24.0), l.fg)
+        v.space()
+        if can_change { link(mut v, "change", "Change template", regular(14.0), l.accent, l.accent, .Hug, .Page { page: .NewIssue { repo: repo.clone(), choose: true } }) }
+    }
+    if view_ is .Template && a.issue_template() is .Some(t) && t.is_listed {
+        v.col("from", ui.Box { gap: 2.0 }) { mut v =>
+            prose_in(mut v, "n", t.name, bold(14.0), l.fg, a.full())
+            if !t.about.is_empty() { prose_in(mut v, "a", t.about, regular(14.0), l.muted, a.full()) }
+        }
+    }
+    if a.draft.created > 0 && view_ is .Blank | .Template {
+        let st = v.style(ui.Style { bg: .Some(l.success_tint), border: .Some(l.success), border_w: 1.0, radius: 6.0 })
+        v.row("created", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+            icon(mut v, .CheckCircleFill, 16.0, l.success)
+            say(mut v, "Created", regular(14.0), l.fg)
+            link(mut v, "issue", "#${a.draft.created}", bold(14.0), l.accent, l.accent, .Hug, .Page { page: .Thread { repo: repo.clone(), number: a.draft.created, tab: .Talk } })
+        }
+    }
+}
+
+// Filling in.
+
+/// The parts of a form, in the place of a description.
+pub fn form_parts(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    for i in 0..a.draft.parts.len() {
+        v.col("part$i", ui.Box { gap: 6.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 8.0, bottom: 4.0, specified: true } }) { mut v => form_part(a, l, i, mut v) }
+    }
+}
+
+priv fn form_part(a: App, l: Look, i: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let d = a.draft
+    let p = d.parts[i]
+    let seq = d.text.seq
+    if p.kind == .Words { paper(a, l, mut v, doc_key(seq, i, "words")); return }
+    let w = a.main_w()
+    marked(mut v, l, "label", p.label, bold(14.0), p.is_required, w)
+    if !p.about.is_empty() { if has_markdown(p.about) { paper(a, Look { fg: l.muted, ..l.clone() }, mut v, doc_key(seq, i, "about")) } else { prose_in(mut v, "about", p.about, regular(12.0), l.muted, w) } }
+    match p.kind {
+        .Words => {}
+        .Input => { edit_field(mut v, l, "field", p.placeholder, d.answers[i].text, .Answer { i }, !d.sending); v.describe_label(p.label) }
+        .Area => if p.render.is_empty() { write_box(a, l, .Area { i }, mut v) } else { code_box(a, l, i, mut v) }
+        .Choice => choice(a, l, i, mut v)
+        .Checks => for n in 0..p.options.len() { check_row(a, l, i, n, mut v) }
+    }
+    let why = if d.is_checked { d.trouble(i) } else { "" }
+    if why.is_empty() { return }
+    v.row("trouble", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        icon(mut v, .Alert, 12.0, l.danger)
+        say(mut v, why, medium(12.0), l.danger)
+    }
+}
+
+/// Words with a red star after them when they are of something required.
+priv fn marked(mut v: ui.View<Do>, l: Look, key: str, words: str, font: ui.Font, is_required: bool, w: f32) needs { Pictures, Targets } {
+    if !is_required { prose_in(mut v, key, words, font, l.fg, w); return }
+    if wide(mut v, words, font) > w - 16.0 { prose_in(mut v, key, "$words *", font, l.fg, w); return }
+    v.row(key, ui.Box { gap: 4.0 }) { mut v => say(mut v, words, font, l.fg); say(mut v, "*", font, l.danger) }
+}
+
+/// A box for code, which has no use for the buttons that format text.
+priv fn code_box(a: App, l: Look, i: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let target = PadTarget.Area { i }
+    let w = a.writing(target)
+    let st = v.style(ui.Style { border: .Some(if w.body.focused { l.accent } else { l.border }), border_w: 1.0, radius: 6.0 })
+    v.col("write", ui.Box { pad: ui.Insets.all(1.0), style: st }) { mut v => pad(target, w.body, a.sheet(target), l, target.label(), a.pad_name(target), a.draft.parts[i].placeholder, ui.Id.none(), a.keymap, false, mut v) }
+}
+
+/// Options to choose from, which open in the page.
+priv fn choice(a: App, l: Look, i: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let d = a.draft
+    let p = d.parts[i]
+    let picks = d.answers[i].picks
+    let is_open = a.menu == .Choice { part: i } && a.issue_menu_visible()
+    let words = std.text.join([p.options[n].label.clone() for n in 0..p.options.len() if picks.contains(n)], ", ")
+    let st = v.style(ui.Style { bg: .Some(if d.sending { l.inset } else { l.canvas }), hover_bg: if d.sending { .None } else { .Some(l.hover) }, border: .Some(if is_open { l.accent } else { l.border }), border_w: 1.0, radius: 6.0, overlay: is_open })
+    v.row("field", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+        line(mut v, "n", if words.is_empty() { "None" } else { words }, regular(14.0), if words.is_empty() { l.muted } else { l.fg }, .Fill)
+        icon(mut v, .TriangleDown, 16.0, l.muted)
+    }
+    if !d.sending { on_act(mut v, .Pop { menu: .Choice { part: i } }) }
+    v.describe_click_label("${p.label}: ${if words.is_empty() { "None" } else { words }}")
+    if !is_open { return }
+    let st = v.style(ui.Style { border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true, overlay: true })
+    v.col("list", ui.Box { style: st }) { mut v =>
+        v.scroll("rows", ui.Box { h: .Fixed(std.num.min(240.0, (p.options.len() + if p.is_many || p.is_required { 0 } else { 1 }).to_f32() * 32.0 + 8.0)), pad: ui.Insets.all(4.0) }) { mut v =>
+            // Nothing takes back an answer that is no longer wanted otherwise.
+            if !p.is_many && !p.is_required { pick_row(mut v, l, p.options.len(), picks.len() == 0, .Issue { act: .Choose { part: i, option: .None } }) { mut v => line(mut v, "n", "None", regular(14.0), l.muted, .Fill) } }
+            for n in 0..p.options.len() {
+                pick_row(mut v, l, n, picks.contains(n), .Issue { act: .Choose { part: i, option: .Some(n) } }) { mut v => line(mut v, "n", p.options[n].label, regular(14.0), l.fg, .Fill) }
+            }
+        }
+    }
+}
+
+priv fn check_row(a: App, l: Look, i: u64, n: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let d = a.draft
+    let o = d.parts[i].options[n]
+    let on = d.answers[i].picks.contains(n)
+    let act = Do.Issue { act: .Check { part: i, option: n } }
+    let is_doc = has_markdown(o.label)
+    // A link in the words has a press of its own.
+    v.row("check$n", ui.Box { gap: 4.0, align: .Start }) { mut v =>
+        v.row("box", ui.Box { w: .Fixed(24.0), h: .Fixed(21.0), align: .Center }) { mut v => tick_box(mut v, l, "b", if on { 1 } else { 0 }) }
+        if !d.sending { on_act(mut v, act.clone()) }
+        v.describe_switch(on)
+        v.describe_click_label(o.label)
+        if is_doc {
+            paper(a, l, mut v, doc_key(d.text.seq, i, "check$n"))
+            if o.is_required { say(mut v, "*", regular(14.0), l.danger) }
+        } else {
+            v.col("words", ui.Box {}) { mut v => marked(mut v, l, "n", o.label, regular(14.0), o.is_required, a.main_w() - CHECK_INSET) }
+            if !d.sending { on_act(mut v, move act) }
+        }
+    }
+}

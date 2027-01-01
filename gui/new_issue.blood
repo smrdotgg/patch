@@ -17,6 +17,37 @@ pub struct Draft {
     pub is_upload_error: bool = false
     /// The errand whose answer it waits for. Others are late, and for an older draft.
     pub create_id: u64 = 0
+    pub milestone: Option<patch.MilestoneRef> = .None
+    pub issue_type: Option<patch.IssueType> = .None
+    /// Whether what it starts with is in it, which is from the template in this file, or from none, and from the address.
+    pub is_begun: bool = false
+    pub template: str = ""
+    pub fill: patch.IssueFill = patch.IssueFill {}
+    /// A form has these in the place of `text`, each with its answer, and its pad when that has several lines.
+    pub parts: Vec<patch.FormPart> = []
+    pub answers: Vec<patch.FormAnswer> = []
+    pub areas: Vec<Writing> = []
+    pub docs: Vec<FormDoc> = []
+    /// Nobody writes in this one.
+    pub no_area: Writing = Writing {}
+    /// Whether what is missing shows, as somebody tried to send it.
+    pub is_checked: bool = false
+    /// Whether the labels, the people, the type and the milestone that it starts with are in it, which needs to know what
+    /// the repository has. Those that are given are from its template.
+    pub is_tagged: bool = false
+    pub given_labels: Vec<str> = []
+    pub given_people: Vec<str> = []
+    pub given_type: str = ""
+    /// Whether to go on with another one, and the last one that was created that way.
+    pub wants_more: bool = false
+    pub created: u64 = 0
+    priv was_title: str = ""
+    priv was_body: str = ""
+    priv was_answers: Vec<patch.FormAnswer> = []
+    priv was_labels: Vec<str> = []
+    priv was_people: Vec<str> = []
+    priv was_type: str = ""
+    priv was_milestone: str = ""
 }
 
 /// Text being written, and how it will look.
@@ -69,6 +100,8 @@ pub enum Work {
     ResubscribeNotification { id: str }
     /// Looks for a picture on the clipboard, for the pad that `seq` says. It asks GitHub nothing.
     ReadClipboardImage { target: PadTarget, seq: u64 }
+    /// Has the person pick an image from their files.
+    PickImage { target: PadTarget, seq: u64 }
     UploadImage { target: PadTarget, seq: u64, repo: patch.RepoId, name: str, bytes: Vec<u8> }
     Follow { login: str, org_id: str = "", on: bool }
     /// Looks for the issues and pull requests that a `#` may mean.
@@ -101,6 +134,7 @@ pub enum Outcome {
     NotificationUnsubscribed { id: str, is_ignored: bool, result: Result<(), patch.ApiError> }
     NotificationResubscribed { id: str, result: Result<(), patch.ApiError> }
     ClipboardImage { target: PadTarget, seq: u64, image: patch.ClipboardRead }
+    ImagePicked { target: PadTarget, seq: u64, pick: patch.FilePick }
     /// The picture's address, and how large it is.
     ImageUploaded { target: PadTarget, seq: u64, result: Result<(str, patch.ImageInfo), patch.ApiError> }
     Followed { login: str, on: bool, result: Result<(), patch.ApiError> }
@@ -124,7 +158,7 @@ pub fn Outcome.error(o: Outcome) -> Option<patch.ApiError> {
 }
 
 priv fn Work.uses_github(w: Work) -> bool {
-    !(w is .ReadClipboardImage { .. })
+    !(w is .ReadClipboardImage { .. } | .PickImage { .. })
 }
 
 /// One worker: runs errands with `gh` until `errands` closes. An errand of an account that is gone is never
@@ -152,7 +186,11 @@ pub fn run_errands(gh: str, env: Vec<(str, str)>, auth: patch.AuthOverride, net:
 
 /// The report of an errand that nobody did. Only that it is over counts, as its account is gone.
 priv fn Errand.too_late(e: Errand) -> Report {
-    let outcome: Outcome = if e.work is .ReadClipboardImage { target, seq } { .ClipboardImage { target, seq, image: .Empty } } else { .Drawn { target: .NewIssue, result: .Err(.SignedOut) } }
+    let outcome: Outcome = match e.work {
+        .ReadClipboardImage { target, seq } => .ClipboardImage { target, seq, image: .Empty }
+        .PickImage { target, seq } => .ImagePicked { target, seq, pick: .Cancelled }
+        _ => .Drawn { target: .NewIssue, result: .Err(.SignedOut) }
+    }
     Report { id: e.id, gen: e.gen, outcome }
 }
 
@@ -179,6 +217,7 @@ pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub, Clipboard } {
         .UnsubscribeNotification { id } => run_unsubscribe(id)
         .ResubscribeNotification { id } => .NotificationResubscribed { id: id.clone(), result: try patch.resubscribe_notification(id) }
         .ReadClipboardImage { target, seq } => .ClipboardImage { target, seq, image: Clipboard.image() }
+        .PickImage { target, seq } => .ImagePicked { target, seq, pick: Clipboard.pick() }
         .UploadImage { target, seq, repo, name, bytes } => .ImageUploaded { target, seq, result: try patch.upload_image(repo, name, bytes) }
         .Follow { login, org_id, on } => .Followed {
             login: login.clone(),
@@ -192,7 +231,13 @@ pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub, Clipboard } {
 }
 
 /// Whether there is enough to create it, all of it is there, and nobody is doing that already.
-pub fn Draft.is_ready(d: Draft) -> bool { !d.sending && !d.text.is_waiting() && !d.title.trim().is_empty() }
+pub fn Draft.is_ready(d: Draft) -> bool { !d.sending && !d.is_waiting() && !d.title.trim().is_empty() }
+
+/// Whether a picture that belongs in it is still on its way.
+pub fn Draft.is_waiting(d: Draft) -> bool { d.text.is_waiting() || d.areas.any({ w => w.is_waiting() }) }
+
+/// Whether it has as many people as GitHub allows, or more: a template and an address can name any number.
+pub fn Draft.is_full(d: Draft) -> bool { d.assignees.len() >= patch.MAX_ASSIGNEES }
 
 pub fn toggle(mut list: Vec<str>, move x: str) {
     let n = list.len()
@@ -200,13 +245,19 @@ pub fn toggle(mut list: Vec<str>, move x: str) {
     if list.len() == n { list.push(x) }
 }
 
-/// On a repository's form: starts over, unless what was written is for this repository.
+/// On a repository's form: starts over, unless what was written is for this repository. What was written for another
+/// one is kept.
 pub fn App.start_draft(mut a: App) {
-    let .NewIssue { repo } = a.page else { return }
-    let repo = repo.clone()
-    if !(a.draft.repo is .Some(r) && r.is_same(repo)) { a.new_draft(repo) }
+    let .NewIssue { repo, template, fill, .. } = a.page else { return }
+    let (repo, file, fill) = (repo.clone(), template_file(template), fill.clone())
+    if !(a.draft.repo is .Some(r) && r.is_same(repo)) {
+        a.keep_draft()
+        if !a.take_draft(repo, file, fill) { a.new_draft(repo) }
+    }
     a.draft.text.body.focused = false
-    a.focus = .Title
+    for w in mut a.draft.areas { w.body.focused = false }
+    a.draft.created = 0
+    a.begin_draft(true)
 }
 
 pub fn App.new_draft(mut a: App, move repo: patch.RepoId) {
@@ -245,10 +296,15 @@ pub fn App.recall(mut a: App, errands: std.sync.Channel<Errand>) {
 }
 
 pub fn App.create(mut a: App) {
-    let .NewIssue { repo } = a.page else { return }
+    let .NewIssue { repo, .. } = a.page else { return }
     if !a.draft.is_ready() || a.form_state(repo) != .Open || !a.is_form_drawn(repo) { return }
-    let issue = patch.IssueDraft {
-        repo: repo.clone(), title: a.draft.title.trim(), body: a.draft.text.body.text.clone(), labels: a.draft.labels.clone(), assignees: a.draft.assignees.clone(),
+    let lacking = a.draft.lacking()
+    if lacking.len() > 0 { a.point_at_lacking(lacking[0]); return }
+    let issue = a.issue_draft(repo)
+    if issue.assignees.len() > patch.MAX_ASSIGNEES {
+        a.draft.error = too_many(issue.assignees.len())
+        a.draft.is_upload_error = false
+        return
     }
     a.draft.sending = true
     a.draft.error = ""
@@ -262,22 +318,31 @@ pub fn App.create(mut a: App) {
 pub fn App.report(mut a: App, move r: Report) {
     if a.running > 0 { a.running -= 1 }
     let Report { id, gen, outcome } = move r
+    if id == a.picking { a.picking = 0 }
     // Nothing of it is for whoever is signed in now, not even that it failed.
     if gen != a.store.account_gen { return }
     // Also when the answer comes too late to show.
     if outcome.error() is .Some(e) { a.store.note_global_error(e, a.now_ms) }
+    // The issue is there even when nobody waits for it any more.
+    if outcome is .Created { repo, result: .Ok(_) } { a.store.drop_issues(repo) }
+    // For a draft that is kept, it is done in that one's place.
+    if a.kept_for(id, outcome) is .Some(i) { a.report_kept(i, id, move outcome); return }
     match move outcome {
         .Drawn { target, result } => a.show_drawn(target, id, move result)
         .Created { repo, result } => {
-            // The issue is there even when nobody waits for it any more.
-            if result is .Ok(_) { a.store.drop_issues(repo) }
             if id != a.draft.create_id { a.ask(); return }
             a.draft.sending = false
             match move result {
                 .Err(e) => a.draft.error = e.message()
                 .Ok(number) => {
-                    a.draft = Draft {}
                     let is_here = a.page is .NewIssue { .. }
+                    // The page may write its name in another way by now.
+                    if is_here && a.page.repo() is .Some(r) { repo = r }
+                    if is_here && a.draft.wants_more && a.is_form_drawn(repo) { a.start_next(repo, number); return }
+                    let file = a.draft.template.clone()
+                    a.draft = Draft {}
+                    // Whoever is choosing another template by now goes on with that.
+                    if is_here && a.issue_view() is .Chooser { .. } { a.forget_form(repo, file); a.ask(); return }
                     a.close_form(repo)
                     if is_here {
                         a.page = .Thread { repo, number, tab: .Talk }
@@ -294,6 +359,7 @@ pub fn App.report(mut a: App, move r: Report) {
         .AllNotificationsRead { result } => a.report_all_read(move result)
         .RepoNotificationsRead { repo, result } => a.report_repo_read(repo, move result)
         .ClipboardImage { target, seq, image } => a.take_image(target, seq, id, move image)
+        .ImagePicked { target, seq, pick } => a.take_pick(target, seq, id, move pick)
         .ImageUploaded { target, seq, result } => a.end_upload(target, seq, id, move result)
         .Followed { login, on, result } => a.report_follow(id, login, on, move result)
         .FoundTicketRefs { repo, query, result } => a.show_found_tickets(id, repo, query, move result)
@@ -302,9 +368,26 @@ pub fn App.report(mut a: App, move r: Report) {
     }
 }
 
+/// On the form that an issue was just created from: another one from the same template. What the address said was for
+/// the first one.
+priv fn App.start_next(mut a: App, repo: patch.RepoId, number: u64) {
+    let file = a.draft.template.clone()
+    // Without what it said, the address of a blank one would ask what to start from.
+    let asks = a.store.issue_setup(repo) is .Some(s) && s.has_choices()
+    a.page = .NewIssue { repo: repo.clone(), template: if file.is_empty() && asks { patch.BLANK_TEMPLATE } else { file.clone() } }
+    a.new_draft(repo.clone())
+    a.draft.wants_more = true
+    a.fill_draft(repo.clone(), file, patch.IssueFill {})
+    a.focus = .Title
+    a.tag_draft(repo)
+    a.draft.created = number
+    a.chores.push(.Top { offset: 0.0 })
+    a.ask()
+}
+
 /// Back to the list of issues, without what was written.
 pub fn App.discard(mut a: App) {
-    let .NewIssue { repo } = a.page else { return }
+    let .NewIssue { repo, .. } = a.page else { return }
     let repo = repo.clone()
     a.draft = Draft {}
     a.close_form(repo)
@@ -315,14 +398,15 @@ pub fn App.discard(mut a: App) {
     a.arrive()
 }
 
-/// Takes a repository's form out of the pages to go back and forward to. When it is the page that
-/// is shown, the list of issues comes before it.
-priv fn App.close_form(mut a: App, repo: patch.RepoId) {
-    let form = patch.Page.NewIssue { repo: repo.clone() }
+/// Whether a page is for a new issue in `repo`, whatever that starts from.
+priv fn is_issue_form(p: patch.Page, repo: patch.RepoId) -> bool { p is .NewIssue { repo: r, .. } && r.is_same(repo) }
+
+/// Takes some pages out of those to go back and forward to.
+pub fn App.drop_pages(mut a: App, is_gone: (patch.Page) -> bool) {
     let next_back: Vec<patch.Page> = []
     let next_back_scroll: Vec<f32> = []
     for i in 0..a.back.len() {
-        if a.back[i] != form {
+        if !is_gone(a.back[i]) {
             next_back.push(a.back[i].clone())
             next_back_scroll.push(if i < a.back_scroll.len() { a.back_scroll[i] } else { 0.0 })
         }
@@ -332,16 +416,22 @@ priv fn App.close_form(mut a: App, repo: patch.RepoId) {
     let next_fwd: Vec<patch.Page> = []
     let next_fwd_scroll: Vec<f32> = []
     for i in 0..a.forward.len() {
-        if a.forward[i] != form {
+        if !is_gone(a.forward[i]) {
             next_fwd.push(a.forward[i].clone())
             next_fwd_scroll.push(if i < a.forward_scroll.len() { a.forward_scroll[i] } else { 0.0 })
         }
     }
     a.forward = next_fwd
     a.forward_scroll = next_fwd_scroll
-    if a.page != form { return }
+}
+
+/// Takes a repository's form out of the pages to go back and forward to. When it is the page that
+/// is shown, the list of issues comes before it.
+priv fn App.close_form(mut a: App, repo: patch.RepoId) {
+    a.drop_pages({ p => is_issue_form(p, repo) })
+    if !is_issue_form(a.page, repo) { return }
     let n = a.back.len()
-    if n > 0 && a.back[n - 1] is .Tickets { repo: r, pulls: false, .. } && r == repo { return }
+    if n > 0 && a.back[n - 1] is .Tickets { repo: r, pulls: false, .. } && r.is_same(repo) { return }
     a.back.push(.Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 })
     a.back_scroll.push(0.0)
 }
@@ -361,7 +451,7 @@ pub fn App.form_state(a: App, repo: patch.RepoId) -> FormState {
 
 /// Whether the form is on the page, and not a notice in its place.
 pub fn App.is_form_drawn(a: App, repo: patch.RepoId) -> bool {
-    !a.is_signed_out() && a.store.error(.Repo { repo: repo.clone() }) is .None && a.form_state(repo) is .Loading | .Open
+    !a.is_signed_out() && a.store.error(.Repo { repo: repo.clone() }) is .None && a.form_state(repo) is .Loading | .Open && a.issue_view() is .Blank | .Template
 }
 
 pub fn new_issue(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures, Targets } {
@@ -373,7 +463,13 @@ pub fn new_issue(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs 
             .Off => { shut(mut v, l, "Issues are turned off", "This repository doesn't take issues.", "Back to the repository", .Code { repo: repo.clone(), rev: "", path: "" }); return }
             .Loading | .Open => {}
         }
-        say(mut v, "Create new issue", bold(24.0), l.fg)
+        let shown = a.issue_view()
+        issue_heading(a, l, repo, shown, mut v)
+        match shown {
+            .Blank | .Template => {}
+            .Chooser { missing } => { issue_starts(a, l, repo, missing, mut v); return }
+            other => { no_form(a, l, repo, other, mut v); return }
+        }
         if a.is_wide() {
             v.row("cols", ui.Box { gap: 24.0, align: .Start }) { mut v =>
                 v.col("main", ui.Box { w: .Fixed(a.main_w()), gap: 8.0 }) { mut v => words(a, l, mut v); ending(a, l, repo, mut v) }
@@ -382,7 +478,7 @@ pub fn new_issue(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs 
         } else {
             v.col("main", ui.Box { w: .Fixed(a.main_w()), gap: 8.0 }) { mut v => words(a, l, mut v) }
             v.col("side", ui.Box { w: .Fixed(a.main_w()) }) { mut v => pickers(a, l, repo, a.main_w(), mut v) }
-            v.col("end", ui.Box { w: .Fixed(a.main_w()), gap: 8.0 }) { mut v => ending(a, l, repo, mut v) }
+            if !a.has_issue_bar() { v.col("end", ui.Box { w: .Fixed(a.main_w()), gap: 8.0 }) { mut v => ending(a, l, repo, mut v) } }
         }
     }
 }
@@ -404,6 +500,7 @@ priv fn words(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     })
     v.field("Title", "Title", d.title, ui.FieldSpec { h: .Fixed(36.0), style: box }) { move text => .Type { field: .Title, text } }
     on_field_focus(mut v, .Title)
+    if d.parts.len() > 0 { form_parts(a, l, mut v); return }
     v.spacer("s", .Fixed(1.0), .Fixed(4.0))
     say(mut v, "Description", bold(14.0), l.fg)
     write_box(a, l, .NewIssue, mut v)
@@ -424,12 +521,11 @@ pub fn banner(mut v: ui.View<Do>, l: Look, title: str, why: str, move close: Opt
 
 /// Where discarding this draft goes: the previous issues list of this repository, or its open issues.
 priv fn App.discard_target(a: App, repo: patch.RepoId) -> patch.Page {
-    let form = patch.Page.NewIssue { repo: repo.clone() }
     let i = a.back.len()
     while i > 0 {
         i -= 1
-        if a.back[i] == form { continue }
-        if a.back[i] is .Tickets { repo: r, pulls: false, .. } && r == repo { return a.back[i].clone() }
+        if is_issue_form(a.back[i], repo) { continue }
+        if a.back[i] is .Tickets { repo: r, pulls: false, .. } && r.is_same(repo) { return a.back[i].clone() }
         break
     }
     .Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 }
@@ -437,48 +533,86 @@ priv fn App.discard_target(a: App, repo: patch.RepoId) -> patch.Page {
 
 /// What went wrong the last time, and the buttons.
 priv fn ending(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    issue_trouble(a, l, mut v)
+    v.row("end", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 8.0) }) { mut v => issue_acts(a, l, repo, mut v) }
+}
+
+priv fn issue_trouble(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let d = a.draft
     if !d.error.is_empty() { banner(mut v, l, if d.is_upload_error { UPLOAD_FAILED } else { "Couldn't create the issue" }, d.error) }
-    v.row("end", ui.Box { gap: 8.0, justify: .End, align: .Center, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
-        if d.text.is_uploading() { line(mut v, "uploads", d.text.upload_note(), regular(12.0), l.muted, .Hug) }
-        if d.sending { button_face(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, false) } else { button(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, .Plain { act: .Discard, prefetch: .Page { page: a.discard_target(repo) } }) }
-        let name = if d.sending { "Creating…" } else { "Create" }
-        let ready = d.is_ready() && a.form_state(repo) == .Open
-        if ready { button(mut v, l, "Create", .None, name, .None, .Primary, .Plain { act: .Create }) } else { button_face(mut v, l, "Create", .None, name, .None, .Primary, false) }
+}
+
+priv fn issue_acts(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let d = a.draft
+    v.space()
+    let on_way = d.text.uploads.len()
+    for w in d.areas { on_way += w.uploads.len() }
+    if on_way > 0 { line(mut v, "uploads", if on_way == 1 { "Uploading image…" } else { "Uploading $on_way images…" }, regular(12.0), l.muted, .Hug) }
+    v.row("more", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        tick_box(mut v, l, "b", if d.wants_more { 1 } else { 0 })
+        say(mut v, "Create more", regular(14.0), l.fg)
+    }
+    if !d.sending { on_act(mut v, .Issue { act: .More }) }
+    v.describe_switch(d.wants_more)
+    v.describe_click_label("Create more")
+    if d.sending { button_face(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, false) } else { button(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, .Plain { act: .Discard, prefetch: .Page { page: a.discard_target(repo) } }) }
+    let name = if d.sending { "Creating…" } else { "Create" }
+    let ready = d.is_ready() && a.form_state(repo) == .Open
+    if ready { button(mut v, l, "Create", .None, name, .None, .Primary, .Plain { act: .Create }) } else { button_face(mut v, l, "Create", .None, name, .None, .Primary, false) }
+}
+
+/// Whether the form's buttons stay at the bottom of the window. In a low one that would leave too little of the form.
+priv fn App.has_issue_bar(a: App) -> bool { !a.is_wide() && a.h >= 480.0 }
+
+/// In a narrow window the form is long, so its buttons stay at the bottom of the window.
+pub fn issue_bar(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let .NewIssue { repo, .. } = a.page else { return }
+    if !a.has_issue_bar() || !a.is_form_drawn(repo) { return }
+    v.col("issue_bar", ui.Box { align: .Center, style: v.style(ui.Style { bg: .Some(l.canvas) }) }) { mut v =>
+        rule(mut v, "r", l.border)
+        v.col("in", ui.Box { w: .Fixed(a.main_w()), gap: 4.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+            issue_trouble(a, l, mut v)
+            v.row("end", ui.Box { gap: 8.0, align: .Center }) { mut v => issue_acts(a, l, repo, mut v) }
+        }
     }
 }
 
-/// Assignees and labels, for those who may set them.
+/// Who and what it is for, for those who may say so, and for anyone else what its template says.
 priv fn pickers(a: App, l: Look, repo: patch.RepoId, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let q = patch.Query.IssueMeta { repo: repo.clone() }
     let .Some(meta) = a.store.issue_meta(repo) else {
-        if a.store.error(q) is .Some(e) { prose(mut v, "failed", "Couldn't load assignees and labels. ${e.message()}", regular(12.0), l.muted) } else { bones(mut v, l, "bones", 4) }
+        let .Some(e) = a.store.error(q) else { bones(mut v, l, "bones", 4); return }
+        prose(mut v, "failed", "Couldn't load assignees and labels. ${e.message()}", regular(12.0), l.muted)
+        // What the template sets and the issue won't have is known all the same.
+        if a.issue_view() == .Template { given_parts(a, l, patch.IssueMeta { has_issues: true, can_triage: false, labels: [], assignees: [] }, w, mut v) }
         return
     }
-    if !meta.can_triage {
-        prose(mut v, "note", "Assignees and labels are set by people with write access to this repository.", regular(12.0), l.muted)
-        return
-    }
+    if !a.can_tag(repo) { given_parts(a, l, meta, w, mut v); return }
     let d = a.draft
     let me: Option<patch.Actor> = if a.store.look(.Me) is .Some(.Me { me }) { .Some(me.clone()) } else { .None }
     let low = std.text.ascii_lower_str(d.find.trim())
-    // The lists open in the page. While one is, its whole section and the other's opener stay in reach.
-    let any_open = !d.sending && a.menu is .Assignees | .Labels
-    picker(mut v, l, "Assignees", false, .Assignees, !d.sending, !d.sending && a.menu == .Assignees, any_open) { mut v =>
-        if a.menu == .Assignees && !d.sending {
-            pick_list(a, l, "Find someone…", mut v) { mut v =>
-                let n: u64 = 0
-                for x in meta.assignees {
-                    if !std.text.ascii_lower_str(x.login.clone()).contains(low) { continue }
-                    pick_row(mut v, l, n, d.assignees.contains(x.login), .Assign { login: x.login.clone() }) { mut v =>
-                        avatar(mut v, l, "p", x, 20.0)
-                        line(mut v, "n", x.login, medium(12.0), l.fg, .Fill)
-                    }
-                    n += 1
+    issue_part(a, l, .Assignees, "Find someone…", mut v, { mut v =>
+        let n: u64 = 0
+        for x in meta.assignees {
+            if !std.text.ascii_lower_str(x.login.clone()).contains(low) { continue }
+            if d.is_full() && !d.assignees.contains(x.login) {
+                v.row_ix(n, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+                    v.spacer("tick", .Fixed(16.0), .Fixed(16.0))
+                    avatar(mut v, l, "p", x, 20.0)
+                    line(mut v, "n", x.login, medium(12.0), l.muted, .Fill)
                 }
-                n
+                n += 1
+                continue
             }
+            pick_row(mut v, l, n, d.assignees.contains(x.login), .Assign { login: x.login.clone() }) { mut v =>
+                avatar(mut v, l, "p", x, 20.0)
+                line(mut v, "n", x.login, medium(12.0), l.fg, .Fill)
+            }
+            n += 1
         }
+        n
+    }) { mut v =>
+        if d.assignees.len() > patch.MAX_ASSIGNEES { prose(mut v, "most", too_many(d.assignees.len()), medium(12.0), l.danger) } else if d.is_full() { say(mut v, "${patch.MAX_ASSIGNEES} people at most", regular(12.0), l.muted) }
         for login in d.assignees {
             v.row(login, ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 avatar(mut v, l, "p", known(meta, me, login), 20.0)
@@ -502,27 +636,103 @@ priv fn pickers(a: App, l: Look, repo: patch.RepoId, w: f32, mut v: ui.View<Do>)
             }
         }
     }
-    picker(mut v, l, "Labels", true, .Labels, !d.sending, !d.sending && a.menu == .Labels, any_open) { mut v =>
-        if a.menu == .Labels && !d.sending {
-            pick_list(a, l, "Find a label…", mut v) { mut v =>
-                let n: u64 = 0
-                for x in meta.labels {
-                    if !std.text.ascii_lower_str("${x.name} ${x.about}").contains(low) { continue }
-                    pick_row(mut v, l, n, d.labels.contains(x.name), .Label { name: x.name.clone() }) { mut v =>
-                        v.rect("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(rgb(x.color)), radius: 6.0 }) })
-                        v.col("t", ui.Box {}) { mut v =>
-                            line(mut v, "n", x.name, medium(12.0), l.fg, .Fill)
-                            if !x.about.is_empty() { line(mut v, "a", x.about, regular(12.0), l.muted, .Fill) }
-                        }
-                    }
-                    n += 1
+    issue_part(a, l, .Labels, "Find a label…", mut v, { mut v =>
+        let n: u64 = 0
+        for x in meta.labels {
+            if !std.text.ascii_lower_str("${x.name} ${x.about}").contains(low) { continue }
+            pick_row(mut v, l, n, d.labels.contains(x.name), .Label { name: x.name.clone() }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(rgb(x.color)), radius: 6.0 }) })
+                v.col("t", ui.Box {}) { mut v =>
+                    line(mut v, "n", x.name, medium(12.0), l.fg, .Fill)
+                    if !x.about.is_empty() { line(mut v, "a", x.about, regular(12.0), l.muted, .Fill) }
                 }
-                n
             }
+            n += 1
         }
-        let chosen: Vec<patch.Label> = []
-        for x in meta.labels { if d.labels.contains(x.name) { chosen.push(x.clone()) } }
-        if chosen.len() == 0 { say(mut v, "None yet", regular(12.0), l.muted) } else { chips(mut v, l, chosen, w) }
+        n
+    }) { mut v => label_chips(mut v, l, meta, d.labels, w) }
+    // Most repositories have no types.
+    if meta.types.len() > 0 {
+        issue_part(a, l, .Type, "Find a type…", mut v, { mut v =>
+            let n: u64 = 0
+            for x in meta.types {
+                if !std.text.ascii_lower_str(x.name).contains(low) { continue }
+                pick_row(mut v, l, n, d.issue_type is .Some(t) && t.id == x.id, .Issue { act: .Type { kind: x.clone() } }) { mut v =>
+                    v.rect("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(rgb(patch.issue_type_hex(x.color))), radius: 6.0 }) })
+                    line(mut v, "n", x.name, medium(12.0), l.fg, .Fill)
+                }
+                n += 1
+            }
+            n
+        }) { mut v => if d.issue_type is .Some(t) { v.row("chosen", ui.Box {}) { mut v => issue_type_pill(mut v, l, "t", t.name, t.color) } } else { say(mut v, "No type", regular(12.0), l.muted) } }
+    }
+    issue_part(a, l, .Milestone, "Find a milestone…", mut v, { mut v =>
+        let n: u64 = 0
+        for m in meta.milestones {
+            if !std.text.ascii_lower_str(m.title).contains(low) { continue }
+            pick_row(mut v, l, n, d.milestone is .Some(x) && x.id == m.id, .Issue { act: .Milestone { milestone: m.clone() } }) { mut v => line(mut v, "n", m.title, medium(12.0), l.fg, .Fill) }
+            n += 1
+        }
+        n
+    }) { mut v => if d.milestone is .Some(m) { line(mut v, "chosen", m.title, bold(12.0), l.fg, .Fill) } else { say(mut v, "No milestone", regular(12.0), l.muted) } }
+}
+
+/// A part of the sidebar. `rows` draws the list that its name opens and says how many it has, and `body` what is chosen.
+priv fn issue_part(a: App, l: Look, menu: Menu, hint: str, mut v: ui.View<Do>, rows: (mut ui.View<Do>) -> u64 from { rows }, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures, Targets } {
+    let .Some(part) = menu.part() else { return }
+    // The lists open in the page. While one is, its whole section and the others' openers stay in reach.
+    let any = a.menu.part() is .Some(_) && a.issue_menu_visible()
+    let is_open = any && a.menu == menu
+    picker(mut v, l, part.label(), menu != .Assignees, menu, !a.draft.sending, is_open, any) { mut v =>
+        if is_open { pick_list(a, l, hint, mut v) { mut v => rows(mut v) } }
+        body(mut v)
+    }
+}
+
+priv fn label_chips(mut v: ui.View<Do>, l: Look, meta: patch.IssueMeta, names: Vec<str>, w: f32) needs { Pictures, Targets } {
+    let chosen: Vec<patch.Label> = []
+    for x in meta.labels { if names.contains(x.name) { chosen.push(x.clone()) } }
+    // The repository has more than are listed.
+    for n in names { if !meta.labels.any({ x => x.name == n }) { chosen.push(patch.Label { name: n.clone(), color: 0x8B949E, about: "" }) } }
+    if chosen.len() == 0 { say(mut v, "None yet", regular(12.0), l.muted) } else { chips(mut v, l, chosen, w) }
+}
+
+/// Why an issue for `n` people can't be sent.
+priv fn too_many(n: u64) -> str { "An issue can have ${patch.MAX_ASSIGNEES} assignees at most. Remove ${n - patch.MAX_ASSIGNEES}." }
+
+/// The same parts for someone who can't change them: what GitHub will take from the template. That is only what its API
+/// says it takes, the labels and people of a template that it knows.
+priv fn given_parts(a: App, l: Look, meta: patch.IssueMeta, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let labels: Vec<str> = []
+    let people: Vec<str> = []
+    // What the template says and the issue won't have.
+    let lost: Vec<str> = []
+    // Without what the repository has, this is for those who may write, too.
+    let may_write = a.page.repo() is .Some(repo) && a.store.issue_setup(repo) is .Some(s) && s.permission is "ADMIN" | "MAINTAIN" | "WRITE"
+    if a.issue_template() is .Some(t) {
+        if t.api_name.is_empty() {
+            if t.labels.len() > 0 { lost.push("labels") }
+            if t.assignees.len() > 0 { lost.push("assignees") }
+        } else { labels = t.labels.clone(); people = t.assignees.clone() }
+        if !t.issue_type.is_empty() { lost.push("type") }
+    }
+    side_part(mut v, l, "Assignees", false) { mut v =>
+        for login in people {
+            v.row(login, ui.Box { gap: 8.0, align: .Center }) { mut v => avatar(mut v, l, "p", known(meta, .None, login), 20.0); line(mut v, "n", login, bold(12.0), l.fg, .Hug) }
+        }
+        if people.len() == 0 { say(mut v, "No one assigned", regular(12.0), l.muted) }
+    }
+    side_part(mut v, l, "Labels", true) { mut v => label_chips(mut v, l, meta, labels, w) }
+    rule(mut v, "note-r", l.soft)
+    v.col("note", ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+        if lost.len() > 0 {
+            let n = lost.len()
+            let what = if n == 1 { lost[0].clone() } else { "${std.text.join([lost[i].clone() for i in 0..(n - 1)], ", ")} and ${lost[n - 1]}" }
+            prose(mut v, "lost", "GitHub's API doesn't set this template's $what${if may_write { "" } else { " for people without write access" }}. GitHub's own form does.", regular(12.0), l.muted)
+            link(mut v, "browser", "Open this form on GitHub", regular(12.0), l.accent, l.accent, .Hug, .Web { url: a.page.url() })
+        }
+        if may_write { return }
+        if labels.len() > 0 || people.len() > 0 { prose(mut v, "n", "These come from the template. Only people with write access to this repository can change them.", regular(12.0), l.muted) } else if lost.len() == 0 { prose(mut v, "n", "These are set by people with write access to this repository.", regular(12.0), l.muted) }
     }
 }
 

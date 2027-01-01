@@ -53,8 +53,9 @@ pub enum Page {
     Tickets { repo: RepoId, pulls: bool, search: str, page: u64, mixed: bool = false }
     /// What is in a milestone, by its number. It becomes the list that has those as soon as GitHub says what its title is.
     Milestone { repo: RepoId, number: u64, closed: bool = false }
-    /// Writing an issue.
-    NewIssue { repo: RepoId }
+    /// Writing an issue, or with `choose` choosing what to start it from. `template` is the file of a template or form, or
+    /// `BLANK_TEMPLATE`, and empty when the address names none.
+    NewIssue { repo: RepoId, choose: bool = false, template: str = "", fill: IssueFill = IssueFill {} }
     /// Comparing two branches, to open a pull request. An empty one is the default branch, and `head` may be in a fork: see
     /// `HeadRef`. `expand` is whether the pull request is being written.
     NewPull { repo: RepoId, base: str = "", head: str = "", expand: bool = false }
@@ -69,12 +70,24 @@ pub enum Page {
     Broken { repo: Option<RepoId>, url: str }
 }
 
+/// What an address has for a new issue, by name and in its order: `title`, `body`, `labels`, `assignees`, `milestone`,
+/// `type`, `projects`, and the parts of a form by their ids.
+@derive(Eq, Hash)
+pub struct IssueFill { pub params: Vec<(str, str)> = [] }
+
+pub fn IssueFill.get(f: IssueFill, name: str) -> str {
+    for x in f.params { if x.0 == name { return x.1.clone() } }
+    ""
+}
+
+pub fn IssueFill.is_empty(f: IssueFill) -> bool { f.params.len() == 0 }
+
 pub fn Page.repo(p: Page) -> Option<RepoId> {
     match p {
         .Home { .. } | .Notifications { .. } | .Profile { .. } => .None
         .Broken { repo, .. } => repo.clone()
         .Code { repo, .. } | .File { repo, .. } | .Commits { repo, .. } | .Commit { repo, .. } | .Releases { repo, .. } | .Tickets { repo, .. } | .Milestone { repo, .. }
-            | .NewIssue { repo } | .NewPull { repo, .. } | .Thread { repo, .. } | .Actions { repo, .. } | .Run { repo, .. } => .Some(repo.clone())
+            | .NewIssue { repo, .. } | .NewPull { repo, .. } | .Thread { repo, .. } | .Actions { repo, .. } | .Run { repo, .. } => .Some(repo.clone())
     }
 }
 
@@ -91,7 +104,7 @@ pub fn Page.title(p: Page) -> str {
         .Releases { repo, .. } => "Releases · ${repo.slug()}"
         .Tickets { repo, pulls, mixed, .. } => "${if mixed { "Issues and pull requests" } else if pulls { "Pull requests" } else { "Issues" }} · ${repo.slug()}"
         .Milestone { repo, number, .. } => "Milestone $number · ${repo.slug()}"
-        .NewIssue { repo } => "New issue · ${repo.slug()}"
+        .NewIssue { repo, .. } => "New issue · ${repo.slug()}"
         .NewPull { repo, .. } => "New pull request · ${repo.slug()}"
         .Thread { repo, number, .. } => "#$number · ${repo.slug()}"
         .Actions { repo, .. } => "Actions · ${repo.slug()}"
@@ -147,7 +160,12 @@ pub fn Page.url(p: Page) -> str {
             "$site/${repo.slug()}/${if pulls { "pulls" } else { "issues" }}?q=$q&page=$page"
         }
         .Milestone { repo, number, closed } => "$site/${repo.slug()}/milestone/$number${if closed { "?closed=1" } else { "" }}"
-        .NewIssue { repo } => "$site/${repo.slug()}/issues/new"
+        .NewIssue { repo, choose, template, fill } => {
+            let parts: Vec<str> = []
+            push_param(mut parts, "template", template)
+            for x in fill.params { push_param(mut parts, encoded_name(x.0), x.1) }
+            "$site/${repo.slug()}/issues/new${if choose { "/choose" } else { "" }}${if parts.len() == 0 { "" } else { "?${std.text.join(parts, "&")}" }}"
+        }
         .NewPull { repo, base, head, expand } => compare_url(repo, base, head, expand)
         .Thread { repo, number, tab, target, commit, job } => {
             let anchor = match target {
@@ -344,6 +362,12 @@ priv fn page_at_cursor(after: str, before: str, per_page: u64) -> u64 {
     if !after.is_empty() { return cursor_offset(after) / per_page + 1 }
     let back = cursor_offset(before)
     if back > 0 { std.num.max((back - 1) / per_page, 1) } else { 1 }
+}
+
+priv fn encoded_name(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
 }
 
 /// Adds `name=value` to a query, or nothing for an empty value.
@@ -833,6 +857,19 @@ priv fn profile_query_params(tail: str) -> ProfileParams {
     out
 }
 
+/// Reads what comes after `/issues/new`.
+priv fn read_new_issue(repo: RepoId, choose: bool, query: str) -> Page {
+    let template = ""
+    let fill = IssueFill {}
+    for part in query.split("&") {
+        let eq = part.find("=") catch { _ => continue }
+        let (name, value) = (decoded_query(part[0..eq].clone()), decoded_query(part[(eq + 1)..part.len()].clone()))
+        if name.is_empty() || value.is_empty() { continue }
+        if name == "template" { template = value } else { fill.params.push((name, value)) }
+    }
+    .NewIssue { repo: repo.clone(), choose, template, fill }
+}
+
 /// Reads an address after `https://github.com/`.
 priv fn read_address(tail: str) -> Option<Page> {
     let p = [decoded(x) for x in without_query(tail).split("/") if !x.is_empty()]
@@ -870,8 +907,7 @@ priv fn read_address(tail: str) -> Option<Page> {
         "releases" => if p.len() == 3 { Option.Some(Page.Releases { repo, page: 1 }) } else { .None }
         "issues" => {
             if p.len() == 3 { return .Some(read_tickets_address(repo, false, query_of(tail))) }
-            // GitHub asks for a template at `new/choose`; Patch has one form for both.
-            if p[3] == "new" && (p.len() == 4 || p.len() == 5 && p[4] == "choose") { return .Some(.NewIssue { repo }) }
+            if p[3] == "new" && (p.len() == 4 || p.len() == 5 && p[4] == "choose") { return .Some(read_new_issue(repo, p.len() == 5, query_of(tail))) }
             if p.len() == 4 && number > 0 { Option.Some(Page.Thread { repo, number, tab: .Talk, target }) } else { .None }
         }
         "milestone" => if p.len() == 4 && number > 0 { Option.Some(Page.Milestone { repo, number, closed: query_of(tail).split("&").contains("closed=1") }) } else { .None }
@@ -1041,7 +1077,10 @@ priv fn push_wave1_wants(p: Page, s: Store, mut out: Vec<Query>) {
         .Releases { repo, page } => out.push(.Releases { repo: repo.clone(), page })
         .Tickets { repo, pulls, mixed, search, page } => out.push(.Tickets { repo: repo.clone(), pulls, mixed, search: search.clone(), page })
         .Milestone { repo, number, .. } => out.push(.Milestone { repo: repo.clone(), number })
-        .NewIssue { repo } => out.push(.IssueMeta { repo: repo.clone() })
+        .NewIssue { repo, .. } => {
+            out.push(.IssueMeta { repo: repo.clone() })
+            out.push(.IssueSetup { repo: repo.clone() })
+        }
         .NewPull { repo, .. } => {
             out.push(.IssueMeta { repo: repo.clone() })
             if p.compared(s) is .Some((base, head)) && base != head {

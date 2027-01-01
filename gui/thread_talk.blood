@@ -76,21 +76,31 @@ pub enum ComposeState { Hidden, Archived, Locked, Open }
 @derive(Copy, Eq, Show)
 pub enum Spot { None, Opening, Event { i: u64 }, Inner { k: u64, i: u64 } }
 
-priv const PADS: [PadTarget; 8] = [PadTarget.NewIssue, .NewPull, .Reply, .Edit, .Merge, .TalkReply, .LineNote, .Review]
+priv fn App.pads(a: App) -> Vec<PadTarget> {
+    let all: Vec<PadTarget> = [.NewIssue, .NewPull, .Reply, .Edit, .Merge, .TalkReply, .LineNote, .Review]
+    for i in 0..a.draft.areas.len() { if a.draft.areas[i].seq != 0 { all.push(.Area { i }) } }
+    all
+}
 
 /// The names of a pad in the window, and of its text as it was laid out.
-pub fn PadTarget.label(t: PadTarget) -> str { match t { .NewIssue | .NewPull => "Description", .Reply => "Comment", .Edit => "Edit comment", .Merge => "Commit message", .TalkReply => "Reply", .LineNote => "Line comment", .Review => "Review" } }
-pub fn PadTarget.paper(t: PadTarget) -> str { match t { .NewIssue => "preview", .NewPull => "pull-preview", .Reply => "reply-preview", .Edit => "edit-preview", .Merge => "merge-preview", .TalkReply => "talk-preview", .LineNote => "line-preview", .Review => "review-preview" } }
+pub fn PadTarget.label(t: PadTarget) -> str { match t { .NewIssue | .NewPull => "Description", .Reply => "Comment", .Edit => "Edit comment", .Merge => "Commit message", .TalkReply => "Reply", .LineNote => "Line comment", .Review => "Review", .Area { .. } => "Answer" } }
+/// What a screen reader calls it.
+pub fn App.pad_name(a: App, t: PadTarget) -> str { if t is .Area { i } && i < a.draft.parts.len() { a.draft.parts[i].label.clone() } else { t.label() } }
+pub fn PadTarget.paper(t: PadTarget) -> str { match t { .NewIssue => "preview", .NewPull => "pull-preview", .Reply => "reply-preview", .Edit => "edit-preview", .Merge => "merge-preview", .TalkReply => "talk-preview", .LineNote => "line-preview", .Review => "review-preview", .Area { i } => "answer$i-preview" } }
+
+/// Whether what is written there is code, in which nothing is Markdown: no name, number or sign means anything.
+pub fn App.is_code_pad(a: App, t: PadTarget) -> bool { t is .Area { i } && i < a.draft.parts.len() && !a.draft.parts[i].render.is_empty() }
 
 /// What a pad writes to.
 pub fn App.writing(a: App, target: PadTarget) -> view Writing {
-    match target { .NewIssue => a.draft.text, .NewPull => a.pull.text, .Reply => a.compose.text, .Edit => a.edit.text, .Merge => a.form.text, .TalkReply | .LineNote | .Review => a.note(target).text }
+    match target { .NewIssue => a.draft.text, .NewPull => a.pull.text, .Reply => a.compose.text, .Edit => a.edit.text, .Merge => a.form.text, .TalkReply | .LineNote | .Review => a.note(target).text, .Area { i } => if i < a.draft.areas.len() { a.draft.areas[i] } else { a.draft.no_area } }
 }
 
 /// The size of a pad.
 pub fn App.sheet(a: App, target: PadTarget = .NewIssue) -> Sheet {
     match target {
         .NewIssue | .NewPull => Sheet.of(a.main_w() - 2.0, a.adv)
+        .Area { .. } => Sheet.of(a.main_w() - 2.0, a.adv, PAD_SHORT_H)
         .Reply => Sheet.of(a.reply_w() - 2.0, a.adv, PAD_SHORT_H)
         .Edit | .TalkReply | .LineNote => {
             let w = if a.page is .Thread { tab: .Files, .. } { std.num.max(80.0, a.inline_w() - 34.0) } else { a.comment_w() }
@@ -113,6 +123,8 @@ pub fn App.settle_pads(mut a: App) {
         let _ = a.swap_writing(target, move w)
     }
     a.draft.text.body.settle(issue, on == .Some(.NewIssue))
+    let area = a.sheet(.Area { i: 0 })
+    for i in 0..a.draft.areas.len() { if a.draft.areas[i].seq != 0 { a.draft.areas[i].body.settle(area, on == .Some(.Area { i })) } }
     a.pull.text.body.settle(issue, on == .Some(.NewPull))
     a.compose.text.body.settle(reply, on == .Some(.Reply))
     a.edit.text.body.settle(edit, on == .Some(.Edit))
@@ -130,6 +142,7 @@ pub fn App.write_id(a: App, target: PadTarget) -> ui.Id {
     let main_ = a.thread_id().child("cols").child("main")
     let at = match target {
         .NewIssue => return a.in_form("write")
+        .Area { i } => return a.in_form("part$i").child("write")
         .NewPull => a.pull_form_id()
         .Reply => main_.child("compose").child("box")
         .Merge => a.merge_form_id()
@@ -166,7 +179,8 @@ pub fn App.thread_id(a: App) -> ui.Id { ui.key("root").child("page${a.visit}").c
 pub fn App.is_pad_drawn(a: App, target: PadTarget) -> bool {
     if a.writing(target).preview { return false }
     match target {
-        .NewIssue => a.page is .NewIssue { repo } && a.is_form_drawn(repo)
+        .NewIssue => a.page is .NewIssue { repo, .. } && a.is_form_drawn(repo) && a.draft.parts.len() == 0
+        .Area { i } => a.page is .NewIssue { repo, .. } && a.is_form_drawn(repo) && a.writing(target).seq != 0 && i < a.draft.parts.len()
         .NewPull => a.is_pull_drawn()
         .Reply => a.here() is .Some(at) && a.compose_state(at.repo, at.number) == .Open
         .Edit => a.spot(a.edit.id) != .None
@@ -177,13 +191,13 @@ pub fn App.is_pad_drawn(a: App, target: PadTarget) -> bool {
 
 /// The pad on this page that has the keyboard.
 pub fn App.focused_pad(a: App) -> Option<PadTarget> {
-    for target in PADS { if a.writing(target).body.focused && a.is_pad_drawn(target) { return .Some(target) } }
+    for target in a.pads() { if a.writing(target).body.focused && a.is_pad_drawn(target) { return .Some(target) } }
     .None
 }
 
 /// Whether what is written in a pad is on its way, and stays as it is.
 pub fn App.is_locked(a: App, target: PadTarget) -> bool {
-    match target { .NewIssue => a.draft.sending, .NewPull => a.pull.sending, .Reply => a.compose.sending != .None, .Edit => a.edit.sending, .Merge => a.form.repo is .Some(repo) && a.changing(repo, a.form.number, .Merge) is .Some(_), .TalkReply | .LineNote | .Review => a.note(target).out != 0 }
+    match target { .NewIssue | .Area { .. } => a.draft.sending, .NewPull => a.pull.sending, .Reply => a.compose.sending != .None, .Edit => a.edit.sending, .Merge => a.form.repo is .Some(repo) && a.changing(repo, a.form.number, .Merge) is .Some(_), .TalkReply | .LineNote | .Review => a.note(target).out != 0 }
 }
 
 /// Takes the keyboard from a pad.
@@ -200,7 +214,7 @@ priv fn App.let_go(mut a: App, target: PadTarget) {
 
 /// A pad that went away, or that the shortcuts are in front of, doesn't have the keyboard.
 pub fn App.drop_hidden_focus(mut a: App) {
-    for target in PADS { if a.writing(target).body.focused && (a.menu == .Shortcuts || !a.is_pad_drawn(target)) { a.let_go(target) } }
+    for target in a.pads() { if a.writing(target).body.focused && (a.menu == .Shortcuts || !a.is_pad_drawn(target)) { a.let_go(target) } }
 }
 
 /// An editor that wasn't there before.
@@ -232,10 +246,12 @@ pub fn App.write(mut a: App, target: PadTarget, move stroke: Stroke) {
     if stroke is .Press { .. } | .Focus { on: true } { a.unselect() }
     // Only one has the keyboard. The window doesn't always say that a press gave it.
     if stroke is .Press { .. } && !a.writing(target).body.focused { a.write(target, .Focus { on: true }) }
-    if stroke is .Focus { on: true } { for other in PADS { if other != target { a.let_go(other) } } }
+    if stroke is .Focus { on: true } { for other in a.pads() { if other != target { a.let_go(other) } } }
     let g = a.sheet(target)
     let locked = a.is_locked(target)
-    let was = mention_at(a.writing(target).body, locked)
+    let is_code = a.is_code_pad(target)
+    if is_code && stroke is .Format { .. } { return }
+    let was = mention_at(a.writing(target).body, locked || is_code)
     let asked = a.mention_kind()
     let typed = stroke is .Insert { text } | .Fill { text, .. } && (text.ends_with("@") || text.ends_with("#"))
     // A closed list stays closed when its `@` or `#` moves.
@@ -255,6 +271,7 @@ pub fn App.write(mut a: App, target: PadTarget, move stroke: Stroke) {
         .TalkReply => a.notes.reply.text.body.take(move stroke, g, locked)
         .LineNote => a.notes.line.text.body.take(move stroke, g, locked)
         .Review => a.notes.review.text.body.take(move stroke, g, locked)
+        .Area { i } => if i < a.draft.areas.len() { a.draft.areas[i].body.take(move stroke, g, locked) } else { PadAsk.None }
     }
     // The diff makes room for what is written in it.
     if changed && target is .Edit | .TalkReply | .LineNote { a.mark_layout_dirty() }
@@ -280,6 +297,7 @@ pub fn App.swap_writing(mut a: App, target: PadTarget, move w: Writing) -> Writi
         .TalkReply => std.mem.replace(mut a.notes.reply.text, move w)
         .LineNote => std.mem.replace(mut a.notes.line.text, move w)
         .Review => std.mem.replace(mut a.notes.review.text, move w)
+        .Area { i } => if i < a.draft.areas.len() { std.mem.replace(mut a.draft.areas[i], move w) } else { move w }
     }
 }
 
@@ -634,16 +652,14 @@ pub fn App.can_refer(a: App, c: patch.Comment) -> bool {
 pub fn App.refer(mut a: App, c: patch.CommentRef) {
     a.set_menu(.None)
     let .Thread { repo, .. } = a.page else { return }
-    a.go(.NewIssue { repo: repo.clone() })
-    if a.draft.sending { return }
+    let repo = repo.clone()
+    a.open_draft(repo)
     let (title, body) = patch.refer_to(c)
     if a.draft.title.trim().is_empty() { a.draft.title = title }
-    // It is written into the editor that is there, which may still wait for pictures.
-    let was = a.draft.text.body
-    let gap = if was.is_waiting() { "\n\n" } else if was.text.trim().is_empty() || was.text.ends_with("\n\n") { "" } else if was.text.ends_with("\n") { "\n" } else { "\n\n" }
     a.draft.text.preview = false
-    a.write(.NewIssue, .Climb { down: true, by: .All, extend: false })
-    a.write(.NewIssue, .Insert { text: "$gap$body" })
+    // Before the page arrives, which would fill in a draft that has nothing in it.
+    a.write_under(.NewIssue, body)
+    a.go(a.draft_page(repo))
 }
 
 /// Opens a comment for editing, in place of another one that was. One that is open stays as it is.
@@ -1009,6 +1025,6 @@ pub fn App.report_thread(mut a: App, id: u64, move outcome: Outcome) {
         }
         .Changed { at, change, result } => a.report_change(id, at, change, result)
         .Reviewed { at, act, result } => a.report_review(id, at, act, move result)
-        .Created { .. } | .PullCreated { .. } | .Drawn { .. } | .Followed { .. } | .NotificationRead { .. } | .NotificationDone { .. } | .AllNotificationsRead { .. } | .RepoNotificationsRead { .. } | .NotificationUnsubscribed { .. } | .NotificationResubscribed { .. } | .ClipboardImage { .. } | .ImageUploaded { .. } | .FoundTicketRefs { .. } | .ChangedAll { .. } => {}
+        .Created { .. } | .PullCreated { .. } | .Drawn { .. } | .Followed { .. } | .NotificationRead { .. } | .NotificationDone { .. } | .AllNotificationsRead { .. } | .RepoNotificationsRead { .. } | .NotificationUnsubscribed { .. } | .NotificationResubscribed { .. } | .ClipboardImage { .. } | .ImagePicked { .. } | .ImageUploaded { .. } | .FoundTicketRefs { .. } | .ChangedAll { .. } => {}
     }
 }

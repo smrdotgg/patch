@@ -1,15 +1,18 @@
-/// Pasting a picture into a pad: it is read from the clipboard and sent to GitHub by a worker, and a
+/// Putting a picture in a pad: it is read from the clipboard, or from a file that the person picks, and sent to GitHub by a worker, and a
 /// placeholder keeps its place in the text until GitHub has it.
 namespace patch_gui
 
-/// Where a picture to paste comes from.
+/// Where a picture comes from.
 pub shareable service Clipboard {
     fn image() -> patch.ClipboardRead
+    /// Has the person pick a file, and takes as long as they do.
+    fn pick() -> patch.FilePick
 }
 
 /// The system's own, read with its tools. `env` is what this process started with.
 pub layer Clipboard.Tools(move env: Vec<(str, str)>): Clipboard needs { std.sys.Process, std.sys.Fs } {
     fn image() -> patch.ClipboardRead { patch.read_clipboard_image_with_env(env) }
+    fn pick() -> patch.FilePick { patch.pick_image_file(env) }
 }
 
 /// A picture on its way to GitHub, by the number of its errand, and what stands for it in the text.
@@ -49,7 +52,42 @@ priv fn Writing.new_placeholder(w: Writing, name: str) -> str {
 
 /// The repository that a pad's text is for. A commit's message takes no pictures, so it has none.
 pub fn App.writing_repo(a: App, target: PadTarget) -> Option<patch.RepoId> {
-    match target { .NewIssue => a.draft.repo.clone(), .NewPull => a.pull.repo.clone(), .Reply | .Edit => a.compose.repo.clone(), .Merge => .None, .TalkReply | .LineNote | .Review => if a.note(target).key.is_empty() { .None } else { a.notes.repo.clone() } }
+    match target {
+        .NewIssue => a.draft.repo.clone(), .NewPull => a.pull.repo.clone(), .Reply | .Edit => a.compose.repo.clone(), .Merge => .None
+        .TalkReply | .LineNote | .Review => if a.note(target).key.is_empty() { .None } else { a.notes.repo.clone() }
+        // A picture in code would only be its address.
+        .Area { i } => if i < a.draft.parts.len() && !a.is_code_pad(target) { a.draft.repo.clone() } else { .None }
+    }
+}
+
+/// Whether pictures can go in a pad.
+pub fn App.can_attach(a: App, target: PadTarget) -> bool { a.writing_repo(target) is .Some(_) }
+
+/// Has the person pick a picture for a pad from their files. There is only one dialog at a time.
+pub fn App.attach(mut a: App, target: PadTarget) {
+    if a.picking != 0 || a.is_locked(target) || !a.can_attach(target) || a.writing(target).seq == 0 { return }
+    a.forget_upload_error(target)
+    let id = a.run(.PickImage { target, seq: a.writing(target).seq })
+    a.picking = id
+}
+
+/// Takes what the person picked, and puts it where the caret is by now.
+pub fn App.take_pick(mut a: App, target: PadTarget, seq: u64, errand: u64, move pick: patch.FilePick) {
+    if seq == 0 || a.writing(target).seq != seq || a.is_locked(target) { return }
+    match move pick {
+        .Cancelled => {}
+        .NoDialog => a.fail_upload(target, if std.os.linux() { "There is no file dialog to choose one with. Install zenity or kdialog, or paste the image instead." } else { "The file dialog didn't open. You can paste the image instead." })
+        .NotImage { name } => a.fail_upload(target, "$name isn't an image that GitHub takes, which are PNG, JPEG, GIF and WebP.")
+        .TooLarge { .. } => a.fail_upload(target, "Image is larger than 10 MB.")
+        .BadName => a.fail_upload(target, "Patch can't read that file's name. Rename it and choose it again.")
+        .Image { image } => {
+            let w = a.swap_writing(target, Writing {})
+            w.body.hold()
+            w.body.name_slot(errand)
+            let _ = a.swap_writing(target, move w)
+            a.place_image(target, seq, errand, .Image { image: move image }, "")
+        }
+    }
 }
 
 /// Whether the clipboard's text may be a picture's bytes: some tools, as xclip 0.13, hand those out when they are asked
@@ -183,7 +221,7 @@ pub fn App.end_upload(mut a: App, target: PadTarget, seq: u64, errand: u64, move
 
 priv fn App.fail_upload(mut a: App, target: PadTarget, why: str) {
     match target {
-        .NewIssue => { a.draft.error = why.clone(); a.draft.is_upload_error = true }
+        .NewIssue | .Area { .. } => { a.draft.error = why.clone(); a.draft.is_upload_error = true }
         .NewPull => { a.pull.error = why.clone(); a.pull.is_upload_error = true }
         .Reply => { a.compose.error = UPLOAD_FAILED; a.compose.why = why.clone() }
         .Edit => { a.edit.error = why.clone(); a.edit.is_upload_error = true }
@@ -195,7 +233,7 @@ priv fn App.fail_upload(mut a: App, target: PadTarget, why: str) {
 /// What went wrong with the text itself stays.
 priv fn App.forget_upload_error(mut a: App, target: PadTarget) {
     match target {
-        .NewIssue => if a.draft.is_upload_error { a.draft.error = ""; a.draft.is_upload_error = false }
+        .NewIssue | .Area { .. } => if a.draft.is_upload_error { a.draft.error = ""; a.draft.is_upload_error = false }
         .NewPull => if a.pull.is_upload_error { a.pull.error = ""; a.pull.is_upload_error = false }
         .Reply => if a.compose.error == UPLOAD_FAILED { a.compose.error = ""; a.compose.why = "" }
         .Edit => if a.edit.is_upload_error { a.edit.error = ""; a.edit.is_upload_error = false }
