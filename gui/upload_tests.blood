@@ -76,6 +76,160 @@ test "text is pasted at once, and nobody looks for a picture" {
     }
 }
 
+/// What xclip 0.13 hands out for text when there is a PNG on the clipboard, once it was read as UTF-8.
+const PNG_TEXT: str = "\u{FFFD}PNG\r\n\u{1A}\n\0\0\0\rIHDR\0\0\u{2}\u{FFFD}\0\0\u{1}\u{FFFD}\u{8}\u{6}\0\0\0IEND\u{FFFD}B`\u{FFFD}"
+const JPEG_TEXT: str = "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\0\u{10}JFIF"
+const GIF_TEXT: str = "GIF89a\u{1}\0\u{1}\0"
+const WEBP_TEXT: str = "RIFF \0\0\0WEBP"
+/// Words that a terminal colors, and what a pad has of them.
+const RED: str = "\u{1B}[31mred\u{1B}[0m"
+const RED_SHOWN: str = "[31mred[0m"
+/// Text that nobody looks for a picture for.
+const ORDINARY: [str; 8] = ["words", "a\tb\nc\r\nd\r", "日本語 👩‍👩‍👧 café e\u{301}", "# Title\n\n- [ ] `x` ~\n", "fn f() {\n\treturn 1;\n}", "a lone \u{FFFD} here", "\u{FFFD} first", "\u{FFFD}\u{FFFD} PNG, GIF89a, RIFF and JFIF"]
+
+/// Presses the keys that paste, with `words` on the clipboard that may be a picture's bytes. What is left to do is to
+/// look for the picture.
+fn press_paste_of(mut a: patch_gui.App, target: patch_gui.PadTarget, words: str) -> patch_gui.Errand {
+    let before = text(a, target)
+    a.chores.clear()
+    a.write(target, .Edit { key: .Paste })
+    assert a.chores.len() == 1 && a.chores[0] is .Paste { target: t, seq: n } && t == target && a.paste(t, n, words.clone())
+    a.chores.clear()
+    let look = a.take_errands()
+    assert look.len() == 1 && look[0].work is .ReadClipboardImage { target: t, .. } && t == target
+    assert text(a, target) == before && a.writing(target).is_waiting() && !is_ready(a, target)
+    look[0].clone()
+}
+
+test "what may be a picture's bytes is told from text" {
+    for s in [PNG_TEXT, JPEG_TEXT, GIF_TEXT, WEBP_TEXT, RED, "a\0b", "\u{1F}", "\u{7F}", "\u{FFFD}PNG", "\u{FFFD}PNG\r\n", "\u{FFFD}\u{FFFD}\u{FFFD}", "${"x".repeat(5000)}\0"] { assert patch_gui.looks_like_binary_paste(s) }
+    for s in ORDINARY { assert !patch_gui.looks_like_binary_paste(s) }
+    for s in ["", " ~", "PNG", "an \u{FFFD}PNG", "an \u{FFFD}\u{FFFD}\u{FFFD}", "\u{80}\u{A0}"] { assert !patch_gui.looks_like_binary_paste(s) }
+}
+
+test "ordinary text of any kind is pasted at once, and nobody looks for a picture" {
+    for t in PADS {
+        for s in ORDINARY {
+            let a = open(t)
+            let n = seq(a, t)
+            let out = a.running
+            assert a.paste(t, n, s.clone()) && text(a, t) == patch_gui.pad_clean(s) && a.errands.len() == 0 && a.running == out && !a.writing(t).is_waiting()
+        }
+    }
+}
+
+test "a picture whose bytes come as text is pasted as a picture" {
+    for t in PADS {
+        for bytes in [PNG_TEXT, JPEG_TEXT, GIF_TEXT, WEBP_TEXT, "\u{FFFD}PNG\r\n"] {
+            let a = open(t)
+            insert(mut a, t, "words ")
+            let look = press_paste_of(mut a, t, bytes)
+            send_all(mut a, t)
+            assert !a.is_locked(t) && a.errands.len() == 0
+            work(mut a, look, some_picture())
+            let up = a.take_errands()
+            assert text(a, t) == "words $MARK" && up.len() == 1 && up[0].work is .UploadImage { target, name: "image.png", .. } && target == t
+            work(mut a, up[0])
+            assert text(a, t) == "words $TAG" && is_ready(a, t) && error(a, t) == "" && a.running == 0
+            // Nor do undo and redo have any of the bytes.
+            undo(mut a, t)
+            assert text(a, t) == "words "
+            undo(mut a, t)
+            assert text(a, t) == ""
+            for _ in 0..3 { a.write(t, .Edit { key: .Redo }) }
+            assert text(a, t) == "words $TAG"
+        }
+    }
+}
+
+test "a picture that is too large leaves none of its bytes" {
+    let big = patch.ClipboardImage { bytes: std.bytes.of_str("x".repeat(patch.MAX_UPLOAD_IMAGE_BYTES + 1)), ..picture() }
+    for t in PADS {
+        for read in [patch.ClipboardRead.TooLarge { name: "huge.png", size: patch.MAX_UPLOAD_IMAGE_BYTES + 1 }, .Image { image: big.clone() }] {
+            let a = open(t)
+            insert(mut a, t, "words")
+            let look = press_paste_of(mut a, t, PNG_TEXT)
+            work(mut a, look, read)
+            assert text(a, t) == "words" && error(a, t) == "Image is larger than 10 MB." && a.running == 0 && a.errands.len() == 0 && is_ready(a, t)
+        }
+    }
+}
+
+test "text with control characters is pasted after all when there is no picture" {
+    for t in PADS {
+        let a = open(t)
+        insert(mut a, t, "one two")
+        a.write(t, .Edit { key: .Move { unit: .Word, right: false, extend: true } })
+        let look = press_paste_of(mut a, t, RED)
+        // The person goes on writing somewhere else.
+        a.write(t, .Climb { down: false, by: .All, extend: false })
+        insert(mut a, t, "zero ")
+        work(mut a, look)
+        assert text(a, t) == "zero one $RED_SHOWN" && error(a, t) == "" && a.running == 0 && a.errands.len() == 0 && is_ready(a, t)
+        undo(mut a, t)
+        assert text(a, t) == "zero one two"
+        a.write(t, .Edit { key: .Redo })
+        assert text(a, t) == "zero one $RED_SHOWN"
+        insert(mut a, t, "|")
+        assert text(a, t).contains("|") && text(a, t).replace("|", "") == "zero one $RED_SHOWN"
+        // Turned over meanwhile, the preview has it, too.
+        let a = open(t)
+        insert(mut a, t, "words ")
+        let look = press_paste_of(mut a, t, RED)
+        a.act(.Preview { target: t, on: true })
+        assert a.writing(t).drawn_of == "words "
+        work(mut a, look)
+        assert a.writing(t).preview && a.writing(t).drawn_of == "words $RED_SHOWN" && text(a, t) == "words $RED_SHOWN"
+    }
+}
+
+test "text with control characters is pasted at once when nothing says which repository it is for" {
+    let a = open(.Reply)
+    a.compose.repo = .None
+    let n = seq(a, .Reply)
+    assert a.paste(.Reply, n, RED.clone()) && text(a, .Reply) == RED_SHOWN && a.errands.len() == 0 && !a.writing(.Reply).is_waiting()
+    assert !a.paste(.Reply, n, "") && text(a, .Reply) == RED_SHOWN && !a.writing(.Reply).is_waiting()
+}
+
+test "text that waits for a look at the clipboard goes nowhere else" {
+    for t in PADS {
+        for how in 0..3 {
+            let a = open(t)
+            let look = press_paste_of(mut a, t, RED)
+            leave(mut a, t, how)
+            work(mut a, look)
+            assert is_clean(a)
+        }
+    }
+}
+
+test "what may be a picture's bytes keeps its turn" {
+    for t in PADS {
+        // Text that is pasted after it doesn't wait, and is behind it.
+        for read in [some_picture(), .Empty] {
+            let a = open(t)
+            let look = press_paste_of(mut a, t, if read is .Empty { RED } else { PNG_TEXT })
+            a.write(t, .Edit { key: .Paste })
+            let n = seq(a, t)
+            assert a.paste(t, n, "text") && text(a, t) == "text" && !is_ready(a, t)
+            work(mut a, look, read)
+            assert text(a, t) == (if read is .Empty { "${RED_SHOWN}text" } else { "${MARK}text" })
+        }
+        // Each has its own text, whichever look ends first.
+        let a = open(t)
+        let one = press_paste_of(mut a, t, RED)
+        let two = press_paste_of(mut a, t, PNG_TEXT)
+        let three = press_paste_of(mut a, t, "3\u{7}")
+        work(mut a, three)
+        work(mut a, two, some_picture())
+        assert text(a, t) == "" && a.errands.len() == 0
+        work(mut a, one)
+        assert text(a, t) == "$RED_SHOWN${MARK}3" && a.errands.len() == 1
+        for e in a.take_errands() { work(mut a, e) }
+        assert text(a, t) == "$RED_SHOWN${TAG}3" && is_ready(a, t) && a.running == 0
+    }
+}
+
 test "a clipboard without a picture changes nothing" {
     for t in PADS {
         let a = open(t)
