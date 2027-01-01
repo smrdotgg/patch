@@ -4,8 +4,9 @@ namespace patch
 @derive(Copy, Eq, Hash, Show)
 pub enum ThreadTab { Talk, Commits, Checks, Files }
 
+/// `Stars` is only on a person's page, and `People` only on an organization's.
 @derive(Copy, Eq, Hash, Show)
-pub enum ProfileTab { Overview, Repositories }
+pub enum ProfileTab { Overview, Repositories, Stars, People }
 
 @derive(Eq, Hash)
 pub enum Page {
@@ -30,6 +31,8 @@ pub enum Page {
         sort: RepoSort = .Pushed
         page: u64 = 1
         org_hint: bool = false
+        /// The order on the Stars tab, which has other ones than `sort`.
+        star_sort: StarSort = .RecentlyStarred
     }
     /// A folder. `rev` empty means the default branch.
     Code { repo: RepoId, rev: str, path: str }
@@ -110,7 +113,7 @@ pub fn Page.url(p: Page) -> str {
                 "$site/notifications?query=$q"
             }
         }
-        .Profile { login, tab, search, repo_type, language, sort, page, org_hint } => profile_web_url(login, org_hint, tab, search, repo_type, language, sort, page)
+        .Profile { login, tab, search, repo_type, language, sort, page, org_hint, star_sort } => profile_web_url(login, org_hint, tab, search, repo_type, language, sort, page, star_sort)
         .Code { repo, rev, path } => {
             if rev.is_empty() && path.is_empty() { return "$site/${repo.slug()}" }
             "$site/${repo.slug()}/tree/${encoded(if rev.is_empty() { "HEAD" } else { rev })}${if path.is_empty() { "" } else { "/${encoded(path)}" }}"
@@ -159,10 +162,26 @@ pub fn profile_web_url(
     language: str,
     sort: RepoSort,
     page: u64,
+    star_sort: StarSort = .RecentlyStarred,
 ) -> str {
     let site = "https://github.com"
     match tab {
         .Overview => "$site/${encoded(login)}"
+        .Stars => {
+            let parts: Vec<str> = ["tab=stars"]
+            push_param(mut parts, "q", search)
+            push_param(mut parts, "language", language)
+            push_param(mut parts, "sort", star_sort.param())
+            if page > 1 { parts.push("page=$page") }
+            "$site/${encoded(login)}?${std.text.join(parts, "&")}"
+        }
+        .People => {
+            let parts: Vec<str> = []
+            push_param(mut parts, "query", search)
+            if page > 1 { parts.push("page=$page") }
+            let base = "$site/orgs/${encoded(login)}/people"
+            if parts.len() == 0 { base } else { "$base?${std.text.join(parts, "&")}" }
+        }
         .Repositories => {
             let parts: Vec<str> = []
             if is_org {
@@ -239,10 +258,18 @@ pub fn profile_web_url(
     }
 }
 
+/// Adds `name=value` to a query, or nothing for an empty value.
+priv fn push_param(mut parts: Vec<str>, name: str, value: str) {
+    if value.is_empty() { return }
+    let v = ""
+    std.url.encode_component(mut v, value)
+    parts.push("$name=$v")
+}
+
 /// Its address on github.com, accounting for whether a loaded Profile page is an organization.
 pub fn Page.profile_url(p: Page, is_org: bool) -> str {
     match p {
-        .Profile { login, tab, search, repo_type, language, sort, page, org_hint } => profile_web_url(login, is_org || org_hint, tab, search, repo_type, language, sort, page)
+        .Profile { login, tab, search, repo_type, language, sort, page, org_hint, star_sort } => profile_web_url(login, is_org || org_hint, tab, search, repo_type, language, sort, page, star_sort)
         _ => p.url()
     }
 }
@@ -626,20 +653,26 @@ pub fn is_profile_login(s: str) -> bool { is_valid_profile_login(s) && !is_reser
 
 priv fn decoded_query(s: str) -> str { decoded(s.replace("+", "%20")) }
 
-/// Extracts `(tab, q, type, language, sort, page)` from a URL tail's query string (ignoring any `#fragment`).
-priv fn profile_query_params(tail: str) -> (str, str, RepoTypeFilter, str, RepoSort, u64) {
+/// What the query of a profile's address says.
+priv struct ProfileParams {
+    tab: str = ""
+    search: str = ""
+    repo_type: RepoTypeFilter = .All
+    language: str = ""
+    sort: RepoSort = .Pushed
+    star_sort: StarSort = .RecentlyStarred
+    page: u64 = 1
+}
+
+/// Reads a URL tail's query string (ignoring any `#fragment`).
+priv fn profile_query_params(tail: str) -> ProfileParams {
+    let out = ProfileParams {}
     let hash_at: u64 = 0
     while hash_at < tail.len() && tail.byte(hash_at) != '#' { hash_at += 1 }
     let q_at: u64 = 0
     while q_at < hash_at && tail.byte(q_at) != '?' { q_at += 1 }
-    if q_at >= hash_at { return ("", "", .All, "", .Pushed, 1) }
+    if q_at >= hash_at { return out }
     let qs = tail[(q_at + 1)..hash_at].clone()
-    let tab = ""
-    let search = ""
-    let repo_type: RepoTypeFilter = .All
-    let language = ""
-    let sort: RepoSort = .Pushed
-    let page: u64 = 1
     for part in qs.split("&") {
         if part.is_empty() { continue }
         let eq: u64 = 0
@@ -647,19 +680,20 @@ priv fn profile_query_params(tail: str) -> (str, str, RepoTypeFilter, str, RepoS
         let key = std.text.ascii_lower_str(decoded_query(part[0..eq].clone()))
         let val = if eq < part.len() { decoded_query(part[(eq + 1)..part.len()].clone()) } else { "" }
         match key {
-            "tab" => tab = std.text.ascii_lower_str(val)
-            "q" => search = val
-            "type" => repo_type = RepoTypeFilter.parse(val)
-            "language" => language = val.trim().clone()
-            "sort" => sort = RepoSort.parse(val)
+            "tab" => out.tab = std.text.ascii_lower_str(val)
+            // The People page has the longer name.
+            "q" | "query" => out.search = val
+            "type" => out.repo_type = RepoTypeFilter.parse(val)
+            "language" => out.language = val.trim().clone()
+            "sort" => { out.sort = RepoSort.parse(val); out.star_sort = StarSort.parse(val) }
             "page" => {
                 let n = std.num.parse_u64(val) ?? 1
-                page = std.num.clamp(n, 1, MAX_PROFILE_REPOS_PAGE)
+                out.page = std.num.clamp(n, 1, MAX_PROFILE_REPOS_PAGE)
             }
             _ => {}
         }
     }
-    (tab, search, repo_type, language, sort, page)
+    out
 }
 
 /// Reads an address after `https://github.com/`.
@@ -669,17 +703,19 @@ priv fn read_address(tail: str) -> Option<Page> {
     if p[0] == "notifications" { return read_notifications_address(p, query_of(tail)) }
     if p.len() == 1 {
         if !is_profile_login(p[0]) { return .None }
-        let (tab, search, repo_type, language, sort, page) = profile_query_params(tail)
-        return match tab {
+        let x = profile_query_params(tail)
+        return match x.tab {
             "" | "overview" => .Some(.Profile { login: p[0].clone(), tab: .Overview })
-            "repositories" => .Some(.Profile { login: p[0].clone(), tab: .Repositories, search, repo_type, language, sort, page })
+            "repositories" => .Some(.Profile { login: p[0].clone(), tab: .Repositories, search: x.search, repo_type: x.repo_type, language: x.language, sort: x.sort, page: x.page })
+            "stars" => .Some(.Profile { login: p[0].clone(), tab: .Stars, search: x.search, language: x.language, star_sort: x.star_sort, page: x.page })
             _ => .None
         }
     }
-    if p.len() == 3 && std.text.ascii_lower_str(p[0]) == "orgs" && p[2] == "repositories" {
+    if p.len() == 3 && std.text.ascii_lower_str(p[0]) == "orgs" && (p[2] == "repositories" || p[2] == "people") {
         if !is_valid_profile_login(p[1]) || is_never_owner(p[1]) { return .None }
-        let (_, search, repo_type, language, sort, page) = profile_query_params(tail)
-        return .Some(.Profile { login: p[1].clone(), tab: .Repositories, search, repo_type, language, sort, page, org_hint: true })
+        let x = profile_query_params(tail)
+        if p[2] == "people" { return .Some(.Profile { login: p[1].clone(), tab: .People, search: x.search, page: x.page, org_hint: true }) }
+        return .Some(.Profile { login: p[1].clone(), tab: .Repositories, search: x.search, repo_type: x.repo_type, language: x.language, sort: x.sort, page: x.page, org_hint: true })
     }
     if is_never_owner(p[0]) { return .None }
     let repo = RepoId { owner: p[0].clone(), name: p[1].clone() }
@@ -801,10 +837,13 @@ priv fn push_wave1_wants(p: Page, s: Store, mut out: Vec<Query>) {
                 out.push(all_notifications_query())
             }
         }
-        .Profile { login, tab, search, repo_type, language, sort, page, .. } => {
+        .Profile { login, tab, search, repo_type, language, sort, page, star_sort, .. } => {
             out.push(.Profile { login: login.clone() })
-            if tab == .Repositories {
-                out.push(.ProfileRepos { login: login.clone(), search: search.clone(), repo_type, language: language.clone(), sort, page })
+            match tab {
+                .Overview => {}
+                .Repositories => out.push(.ProfileRepos { login: login.clone(), search: search.clone(), repo_type, language: language.clone(), sort, page })
+                .Stars => out.push(.ProfileStars { login: login.clone(), search: search.clone(), language: language.clone(), sort: star_sort, page })
+                .People => out.push(.OrgPeople { login: login.clone(), search: search.clone(), page })
             }
         }
         .Code { repo, rev, path } => {
