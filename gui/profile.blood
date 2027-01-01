@@ -75,7 +75,32 @@ priv fn App.owner_here(a: App) -> Option<view patch.Profile> {
     a.store.profile(login)
 }
 
-/// The tab that shows. Stars are only on a person's page and people on an organization's, whatever an address says.
+/// A profile's page as it is once it is known whose it is: a tab that they don't have is their overview. Until
+/// then, and for any other page, that is the same page.
+pub fn App.settled_profile(a: App, page: patch.Page) -> patch.Page {
+    let .Profile { login, tab, search, repo_type, language, sort, page: n, org_hint, star_sort } = page else { return page.clone() }
+    let .Some(p) = a.store.profile(login) else { return page.clone() }
+    let is_org = p.kind == .Organization
+    if tab == .Stars && is_org || tab == .People && !is_org { return .Profile { login: login.clone(), tab: .Overview, org_hint: is_org } }
+    if !org_hint || is_org { return page.clone() }
+    .Profile { login: login.clone(), tab, search: search.clone(), repo_type, language: language.clone(), sort, page: n, org_hint: false, star_sort }
+}
+
+/// Makes the page that one in place, as it was never another.
+pub fn App.settle_profile(mut a: App) {
+    let page = a.settled_profile(a.page)
+    if page == a.page { return }
+    let moved = page is .Profile { tab: .Overview, .. } && !(a.page is .Profile { tab: .Overview, .. })
+    a.page = page
+    if !moved { return }
+    a.search_words = ""
+    if a.menu is .RepoType | .RepoLanguage | .RepoSort { a.set_menu(.None) }
+    a.laid.clear()
+    a.rows.clear()
+    a.mark_layout_dirty()
+}
+
+/// The tab that shows. Stars are only on a person's page and people on an organization's, also before the page is settled.
 pub fn App.profile_tab(a: App) -> Option<patch.ProfileTab> {
     let .Profile { tab, .. } = a.page else { return .None }
     let has_it = match tab {
@@ -1089,11 +1114,18 @@ priv fn filter_dropdown_item(
     v.describe_radio(chosen)
 }
 
+/// What is typed in the search field, which a filter takes along as if it had been searched for, and the order
+/// it is in: what is typed may say another one than `sort`.
+priv fn App.typed_search(a: App, sort: patch.RepoSort) -> (str, patch.RepoSort) {
+    let words = a.search_words.trim()
+    let order = if patch.has_sort_qualifier(words) { patch.RepoSort.Pushed } else { sort }
+    (words, order)
+}
+
 priv fn type_dropdown(
     a: App,
     l: Look,
     login: str,
-    search: str,
     repo_type: patch.RepoTypeFilter,
     language: str,
     sort: patch.RepoSort,
@@ -1113,8 +1145,9 @@ priv fn type_dropdown(
                 } else {
                     [.All, .Public, .Sources, .Forks, .Archived, .Templates]
                 }
+                let (typed, order) = a.typed_search(sort)
                 for t in types {
-                    let to = patch.Page.Profile { login: login.clone(), tab: .Repositories, search: search.clone(), repo_type: t, language: language.clone(), sort, page: 1, org_hint: is_org }
+                    let to = patch.Page.Profile { login: login.clone(), tab: .Repositories, search: typed.clone(), repo_type: t, language: language.clone(), sort: order, page: 1, org_hint: is_org }
                     filter_dropdown_item(mut v, l, t.label(), t.label(), t == repo_type, to, is_org)
                 }
             }
@@ -1126,7 +1159,6 @@ priv fn lang_dropdown(
     a: App,
     l: Look,
     login: str,
-    search: str,
     repo_type: patch.RepoTypeFilter,
     language: str,
     sort: patch.RepoSort,
@@ -1143,10 +1175,11 @@ priv fn lang_dropdown(
             let langs = available_languages(a, login, language, q)
             v.col("lang_menu", ui.Box { w: .Fixed(200.0), style: st }) { mut v =>
                 v.scroll("in", ui.Box { pad: ui.Insets.all(6.0), max_h: 280.0 }) { mut v =>
-                    let all_to = patch.Page.Profile { login: login.clone(), tab: .Repositories, search: search.clone(), repo_type, language: "", sort, page: 1, org_hint: is_org }
+                    let (typed, order) = a.typed_search(sort)
+                    let all_to = patch.Page.Profile { login: login.clone(), tab: .Repositories, search: typed.clone(), repo_type, language: "", sort: order, page: 1, org_hint: is_org }
                     filter_dropdown_item(mut v, l, "All", "All", language.is_empty(), all_to, is_org)
                     for lang in langs {
-                        let to = patch.Page.Profile { login: login.clone(), tab: .Repositories, search: search.clone(), repo_type, language: lang.clone(), sort, page: 1, org_hint: is_org }
+                        let to = patch.Page.Profile { login: login.clone(), tab: .Repositories, search: typed.clone(), repo_type, language: lang.clone(), sort: order, page: 1, org_hint: is_org }
                         filter_dropdown_item(mut v, l, lang, lang, is_same(language, lang), to, is_org)
                     }
                 }
@@ -1170,7 +1203,7 @@ priv fn sort_dropdown(
     let eff_sort = patch.effective_repo_sort(search, sort)
     let sort_label = if eff_sort == .Pushed { "Sort" } else { "Sort: ${eff_sort.label()}" }
     let sort_w = std.f32.ceil(button_w(mut v, .None, sort_label, .Some(.TriangleDown), .Plain))
-    let clean_search = patch.strip_sort_qualifiers(search)
+    let clean_search = patch.strip_sort_qualifiers(a.search_words.trim())
     v.col("sort_dd", ui.Box { w: .Fixed(sort_w), h: .Fixed(32.0), align: if align_end { .End } else { .Start } }) { mut v =>
         button(mut v, l, "Sort", .None, sort_label, .Some(.TriangleDown), .Plain, .Plain { act: .Pop { menu: .RepoSort } })
         if a.menu == .RepoSort {
@@ -1213,8 +1246,8 @@ priv fn repo_controls(
         v.row("find", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
             search_field(mut v, l, "q", "Find a repository…", a.search_words, 0.0, .Search)
             button(mut v, l, "Search", .None, "Search", .None, .Plain, .Plain { act: .Submit { field: .Search } })
-            type_dropdown(a, l, login, search, repo_type, language, sort, is_org, can_private, mut v)
-            lang_dropdown(a, l, login, search, repo_type, language, sort, q, is_org, mut v)
+            type_dropdown(a, l, login, repo_type, language, sort, is_org, can_private, mut v)
+            lang_dropdown(a, l, login, repo_type, language, sort, q, is_org, mut v)
             sort_dropdown(a, l, login, search, repo_type, language, sort, is_org, true, mut v)
         }
     } else {
@@ -1225,14 +1258,14 @@ priv fn repo_controls(
             }
             if dd_w <= col_w {
                 v.row("filters", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
-                    type_dropdown(a, l, login, search, repo_type, language, sort, is_org, can_private, mut v)
-                    lang_dropdown(a, l, login, search, repo_type, language, sort, q, is_org, mut v)
+                    type_dropdown(a, l, login, repo_type, language, sort, is_org, can_private, mut v)
+                    lang_dropdown(a, l, login, repo_type, language, sort, q, is_org, mut v)
                     sort_dropdown(a, l, login, search, repo_type, language, sort, is_org, false, mut v)
                 }
             } else {
                 v.row("filters", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
-                    type_dropdown(a, l, login, search, repo_type, language, sort, is_org, can_private, mut v)
-                    lang_dropdown(a, l, login, search, repo_type, language, sort, q, is_org, mut v)
+                    type_dropdown(a, l, login, repo_type, language, sort, is_org, can_private, mut v)
+                    lang_dropdown(a, l, login, repo_type, language, sort, q, is_org, mut v)
                 }
                 v.row("filters2", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
                     sort_dropdown(a, l, login, search, repo_type, language, sort, is_org, false, mut v)
@@ -1369,19 +1402,28 @@ pub fn all_stars(login: str) -> patch.Query { .ProfileStars { login: login.clone
 
 pub fn people_page(login: str) -> patch.Page { .Profile { login: login.clone(), tab: .People, org_hint: true } }
 
-/// The languages of someone's stars, as far as they are known, and whether that is all of them.
-priv fn star_languages(a: App, login: str, current: str, q: patch.Query) -> (Vec<str>, bool) {
+/// What many people's stars are written in.
+priv const COMMON_LANGUAGES: [str; 16] = ["C", "C#", "C++", "CSS", "Go", "HTML", "Java", "JavaScript", "Kotlin", "PHP", "Python", "Ruby", "Rust", "Shell", "Swift", "TypeScript"]
+/// How many pages of each order are looked at for languages.
+priv const LANGUAGE_PAGES: u64 = 10
+
+/// The languages of the stars that are loaded, so that the menu is there at once. Unless those are all the stars
+/// that a filter goes through, there are common ones too.
+priv fn star_languages(a: App, login: str, current: str, q: patch.Query) -> Vec<str> {
     let seen: Set<str> = Set.new()
     let out: Vec<str> = []
     let is_whole = false
-    for from in [all_stars(login), q.clone()] {
-        let .Some(.ProfileStars { repos, .. }) = a.store.look(from) else { continue }
-        if from.is_whole_list() { is_whole = true }
+    let loaded: Vec<patch.Query> = [all_stars(login), q.clone()]
+    for page in 1..(LANGUAGE_PAGES + 1) { for sort in [patch.StarSort.RecentlyStarred, .RecentlyActive] { loaded.push(.ProfileStars { login: login.clone(), sort, page }) } }
+    for from in loaded {
+        let .Some(.ProfileStars { repos, more, .. }) = a.store.look(from) else { continue }
+        if from.is_whole_list() || !more && from is .ProfileStars { page: 1, .. } { is_whole = true }
         for r in repos { if !r.language.is_empty() && seen.insert(std.text.ascii_lower_str(r.language)) { out.push(r.language.clone()) } }
     }
+    if !is_whole { for x in COMMON_LANGUAGES { if seen.insert(std.text.ascii_lower_str(x)) { out.push(x.clone()) } } }
     if !current.is_empty() && seen.insert(std.text.ascii_lower_str(current)) { out.push(current.clone()) }
     out.sort_by { x, y => std.text.ascii_lower_str(x).cmp(std.text.ascii_lower_str(y)) }
-    (out, is_whole)
+    out
 }
 
 priv fn stars_page(login: str, search: str, language: str, sort: patch.StarSort, page: u64) -> patch.Page {
@@ -1392,7 +1434,6 @@ priv fn star_filters(
     a: App,
     l: Look,
     login: str,
-    search: str,
     language: str,
     sort: patch.StarSort,
     q: patch.Query,
@@ -1406,15 +1447,13 @@ priv fn star_filters(
     v.col("lang_dd", ui.Box { w: .Fixed(lang_w), h: .Fixed(32.0), align: if end { .End } else { .Start } }) { mut v =>
         button(mut v, l, "Language", .None, lang_label, .Some(.TriangleDown), .Plain, .Plain { act: .Pop { menu: .RepoLanguage } })
         if a.menu == .RepoLanguage {
-            let (langs, is_whole) = star_languages(a, login, language, q)
+            let langs = star_languages(a, login, language, q)
+            let typed = a.search_words.trim()
             let st = menu_style(mut v, l)
             v.col("lang_menu", ui.Box { w: .Fixed(200.0), style: st }) { mut v =>
                 v.scroll("in", ui.Box { pad: ui.Insets.all(6.0), max_h: 280.0 }) { mut v =>
-                    filter_dropdown_item(mut v, l, "All", "All", language.is_empty(), stars_page(login, search, "", sort, 1), false, true)
-                    for x in langs { filter_dropdown_item(mut v, l, x, x, is_same(language, x), stars_page(login, search, x, sort, 1), false, true) }
-                    if !is_whole && a.store.is_loading(all_stars(login)) {
-                        v.row("loading", ui.Box { h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(32.0, 0.0) }) { mut v => say(mut v, "Loading…", regular(13.0), l.muted) }
-                    }
+                    filter_dropdown_item(mut v, l, "All", "All", language.is_empty(), stars_page(login, typed, "", sort, 1), false, true)
+                    for x in langs { filter_dropdown_item(mut v, l, x, x, is_same(language, x), stars_page(login, typed, x, sort, 1), false, true) }
                 }
             }
         }
@@ -1424,7 +1463,7 @@ priv fn star_filters(
         if a.menu == .RepoSort {
             let st = menu_style(mut v, l)
             v.col("sort_menu", ui.Box { w: .Fixed(180.0), pad: ui.Insets.all(6.0), style: st }) { mut v =>
-                for s in [patch.StarSort.RecentlyStarred, .RecentlyActive, .MostStars] { filter_dropdown_item(mut v, l, s.label(), s.label(), s == sort, stars_page(login, search, language, s, 1), false, true) }
+                for s in [patch.StarSort.RecentlyStarred, .RecentlyActive, .MostStars] { filter_dropdown_item(mut v, l, s.label(), s.label(), s == sort, stars_page(login, a.search_words.trim(), language, s, 1), false, true) }
             }
         }
     }
@@ -1445,20 +1484,20 @@ priv fn profile_stars(a: App, l: Look, login: str, search: str, language: str, s
             v.row("find", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v =>
                 search_field(mut v, l, "q", "Search stars…", a.search_words, 0.0, .Search)
                 button(mut v, l, "Search", .None, "Search", .None, .Plain, .Plain { act: .Submit { field: .Search } })
-                if beside { star_filters(a, l, login, search, language, sort, q, lang_label, lang_w, sort_label, sort_w, true, mut v) }
+                if beside { star_filters(a, l, login, language, sort, q, lang_label, lang_w, sort_label, sort_w, true, mut v) }
             }
-            if !beside { v.row("filters", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v => star_filters(a, l, login, search, language, sort, q, lang_label, lang_w, sort_label, sort_w, false, mut v) } }
+            if !beside { v.row("filters", ui.Box { w: .Fixed(col_w), gap: 8.0, align: .Center }) { mut v => star_filters(a, l, login, language, sort, q, lang_label, lang_w, sort_label, sort_w, false, mut v) } }
         }
         let .Some(found) = a.store.profile_stars(login, search, language, sort, page) else {
-            let n = if a.store.profile(login) is .Some(p) { std.num.min(p.stars_count, patch.MAX_LISTED) } else { 0 }
+            let n = if a.store.profile(login) is .Some(p) { std.num.min(p.stars_count, patch.MAX_STARS_LISTED) } else { 0 }
             // That takes GitHub seconds for every hundred.
             if q.is_whole_list() && n > 100 && a.store.error(q) is .None { say(mut v, "Going through ${patch.commas(n)} stars…", regular(14.0), l.muted) }
             waiting(a, l, mut v, q, 10)
             return
         }
         if found.is_capped {
-            let note = if q.is_whole_list() { "Only looked through the ${patch.commas(patch.MAX_LISTED)} most recent stars." } else { "Patch can't show more stars than these." }
-            cap_note(l, note, "All stars on GitHub", stars_page(login, search, language, sort, 1).url(), col_w, mut v)
+            let note = "Only looked through the ${patch.commas(patch.MAX_STARS_LISTED)} most recently starred repositories."
+            cap_note(l, note, "View all on GitHub", stars_page(login, search, language, sort, 1).url(), col_w, mut v)
         }
         if found.items.len() == 0 {
             if page > 1 || filtered {
@@ -1517,8 +1556,8 @@ priv fn org_people(a: App, l: Look, login: str, search: str, page: u64, col_w: f
         let .Some((found, is_private)) = a.store.org_people(login, search, page) else { waiting(a, l, mut v, q, 8); return }
         let members = found.items
         if found.is_capped {
-            let note = if filtered { "Only looked through the first ${patch.commas(patch.MAX_LISTED)} people." } else { "Patch can't show more people than these." }
-            cap_note(l, note, "Everyone on GitHub", members_page(login, search, 1).url(), col_w, mut v)
+            let note = if filtered { "Only looked through the first ${patch.commas(patch.MAX_PEOPLE_LISTED)} people." } else { "Patch can't show more people than these." }
+            cap_note(l, note, "View all on GitHub", members_page(login, search, 1).url(), col_w, mut v)
         }
         if members.len() == 0 {
             if !is_private && (filtered || page > 1) {

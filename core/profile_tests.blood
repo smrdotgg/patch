@@ -705,6 +705,8 @@ test "a page of stars comes in the order of starring" {
     let q = patch.Query.ProfileStars { login: "Octo" }
     let (reqs, ans) = run_query(q.clone(), stars_json([star("a/one", "Rust", 5, "2026-05-01T10:00:00Z"), star("b/two", "Go", 9, "2026-06-01T10:00:00Z")], 61, "C1"))
     assert reqs.len() == 1 && reqs[0].contains("user(login:$$login){starredRepositories(first:30,orderBy:{field:STARRED_AT,direction:DESC}){totalCount pageInfo{hasNextPage endCursor}") && reqs[0].contains("login=Octo")
+    // GitHub takes long to count what is open, and doesn't show it there either.
+    assert !reqs[0].contains("issues(") && !reqs[0].contains("pullRequests(") && reqs[0].contains("repositoryTopics(first:7)")
     assert ans is .Ok(.ProfileStars { repos, total: 61, more: true, is_capped: false }) && [r.id.slug() for r in repos] == ["a/one", "b/two"]
     // The second page comes with the first.
     let (reqs2, ans2) = run_query(.ProfileStars { login: "Octo", page: 2 }, stars_json([star("a/r$i", "Rust", i, "2026-05-01T10:00:00Z") for i in 0..32u64], 32))
@@ -716,12 +718,13 @@ test "a page of stars comes in the order of starring" {
 
 test "later pages of stars and the order of activity come from REST" {
     let rest = "HTTP/2.0 200 OK\nLink: <https://api.github.com/x?page=96>; rel=\"next\"\n\n[{\"name\":\"one\",\"owner\":{\"login\":\"a\"},\"stargazers_count\":7,\"pushed_at\":\"2026-05-01T10:00:00Z\"}]"
-    let (reqs, ans) = run_seq(.ProfileStars { login: "octo", page: 95 }, [.Ok(stars_meta(false)), .Ok(rest.clone()), .Ok("{\"data\":{}}")])
-    assert reqs.len() >= 2 && reqs[1].starts_with("GET users/octo/starred?per_page=30&page=95 ")
+    let (reqs, ans) = run_seq(.ProfileStars { login: "octo", page: 95 }, [.Ok(stars_meta(false)), .Ok(rest.clone())])
+    // Nothing is asked about each of them after that.
+    assert reqs.len() == 2 && reqs[1].starts_with("GET users/octo/starred?per_page=30&page=95 ")
     assert ans is .Ok(.ProfileStars { repos, total: 2935, more: true, .. }) && repos.len() == 1 && repos[0].id.slug() == "a/one" && repos[0].stars == 7
     // Only one's own list has private repositories.
-    let (own, _) = run_seq(.ProfileStars { login: "octo", sort: .RecentlyActive }, [.Ok(stars_meta(true)), .Ok(rest), .Ok("{\"data\":{}}")])
-    assert own[1].starts_with("GET user/starred?per_page=30&page=1&sort=updated ")
+    let (own, _) = run_seq(.ProfileStars { login: "octo", sort: .RecentlyActive }, [.Ok(stars_meta(true)), .Ok(rest)])
+    assert own.len() == 2 && own[1].starts_with("GET user/starred?per_page=30&page=1&sort=updated ")
 }
 
 test "stars are searched, filtered and sorted among all of them" {
@@ -742,17 +745,19 @@ test "stars are searched, filtered and sorted among all of them" {
     assert names(s, "", "", .RecentlyStarred) == ["?"] && names(s, "", "", .RecentlyActive) == ["?"]
 }
 
-test "no more than a thousand stars are looked through, and that is said" {
-    let pages: Vec<Result<str, patch.ApiError>> = [.Ok(stars_json([star("a/p$k-$i", "Rust", i, "2026-05-01T10:00:00Z") for i in 0..4u64], 2_935, "C$k")) for k in 0..11u64]
+test "no more than 300 stars are looked through, and that is said" {
+    let pages: Vec<Result<str, patch.ApiError>> = [.Ok(stars_json([star("a/p$k-$i", "Rust", i, "2026-05-01T10:00:00Z") for i in 0..13u64], 2_935, "C$k")) for k in 0..11u64]
     let q = patch.Query.ProfileStars { login: "octo", search: "a" }
     let (reqs, ans) = run_seq(q.clone(), pages)
-    assert reqs.len() == 10 && patch.MAX_LISTED == 1_000
+    assert reqs.len() == 3 && patch.MAX_STARS_LISTED == 300
     let .Ok(a) = ans else { assert false; return }
     assert a is .ProfileStars { total: 2935, is_capped: true, .. }
     let s = knowing(q.clone(), move a)
-    assert s.profile_stars("octo", "a", "", .MostStars, 1) is .Some(x) && x.items.len() == 30 && x.total == 40 && x.more && x.is_capped
-    assert s.profile_stars("octo", "a", "", .MostStars, 2) is .Some(y) && y.items.len() == 10 && !y.more && y.is_capped
-    assert q.prefetch_cost() == 10 && patch.Query.ProfileStars { login: "octo" }.prefetch_cost() == 1
+    assert s.profile_stars("octo", "a", "", .MostStars, 1) is .Some(x) && x.items.len() == 30 && x.total == 39 && x.more && x.is_capped
+    assert s.profile_stars("octo", "a", "", .MostStars, 2) is .Some(y) && y.items.len() == 9 && !y.more && y.is_capped
+    // Someone with exactly that many has no others.
+    let (_, all) = run_seq(q, [.Ok(stars_json([star("a/b", "Rust", 1, "2026-05-01T10:00:00Z")], 300, if k < 2 { "C$k" } else { "" })) for k in 0..3u64])
+    assert all is .Ok(.ProfileStars { total: 300, is_capped: false, .. })
 }
 
 test "the people of an organization come with their roles, page by page" {
@@ -820,5 +825,43 @@ test "a profile says what GitHub honours someone for, whom they sponsor, and wha
 test "what takes many requests isn't asked for again at once" {
     for q in [patch.Query.ProfileStars { login: "octo", search: "x" }, .ProfileStars { login: "octo" }, .OrgPeople { login: "acme" }, .ProfileContributions { login: "octo", year: 2025 }] {
         assert q.stale_time_ms() == patch.ALL_REPOS_STALE_MS
+    }
+}
+
+test "the last of a thousand people are on a page of their own" {
+    assert patch.MAX_PEOPLE_LISTED == 1_000 && patch.MAX_PEOPLE_PAGE == 34
+    let way: Vec<Result<str, patch.ApiError>> = [.Ok(people_json(0, 0, 1_000, "C$k")) for k in 0..10u64]
+    let whole = way.clone()
+    whole.push(.Ok(people_json(990, 10, 1_000)))
+    let (reqs, ans) = run_seq(.OrgPeople { login: "acme", page: 34 }, whole)
+    assert reqs.len() == 11 && reqs[9].contains("first:90,after:\"C8\")") && reqs[10].contains("first:10,after:\"C9\")")
+    assert ans is .Ok(.OrgPeople { members, total: 1000, has_more: false, is_capped: false, .. }) && members.len() == 10 && members[0].login == "user990" && members[9].login == "user999"
+    // The page before leads there.
+    let before = way.clone()
+    before.push(.Ok(people_json(960, 30, 1_000, "C10")))
+    assert run_seq(.OrgPeople { login: "acme", page: 33 }, before).1 is .Ok(.OrgPeople { members: m33, has_more: true, is_capped: false, .. }) && m33.len() == 30
+    // With more people than that it is the last one, too, and says so.
+    way.push(.Ok(people_json(990, 10, 5_000, "C10")))
+    assert run_seq(.OrgPeople { login: "acme", page: 34 }, way).1 is .Ok(.OrgPeople { has_more: false, is_capped: true, .. })
+    let (none, past) = run_seq(.OrgPeople { login: "acme", page: 35 }, [])
+    assert none.len() == 0 && past is .Ok(.OrgPeople { is_capped: true, .. })
+}
+
+test "prefetching counts as many requests as stars and people take" {
+    let rest = "HTTP/2.0 200 OK\n\n[]"
+    for page in 1..35u64 {
+        let q = patch.Query.OrgPeople { login: "acme", page }
+        let (reqs, ans) = run_seq(q.clone(), [.Ok(people_json(0, 0, 5_000, "C$k")) for k in 0..12u64])
+        assert ans is .Ok(_) && q.prefetch_cost() == reqs.len()
+    }
+    assert patch.Query.OrgPeople { login: "acme", page: 33 }.prefetch_cost() == 11 && patch.Query.OrgPeople { login: "acme", page: 4 }.prefetch_cost() == 2
+    let search = patch.Query.OrgPeople { login: "acme", search: "ann" }
+    assert run_seq(search.clone(), [.Ok(people_json(0, 1, 5_000, "C$k")) for k in 0..12u64]).0.len() == search.prefetch_cost() && search.prefetch_cost() == 10
+    for q in [patch.Query.ProfileStars { login: "octo", search: "x" }, .ProfileStars { login: "octo", language: "Rust" }, .ProfileStars { login: "octo", sort: .MostStars }] {
+        assert run_seq(q.clone(), [.Ok(stars_json([], 5_000, "C$k")) for k in 0..12u64]).0.len() == q.prefetch_cost() && q.prefetch_cost() == 3
+    }
+    for page in 1..4u64 { assert patch.Query.ProfileStars { login: "octo", page }.prefetch_cost() == 1 }
+    for q in [patch.Query.ProfileStars { login: "octo", page: 4 }, .ProfileStars { login: "octo", sort: .RecentlyActive }] {
+        assert run_seq(q.clone(), [.Ok(stars_meta(false)), .Ok(rest.clone())]).0.len() == q.prefetch_cost() && q.prefetch_cost() == 2
     }
 }

@@ -29,7 +29,7 @@ pub enum Query {
         page: u64 = 1
     }
     /// What someone starred. GitHub can't search that, nor sort it by stars, so those questions are all the same
-    /// one: for as many as `MAX_LISTED` of them (see `Query.is_whole_list`).
+    /// one: for as many as `MAX_STARS_LISTED` of them (see `Query.is_whole_list`).
     ProfileStars { login: str, search: str = "", language: str = "", sort: StarSort = .RecentlyStarred, page: u64 = 1 }
     /// Who is in an organization. Nor can GitHub search that: any `search` asks for the same people.
     OrgPeople { login: str, search: str = "", page: u64 = 1 }
@@ -244,7 +244,7 @@ pub const MAX_ALL_REPOS_PAGES: u64 = 20
 pub fn Query.stale_time_ms(q: Query) -> u64 {
     match q {
         .Me | .Repo { .. } | .Notifications { .. } | .NotificationDetails { .. } | .Profile { .. } | .ResolveRef { .. } => APP_STALE_MS
-        // These take up to ten requests, or are about a year that is over.
+        // These may take several requests, or are about a year that is over.
         .ProfileStars { .. } | .OrgPeople { .. } | .ProfileContributions { .. } => ALL_REPOS_STALE_MS
         .AllMyRepos => ALL_REPOS_STALE_MS
         .TicketRefs { .. } => TICKET_REFS_STALE_MS
@@ -257,8 +257,9 @@ pub fn Query.prefetch_cost(q: Query) -> u64 {
     match q {
         // Up to 5 pages of a run's jobs.
         .RunJobs { .. } => 5
-        .ProfileStars { sort, page, .. } => if q.is_whole_list() { MAX_LISTED / 100 } else if page > MAX_GQL_DIRECT_PAGE || sort == .RecentlyActive { 3 } else { 1 }
-        .OrgPeople { page, .. } => if q.is_whole_list() { MAX_LISTED / 100 } else if page > MAX_GQL_DIRECT_PAGE { 3 } else { 1 }
+        .ProfileStars { sort, page, .. } => if q.is_whole_list() { MAX_STARS_LISTED / 100 } else if page > MAX_GQL_DIRECT_PAGE || sort == .RecentlyActive { 2 } else { 1 }
+        // One for every 100 people on the way to a later page, and one for the page.
+        .OrgPeople { page, .. } => if q.is_whole_list() { MAX_PEOPLE_LISTED / 100 } else if page > MAX_GQL_DIRECT_PAGE { ((std.num.min(page, MAX_PEOPLE_PAGE) - 1) * PROFILE_REPOS_PER_PAGE + 99) / 100 + 1 } else { 1 }
         .AllMyRepos => 5
         .Notifications { .. } => 4
         .PullCommits { .. } => 3
@@ -297,8 +298,13 @@ priv const MAX_GQL_CURSOR_HOPS: u64 = 20
 /// Maximum reachable results via GraphQL cursor-skip pagination (`MAX_GQL_CURSOR_HOPS * 100`).
 pub const MAX_CURSOR_RESULTS: u64 = 2_000
 
-/// How many stars or members of an organization are gone through, 100 to a request, to search or sort them.
-pub const MAX_LISTED: u64 = 1_000
+/// How many stars are gone through, 100 to a request, to search or sort them. Each request takes GitHub seconds.
+pub const MAX_STARS_LISTED: u64 = 300
+
+/// The same with the members of an organization, which are also all that can be paged through.
+pub const MAX_PEOPLE_LISTED: u64 = 1_000
+/// The page that the last of them are on.
+pub const MAX_PEOPLE_PAGE: u64 = (MAX_PEOPLE_LISTED + PROFILE_REPOS_PER_PAGE - 1) / PROFILE_REPOS_PER_PAGE
 
 /// How many names one `Latest` asks about.
 pub const LATEST_PART: u64 = 40
@@ -1409,8 +1415,12 @@ priv fn run_profile_repos(
     }
 }
 
-/// What a list of stars shows of each, when there may be a thousand: issues, topics and licenses take GitHub too long.
+/// What a list of stars shows of each. GitHub leaves out the open issues and pull requests there too, which take
+/// longer to count than all the rest.
 priv const STAR: str = "owner{login} name description primaryLanguage{name color} stargazerCount forkCount isPrivate isFork isArchived isTemplate pushedAt"
+
+/// What a page of them has besides.
+priv const STAR_MORE: str = "parent{nameWithOwner} licenseInfo{spdxId name} repositoryTopics(first:7){nodes{topic{name}}}"
 
 priv fn stars_query(take: u64, after: str, each_: str) -> str {
     let start = if after.is_empty() { "" } else { ",after:${quoted(after)}" }
@@ -1421,7 +1431,7 @@ priv fn stars_query(take: u64, after: str, each_: str) -> str {
 priv fn page_of_stars(login: str, sort: StarSort, page: u64) -> Answer needs { GitHub } fails { ApiError } {
     let offset = (page - 1) * PROFILE_REPOS_PER_PAGE
     if page <= MAX_GQL_DIRECT_PAGE && sort != .RecentlyActive {
-        let v = ask(.Graph { query: "${stars_query(offset + PROFILE_REPOS_PER_PAGE, "", "...R")} $CARD", vars: [("login", login.clone())] })?
+        let v = ask(.Graph { query: stars_query(offset + PROFILE_REPOS_PER_PAGE, "", "$STAR $STAR_MORE"), vars: [("login", login.clone())] })?
         let .Some(user) = at(v, "data.user") else { fail .NotFound }
         let all = each(user, "starredRepositories.nodes") { r => read_card(r) }
         let repos: Vec<RepoCard> = []
@@ -1437,17 +1447,15 @@ priv fn page_of_stars(login: str, sort: StarSort, page: u64) -> Answer needs { G
     let (head, body) = if whole.starts_with("HTTP/") { split_head(whole) } else { ("", whole) }
     let rv = std.json.Value.parse(body) catch { _ => fail .Refused { why: "GitHub's answer couldn't be read." } }
     if !rv.is_array() { fail .Refused { why: "GitHub's answer couldn't be read." } }
-    let repos = read_rest_cards(rv)
-    enrich_rest_cards(mut repos)
-    .ProfileStars { repos, total: count(user, "starredRepositories.totalCount"), more: has_next_page(head) }
+    .ProfileStars { repos: read_rest_cards(rv), total: count(user, "starredRepositories.totalCount"), more: has_next_page(head) }
 }
 
-/// Everything someone starred, newest first, up to `MAX_LISTED`.
+/// Everything someone starred, newest first, up to `MAX_STARS_LISTED`.
 priv fn list_stars(login: str) -> Answer needs { GitHub } fails { ApiError } {
     let repos: Vec<RepoCard> = []
     let total: u64 = 0
     let after = ""
-    for _ in 0..(MAX_LISTED / 100) {
+    for _ in 0..(MAX_STARS_LISTED / 100) {
         let v = ask(.Graph { query: stars_query(100, after, STAR), vars: [("login", login.clone())] })?
         let .Some(user) = at(v, "data.user") else { fail .NotFound }
         for r in move read_nonempty_cards(user, "starredRepositories.nodes") { repos.push(move r) }
@@ -1489,9 +1497,11 @@ priv const PEOPLE: str = " edges{role node{login name avatarUrl(size:80)}}"
 priv fn hidden_people() -> Answer { .OrgPeople { members: [], total: 0, has_more: false, is_capped: false, is_private: true } }
 
 priv fn page_of_people(login: str, page: u64) -> Answer needs { GitHub } fails { ApiError } {
-    if page > MAX_LISTED / PROFILE_REPOS_PER_PAGE { return .OrgPeople { members: [], total: 0, has_more: false, is_capped: true } }
+    if page > MAX_PEOPLE_PAGE { return .OrgPeople { members: [], total: 0, has_more: false, is_capped: true } }
     // The first pages come with what is before them. To get to others, the people on the way aren't asked for.
     let skip = (page - 1) * PROFILE_REPOS_PER_PAGE
+    // The last page isn't a whole one.
+    let take = std.num.min(PROFILE_REPOS_PER_PAGE, MAX_PEOPLE_LISTED - skip)
     let after = ""
     while page > MAX_GQL_DIRECT_PAGE && skip > 0 {
         let step = std.num.min(skip, 100)
@@ -1500,23 +1510,23 @@ priv fn page_of_people(login: str, page: u64) -> Answer needs { GitHub } fails {
         if after.is_empty() { return .OrgPeople { members: [], total: count(v, "data.organization.membersWithRole.totalCount"), has_more: false, is_capped: false } }
         skip -= step
     }
-    let .Some(v) = ask_people(login, skip + PROFILE_REPOS_PER_PAGE, after, PEOPLE)? else { return hidden_people() }
+    let .Some(v) = ask_people(login, skip + take, after, PEOPLE)? else { return hidden_people() }
     let .Some(org) = at(v, "data.organization") else { fail .NotFound }
     let all = read_org_members(org)
     let has_next = flag(org, "membersWithRole.pageInfo.hasNextPage")
-    let is_last = page == MAX_LISTED / PROFILE_REPOS_PER_PAGE
+    let is_last = page == MAX_PEOPLE_PAGE
     .OrgPeople {
         members: if skip < all.len() { [m.clone() for m in all.slice(skip, all.len())] } else { [] },
         total: count(org, "membersWithRole.totalCount"), has_more: has_next && !is_last, is_capped: has_next && is_last,
     }
 }
 
-/// Everyone in an organization, up to `MAX_LISTED`.
+/// Everyone in an organization, up to `MAX_PEOPLE_LISTED`.
 priv fn list_people(login: str) -> Answer needs { GitHub } fails { ApiError } {
     let members: Vec<OrgMember> = []
     let total: u64 = 0
     let after = ""
-    for _ in 0..(MAX_LISTED / 100) {
+    for _ in 0..(MAX_PEOPLE_LISTED / 100) {
         let .Some(v) = ask_people(login, 100, after, PEOPLE)? else { return hidden_people() }
         let .Some(org) = at(v, "data.organization") else { fail .NotFound }
         for m in move read_org_members(org) { members.push(move m) }
