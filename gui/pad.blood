@@ -58,7 +58,22 @@ pub enum Stroke {
     Focus { on: bool }
     /// What an input method is still composing. `caret` is a place in it.
     Compose { text: str, caret: u64 }
+    /// Marks what is selected, or the lines it is on, or takes that mark away again.
+    Format { what: PadFormat }
 }
+
+/// What can be made of text by a button over the pad. They stand there in this order.
+@derive(Copy, Eq, Show)
+pub enum PadFormat { Heading, Bold, Italic, Quote, Code, Link, Bullets, Numbers, Tasks }
+
+pub fn PadFormat.all() -> [PadFormat; 9] { [.Heading, .Bold, .Italic, .Quote, .Code, .Link, .Bullets, .Numbers, .Tasks] }
+
+pub fn PadFormat.label(x: PadFormat) -> str {
+    match x { .Heading => "Heading", .Bold => "Bold", .Italic => "Italic", .Quote => "Quote", .Code => "Code", .Link => "Link", .Bullets => "Unordered list", .Numbers => "Numbered list", .Tasks => "Task list" }
+}
+
+/// The letter that does the same with Ctrl, or with Command on macOS.
+pub fn PadFormat.letter(x: PadFormat) -> Option<u32> { match x { .Bold => .Some('b'), .Italic => .Some('i'), .Link => .Some('k'), _ => .None } }
 
 @derive(Copy, Eq)
 pub enum Climb { Row, Screen, All }
@@ -230,7 +245,7 @@ priv fn line_around(s: str, at: u64) -> (u64, u64) {
 
 /// Whether it writes something, and doesn't only move about or copy.
 pub fn Stroke.changes(s: Stroke) -> bool {
-    s is .Insert { .. } | .Replace { .. } | .Fill { .. } | .Compose { .. } | .Edit { key: .Delete { .. } } | .Edit { key: .Cut } | .Edit { key: .Paste } | .Edit { key: .Undo } | .Edit { key: .Redo }
+    s is .Insert { .. } | .Replace { .. } | .Fill { .. } | .Compose { .. } | .Format { .. } | .Edit { key: .Delete { .. } } | .Edit { key: .Cut } | .Edit { key: .Paste } | .Edit { key: .Undo } | .Edit { key: .Redo }
 }
 
 /// Does what was asked. A `locked` one can be read and copied from, and not changed.
@@ -250,6 +265,7 @@ pub fn Pad.take(mut p: Pad, move s: Stroke, g: Sheet, locked: bool) -> PadAsk {
             p.tail = false
         }
         .Edit { key } => { p.dragging = false; p.stop_composing(); ask = p.edit(key, g) }
+        .Format { what } => { p.dragging = false; p.stop_composing(); p.format(what) }
         .Climb { down, by, extend } => { p.dragging = false; p.stop_composing(); p.climb(down, by, extend, g) }
         .Press { x, y, clicks, extend } => {
             p.stop_composing()
@@ -555,6 +571,222 @@ priv fn Pad.edit(mut p: Pad, key: ui.EditKey, g: Sheet) -> PadAsk {
     .None
 }
 
+// What the buttons over a pad do.
+
+priv fn Pad.format(mut p: Pad, what: PadFormat) {
+    match what {
+        .Bold => p.wrap([("**", "**")])
+        .Italic => p.wrap([("_", "_")])
+        .Code => p.code()
+        .Link => p.link_up()
+        .Heading | .Quote | .Bullets | .Numbers | .Tasks => p.mark_lines(what)
+    }
+}
+
+/// The selection without the blanks at its ends, or the caret when there is nothing else in it.
+priv fn Pad.core(p: Pad) -> (u64, u64) {
+    let (lo, hi) = p.selection()
+    while lo < hi && is_space(p.text.byte(lo)) { lo += 1 }
+    while hi > lo && is_space(p.text.byte(hi - 1)) { hi -= 1 }
+    if lo < hi { (lo, hi) } else { (p.caret, p.caret) }
+}
+
+/// Puts `with` in the place of `lo..hi`, and selects `from..to` of the whole text then.
+priv fn Pad.swap_select(mut p: Pad, lo: u64, hi: u64, with: str, from: u64, to: u64) {
+    if p.text[lo..hi] != with { p.swap(lo, hi, with) }
+    p.move_to(to, false)
+    p.anchor = from
+}
+
+/// Takes the first of these marks away that the selection has around it, just outside or just inside. False when it has
+/// none of them.
+priv fn Pad.unwrap(mut p: Pad, marks: Vec<(str, str)>) -> bool {
+    let (lo, hi) = p.core()
+    for m in marks {
+        let (a, b) = (m.0.len(), m.1.len())
+        let inner = p.text[lo..hi].clone()
+        if lo >= a && is_at(p.text, lo - a, m.0) && is_at(p.text, hi, m.1) {
+            p.swap_select(lo - a, hi + b, inner, lo - a, hi - a)
+            return true
+        }
+        if hi - lo > a + b && is_at(p.text, lo, m.0) && is_at(p.text, hi - b, m.1) {
+            let bare = p.text[lo + a..hi - b].clone()
+            p.swap_select(lo, hi, bare, lo, hi - a - b)
+            return true
+        }
+    }
+    false
+}
+
+/// Puts the first of these marks around the selection, or takes whichever it has away.
+priv fn Pad.wrap(mut p: Pad, marks: Vec<(str, str)>) {
+    if p.unwrap(marks) { return }
+    let (lo, hi) = p.core()
+    let a = marks[0].0.len()
+    let with = "${marks[0].0}${p.text[lo..hi]}${marks[0].1}"
+    p.swap_select(lo, hi, with, lo + a, hi + a)
+}
+
+/// Code in a line, or a block of its own for more than one.
+priv fn Pad.code(mut p: Pad) {
+    let (lo, hi) = p.core()
+    let inner = p.text[lo..hi].clone()
+    if !inner.contains("\n") {
+        p.code_line(lo, hi, inner)
+        return
+    }
+    let fence = "```"
+    while inner.contains(fence) { fence = "$fence`" }
+    if p.unwrap([("$fence\n", "\n$fence")]) { return }
+    let before = if lo > 0 && p.text.byte(lo - 1) != '\n' { "\n" } else { "" }
+    let after = if hi < p.text.len() && p.text.byte(hi) != '\n' { "\n" } else { "" }
+    let from = lo + before.len() + fence.len() + 1
+    p.swap_select(lo, hi, "$before$fence\n$inner\n$fence$after", from, from + inner.len())
+}
+
+/// Code in a line. What has backticks in it takes more of them around it than it has in a row, and a blank between
+/// those and its own, which Markdown doesn't show.
+priv fn Pad.code_line(mut p: Pad, lo: u64, hi: u64, inner: str) {
+    let runs = tick_runs(inner)
+    let touches = inner.starts_with("`") || inner.ends_with("`")
+    // It is code already, with the marks just outside. A blank before them is only part of them with backticks inside.
+    for blank in [0u64, 1u64] {
+        if if blank == 0 { touches } else { runs.len() == 0 } { continue }
+        if lo < blank || hi + blank > p.text.len() || blank == 1 && !(is_at(p.text, lo - 1, " ") && is_at(p.text, hi, " ")) { continue }
+        let (a, b) = (ticks_before(p.text, lo - blank), ticks_after(p.text, hi + blank))
+        if a == 0 || a != b || runs.contains(a) { continue }
+        p.swap_select(lo - blank - a, hi + blank + b, inner, lo - blank - a, hi - blank - a)
+        return
+    }
+    // Or with the marks in what is selected.
+    let n = ticks_after(inner, 0)
+    if n > 0 && inner.len() > n * 2 && ticks_before(inner, inner.len()) == n {
+        let bare = inner[n..inner.len() - n].clone()
+        if !tick_runs(bare).contains(n) {
+            if bare.len() > 2 && bare.starts_with(" ") && bare.ends_with(" ") { bare = bare[1..bare.len() - 1].clone() }
+            p.swap_select(lo, hi, bare, lo, lo + bare.len())
+            return
+        }
+    }
+    let mark = "`"
+    for r in runs { while mark.len() <= r { mark.push("`") } }
+    let blank = if touches { " " } else { "" }
+    let from = lo + mark.len() + blank.len()
+    p.swap_select(lo, hi, "$mark$blank$inner$blank$mark", from, from + inner.len())
+}
+
+/// How long each row of backticks in a text is.
+priv fn tick_runs(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let n = ticks_after(s, i)
+        if n > 0 { out.push(n) }
+        i += n + 1
+    }
+    out
+}
+
+priv fn ticks_after(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) == '`' { i += 1 }
+    i - at
+}
+
+priv fn ticks_before(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && s.byte(i - 1) == '`' { i -= 1 }
+    at - i
+}
+
+/// The selection as what a link says, with its address selected to be typed. An address becomes one without words.
+priv fn Pad.link_up(mut p: Pad) {
+    let (lo, hi) = p.core()
+    let inner = p.text[lo..hi].clone()
+    let is_url = (inner.starts_with("https://") || inner.starts_with("http://")) && !inner.contains(" ") && !inner.contains("\n")
+    if inner.is_empty() { p.swap_select(lo, hi, "[](url)", lo + 1, lo + 1) }
+    else if is_url { p.swap_select(lo, hi, "[]($inner)", lo + 1, lo + 1) }
+    else { p.swap_select(lo, hi, "[$inner](url)", hi + 3, hi + 6) }
+}
+
+/// How a line starts: how many blanks, how long its mark is, and which one that is.
+priv struct LineMark { blanks: u64, len: u64, what: Option<PadFormat> }
+
+priv fn mark_of_line(s: str) -> LineMark {
+    let blanks: u64 = 0
+    while blanks < s.len() && (s.byte(blanks) == ' ' || s.byte(blanks) == '\t') { blanks += 1 }
+    let i = blanks
+    if i >= s.len() { return LineMark { blanks, len: 0, what: .None } }
+    let b = s.byte(i)
+    if b == '>' { return LineMark { blanks, len: if is_at(s, i + 1, " ") { 2 } else { 1 }, what: .Some(.Quote) } }
+    if b == '-' || b == '*' || b == '+' {
+        if !is_at(s, i + 1, " ") { return LineMark { blanks, len: 0, what: .None } }
+        for box in ["[ ] ", "[x] ", "[X] "] { if is_at(s, i + 2, box) { return LineMark { blanks, len: 6, what: .Some(.Tasks) } } }
+        return LineMark { blanks, len: 2, what: .Some(.Bullets) }
+    }
+    while i < s.len() && s.byte(i) == '#' { i += 1 }
+    if i > blanks { return if i - blanks <= 6 && is_at(s, i, " ") { LineMark { blanks, len: i - blanks + 1, what: .Some(.Heading) } } else { LineMark { blanks, len: 0, what: .None } } }
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    if i > blanks && (is_at(s, i, ". ") || is_at(s, i, ") ")) { return LineMark { blanks, len: i - blanks + 2, what: .Some(.Numbers) } }
+    LineMark { blanks, len: 0, what: .None }
+}
+
+/// Marks every line that the selection touches, or takes the mark away when they all have it. One list becomes another.
+priv fn Pad.mark_lines(mut p: Pad, what: PadFormat) {
+    let (lo, hi) = p.selection()
+    let (start, _) = line_around(p.text, lo)
+    // A line whose end alone is selected isn't followed by another one.
+    let (_, end) = line_around(p.text, if hi > lo && p.text.byte(hi - 1) == '\n' { hi - 1 } else { hi })
+    let block = p.text[start..end].clone()
+    let lines = [s.clone() for s in block.split("\n")]
+    // Blank lines part what a list or a heading is made of, and go on in a quote.
+    let skips = what != .Quote && lines.len() > 1 && lines.any { s => !s.trim().is_empty() }
+    let has_all = true
+    for s in lines {
+        if skips && s.trim().is_empty() { continue }
+        let m = mark_of_line(s)
+        if m.what != .Some(what) || what == .Heading && m.len != 4 { has_all = false }
+    }
+    let out = ""
+    let n: u64 = 0
+    let was = start
+    let (from, to) = (start, start)
+    for i in 0..lines.len() {
+        let s = lines[i]
+        if i > 0 { out.push("\n") }
+        let at = start + out.len()
+        let m = mark_of_line(s)
+        let skip = skips && s.trim().is_empty()
+        let (old, new): (u64, str) = if skip { (0, "") } else if has_all { (m.blanks + m.len, s[0..m.blanks].clone()) } else {
+            n += 1
+            match what {
+                // These stand at the start of the line, before whatever else marks it.
+                .Quote => (0, "> ")
+                .Heading => (if m.what == .Some(.Heading) { m.blanks + m.len } else { m.blanks }, "### ")
+                .Numbers => (if is_list(m.what) { m.blanks + m.len } else { m.blanks }, "${s[0..m.blanks]}$n. ")
+                // One that is done stays done.
+                .Tasks => if m.what == .Some(.Tasks) { (0, "") } else { (if is_list(m.what) { m.blanks + m.len } else { m.blanks }, "${s[0..m.blanks]}- [ ] ") }
+                _ => (if is_list(m.what) { m.blanks + m.len } else { m.blanks }, "${s[0..m.blanks]}- ")
+            }
+        }
+        out.push(new)
+        out.push(s[old..s.len()])
+        // Where the ends of the selection are now. One that was in the mark is behind it.
+        for x in [(lo, true), (hi, false)] {
+            if x.0 < was || x.0 > was + s.len() { continue }
+            let to_ = if x.0 - was > old { at + new.len() + (x.0 - was - old) } else { at + new.len() }
+            if x.1 { from = to_ } else { to = to_ }
+        }
+        was += s.len() + 1
+    }
+    // What was selected after the last of them still is.
+    let past = if hi > end { hi - end } else { 0 }
+    if lines.len() > 1 { from = start; to = start + out.len() } else if past > 0 { to = start + out.len() + past }
+    p.swap_select(start, end, out, from, to)
+}
+
+priv fn is_list(x: Option<PadFormat>) -> bool { x is .Some(.Bullets | .Numbers | .Tasks) }
+
 /// Removes what is between the caret and `to`. Letters removed one after the other are one change.
 priv fn Pad.erase(mut p: Pad, to: u64) {
     let (lo, hi) = if to < p.caret { (to, p.caret) } else { (p.caret, to) }
@@ -663,6 +895,14 @@ pub fn pad_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Stroke> {
     if edit == .Pass { .None } else { .Some(.Edit { key: edit }) }
 }
 
+/// What a key makes of the text in a pad for Markdown.
+pub fn format_key(key: ui.KeyIn, mods: ui.Mods) -> Option<PadFormat> {
+    if !mods.cmd || mods.ctrl || mods.opt || mods.shift { return .None }
+    let .Char { ch } = key else { return .None }
+    for x in PadFormat.all() { if x.letter() is .Some(c) && (ch == c || ch == c - 32) { return .Some(x) } }
+    .None
+}
+
 /// What a key does while the list of people or tickets to mention is open. It is `.None` for one that the pad takes as ever.
 pub fn mention_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Do> {
     // Going back takes the keyboard away, and the list without it would be in the way.
@@ -734,7 +974,7 @@ pub fn pad(target: PadTarget, p: Pad, g: Sheet, l: Look, key: str, label: str, h
             .Up { button: .Left } | .Cancel => if dragging { .Send(.Write { target, stroke: .Release }) } else { .Pass }
             // At either end the page scrolls instead.
             .Wheel { dy, .. } => if dy < 0.0 && top > 0.0 || dy > 0.0 && top < most { .Send(.Write { target, stroke: .Wheel { dy } }) } else { .Pass }
-            .Key { key, .. } => if naming && mention_key(key, e.mods) is .Some(act) { .Send(move act) } else if keys.has(key, e.mods) { .Pass } else if pad_key(key, e.mods) is .Some(stroke) { .Send(.Write { target, stroke }) } else { .Pass }
+            .Key { key, .. } => if naming && mention_key(key, e.mods) is .Some(act) { .Send(move act) } else if keys.has(key, e.mods) { .Pass } else if target != .Merge && format_key(key, e.mods) is .Some(what) { .Send(.Write { target, stroke: .Format { what } }) } else if pad_key(key, e.mods) is .Some(stroke) { .Send(.Write { target, stroke }) } else { .Pass }
             .Text { text } => if keys.is_text(text, e.mods) { .Pass } else { .Send(.Write { target, stroke: .Insert { text } }) }
             .Composing { text, caret } => .Send(.Write { target, stroke: .Compose { text, caret } })
             .Focus => .Send(.Write { target, stroke: .Focus { on: true } })

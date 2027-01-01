@@ -21,6 +21,8 @@ pub struct Composer {
     pub number: u64 = 0
     pub text: Writing = Writing {}
     pub reason: patch.CloseReason = patch.CloseReason.Completed
+    /// The issue that it duplicates, which only that reason has.
+    pub duplicate: Option<patch.TicketRef> = .None
     pub sending: Sending = Sending.None
     /// What went wrong the last time, and why.
     pub error: str = ""
@@ -57,8 +59,11 @@ pub struct Toggle {
 /// An edit that is on its way, by the number of its errand and the comment it changes.
 pub struct Editing { pub errand: u64, pub id: str }
 
+/// A comment that is on its way to be hidden, or shown again, by the number of its errand.
+pub struct Hiding { pub errand: u64, pub id: str, pub hides: bool }
+
 /// A thread that is on its way to be closed or reopened, by the number of its errand.
-pub struct Turning { pub errand: u64, pub at: Place, pub turn: Turn }
+pub struct Turning { pub errand: u64, pub at: Place, pub turn: Turn, pub duplicate: Option<patch.TicketRef> = .None }
 
 /// Something that went wrong with one comment, shown in it.
 pub struct Trouble { pub id: str = "", pub title: str = "", pub why: str = "" }
@@ -490,10 +495,20 @@ pub fn comment_actions(c: patch.Comment, target: patch.CommentTarget, quotes: bo
     (quotes && !c.raw.is_empty(), c.can_edit && !c.id.is_empty(), c.can_delete && !c.id.is_empty() && target is .IssueComment | .ReviewComment)
 }
 
+/// Whether the person may hide a comment from everyone, and show it again once it is hidden.
+pub fn can_hide(c: patch.Comment) -> bool { !c.id.is_empty() && !c.is_minimized && c.can_minimize }
+pub fn can_unhide(c: patch.Comment) -> bool { !c.id.is_empty() && c.is_minimized && c.can_unminimize }
+
+/// What is on its way for a comment: whether it is to be hidden.
+pub fn App.is_hiding(a: App, id: str) -> Option<bool> {
+    for h in a.hiding { if h.id == id { return .Some(h.hides) } }
+    .None
+}
+
 /// Whether a comment's `...` menu has at least one read or write action available.
 pub fn App.has_comment_menu(a: App, c: patch.Comment, target: patch.CommentTarget, quotes: bool, tucked: bool = false) -> bool {
     let (quote, edit, delete) = if tucked { (false, false, false) } else { comment_actions(c, target, quotes) }
-    !a.comment_permalink(target, c.database_id).is_empty() || !c.raw.is_empty() || quote || edit || delete
+    !a.comment_permalink(target, c.database_id).is_empty() || !c.raw.is_empty() || quote || edit || delete || can_hide(c) || can_unhide(c)
 }
 
 pub fn can_react(c: patch.Comment) -> bool { c.can_react && !c.id.is_empty() }
@@ -507,13 +522,17 @@ pub fn App.thread_menu_visible(a: App) -> bool {
     if !(tab is .Talk | .Files) { return false }
     let .Some(t) = a.store.thread(repo, number) else { return false }
     let quotes = a.compose_state(repo, number) == .Open
-    if a.menu == .CloseReason { return tab == .Talk && quotes && a.compose.sending == .None && turn_of(t) == .CloseIssue && a.turning(repo, number) == .None }
+    if a.menu is .CloseReason | .Duplicate { return tab == .Talk && quotes && a.compose.sending == .None && turn_of(t) == .CloseIssue && a.turning(repo, number) == .None }
     let menu = a.menu
     let shows = false
     a.each_placed_typed { s, target, c =>
         if mark_of(c, s.key()) == a.menu_on {
             let tucked = a.is_tucked(c, s.key())
-            shows = if menu == .React { !tucked && can_react(c) } else { a.has_comment_menu(c, target, quotes, tucked) && !a.deleting.contains(c.id) }
+            shows = match menu {
+                .React => !tucked && can_react(c)
+                .Hide => can_hide(c) && !a.deleting.contains(c.id) && a.is_hiding(c.id) is .None
+                _ => a.has_comment_menu(c, target, quotes, tucked) && !a.deleting.contains(c.id) && a.is_hiding(c.id) is .None
+            }
         }
     }
     shows
@@ -546,10 +565,13 @@ pub fn App.turn_thread(mut a: App) {
     let turn: Turn = if a.store.thread(at.repo, at.number) is .Some(t) { turn_of(t) } else { .None }
     // Without its picture the comment isn't ready, and the thread would close without it.
     if subject.is_empty() || a.compose.text.is_waiting() || turn == .None || a.turning(at.repo, at.number) != .None { return }
+    let duplicate: Option<patch.TicketRef> = if turn == .CloseIssue && a.compose.reason == .Duplicate { a.compose.duplicate.clone() } else { .None }
+    if turn == .CloseIssue && a.compose.reason == .Duplicate && duplicate is .None { return }
+    let n: u64 = if duplicate is .Some(x) { x.number } else { 0 }
     let body = if a.compose.is_ready() { a.compose.text.body.text.clone() } else { "" }
     a.start_sending(.Turn)
-    let id = a.run(.Turn { at: Place { repo: at.repo.clone(), number: at.number }, subject, turn, reason: a.compose.reason, body })
-    a.turns.push(Turning { errand: id, at, turn })
+    let id = a.run(.Turn { at: Place { repo: at.repo.clone(), number: at.number }, subject, turn, reason: a.compose.reason, body, duplicate: n })
+    a.turns.push(Turning { errand: id, at, turn, duplicate: move duplicate })
     a.compose.send_id = id
 }
 
@@ -562,8 +584,17 @@ priv fn App.start_sending(mut a: App, what: Sending) {
     a.ask()
 }
 
-/// Adds what was written, and only if that worked closes or reopens the thread.
-pub fn run_turn(at: Place, subject: str, turn: Turn, reason: patch.CloseReason, body: str) -> Outcome needs { patch.GitHub } {
+/// Adds what was written, and only if that worked closes or reopens the thread. Before that it finds the issue that this
+/// one duplicates, so that nothing is done when there is none.
+pub fn run_turn(at: Place, subject: str, turn: Turn, reason: patch.CloseReason, body: str, duplicate: u64 = 0) -> Outcome needs { patch.GitHub } {
+    let other = ""
+    if turn == .CloseIssue && reason == .Duplicate {
+        let found: Result<str, patch.ApiError> = try patch.find_issue_id(at.repo, duplicate, subject)
+        match move found {
+            .Ok(id) => other = id
+            .Err(e) => return .Turned { at: at.clone(), turn, posted: .None, comment_failed: false, result: .Err(e) }
+        }
+    }
     let posted: Option<patch.Comment> = .None
     if !body.is_empty() {
         let added: Result<patch.Comment, patch.ApiError> = try patch.add_comment(subject, body)
@@ -573,7 +604,7 @@ pub fn run_turn(at: Place, subject: str, turn: Turn, reason: patch.CloseReason, 
         }
     }
     let result: Result<patch.ThreadStateUpdate, patch.ApiError> = match turn {
-        .CloseIssue => try patch.close_issue(subject, reason)
+        .CloseIssue => try patch.close_issue(subject, reason, other)
         .ReopenIssue => try patch.reopen_issue(subject)
         .ClosePull => try patch.close_pull(subject)
         .ReopenPull => try patch.reopen_pull(subject)
@@ -644,6 +675,92 @@ pub fn App.delete_comment(mut a: App, target: patch.CommentTarget, id: str) {
     let _ = a.run(.Delete { at, target, id: id.clone() })
 }
 
+/// Hides a comment from everyone for a reason, or shows it again without one.
+pub fn App.hide_comment(mut a: App, id: str, reason: Option<patch.HideReason>) {
+    a.menu = .None
+    let .Some(at) = a.thread_place() else { return }
+    if id.is_empty() || a.deleting.contains(id) || a.is_hiding(id) is .Some(_) { return }
+    let may = false
+    a.each_comment(at.repo, at.number) { c => if c.id == id { may = if reason is .Some(_) { can_hide(c) } else { can_unhide(c) } } }
+    if !may { return }
+    a.forget_trouble(id)
+    let errand = a.run(.Hide { at, id: id.clone(), reason })
+    a.hiding.push(Hiding { errand, id: id.clone(), hides: reason is .Some(_) })
+}
+
+// Closing an issue as a duplicate of another one.
+
+/// How many issues are listed to choose from.
+priv const MOST_DUPLICATES: u64 = 20
+
+/// Gives the keyboard to the field that looks for them.
+pub fn App.start_duplicate(mut a: App) {
+    a.dup = TicketSearch {}
+    if a.thread_menu_visible() { a.focus = .At { id: a.thread_id().child("cols").child("main").child("compose").child("box").child("end").child("above").child("duplicates").child("list").child("find").child("q").child("f") } }
+}
+
+/// What to search for. A number may be typed as `#123` too, the way it is written everywhere.
+priv fn duplicate_words(typed: str) -> str {
+    let s = typed.trim()
+    if s.starts_with("#") { s[1..s.len()].trim() } else { s }
+}
+
+/// The issues that are known here or were found, and match what is typed. Never this one, and no pull requests.
+pub fn App.duplicates(a: App, repo: patch.RepoId, number: u64) -> Vec<patch.TicketRef> {
+    let all = [x.clone() for x in a.dup.found]
+    for x in a.store.known_ticket_refs(repo) { all.push(x.clone()) }
+    let some = [x.clone() for x in all if !x.is_pull && x.number != number]
+    patch.rank_ticket_refs(some, duplicate_words(a.draft.find), number, [], MOST_DUPLICATES)
+}
+
+/// Waits again before GitHub is asked, as something else is typed now. The same words are asked for again only after
+/// that failed.
+pub fn App.look_for_duplicate(mut a: App) {
+    let words = duplicate_words(a.draft.find)
+    if words == a.dup.words && a.dup.error.is_empty() { return }
+    a.dup = TicketSearch { words, since_ms: a.now_ms, found: a.dup.found.clone() }
+}
+
+/// When GitHub is to be asked for it. The duplicate of a new issue may well be older than all that is known here.
+pub fn App.duplicate_search_due(a: App) -> Option<u64> {
+    if a.menu != .Duplicate || a.dup.words.is_empty() || a.dup.asked || !a.menu_visible() { return .None }
+    .Some(a.dup.since_ms + TICKET_SEARCH_AFTER_MS)
+}
+
+pub fn App.search_duplicate(mut a: App) -> bool {
+    let .Some(due) = a.duplicate_search_due() else { return false }
+    let .Some(repo) = a.page.repo() else { return false }
+    if a.now_ms < due { return false }
+    let query = a.dup.words.clone()
+    a.dup.asked = true
+    a.dup.id = a.run(.FindTicketRefs { repo, query, issues_only: true })
+    true
+}
+
+/// Takes what GitHub found. What it found for other words stays, as it may match these too.
+pub fn App.show_found_duplicates(mut a: App, repo: patch.RepoId, move result: Result<Vec<patch.TicketRef>, patch.ApiError>) {
+    a.dup.id = 0
+    if !(a.page.repo() is .Some(r) && r == repo) { return }
+    match move result {
+        .Ok(items) => {
+            for x in a.dup.found { items.push(x.clone()) }
+            a.dup.found = items
+        }
+        .Err(e) => a.dup.error = e.message()
+    }
+}
+
+/// Has the button below close the issue as a duplicate of this one.
+pub fn App.pick_duplicate(mut a: App, issue: patch.TicketRef) {
+    if a.menu != .Duplicate || !a.thread_menu_visible() { return }
+    a.compose.reason = .Duplicate
+    a.compose.duplicate = .Some(issue.clone())
+    a.compose.error = ""
+    a.compose.why = ""
+    a.set_menu(.None)
+    a.ask()
+}
+
 priv fn App.forget_trouble(mut a: App, id: str) { if a.trouble.id == id { a.trouble = Trouble {} } }
 
 /// Adds a reaction, or takes it back. While one is on its way, another click on it does nothing.
@@ -678,15 +795,24 @@ priv fn reaction_of(all: Vec<patch.Reaction>, kind: patch.ReactionKind) -> Optio
     .None
 }
 
+/// How many of those who reacted GitHub is asked to name.
+priv const MOST_NAMED: u64 = 10
+
+/// What `App.react_pointed` is while the pointer is over a reaction. `mark` is the comment's.
+pub fn reaction_mark(mark: str, r: patch.Reaction) -> str { "$mark ${r.emoji}" }
+
 /// The reactions to a comment as they will be once GitHub has answered for those on their way.
 pub fn App.shown_reactions(a: App, c: patch.Comment) -> Vec<patch.Reaction> {
     let out = c.reactions.clone()
     if c.id.is_empty() { return out }
+    let me = if a.store.look(.Me) is .Some(.Me { me }) { me.login.clone() } else { "" }
     for t in a.toggles {
         if t.subject != c.id { continue }
         let r = reaction_of(out, t.kind) ?? patch.Reaction { emoji: t.kind.emoji(), count: 0, kind: .Some(t.kind), viewer_reacted: false }
         if r.viewer_reacted == t.add { continue }
         r.viewer_reacted = t.add
+        r.who.retain { x => !is_same_login(x, me) }
+        if t.add && !me.is_empty() && r.who.len() < MOST_NAMED { r.who.push(me.clone()) }
         r.count = if t.add { r.count + 1 } else if r.count > 0 { r.count - 1 } else { 0 }
         out = with_reaction(out, t.kind, .Some(r))
     }
@@ -743,6 +869,8 @@ pub fn App.report_thread(mut a: App, id: u64, move outcome: Outcome) {
         .Turned { at, turn, posted, comment_failed, result } => {
             let is_mine = id == a.compose.send_id
             let is_posted = posted is .Some(_)
+            let duplicate: Option<patch.TicketRef> = .None
+            for t in a.turns { if t.errand == id { duplicate = t.duplicate.clone() } }
             a.turns.retain { t => t.errand != id }
             if is_mine { a.compose.sending = .None }
             if move posted is .Some(c) {
@@ -753,7 +881,10 @@ pub fn App.report_thread(mut a: App, id: u64, move outcome: Outcome) {
             match move result {
                 .Ok(upd) => {
                     let _ = a.store.apply_thread_state(at.repo, at.number, upd.state, upd.can_close, upd.can_reopen)
-                    if is_mine { a.compose.reason = .Completed }
+                    if duplicate is .Some(x) {
+                        let _ = a.store.change_thread(at.repo, at.number, true) { mut t => t.duplicate_of = .Some(patch.Linked { number: x.number, title: x.title.clone(), state: x.state, is_pull: false }) }
+                    }
+                    if is_mine { a.compose.reason = .Completed; a.compose.duplicate = .None }
                     a.renew(at, true)
                 }
                 .Err(e) => {
@@ -814,6 +945,27 @@ pub fn App.report_thread(mut a: App, id: u64, move outcome: Outcome) {
                 }
                 .Err(e) => {
                     if a.is_at(at) { a.trouble = Trouble { id: subject, title: if add { "Couldn't add your reaction" } else { "Couldn't remove your reaction" }, why: e.message() } }
+                    a.doubt(at, false)
+                }
+            }
+        }
+        .Hidden { at, id: comment, hides, result } => {
+            a.hiding.retain { h => h.errand != id }
+            let fold = "min/$comment"
+            match move result {
+                .Ok(state) => {
+                    let _ = a.store.apply_hidden(at.repo, at.number, comment, state)
+                    // It folds up, also when it was opened the last time that it was hidden.
+                    let _ = a.open.remove(fold)
+                    a.mark_layout_dirty()
+                    a.renew(at, false)
+                }
+                .Err(e) => {
+                    if a.is_at(at) {
+                        // What went wrong is said below the comment, so that has to show.
+                        if !hides { let _ = a.open.insert(fold); a.mark_layout_dirty() }
+                        a.trouble = Trouble { id: comment, title: if hides { "Couldn't hide the comment" } else { "Couldn't unhide the comment" }, why: e.message() }
+                    }
                     a.doubt(at, false)
                 }
             }

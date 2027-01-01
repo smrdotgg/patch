@@ -25,7 +25,7 @@ pub fn thread(a: App, l: Look, repo: patch.RepoId, number: u64, tab: patch.Threa
         v.col("top", ui.Box { w: .Fixed(a.full()), gap: 16.0 }) { mut v =>
             let .Some(t) = a.store.thread(repo, number) else { waiting(a, l, mut v, q, 10); return }
             if a.store.repo(repo) is .Some(info) && info.is_archived {
-                archived_notice(l, mut v)
+                archived_notice(l, info.archived_at, mut v)
             }
             thread_title(a, l, a.full(), repo, t, mut v)
             if t.pull is .Some(p) { thread_tabs(a, l, repo, t, p, tab, mut v) } else { rule(mut v, "r", l.border) }
@@ -211,11 +211,11 @@ priv fn truncation_notice(mut v: ui.View<Do>, l: Look, key: str, msg: str, cta: 
     }
 }
 
-priv fn archived_notice(l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn archived_notice(l: Look, at: i64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(l.warn_tint), border: .Some(l.warn), border_w: 1.0, radius: 6.0 })
     v.row("archived", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 10.0), style: st }) { mut v =>
         icon(mut v, .Alert, 16.0, l.warn)
-        line(mut v, "note", "This repository has been archived by the owner. It is now read-only.", medium(13.0), l.fg, .Fill)
+        line(mut v, "note", patch.archived_words(at), medium(13.0), l.fg, .Fill)
     }
 }
 
@@ -484,6 +484,12 @@ pub fn thread_line(mut v: ui.View<Do>, l: Look, key: str, h: f32) needs { Pictur
     v.stack(key, ui.Box { h: .Fixed(h) }) { mut v => let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 71.0, y: 0.0, w: 2.0, h }, fill: l.soft }) }
 }
 
+/// The run of events that one of them is in.
+pub fn run_at(runs: Vec<patch.TallyRun>, i: u64) -> Option<patch.TallyRun> {
+    for r in runs { if i >= r.first && i < r.first + r.n { return .Some(r.clone()) } }
+    .None
+}
+
 priv fn timeline(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let quotes = a.compose_state(repo, t.number) == .Open
     let opener = t.opening.by.login.clone()
@@ -499,7 +505,19 @@ priv fn timeline(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui
     a.store.each_event(repo, t.number) { _, e => if e is .Note { dismissed: .Some(d), .. } { dismissed.insert(d.review, d.was) } }
     let prev_anon_actor = ""
     let prev_anon_at: i64 = 0
+    let runs = a.store.tally_runs(repo, t.number)
     a.store.each_event(repo, t.number) { i, e =>
+        if run_at(runs, i) is .Some(r) {
+            // The whole run is where its first event is, and the others keep their numbers.
+            if i != r.first { return }
+            prev_anon_actor = ""
+            thread_line(mut v, l, "l$i", 8.0)
+            let (icon_, ink, fill) = if e is .Note { sign, .. } { note_sign(l, sign) } else { note_sign(l, .Dot) }
+            let key = r.key()
+            let h = if a.laid.get_view(key) is .Some(d) { d.h } else { 21.0 }
+            event_row(mut v, l, "n$i", icon_, ink, fill, std.num.max(h + 11.0, 32.0)) { mut v => paper(a, l, mut v, key) }
+            return
+        }
         if is_pull && e is .Note { sign: .Merged, .. } { saw_merged = true }
         if is_pull && saw_merged && e is .Note { sign: .Closed | .PullClosed, .. } { return }
         if is_pull && e is .Note { sign: .Eye, by, at, text, .. } && patch.plain(text) == "requested review from a team" {
@@ -658,7 +676,7 @@ priv fn note_sign(l: Look, s: patch.Sign) -> (Icon, ui.Color, ui.Color) {
         .Eye => (.Eye, l.muted, gray)
         .Draft => (.GitPullRequestDraft, l.muted, gray)
         .Lock => (.Lock, l.muted, gray)
-        .Unlock => (.Key, l.muted, gray)
+        .Unlock => (.Unlock, l.muted, gray)
         .Pin => (.Pin, l.muted, gray)
         .Transfer => (.ArrowRight, l.muted, gray)
         .Dot => (.DotFill, l.muted, gray)
@@ -1192,23 +1210,69 @@ priv fn thread_side(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, side_w
     side_pick(a, l, repo, t, .Labels, "Find a label…", true, mut v) { mut v =>
         let list = [a.label_of(repo, t, x) for x in a.picked(repo, t, .Labels)]
         if list.len() == 0 { say(mut v, "None yet", regular(12.0), l.muted) }
-        chips(mut v, l, list, side_w)
+        chips(mut v, l, list, side_w, .Some(repo.clone()), t.pull is .Some(_))
     }
-    if t.pull is .None && !t.issue_type.is_empty() {
-        side_type_part(mut v, l, t)
-    }
+    if t.pull is .None && (!t.issue_type.is_empty() || can_pick(t, .Type) && !a.is_archived(repo)) { side_type_part(a, l, repo, t, mut v) }
     side_milestone_part(a, l, repo, t, side_w, mut v)
     if t.pull is .None {
         side_relationships_part(mut v, l, repo, t)
     }
     side_development_part(mut v, l, repo, t)
     side_notifications_part(a, l, repo, t, mut v)
-    side_participants_part(mut v, l, t, side_w)
+    side_participants_part(a, l, repo, t, side_w, mut v)
+    if a.can_lock(repo, t) { side_moderation_part(a, l, repo, t, mut v) }
 }
 
-priv fn side_type_part(mut v: ui.View<Do>, l: Look, t: patch.Thread) needs { Pictures, Targets } {
-    side_part(mut v, l, "Type", true) { mut v =>
-        issue_type_pill(mut v, l, "type", t.issue_type, t.issue_type_color)
+priv fn side_type_part(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    side_pick(a, l, repo, t, .Type, "Find a type…", true, mut v) { mut v =>
+        let (name, color): (str, str) = if a.changing(repo, t.number, .Type) is .Some(.Type { to }) {
+            if to is .Some(x) { (x.name.clone(), x.color.clone()) } else { ("", "") }
+        } else { (t.issue_type.clone(), t.issue_type_color.clone()) }
+        if name.is_empty() { say(mut v, "No type", regular(12.0), l.muted) } else { issue_type_pill(mut v, l, "type", name, color) }
+    }
+}
+
+/// Locking the conversation, and pinning an issue.
+priv fn side_moderation_part(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let locking = a.changing(repo, t.number, .Lock)
+    let pinning = a.changing(repo, t.number, .Pin)
+    let locked = if locking is .Some(.Lock { on, .. }) { on } else { t.locked }
+    let pinned = if pinning is .Some(.Pin { on }) { on } else { t.pinned }
+    let is_open = a.menu == .Lock && a.menu_visible()
+    rule(mut v, "moderate-r", l.soft)
+    v.col("moderate", ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 16.0), style: raised(mut v, is_open) }) { mut v =>
+        act_button(mut v, l, "lock", .Some(if locked { .Unlock } else { .Lock }), if locked { "Unlock conversation" } else { "Lock conversation" }, .Small, locking is .None, if locked { .SetLocked { on: false } } else { .Pop { menu: .Lock } }, true)
+        if is_open { lock_form(a, l, mut v) }
+        if a.change_trouble(repo, t.number, .Lock) is .Some(x) { v.col("lock-trouble", ui.Box {}) { mut v => side_trouble(mut v, l, x) } }
+        if !a.can_pin(repo, t) { return }
+        act_button(mut v, l, "pin", .Some(if pinned { .PinSlash } else { .Pin }), if pinned { "Unpin issue" } else { "Pin issue" }, .Small, pinning is .None, .SetPinned { on: !pinned }, true)
+        if a.change_trouble(repo, t.number, .Pin) is .Some(x) { v.col("pin-trouble", ui.Box {}) { mut v => side_trouble(mut v, l, x) } }
+    }
+}
+
+/// Asks why the conversation is to be locked. It opens in the page, as the lists above it do.
+priv fn lock_form(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(l.canvas), border: .Some(l.border), border_w: 1.0, radius: 6.0, overlay: true })
+    v.col("form", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        prose(mut v, "about", "Only people who can write to this repository will be able to comment.", regular(12.0), l.muted)
+        say(mut v, "Reason", bold(12.0), l.fg)
+        v.col("reasons", ui.Box {}) { mut v =>
+            for r in patch.LockReason.all() {
+                let on = a.form.lock_reason == r
+                let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+                v.row(r.label(), ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: item }) { mut v =>
+                    radio_dot(mut v, l, on)
+                    line(mut v, "n", r.label(), regular(12.0), l.fg, .Fill)
+                }
+                on_act(mut v, .PickLock { reason: r })
+                v.describe_label(r.label())
+                v.describe_radio(on)
+            }
+        }
+        v.row("end", ui.Box { gap: 8.0 }) { mut v =>
+            act_button(mut v, l, "go", .None, "Lock", .SmallPrimary, true, .SetLocked { on: true })
+            act_button(mut v, l, "cancel", .None, "Cancel", .Small, true, .Dismiss)
+        }
     }
 }
 
@@ -1224,7 +1288,7 @@ priv fn side_milestone_part(a: App, l: Look, repo: patch.RepoId, t: patch.Thread
                 let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: side_w, h: 8.0 }, fill: l.counter, radius: 4.0 })
                 let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: side_w * t.milestone_done.to_f32() / 100.0, h: 8.0 }, fill: l.success_fill, radius: 4.0 })
             }
-            say(mut v, t.milestone, bold(12.0), l.fg)
+            link(mut v, "title", t.milestone, bold(12.0), l.fg, l.accent, .Fill, .Page { page: .Tickets { repo: repo.clone(), pulls: t.pull is .Some(_), search: patch.open_with("milestone", t.milestone), page: 1 } })
             let (summary, overdue) = patch.milestone_summary(t.milestone_done, t.milestone_due, t.milestone_closed, l.now)
             say(mut v, summary, regular(12.0), if overdue { l.danger } else { l.muted })
         }
@@ -1314,6 +1378,20 @@ priv fn pick_rows(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, part: Th
                 n += 1
             }
         }
+        .Type => {
+            let all: Vec<patch.IssueType> = []
+            // One that was turned off since can still be taken away.
+            if !t.issue_type.is_empty() && !meta.types.any({ x => x.name == t.issue_type }) { all.push(patch.IssueType { id: "", name: t.issue_type.clone(), color: t.issue_type_color.clone() }) }
+            for x in meta.types { all.push(x.clone()) }
+            for x in all {
+                if !std.text.ascii_lower_str(x.name).contains(low) { continue }
+                pick_row(mut v, l, n, on.contains(x.name), .PickType { kind: x.clone() }) { mut v =>
+                    v.rect("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(rgb(issue_type_hex(x.color))), radius: 6.0 }) })
+                    line(mut v, "n", x.name, medium(12.0), l.fg, .Fill)
+                }
+                n += 1
+            }
+        }
         _ => {}
     }
     n
@@ -1354,34 +1432,51 @@ priv fn side_development_part(mut v: ui.View<Do>, l: Look, repo: patch.RepoId, t
     }
 }
 
-priv fn side_participants_part(mut v: ui.View<Do>, l: Look, t: patch.Thread, side_w: f32) needs { Pictures, Targets } {
+/// How many participants show until someone asks for the rest.
+priv const FEW_PARTICIPANTS: u64 = 30
+
+priv fn side_participants_part(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, side_w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let part_title = patch.plural(t.participant_count, "participant", "participants")
-    side_part(mut v, l, part_title, true) { mut v => side_participants(mut v, l, t, side_w) }
+    side_part(mut v, l, part_title, true) { mut v => side_participants(a, l, repo, t, side_w, mut v) }
 }
 
-priv fn side_participants(mut v: ui.View<Do>, l: Look, t: patch.Thread, side_w: f32) needs { Pictures, Targets } {
+priv fn side_participants(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, side_w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let fold = "participants/${repo.slug()}/${t.number}"
+    let n = t.participants.len()
+    let has_more = n > FEW_PARTICIPANTS
+    let is_open = has_more && a.is_open(fold)
+    let shown = if has_more && !is_open { FEW_PARTICIPANTS } else { n }
     let per_row = std.num.max(((side_w + 6.0) / 32.0).to_u64(), 1)
-    let extra = if t.participant_count > t.participants.len() { t.participant_count - t.participants.len() } else { 0 }
-    let slots = t.participants.len() + if extra > 0 { 1 } else { 0 }
-    let rows_n = if slots == 0 { 0 } else { (slots + per_row - 1) / per_row }
+    let extra = if t.participant_count > shown { t.participant_count - shown } else { n - shown }
+    let slots = shown + if extra > 0 { 1 } else { 0 }
+    let rows_n = (slots + per_row - 1) / per_row
     for r in 0..rows_n {
         v.row_ix(r, ui.Box { gap: 6.0, align: .Center }) { mut v =>
             for i in (r * per_row)..((r + 1) * per_row) {
-                if i < t.participants.len() {
+                if i < shown {
                     avatar_link(mut v, l, "p$i", t.participants[i], 26.0)
-                } else if i == t.participants.len() && extra > 0 {
-                    participant_overflow_chip(mut v, l, extra)
+                } else if i == shown && extra > 0 {
+                    // With everyone who was loaded there, the rest is only a number.
+                    participant_overflow_chip(mut v, l, extra, if has_more && !is_open { fold } else { "" })
                 }
             }
         }
     }
+    if is_open {
+        link_face(mut v, "fewer", "Show fewer", medium(12.0), l.accent, l.fg, .Hug)
+        on_act(mut v, .Flip { key: fold })
+    }
 }
 
-priv fn participant_overflow_chip(mut v: ui.View<Do>, l: Look, extra: u64) needs { Pictures, Targets } {
-    let st = v.style(ui.Style { bg: .Some(l.counter), radius: 13.0, pad: ui.Insets.xy(8.0, 0.0) })
+/// `fold` is what a click on it opens, if anything.
+priv fn participant_overflow_chip(mut v: ui.View<Do>, l: Look, extra: u64, fold: str) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(l.counter), hover_bg: if fold.is_empty() { .None } else { .Some(l.hover) }, radius: 13.0, pad: ui.Insets.xy(8.0, 0.0) })
     v.row("more", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, justify: .Center, style: st }) { mut v =>
         say(mut v, "+${patch.commas(extra)}", medium(12.0), l.muted)
     }
+    if fold.is_empty() { return }
+    on_act(mut v, .Flip { key: fold.clone() })
+    v.describe_click_label("Show more participants")
 }
 
 priv fn linked_side_row(mut v: ui.View<Do>, l: Look, key: str, repo: patch.RepoId, x: patch.Linked) needs { Pictures, Targets } {
@@ -1405,8 +1500,9 @@ priv fn person(mut v: ui.View<Do>, l: Look, who: patch.Actor) needs { Pictures, 
     name_link(mut v, "n", who, bold(12.0), l.fg, l.accent, .Hug)
 }
 
-/// Labels, as many to a row as fit in `room`.
-pub fn chips(mut v: ui.View<Do>, l: Look, labels: Vec<patch.Label>, room: f32) needs { Pictures, Targets } {
+/// Labels, as many to a row as fit in `room`. With a `repo` each leads to what is open there with that label: its issues,
+/// or its `pulls`.
+pub fn chips(mut v: ui.View<Do>, l: Look, labels: Vec<patch.Label>, room: f32, repo: Option<patch.RepoId> = .None, pulls: bool = false) needs { Pictures, Targets } {
     let rows: Vec<Vec<u64>> = [[]]
     let used: f32 = 0.0
     for i in 0..labels.len() {
@@ -1416,7 +1512,10 @@ pub fn chips(mut v: ui.View<Do>, l: Look, labels: Vec<patch.Label>, room: f32) n
         rows[last].push(i)
         used += w
     }
-    for r in 0..rows.len() { v.row_ix(r, ui.Box { gap: 4.0 }) { mut v => for i in rows[r] { chip(mut v, l, labels[i].name, labels[i]) } } }
+    for r in 0..rows.len() { v.row_ix(r, ui.Box { gap: 4.0 }) { mut v => for i in rows[r] {
+        chip(mut v, l, labels[i].name, labels[i])
+        if repo is .Some(x) { on_link(mut v, .Page { page: .Tickets { repo: x.clone(), pulls, search: patch.open_with("label", labels[i].name), page: 1 } }) }
+    } } }
 }
 
 priv fn side_part(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures, Targets } {

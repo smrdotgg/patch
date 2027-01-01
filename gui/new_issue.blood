@@ -50,11 +50,13 @@ pub enum Work {
     CreatePull { pull: patch.PullDraft }
     Draw { target: PadTarget, repo: patch.RepoId, text: str }
     Comment { at: Place, subject: str, body: str }
-    /// Closes or reopens a thread, after adding `body` when there is one.
-    Turn { at: Place, subject: str, turn: Turn, reason: patch.CloseReason, body: str }
+    /// Closes or reopens a thread, after adding `body` when there is one. `duplicate` is the issue that it duplicates.
+    Turn { at: Place, subject: str, turn: Turn, reason: patch.CloseReason, body: str, duplicate: u64 = 0 }
     Edit { at: Place, target: patch.CommentTarget, id: str, body: str }
     Delete { at: Place, target: patch.CommentTarget, id: str }
     React { at: Place, subject: str, kind: patch.ReactionKind, add: bool }
+    /// Hides a comment for a reason, or shows it again without one.
+    Hide { at: Place, id: str, reason: Option<patch.HideReason> }
     Change { at: Place, subject: str, change: ThreadChange }
     Review { at: Place, act: ReviewAct }
     MarkNotificationRead { id: str }
@@ -70,7 +72,7 @@ pub enum Work {
     UploadImage { target: PadTarget, seq: u64, repo: patch.RepoId, name: str, bytes: Vec<u8> }
     Follow { login: str, org_id: str = "", on: bool }
     /// Looks for the issues and pull requests that a `#` may mean.
-    FindTicketRefs { repo: patch.RepoId, query: str }
+    FindTicketRefs { repo: patch.RepoId, query: str, issues_only: bool = false }
 }
 
 /// What came of an errand, for the account that asked for it.
@@ -86,6 +88,7 @@ pub enum Outcome {
     Edited { at: Place, id: str, result: Result<patch.Comment, patch.ApiError> }
     Deleted { at: Place, id: str, result: Result<(), patch.ApiError> }
     Reacted { at: Place, subject: str, kind: patch.ReactionKind, add: bool, result: Result<Vec<patch.Reaction>, patch.ApiError> }
+    Hidden { at: Place, id: str, hides: bool, result: Result<patch.HiddenState, patch.ApiError> }
     Changed { at: Place, change: ThreadChange, result: Result<(), patch.ApiError> }
     Reviewed { at: Place, act: ReviewAct, result: Result<ReviewAnswer, patch.ApiError> }
     NotificationRead { id: str, result: Result<(), patch.ApiError> }
@@ -106,7 +109,7 @@ pub enum Outcome {
 pub fn Outcome.error(o: Outcome) -> Option<patch.ApiError> {
     match o {
         .Created { result: .Err(e), .. } | .PullCreated { result: .Err(e), .. } | .Drawn { result: .Err(e), .. } | .Commented { result: .Err(e), .. } | .Turned { result: .Err(e), .. }
-            | .Edited { result: .Err(e), .. } | .Deleted { result: .Err(e), .. } | .Reacted { result: .Err(e), .. } | .Followed { result: .Err(e), .. } | .Changed { result: .Err(e), .. } | .Reviewed { result: .Err(e), .. }
+            | .Edited { result: .Err(e), .. } | .Deleted { result: .Err(e), .. } | .Reacted { result: .Err(e), .. } | .Followed { result: .Err(e), .. } | .Hidden { result: .Err(e), .. } | .Changed { result: .Err(e), .. } | .Reviewed { result: .Err(e), .. }
             | .NotificationRead { result: .Err(e), .. } | .NotificationDone { result: .Err(e), .. }
             | .AllNotificationsRead { result: .Err(e) } | .RepoNotificationsRead { result: .Err(e), .. }
             | .NotificationUnsubscribed { result: .Err(e), .. } | .NotificationResubscribed { result: .Err(e), .. }
@@ -157,10 +160,11 @@ pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub, Clipboard } {
         .CreatePull { pull } => .PullCreated { repo: pull.repo.clone(), base: pull.base.clone(), head: pull.head.clone(), result: try patch.create_pull(pull) }
         .Draw { target, repo, text } => .Drawn { target, result: try patch.render_markdown(repo, text) }
         .Comment { at, subject, body } => .Commented { at: at.clone(), result: try patch.add_comment(subject, body) }
-        .Turn { at, subject, turn, reason, body } => run_turn(at, subject, turn, reason, body)
+        .Turn { at, subject, turn, reason, body, duplicate } => run_turn(at, subject, turn, reason, body, duplicate)
         .Edit { at, target, id, body } => .Edited { at: at.clone(), id: id.clone(), result: try patch.edit_comment(target, id, body) }
         .Delete { at, target, id } => .Deleted { at: at.clone(), id: id.clone(), result: try patch.delete_comment(target, id) }
         .React { at, subject, kind, add } => .Reacted { at: at.clone(), subject: subject.clone(), kind, add, result: try patch.toggle_reaction(subject, kind, add) }
+        .Hide { at, id, reason } => .Hidden { at: at.clone(), id: id.clone(), hides: reason is .Some(_), result: try patch.set_comment_hidden(id, reason) }
         .Change { at, subject, change } => run_change(at, subject, change)
         .Review { at, act } => run_review(at, act)
         .MarkNotificationRead { id } => .NotificationRead { id: id.clone(), result: try patch.mark_notification_read(id) }
@@ -176,7 +180,7 @@ pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub, Clipboard } {
             on,
             result: if org_id.is_empty() { try patch.set_following(login, on) } else { try patch.set_org_following(org_id, on) },
         }
-        .FindTicketRefs { repo, query } => .FoundTicketRefs { repo: repo.clone(), query: query.clone(), result: patch.find_ticket_refs(repo, query) }
+        .FindTicketRefs { repo, query, issues_only } => .FoundTicketRefs { repo: repo.clone(), query: query.clone(), result: patch.find_ticket_refs(repo, query, issues_only) }
     }
     Report { id: e.id, gen: e.gen, outcome }
 }
@@ -538,7 +542,7 @@ priv fn picker(mut v: ui.View<Do>, l: Look, name: str, ruled: bool, menu: Menu, 
 }
 
 /// The list itself, with a box to search it. `rows` says how many it drew.
-priv fn pick_list(a: App, l: Look, hint: str, mut v: ui.View<Do>, rows: (mut ui.View<Do>) -> u64 from { rows }) needs { Pictures, Targets } {
+pub fn pick_list(a: App, l: Look, hint: str, mut v: ui.View<Do>, rows: (mut ui.View<Do>) -> u64 from { rows }) needs { Pictures, Targets } {
     // It takes the clicks between its rows, as a menu does.
     let st = v.style(ui.Style { border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true, overlay: true })
     v.col("list", ui.Box { style: st }) { mut v =>
@@ -550,7 +554,7 @@ priv fn pick_list(a: App, l: Look, hint: str, mut v: ui.View<Do>, rows: (mut ui.
     }
 }
 
-priv fn pick_row(mut v: ui.View<Do>, l: Look, ix: u64, on: bool, move act: Do, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures, Targets } {
+pub fn pick_row(mut v: ui.View<Do>, l: Look, ix: u64, on: bool, move act: Do, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
     v.row_ix(ix, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0), style: st }) { mut v =>
         v.col("tick", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v => if on { icon(mut v, .Check, 16.0, l.fg) } }
