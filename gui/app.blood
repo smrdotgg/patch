@@ -441,6 +441,7 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
     a.start_thread()
     // Whoever opens Patch without saying where to can type at once.
     if a.is_home() { a.focus = .HomeSearch }
+    let _ = a.apply_resolved_ref()
     a.ask()
     a.try_reveal_target()
     a
@@ -635,7 +636,59 @@ priv fn is_same_notif_destination(a: patch.Page, b: patch.Page) -> bool {
     false
 }
 
+/// Resolves `p` against any cached `Query.ResolveRef` answer so revisiting a slash-branch URL
+/// canonicalizes immediately without re-querying the unsplit ref.
+priv fn App.canonical_page(a: App, p: patch.Page) -> patch.Page {
+    let .Some(rq) = p.resolve_ref_query() else { return p.clone() }
+    let .Some(.ResolvedRef { found: .Some((new_rev, new_path)) }) = a.store.look(rq) else { return p.clone() }
+    match p {
+        .File { repo, .. } => .File { repo: repo.clone(), rev: new_rev.clone(), path: new_path.clone() }
+        .Code { repo, .. } => .Code { repo: repo.clone(), rev: new_rev.clone(), path: new_path.clone() }
+        .Commits { repo, page, .. } => .Commits { repo: repo.clone(), rev: new_rev.clone(), path: new_path.clone(), page }
+        _ => p.clone()
+    }
+}
+
+/// Canonicalizes `a.page` in place when a `Query.ResolveRef` match is available in `a.store`.
+fn App.apply_resolved_ref(mut a: App) -> bool {
+    let canonical = a.canonical_page(a.page)
+    if canonical == a.page { return false }
+    a.page = canonical
+    a.laid.clear()
+    a.rows.clear()
+    a.mark_layout_dirty()
+    true
+}
+
+/// Whether `q` is a ref-scoped query for the current page's unsplit `(repo, rev)` while a
+/// slash-branch `Query.ResolveRef` lookup is in flight or pending settlement.
+pub fn App.is_resolving_ref(a: App, q: patch.Query) -> bool {
+    let .Some(rq) = a.page.resolve_ref_query() else { return false }
+    let .Some(primary) = a.page.primary_ref_query() else { return false }
+    let (page_repo, page_rev): (patch.RepoId, str) = match a.page {
+        .File { repo, rev, .. } | .Code { repo, rev, .. } | .Commits { repo, rev, .. } => (repo.clone(), rev.clone())
+        _ => return false
+    }
+    let matches_ref = match q {
+        .Blob { repo, rev, .. }
+            | .Dir { repo, rev, .. }
+            | .Paths { repo, rev }
+            | .Latest { repo, rev, .. }
+            | .Page { repo, rev, .. }
+            | .Readme { repo, rev, .. }
+            | .Commits { repo, rev, .. } => repo == page_repo && rev == page_rev
+        _ => false
+    }
+    if !matches_ref { return false }
+    if a.store.is_loading(rq) { return true }
+    if a.store.look(rq) is .None && a.store.error(rq) is .None {
+        return a.store.error(primary) is .Some(.NotFound) || a.store.is_loading(primary)
+    }
+    false
+}
+
 pub fn App.go(mut a: App, move page: patch.Page) {
+    let page = a.canonical_page(page)
     if page == a.page {
         a.set_menu(.None)
         a.bar.grab = .None
@@ -772,6 +825,7 @@ pub fn App.arrive(mut a: App, keep_notif: bool = false, clear_target: bool = fal
     a.start_thread()
     a.store.clear_prefetch_queue()
     a.store.sweep(a.now_ms)
+    let _ = a.apply_resolved_ref()
     a.ask()
     a.try_reveal_target()
 }
@@ -1279,6 +1333,7 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
     let was_ok = l.result is .Ok(_)
     let was_pinned = a.reveal_pin is .Some(_)
     a.restock(move l)
+    let _ = a.apply_resolved_ref()
     if was_ok { a.mark_layout_dirty() }
     a.drop_hidden_focus()
     a.ask()
