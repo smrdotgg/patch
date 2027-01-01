@@ -96,6 +96,27 @@ pub fn App.list_menu_visible(a: App, m: ListMenu) -> bool {
 /// What the open menu of a list needs: the people, labels and milestones of the repository.
 pub fn App.push_list_wants(a: App, mut qs: Vec<patch.Query>) {
     if a.menu is .List { part } && !part.hint().is_empty() && a.page is .Tickets { repo, .. } && !a.is_signed_out() { qs.push(.IssueMeta { repo: repo.clone() }) }
+    if !a.is_signed_out() && a.listed_checks_query() is .Some(q) { qs.push(q) }
+}
+
+/// Asks how many checks of the listed pull requests count, which the list itself only has without those that ran again.
+/// The list doesn't wait for it, and the question changes with what the list says of them.
+priv fn App.listed_checks_query(a: App) -> Option<patch.Query> {
+    let .Tickets { repo, pulls, mixed, search, page } = a.page else { return .None }
+    let .Some(.Tickets { tickets: list, .. }) = a.store.look(.Tickets { repo: repo.clone(), pulls, mixed, search: search.clone(), page }) else { return .None }
+    let asks: Vec<(str, str)> = []
+    for t in list {
+        if t.is_pull && !t.id.is_empty() && !t.checks_oid.is_empty() && t.checks > 1 && t.checks <= patch.MAX_COUNTED_CHECKS { asks.push((t.id.clone(), "${t.checks_oid} ${t.checks_ratio()} ${t.check.word()}")) }
+    }
+    if asks.is_empty() { .None } else { .Some(.TicketChecks { repo: repo.clone(), pulls: asks }) }
+}
+
+/// How many of a listed pull request's checks went well, and how many it has. What was counted since goes only with the same
+/// commit and the same word of GitHub on it, as somebody may have pushed between the two. None where that word isn't what
+/// the numbers say.
+pub fn App.listed_checks(a: App, t: patch.Ticket) -> (u64, u64) {
+    if a.listed_checks_query() is .Some(q) && a.store.look(q) is .Some(.TicketChecks { counts }) && counts.lookup(t.id) is .Some(n) && n.oid == t.checks_oid && n.state == t.check { return (n.good, n.all) }
+    if patch.is_odd_ratio(t.checks_good, t.checks, t.check) { (0, 0) } else { (t.checks_good, t.checks) }
 }
 
 /// What the list would show if what is typed had been searched for, which the filters take along.
@@ -149,12 +170,14 @@ pub fn App.choices(a: App, m: ListMenu) -> Vec<Choice> {
     let out: Vec<Choice> = []
     match m {
         .Presets => {
+            // On the tab with pull requests, what is the person's is so only among those, as on GitHub.
+            let any = !pulls
             // What each is called, whether it is for both, on which tab, what it finds, and whether it starts a part.
             let list: Vec<(str, bool, bool, str, bool)> = [
                 ("Open issues and pull requests", true, false, "is:open", false), ("Open issues", false, false, "is:open", false), ("Open pull requests", false, true, "is:open", false),
                 ("Your issues", false, false, "is:open author:@me", true), ("Your pull requests", false, true, "is:open author:@me", false),
-                ("Everything assigned to you", true, false, "is:open assignee:@me", false), ("Everything mentioning you", true, false, "is:open mentions:@me", false), ("Everything involving you", true, false, "is:open involves:@me", false), ("Your review requests", false, true, "is:open review-requested:@me", false),
-                ("Closed", mixed, pulls, "is:closed", false),
+                ("Everything assigned to you", any, pulls, "is:open assignee:@me", false), ("Everything mentioning you", any, pulls, "is:open mentions:@me", false), ("Everything involving you", any, pulls, "is:open involves:@me", false), ("Your review requests", false, true, "is:open review-requested:@me", false),
+                ("Closed", mixed && any, pulls, "is:closed", false),
             ]
             for x in list {
                 let to = patch.Page.Tickets { repo: repo.clone(), pulls: x.2, mixed: x.1, search: x.3.clone(), page: 1 }
@@ -255,6 +278,11 @@ priv fn App.bulk_choices(a: App, m: ListMenu, repo: patch.RepoId) -> Vec<Choice>
             let off = rows.any { t => t.is_pull }
             if (rows.any { t => is_open(t) && !t.is_pull }) { out.push(Choice { name: "Closed as not planned", off, about: if off { "Pull requests are selected too" } else { "Won't fix, can't repro, stale" }, press: .Plain { act: .Bulk { act: .Mark { change: .Close { reason: .NotPlanned } } } } }) }
         }
+        // Only pull requests can be archived.
+        let off = rows.any { t => !t.is_pull }
+        for (name, on, about) in [("Archived", true, if (rows.any { t => is_open(t) }) { "Closes open ones too" } else { "" }), ("Unarchived", false, "")] {
+            if (rows.any { t => is_archivable(t, on) }) { out.push(Choice { name: name.clone(), off, about: if off { "Issues are selected too" } else { about.clone() }, press: .Plain { act: .Bulk { act: .Mark { change: .Archive { on } } } } }) }
+        }
         return out
     }
     let .Some(meta) = a.store.issue_meta(repo) else { return out }
@@ -283,6 +311,10 @@ priv fn App.bulk_choices(a: App, m: ListMenu, repo: patch.RepoId) -> Vec<Choice>
 
 priv fn is_open(t: patch.Ticket) -> bool { t.state is .Open | .Draft }
 priv fn is_shut(t: patch.Ticket) -> bool { t.state is .Closed | .NotPlanned | .Duplicate }
+
+/// Whether a pull request can be put away, or taken out of there. GitHub says of archiving that it closes one, so what is
+/// merged is left alone.
+priv fn is_archivable(t: patch.Ticket, on: bool) -> bool { t.is_pull && t.is_archived != on && !(on && t.state == .Merged) }
 
 /// Whether an issue has a label, or someone is assigned to it, as the open menu is for one or the other.
 priv fn has_part(t: patch.Ticket, m: Menu, name: str) -> bool {
@@ -316,8 +348,10 @@ pub fn App.bulk_act(mut a: App, move act: BulkAct) {
         }
         .Mark { change } => {
             let is_close = change is .Close { .. }
+            let archives: Option<bool> = if change is .Archive { on } { .Some(on) } else { .None }
+            if archives is .Some(_) && a.picked_tickets().any({ t => !t.is_pull }) { return }
             if change is .Close { reason } && reason != .Completed && a.picked_tickets().any({ t => t.is_pull }) { return }
-            let rows = [t.clone() for t in a.picked_tickets() if if is_close { is_open(t) } else { is_shut(t) }]
+            let rows = [t.clone() for t in a.picked_tickets() if if archives is .Some(on) { is_archivable(t, on) } else if is_close { is_open(t) } else { is_shut(t) }]
             a.set_menu(.None)
             a.start_bulk(repo, [step(t, change.clone()) for t in rows], true)
         }

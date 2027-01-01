@@ -60,7 +60,7 @@ pub enum Page {
     /// `HeadRef`. `expand` is whether the pull request is being written.
     NewPull { repo: RepoId, base: str = "", head: str = "", expand: bool = false }
     /// `commit` narrows the changed files to those of one commit, or to what changed from one commit to another where
-    /// it is `from..to`, and the checks to those on it. Empty means all of the files, and the checks of the last commit.
+    /// it is `from..to`, with `PULL_BASE` for where the branch started, and the checks to those on it. Empty means all of the files, and the checks of the last commit.
     /// `job` is the one that is open on the Checks tab, or 0.
     Thread { repo: RepoId, number: u64, tab: ThreadTab, target: NotificationTarget = .None, commit: str = "", job: u64 = 0 }
     Actions { repo: RepoId, workflow: u64, page: u64 }
@@ -184,7 +184,9 @@ pub fn Page.url(p: Page) -> str {
                     if !commit.is_empty() { asks.push("sha=$commit") }
                     if asks.is_empty() { "checks" } else { "checks?${std.text.join(asks, "&")}" }
                 }
-                .Files => if commit.is_empty() { "files" } else { "files/$commit" }
+                // One commit has an address of its own. With `files` before it, it would be everything up to that commit, and
+                // GitHub finds no range that starts before the pull request does.
+                .Files => if commit.is_empty() { "files" } else if commit_range(commit) is .Some(_) { "files/$commit" } else { "commits/$commit" }
             }
             "$site/${repo.slug()}/pull/$number/$sub$anchor"
         }
@@ -870,6 +872,30 @@ priv fn read_new_issue(repo: RepoId, choose: bool, query: str) -> Page {
     .NewIssue { repo: repo.clone(), choose, template, fill }
 }
 
+/// Reads the addresses that GitHub gives to lists about one person: `pulls/involves/mona`, and `pulls/mona` for what they
+/// wrote. Such a list may also have a search, which says more about the same.
+priv fn read_people_list(repo: RepoId, pulls: bool, p: Vec<str>, query: str) -> Option<Page> {
+    let (way, who): (str, str) = if p.len() == 5 { (p[3].clone(), p[4].clone()) } else if p.len() == 4 && pulls { ("created_by", p[3].clone()) } else { return .None }
+    let key = match way {
+        "assigned" => "assignee"
+        "mentioned" => "mentions"
+        "created_by" => "author"
+        "involves" if pulls => "involves"
+        "review-requested" if pulls => "review-requested"
+        _ => return .None
+    }
+    // A bot is an app in a search, and an account that a company manages has an underscore in its name.
+    let name = if who.ends_with("[bot]") { "app/${who[0..(who.len() - 5)]}" } else { who.clone() }
+    let plain = if name.starts_with("app/") { name[4..name.len()].clone() } else { name.replace("_", "") }
+    if who != "@me" && !is_valid_profile_login(plain) { return .None }
+    let list = read_tickets_address(repo, pulls, query)
+    let .Tickets { pulls: is_pulls, mixed, search, page, .. } = list else { return .None }
+    let word = "$key:$name"
+    // What the search says stays, also where that is about the same: a review may be asked for and given.
+    // A search that says neither issues nor pull requests is for those of the address here.
+    .Some(.Tickets { repo: repo.clone(), pulls: if mixed { pulls } else { is_pulls }, page, search: if has_qualifier(search, word) { search.clone() } else { "$search $word".trim().clone() } })
+}
+
 /// Reads an address after `https://github.com/`.
 priv fn read_address(tail: str) -> Option<Page> {
     let p = [decoded(x) for x in without_query(tail).split("/") if !x.is_empty()]
@@ -908,10 +934,11 @@ priv fn read_address(tail: str) -> Option<Page> {
         "issues" => {
             if p.len() == 3 { return .Some(read_tickets_address(repo, false, query_of(tail))) }
             if p[3] == "new" && (p.len() == 4 || p.len() == 5 && p[4] == "choose") { return .Some(read_new_issue(repo, p.len() == 5, query_of(tail))) }
-            if p.len() == 4 && number > 0 { Option.Some(Page.Thread { repo, number, tab: .Talk, target }) } else { .None }
+            if p.len() == 4 && number > 0 { return .Some(.Thread { repo, number, tab: .Talk, target }) }
+            read_people_list(repo, false, p, query_of(tail))
         }
         "milestone" => if p.len() == 4 && number > 0 { Option.Some(Page.Milestone { repo, number, closed: query_of(tail).split("&").contains("closed=1") }) } else { .None }
-        "pulls" => if p.len() == 3 { Option.Some(read_tickets_address(repo, true, query_of(tail))) } else { .None }
+        "pulls" => if p.len() == 3 { Option.Some(read_tickets_address(repo, true, query_of(tail))) } else { read_people_list(repo, true, p, query_of(tail)) }
         "pull" => {
             if number == 0 { return .None }
             let tab: ThreadTab = if p.len() == 4 { .Talk } else if p.len() == 5 {
@@ -921,15 +948,12 @@ priv fn read_address(tail: str) -> Option<Page> {
                     "checks" => .Checks
                     _ => return .None
                 }
-            } else if p.len() == 6 && (is_commit_sha(p[5]) || p[4] != "commits" && commit_range(p[5]) is .Some(_)) {
-                match p[4] {
-                    "commits" => .Commits
-                    "files" | "changes" => .Files
-                    _ => return .None
-                }
-            } else { return .None }
+            } else if p.len() == 6 && (p[4] == "commits" && is_commit_sha(p[5]) || p[4] is "files" | "changes" && (is_commit_sha(p[5]) || commit_range(p[5]) is .Some(_))) { .Files } else { return .None }
             // A link to a comment leads to where it is, which may not be in that commit.
-            let commit = if tab == .Files && p.len() == 6 && target == .None { p[5].clone() } else { "" }
+            let commit = if tab != .Files || p.len() != 6 || target != .None { "" } else if p[4] == "files" && is_commit_sha(p[5]) {
+                // GitHub takes this for everything up to the commit, and only the others for the commit alone.
+                "$PULL_BASE..${p[5]}"
+            } else { p[5].clone() }
             let job: u64 = 0
             if tab == .Checks {
                 for one in query_of(tail).split("&") {
@@ -957,11 +981,33 @@ priv fn read_address(tail: str) -> Option<Page> {
 /// What Git writes where there is no commit. A range from there is from one that GitHub doesn't have any more.
 pub const NO_COMMIT: str = "0000000000000000000000000000000000000000"
 
-/// The two commits of `from..to`. What is between them is what changed after `from`.
+/// What GitHub writes in a range for the commit that a pull request's branch started from.
+pub const PULL_BASE: str = "BASE"
+
+/// The two commits of `from..to`. What is between them is what changed after `from`, which may be `PULL_BASE`: see
+/// `Store.range_ends` for what to ask for then.
 pub fn commit_range(s: str) -> Option<(str, str)> {
     let i = s.find("..") catch { _ => return .None }
     let (from, to) = (s[0..i].clone(), s[(i + 2)..s.len()].clone())
-    if is_commit_sha(from) && is_commit_sha(to) { .Some((from, to)) } else { .None }
+    if (from == PULL_BASE || is_commit_sha(from)) && is_commit_sha(to) { .Some((from, to)) } else { .None }
+}
+
+/// The same as what a comparison goes by. The branch's start is where it left the base, which is what a comparison with
+/// that looks for. `.None` also while the pull request isn't known.
+pub fn Store.range_ends(s: Store, repo: RepoId, number: u64, commit: str) -> Option<(str, str)> {
+    let (from, to) = commit_range(commit)?
+    if from != PULL_BASE { return .Some((from, to)) }
+    let .Some(t) = s.thread(repo, number) else { return .None }
+    let .Some(p) = t.pull else { return .None }
+    let base = if p.base_oid.is_empty() { p.base.clone() } else { p.base_oid.clone() }
+    if base.is_empty() { .None } else { .Some((base, to)) }
+}
+
+/// The commit that has the files as they were before a range. The base may have gone on since the branch left it, and then
+/// that is where it did. Empty while the pull request isn't known.
+pub fn Store.range_start(s: Store, repo: RepoId, number: u64, commit: str) -> str {
+    let .Some((from, to)) = s.range_ends(repo, number, commit) else { return "" }
+    if s.comparison(repo, from, to) is .Some(c) && !c.merge_base.is_empty() { c.merge_base.clone() } else { from }
 }
 
 priv fn is_commit_sha(s: str) -> bool {
@@ -1102,7 +1148,10 @@ priv fn push_wave1_wants(p: Page, s: Store, mut out: Vec<Query>) {
                 .Commits => out.push(.PullCommits { repo: repo.clone(), number })
                 .Checks => if p.checks_query() is .Some(q) { out.push(move q) }
                 .Files => {
-                    if commit_range(commit) is .Some((base, head)) { if base != NO_COMMIT { out.push(.Compare { repo: repo.clone(), base, head }) }; return }
+                    if commit_range(commit) is .Some(_) {
+                        if s.range_ends(repo, number, commit) is .Some((base, head)) && base != NO_COMMIT { out.push(.Compare { repo: repo.clone(), base, head }) }
+                        return
+                    }
                     if !commit.is_empty() { out.push(.Commit { repo: repo.clone(), sha: commit.clone() }); return }
                     out.push(.PullFiles { repo: repo.clone(), number, page: 1 })
                     out.push(.ReviewThreads { repo: repo.clone(), number })

@@ -20,8 +20,8 @@ layer Hub(sent: std.sync.Channel<str>, not: str): patch.GitHub {
         }
         let _ = sent.try_send(words.clone())
         if !not.is_empty() && words.contains(not) { fail .Refused { why: "Not today." } }
-        for x in [("closeIssue", "issue", "CLOSED"), ("reopenIssue", "issue", "OPEN"), ("closePullRequest", "pullRequest", "CLOSED"), ("reopenPullRequest", "pullRequest", "OPEN")] {
-            if words.contains("${x.0}(") { return std.bytes.of_str("{\"data\":{\"${x.0}\":{\"${x.1}\":{\"id\":\"x\",\"state\":\"${x.2}\",\"stateReason\":null,\"closedAt\":null,\"closed\":true}}}}") }
+        for x in [("closeIssue", "issue", "CLOSED"), ("reopenIssue", "issue", "OPEN"), ("closePullRequest", "pullRequest", "CLOSED"), ("reopenPullRequest", "pullRequest", "OPEN"), ("unarchivePullRequest", "pullRequest", "CLOSED"), ("archivePullRequest", "pullRequest", "CLOSED")] {
+            if words.contains("{${x.0}(") { return std.bytes.of_str("{\"data\":{\"${x.0}\":{\"${x.1}\":{\"id\":\"x\",\"state\":\"${x.2}\",\"stateReason\":null,\"closedAt\":null,\"closed\":true,\"isArchived\":${x.0 == "archivePullRequest"}}}}}") }
         }
         // An issue as it is after the change.
         if words.contains("/assignees ") {
@@ -67,7 +67,7 @@ fn World.answer(w: World, q: patch.Query) -> Option<patch.Answer> {
 }
 
 /// The whole app in a window that isn't there.
-struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, world: World, time: u64 }
+struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, world: World, time: u64, asks: Vec<str> = [] }
 
 fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
 fn step(mut a: patch_gui.App, move act: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.step(move act, mut c); c }
@@ -83,7 +83,7 @@ fn open(page: patch.Page, move world: World, w: f32 = 1280.0) -> Desk {
 }
 
 fn Desk.load(mut d: Desk) {
-    for _ in 0..4 { for q in d.a.store.take_jobs() { if d.world.answer(q) is .Some(x) { d.a.land(patch.Landed { key: q.key(), result: .Ok(x) }) } } }
+    for _ in 0..4 { for q in d.a.store.take_jobs() { d.asks.push(q.key()); if d.world.answer(q) is .Some(x) { d.a.land(patch.Landed { key: q.key(), result: .Ok(x) }) } } }
     d.show()
 }
 
@@ -177,10 +177,13 @@ fn Desk.sort_at(d: Desk, name: str) -> Option<u64> {
 /// The row of an open menu that says `words`.
 fn Desk.choose(mut d: Desk, menu: str, words: str) needs { std.r#test.Asserts } {
     let path = "$menu/menu/rows"
+    // What the page under the menu says counts too where a row is looked through, so a row with just that name goes first.
+    let exact = false
+    for i in 0..40 { if d.has("$path/$i") && d.reads("$path/$i/t/n") == words { exact = true } }
     for i in 0..40 {
         if !d.has("$path/$i") { break }
         // A name with a picture in it is drawn in parts.
-        if d.reads("$path/$i/t/n") == words || d.says("$path/$i", words) || words.starts_with("Most ") && d.sort_at(words) == .Some(i) {
+        if d.reads("$path/$i/t/n") == words || !exact && d.says("$path/$i", words) || words.starts_with("Most ") && d.sort_at(words) == .Some(i) {
             // A row that is under the edge of the menu is scrolled to first.
             let (rows, r) = (d.box(path), d.box("$path/$i"))
             let under = r.y + r.h - rows.y - rows.h
@@ -302,6 +305,32 @@ test "the filters that GitHub has ready go to their lists" {
     }
 }
 
+test "the filters that are about the person stay with pull requests on their tab" {
+    for w in WIDTHS {
+        for c in [("Everything assigned to you", "assignee:@me"), ("Everything mentioning you", "mentions:@me"), ("Everything involving you", "involves:@me"), ("Your review requests", "review-requested:@me"), ("Your pull requests", "author:@me"), ("Open pull requests", ""), ("Closed", "")] {
+            // Also where the search was for both.
+            for from in [at(true, "x"), patch.Page.Tickets { repo: repo(), pulls: true, mixed: true, search: "x", page: 2 }] {
+                let d = open(from, World { list: [pull(1)] }, w)
+                d.click("find/Filters/b")
+                d.choose("find/Filters", c.0)
+                let want = if c.0 == "Closed" { "is:closed" } else if c.1.is_empty() { "is:open" } else { "is:open ${c.1}" }
+                need(d.a.page == at(true, want), "${c.0} at $w: ${d.a.page.url()}")
+                need(d.a.search_words == "is:pr $want", d.a.search_words)
+                need(d.asks.any { k => k == patch.Query.Tickets { repo: repo(), pulls: true, search: want.clone(), page: 1 }.key() }, "asked for only pull requests: ${std.text.join(d.asks, "; ")}")
+                assert d.has("find/new") && d.says("find/new", "New pull request")
+                // It is ticked there.
+                d.click("find/Filters/b")
+                assert d.a.choices(.Presets).any { x => x.name == c.0 && x.state == 1 }
+            }
+        }
+    }
+    // What says issues goes to those, from either tab.
+    let d = open(at(true), World { list: [pull(1)] })
+    d.click("find/Filters/b")
+    d.choose("find/Filters", "Your issues")
+    assert d.a.page == at(false, "is:open author:@me")
+}
+
 test "every menu stays in the window, whatever its width" {
     for w in WIDTHS {
         for pulls in [false, true] {
@@ -393,6 +422,99 @@ test "pull requests that are selected along with issues aren't closed as not pla
     d.filter("Mark as", "Closed")
     let sent = d.serve()
     assert sent.len() == 2 && sent[0].contains("closePullRequest") && sent[0].contains("PR_24") && sent[1].contains("closeIssue") && !sent[1].contains("NOT_PLANNED")
+}
+
+test "pull requests are archived, and taken out of there again" {
+    let old = patch.Ticket { is_archived: true, state: .Closed, ..pull(3) }
+    let d = open(at(true, ""), World { list: [pull(1), patch.Ticket { state: .Closed, ..pull(2) }, old.clone(), patch.Ticket { state: .Merged, ..pull(4) }] })
+    assert d.says("list/2/t/about", "Archived") && !d.says("list/0/t/about", "Archived")
+    d.click("list/head/all/box")
+    d.click("${d.menus("Mark as")}/b")
+    assert d.says("${d.menus("Mark as")}/menu", "Closes open ones too")
+    d.choose(d.menus("Mark as"), "Archived")
+    assert d.says("list/head", "Updating 2…")
+    let sent = d.serve()
+    need(sent.len() == 2 && sent[0].contains("{archivePullRequest(") && sent[0].contains("PR_1") && sent[1].contains("{archivePullRequest(") && sent[1].contains("PR_2"), std.text.join(sent, "\n"))
+    assert d.a.picked_tickets().is_empty() && !d.has("banner")
+    d.click("list/2/pick")
+    d.filter("Mark as", "Unarchived")
+    let sent = d.serve()
+    need(sent.len() == 1 && sent[0].contains("{unarchivePullRequest(") && sent[0].contains("PR_3"), std.text.join(sent, "\n"))
+    // Nothing that is archived is archived once more, nor the other way around.
+    d.click("list/2/pick")
+    let p = d.menus("Mark as")
+    d.click("$p/b")
+    assert d.a.choices(.MarkAs).any({ x => x.name == "Unarchived" }) && !d.a.choices(.MarkAs).any({ x => x.name == "Archived" })
+    // What GitHub refuses stays selected.
+    d.choose(p, "Unarchived")
+    let _ = d.serve("unarchive")
+    assert d.a.picked_tickets().len() == 1 && d.a.bulk.trouble == "Couldn't change #3"
+}
+
+test "issues aren't archived, also not along with pull requests" {
+    let d = open(both("is:open"), World { list: [pull(24), issue(2)] })
+    d.click("list/head/all/box")
+    let p = d.menus("Mark as")
+    d.click("$p/b")
+    assert d.says("$p/menu", "Archived") && d.says("$p/menu", "Issues are selected too")
+    d.choose(p, "Archived")
+    d.a.act(.Bulk { act: .Mark { change: .Archive { on: true } } })
+    d.show()
+    assert d.a.errands.is_empty() && d.a.picked_tickets().len() == 2
+    d.a.act(.Dismiss)
+    d.show()
+    d.click("list/0/pick")
+    d.click("$p/b")
+    assert !d.says("$p/menu", "Archived")
+}
+
+/// A pull request with `n` checks on the commit `c<number>`.
+fn checked(number: u64, check: patch.Check, good: u64, n: u64) -> patch.Ticket { patch.Ticket { check, checks: n, checks_good: good, checks_oid: "c$number", ..pull(number) } }
+
+test "a list counts only the latest runs once it knows them, and doesn't wait for that" {
+    let runs = checked(1, .Passed, 40, 40)
+    let d = open(at(true), World { list: [runs.clone(), checked(2, .Failed, 47, 50), checked(3, .Passed, 707, 707), checked(4, .Passed, 1, 1)] })
+    let asked = [k.clone() for k in d.asks if k.starts_with("ticket-checks")]
+    need(asked == ["ticket-checks a/b PR_1 c1 40/40 Success\nPR_2 c2 47/50 Failure"], std.text.join(asked, ";"))
+    assert d.says("list/0/t/about", "40/40") && d.says("list/1/t/about", "47/50")
+    let counts: Map<str, patch.ListedChecks> = Map.new()
+    counts.insert("PR_1", patch.ListedChecks { oid: "c1", state: .Passed, good: 21, all: 21 })
+    counts.insert("PR_2", patch.ListedChecks { oid: "c2", state: .Failed, good: 16, all: 19 })
+    d.a.land(patch.Landed { key: asked[0].clone(), result: .Ok(.TicketChecks { counts }) })
+    d.show()
+    for x in [(0u64, "21/21"), (1, "16/19"), (2, "707/707"), (3, "1/1")] { need(d.says("list/${x.0}/t/about", x.1), x.1) }
+    // A list with other counts asks anew, and so does one with the same counts of another commit.
+    for (t, says) in [(patch.Ticket { checks: 41, ..runs.clone() }, "c1 40/41"), (patch.Ticket { checks_oid: "c9", ..runs.clone() }, "c9 40/40")] {
+        d.world.list = [t.clone()]
+        d.a.act(.Refresh)
+        d.load()
+        need(d.asks.any { k => k == "ticket-checks a/b PR_1 $says Success" }, says)
+        // Until that is there nothing of the other commit shows.
+        assert !d.says("list/0/t/about", "21/21")
+    }
+}
+
+test "counts of another commit than the list's, or of another moment, aren't put beside its sign" {
+    for (oid, state, says) in [("c1", patch.Check.Passed, "21/21"), ("c2", .Passed, "40/40"), ("", .Passed, "40/40"), ("c1", .Failed, "40/40"), ("c1", .Running, "40/40")] {
+        let d = open(at(true), World { list: [checked(1, .Passed, 40, 40)] })
+        let counts: Map<str, patch.ListedChecks> = Map.new()
+        counts.insert("PR_1", patch.ListedChecks { oid: oid.clone(), state, good: 21, all: 21 })
+        d.a.land(patch.Landed { key: "ticket-checks a/b PR_1 c1 40/40 Success", result: .Ok(.TicketChecks { counts }) })
+        d.show()
+        need(d.says("list/0/t/about", says) && (says == "21/21" || !d.says("list/0/t/about", "21/21")), "$oid ${state.word()}")
+    }
+    // A list that doesn't say which commit it is about asks for nothing that it couldn't compare.
+    let d = open(at(true), World { list: [patch.Ticket { checks_oid: "", ..checked(1, .Passed, 40, 40) }] })
+    assert !d.asks.any { k => k.starts_with("ticket-checks") } && d.says("list/0/t/about", "40/40")
+}
+
+test "checks that GitHub still waits for never say that all went well" {
+    for (check, good, all, says) in [(patch.Check.Running, 5u64, 5u64, ""), (.Queued, 5, 5, ""), (.Failed, 5, 5, ""), (.Running, 4, 5, "4/5"), (.Passed, 5, 5, "5/5")] {
+        let d = open(at(true), World { list: [checked(1, check, good, all)] })
+        assert d.a.listed_checks(checked(1, check, good, all)) == (if says.is_empty() { (0u64, 0u64) } else { (good, all) })
+        need(!d.says("list/0/t/about", "5/5") || says == "5/5", "${check.word()} $good/$all")
+        assert says.is_empty() || d.says("list/0/t/about", says)
+    }
 }
 
 test "merged pull requests can't be reopened" {
