@@ -71,10 +71,11 @@ pub enum Query {
     /// What a new issue in the repository can have.
     IssueMeta { repo: RepoId }
     /// What of one kind a thread can have whose name holds `words`. `IssueMeta` only has the first of them, and no teams.
+    /// Of teams it is all that have access to the repository, whatever `words` are.
     FindMeta { repo: RepoId, kind: MetaKind, words: str }
     Thread { repo: RepoId, number: u64 }
-    /// The pull requests of the stack that one is in.
-    Stack { repo: RepoId, number: u64 }
+    /// The pull requests of `stack`, which is the one that the pull request `number` is in.
+    Stack { repo: RepoId, number: u64, stack: u64 }
     /// More of a thread's events. `after` is where they start.
     Events { repo: RepoId, number: u64, after: str }
     ReviewThreads { repo: RepoId, number: u64 }
@@ -92,6 +93,8 @@ pub enum Query {
     Runs { repo: RepoId, workflow: u64, page: u64 }
     Run { repo: RepoId, id: u64 }
     RunJobs { repo: RepoId, id: u64 }
+    /// One job by its id, whatever run or commit it is of. The answer is a list of that job.
+    Job { repo: RepoId, id: u64 }
     RunArtifacts { repo: RepoId, id: u64 }
     Annotations { repo: RepoId, job: u64, name: str }
     Log { repo: RepoId, job: u64 }
@@ -202,7 +205,7 @@ pub fn Query.key(q: Query) -> str {
         .IssueMeta { repo } => "issue-meta ${repo.slug()}"
         .FindMeta { repo, kind, words } => "find-meta ${repo.slug()} ${kind.name()} ${std.text.ascii_lower_str(words.trim())}"
         .Thread { repo, number } => "thread ${repo.slug()} $number"
-        .Stack { repo, number } => "stack ${repo.slug()} $number"
+        .Stack { repo, number, stack } => "stack ${repo.slug()} $number $stack"
         .Events { repo, number, after } => "events ${repo.slug()} $number $after"
         .ReviewThreads { repo, number } => "review-threads ${repo.slug()} $number"
         .PullFiles { repo, number, page } => "files$page ${repo.slug()} $number"
@@ -215,6 +218,7 @@ pub fn Query.key(q: Query) -> str {
         .Runs { repo, workflow, page } => "runs$page ${repo.slug()} $workflow"
         .Run { repo, id } => "run ${repo.slug()} $id"
         .RunJobs { repo, id } => "run-jobs ${repo.slug()} $id"
+        .Job { repo, id } => "job ${repo.slug()} $id"
         .RunArtifacts { repo, id } => "run-artifacts ${repo.slug()} $id"
         .Annotations { repo, job, .. } => "annotations ${repo.slug()} $job"
         .Log { repo, job } => "log ${repo.slug()} $job"
@@ -354,6 +358,12 @@ pub const MAX_PEOPLE_PAGE: u64 = (MAX_PEOPLE_LISTED + PROFILE_REPOS_PER_PAGE - 1
 
 /// How many pages of a commit's checks are asked for at once, 100 to a page.
 pub const CHECK_PAGES: u64 = 5
+/// And how many of a run's jobs.
+pub const JOB_PAGES: u64 = 5
+/// And how many of the teams with access to a repository.
+priv const TEAM_PAGES: u64 = 5
+/// How many people GitHub lets an issue or a pull request be assigned to.
+pub const MAX_ASSIGNEES: u64 = 10
 
 /// How many names one `Latest` asks about.
 pub const LATEST_PART: u64 = 40
@@ -362,6 +372,25 @@ priv fn rest(path: str) -> Request { .Rest { path: path.clone(), accept: "", hea
 priv fn html_of(path: str) -> Request { .Rest { path: path.clone(), accept: MARKDOWN, head: false } }
 priv fn graph(repo: RepoId, query: str) -> Request {
     .Graph { query: query.clone(), vars: [("o", repo.owner.clone()), ("n", repo.name.clone())] }
+}
+
+/// The checks of a commit from the first page of them on, as many as are asked for at once. All pages are of that commit,
+/// also when it isn't the last one of its branch by then. `is_start` is whether none came before.
+priv fn read_checks(repo: RepoId, number: u64, first: std.json.Value, name: str, is_start: bool) -> Answer needs { GitHub } fails { ApiError } {
+    let checks: Vec<CheckRun> = []
+    let sha = either(text(first, "oid"), name)
+    let is_cut = flag(first, "statusCheckRollup.contexts.pageInfo.hasNextPage")
+    let after = read_checks_page(first, sha, mut checks)
+    for _ in 1..CHECK_PAGES {
+        if after.is_empty() || sha.is_empty() { break }
+        let v = ask(graph(repo, commit_status_query(sha, after, number)))?
+        let .Some(commit) = at(v, "data.repository.object") else { fail .NotFound }
+        is_cut = flag(commit, "statusCheckRollup.contexts.pageInfo.hasNextPage")
+        after = read_checks_page(commit, sha, mut checks)
+    }
+    // Pages may miss some when checks come and go between them.
+    if is_start && !is_cut && checks.len() > 0 && checks[checks.len() - 1].onward is .Some(o) && o.rollup.total() > checks.len() { is_cut = true }
+    .Checks { checks, is_cut }
 }
 
 /// A path for a URL: each part encoded, the slashes kept.
@@ -787,12 +816,20 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             .IssueMeta { meta: read_issue_meta(r) }
         }
         .FindMeta { repo, kind, words } => {
-            let v = ask(.Graph { query: find_meta_query(kind), vars: [("o", repo.owner.clone()), ("n", repo.name.clone()), ("q", words.trim().clone())] })?
             if kind == .Teams {
-                // A person's account has no teams, and neither has an organization whose teams the sign-in may not read.
-                let .Some(owner) = at(v, "data.repositoryOwner") else { return .IssueMeta { meta: read_teams(.Null) } }
-                return .IssueMeta { meta: read_teams(owner) }
+                // Not the organization's: most of those can't see a private repository, and GitHub drops them silently.
+                let teams: Vec<Team> = []
+                let is_full = false
+                for page in 1..=TEAM_PAGES {
+                    let v = ask(rest("repos/${repo.slug()}/teams?per_page=100&page=$page"))?
+                    let some = each(v, "") { t => read_team(t) }
+                    is_full = some.len() == 100
+                    for t in move some { if !t.slug.is_empty() && !teams.any({ x => x.slug == t.slug }) { teams.push(move t) } }
+                    if !is_full { break }
+                }
+                return .IssueMeta { meta: IssueMeta { has_issues: false, can_triage: false, labels: [], assignees: [], teams, cut: if is_full { [.Teams] } else { [] } } }
             }
+            let v = ask(.Graph { query: find_meta_query(kind), vars: [("o", repo.owner.clone()), ("n", repo.name.clone()), ("q", words.trim().clone())] })?
             let .Some(r) = at(v, "data.repository") else { fail .NotFound }
             .IssueMeta { meta: read_issue_meta(r) }
         }
@@ -803,9 +840,10 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             if at(v, "data.repository") is .Some(r) { read_rules(r, mut thread) }
             .Thread { thread: move thread }
         }
-        .Stack { repo, number } => {
+        .Stack { repo, number, stack } => {
             let v = ask(graph(repo, stack_query(number)))?
             let .Some(p) = at(v, "data.repository.pullRequest") else { fail .NotFound }
+            if count(p, "stack.number") != stack { fail .Refused { why: "This pull request isn’t in that stack anymore. Refresh to see where it is." } }
             .Stack { entries: read_stack(p) }
         }
         .Events { repo, number, after } => {
@@ -853,37 +891,16 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             .Commits { commits, more: has_more }
         }
         .PullChecks { repo, number } => {
-            let checks: Vec<CheckRun> = []
-            let after = ""
-            let is_cut = false
-            // Up to 5 pages (500 contexts) so large check matrices don't drop failures or required checks.
-            for _ in 0..CHECK_PAGES {
-                let v = ask(graph(repo, checks_query(number, after)))?
-                is_cut = false
-                after = ""
-                forget_cuts(mut checks)
-                let .Some(last) = at(v, "data.repository.pullRequest.last.nodes") else { break }
-                let .Some(n) = last.at_view(0) else { break }
-                let .Some(commit) = at(n, "commit") else { break }
-                is_cut = flag(commit, "statusCheckRollup.contexts.pageInfo.hasNextPage")
-                after = read_checks_page(commit, "", mut checks)
-                if after.is_empty() { break }
-            }
-            .Checks { checks, is_cut }
+            let v = ask(graph(repo, checks_query(number)))?
+            let .Some(last) = at(v, "data.repository.pullRequest.last.nodes") else { return .Checks { checks: [] } }
+            let .Some(n) = last.at_view(0) else { return .Checks { checks: [] } }
+            let .Some(commit) = at(n, "commit") else { return .Checks { checks: [] } }
+            read_checks(repo, number, commit, "", true)?
         }
         .MoreChecks { repo, number, sha, after } => {
-            let checks: Vec<CheckRun> = []
-            let from = after.clone()
-            let is_cut = false
-            for _ in 0..CHECK_PAGES {
-                let v = ask(graph(repo, commit_status_query(sha, from, number)))?
-                let .Some(commit) = at(v, "data.repository.object") else { fail .NotFound }
-                forget_cuts(mut checks)
-                is_cut = flag(commit, "statusCheckRollup.contexts.pageInfo.hasNextPage")
-                from = read_checks_page(commit, sha, mut checks)
-                if from.is_empty() { break }
-            }
-            .Checks { checks, is_cut }
+            let v = ask(graph(repo, commit_status_query(sha, after, number)))?
+            let .Some(commit) = at(v, "data.repository.object") else { fail .NotFound }
+            read_checks(repo, number, commit, sha, false)?
         }
         .PullViewed { repo, number } => {
             let files: Map<str, ViewedState> = Map.new()
@@ -900,19 +917,10 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             .Viewed { files }
         }
         .CommitStatus { repo, sha } => {
-            let checks: Vec<CheckRun> = []
-            let after = ""
-            let is_cut = false
-            for _ in 0..CHECK_PAGES {
-                let v = ask(graph(repo, commit_status_query(sha, after)))?
-                // A commit that nothing checked has none.
-                let .Some(commit) = at(v, "data.repository.object") else { is_cut = false; break }
-                forget_cuts(mut checks)
-                is_cut = flag(commit, "statusCheckRollup.contexts.pageInfo.hasNextPage")
-                after = read_checks_page(commit, sha, mut checks)
-                if after.is_empty() { break }
-            }
-            .Checks { checks, is_cut }
+            let v = ask(graph(repo, commit_status_query(sha, "")))?
+            // A commit that nothing checked has none.
+            let .Some(commit) = at(v, "data.repository.object") else { return .Checks { checks: [] } }
+            read_checks(repo, 0, commit, sha, true)?
         }
         .Workflows { repo } => {
             let v = ask(rest("repos/${repo.slug()}/actions/workflows?per_page=100"))?
@@ -929,7 +937,7 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
         }
         .RunJobs { repo, id } => {
             let jobs: Vec<Job> = []
-            for page in 1..=5 {
+            for page in 1..=JOB_PAGES {
                 let j = ask(rest("repos/${repo.slug()}/actions/runs/$id/jobs?per_page=100&page=$page"))?
                 let some = each(j, "jobs") { x => read_job(x) }
                 let full = some.len() == 100
@@ -937,6 +945,10 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
                 if !full { break }
             }
             .RunJobs { jobs }
+        }
+        .Job { repo, id } => {
+            let v = ask(rest("repos/${repo.slug()}/actions/jobs/$id"))?
+            .RunJobs { jobs: [read_job(v)] }
         }
         .RunArtifacts { repo, id } => {
             let a = ask(rest("repos/${repo.slug()}/actions/runs/$id/artifacts?per_page=100"))?
@@ -1865,7 +1877,7 @@ pub fn find_ticket_refs(repo: RepoId, query: str, issues_only: bool = false) -> 
 // The GraphQL. `A` is an actor, `C` a commit.
 
 priv const ACTOR: str = "fragment A on Actor{__typename login avatarUrl(size:80) ...on User{userName:name} ...on Organization{orgName:name}}"
-priv const COMMIT: str = "fragment C on Commit{oid messageHeadline messageBody committedDate authoredByCommitter committer{name user{login}} signature{isValid} author{name email avatarUrl(size:80) user{login avatarUrl(size:80)}} authors(first:10){nodes{name email avatarUrl(size:80) user{login avatarUrl(size:80)}}}}"
+priv const COMMIT: str = "fragment C on Commit{oid messageHeadline messageBody committedDate authoredByCommitter committer{name user{login}} signature{isValid state} author{name email avatarUrl(size:80) user{login avatarUrl(size:80)}} authors(first:10){nodes{name email avatarUrl(size:80) user{login avatarUrl(size:80)}}}}"
 priv const CARD: str = "fragment R on Repository{owner{login} name description primaryLanguage{name color} stargazerCount forkCount issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount} isPrivate isFork isArchived isTemplate pushedAt parent{nameWithOwner} licenseInfo{spdxId name} repositoryTopics(first:7){nodes{topic{name}}}}"
 priv const MY_REPOS: str = "{viewer{repositories(first:60,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){nodes{...R}}}}"
 priv const ALL_MY_REPOS_FIRST: str = "{viewer{repositories(first:100,orderBy:{field:PUSHED_AT,direction:DESC},affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){pageInfo{hasNextPage endCursor} nodes{...R}}}}"
@@ -1878,15 +1890,15 @@ priv const ORG_LANG_SAMPLE_NEXT: str = "query($$login:String!,$$cursor:String!){
 priv const REPO: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){name owner{login avatarUrl(size:80)} description homepageUrl isPrivate isArchived archivedAt hasIssuesEnabled isFork isTemplate stargazerCount forkCount parent{nameWithOwner} watchers{totalCount} issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount} licenseInfo{name spdxId} defaultBranchRef{name} repositoryTopics(first:20){nodes{topic{name}}} languages(first:20,orderBy:{field:SIZE,direction:DESC}){totalSize edges{size node{name color}}} releases(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{isDraft}} latestRelease{name tagName publishedAt} branches:refs(refPrefix:\"refs/heads/\"){totalCount} tags:refs(refPrefix:\"refs/tags/\"){totalCount} packages{totalCount} deployments{totalCount} codeOfConduct{name} securityPolicyUrl contributingGuidelines{url} viewerHasStarred viewerSubscription viewerPermission issueTypes(first:50){nodes{id name color isEnabled}}}}"
 priv const REPO_RELEASES_NEXT: str = "query($$o:String!,$$n:String!,$$cursor:String!){repository(owner:$$o,name:$$n){releases(first:100,after:$$cursor){pageInfo{hasNextPage endCursor} nodes{isDraft}}}}"
 priv const MILESTONE: str = "id number title state dueOn openIssueCount closedIssueCount"
-priv const ISSUE_META: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){hasIssuesEnabled viewerPermission labels(first:100,orderBy:{field:NAME,direction:ASC}){nodes{name color description} totalCount} assignableUsers(first:100){nodes{login name avatarUrl(size:80)} totalCount} milestones(first:50,states:OPEN,orderBy:{field:DUE_DATE,direction:ASC}){nodes{$MILESTONE} totalCount} closedMilestones:milestones(first:20,states:CLOSED,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{$MILESTONE}} issueTypes(first:50){nodes{id name color isEnabled}}}}"
+priv const ISSUE_META: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){hasIssuesEnabled viewerPermission labels(first:100,orderBy:{field:NAME,direction:ASC}){nodes{name color description} totalCount} assignableUsers(first:100){nodes{login name avatarUrl(size:80)} totalCount} milestones(first:50,states:OPEN,orderBy:{field:DUE_DATE,direction:ASC}){nodes{$MILESTONE} totalCount pageInfo{hasNextPage}} closedMilestones:milestones(first:20,states:CLOSED,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{$MILESTONE} totalCount pageInfo{hasNextPage}} issueTypes(first:50){nodes{id name color isEnabled}}}}"
 
 /// Those whose name holds `$q`. GitHub looks through all of them.
 priv fn find_meta_query(kind: MetaKind) -> str {
     let list = match kind {
         .Labels => "labels(first:50,query:$$q,orderBy:{field:NAME,direction:ASC}){totalCount nodes{name color description}}"
         .People => "assignableUsers(first:50,query:$$q){totalCount nodes{login name avatarUrl(size:80)}}"
-        .Milestones => "milestones(first:50,query:$$q,states:OPEN){totalCount nodes{$MILESTONE}} closedMilestones:milestones(first:50,query:$$q,states:CLOSED){nodes{$MILESTONE}}"
-        .Teams => return "query($$o:String!,$$q:String!){repositoryOwner(login:$$o){...on Organization{teams(first:100,query:$$q,orderBy:{field:NAME,direction:ASC}){totalCount nodes{slug name description avatarUrl(size:80)}}}}}"
+        // Teams are asked for in another way.
+        .Milestones | .Teams => "milestones(first:50,query:$$q,states:OPEN){totalCount nodes{$MILESTONE}} closedMilestones:milestones(first:50,query:$$q,states:CLOSED){totalCount nodes{$MILESTONE}}"
     }
     "query($$o:String!,$$n:String!,$$q:String!){repository(owner:$$o,name:$$n){viewerPermission $list}}"
 }
@@ -1923,7 +1935,7 @@ priv fn thread_query(number: u64, after: str) -> str {
     } else { "number" }
     let issue = if after.is_empty() { "stateReason isPinned viewerCanType issueType{name color} duplicateOf{$ISSUE_REF} parent{$ISSUE_REF} subIssuesSummary{total completed percentCompleted} subIssues(first:25){nodes{$ISSUE_REF}} blockedBy(first:20){nodes{$ISSUE_REF}} blocking(first:20){nodes{$ISSUE_REF}} linked:closedByPullRequestsReferences(first:10,includeClosedPrs:true){nodes{$PR_REF}}" } else { "" }
     let pull = if after.is_empty() {
-        "isDraft totalCommentsCount headRefName baseRefName headRefOid baseRefOid headRepositoryOwner{login} headRepository{nameWithOwner} headRef{name} additions deletions changedFiles commits{totalCount} mergedAt mergedBy{__typename login} reviewDecision mergeable mergeStateStatus viewerCanMergeAsAdmin viewerCanDeleteHeadRef viewerCanUpdateBranch canBeRebased mergeHeadline:viewerMergeHeadlineText(mergeType:MERGE) mergeBody:viewerMergeBodyText(mergeType:MERGE) squashHeadline:viewerMergeHeadlineText(mergeType:SQUASH) squashBody:viewerMergeBodyText(mergeType:SQUASH) baseRef{branchProtectionRule{requiresStatusChecks requiredStatusCheckContexts requiresConversationResolution requiresApprovingReviews requiredApprovingReviewCount} refUpdateRule{requiredStatusCheckContexts requiresConversationResolution requiredApprovingReviewCount} rules(first:100){nodes{type repositoryRuleset{enforcement} parameters{...on RequiredStatusChecksParameters{requiredStatusChecks{context}} ...on PullRequestParameters{requiredApprovingReviewCount requiredReviewThreadResolution}}}}} reviewThreads(first:100){totalCount nodes{isResolved}} linked:closingIssuesReferences(first:10){nodes{$ISSUE_REF}} reviewRequests(first:20){nodes{requestedReviewer{...on User{login userName:name userAvatarUrl:avatarUrl(size:80)} ...on Team{teamName:name teamSlug:slug teamAvatarUrl:avatarUrl(size:80)}}}} latestReviews(first:20){nodes{author{...A} state}} latestOpinionatedReviews(first:50){nodes{author{...A} state authorCanPushToRepository}} stack{number size baseRefName} stackEntry{position} revertUrl last:commits(last:1){nodes{commit{statusCheckRollup{state contexts{checkRunCount}} deployments(last:5){nodes{environment state createdAt latestStatus{state environmentUrl description createdAt}}}}}}"
+        "isDraft totalCommentsCount headRefName baseRefName headRefOid baseRefOid headRepositoryOwner{login} headRepository{nameWithOwner} headRef{name} additions deletions changedFiles commits{totalCount} mergedAt mergedBy{__typename login} reviewDecision mergeable mergeStateStatus viewerCanMergeAsAdmin viewerCanDeleteHeadRef viewerCanUpdateBranch canBeRebased mergeHeadline:viewerMergeHeadlineText(mergeType:MERGE) mergeBody:viewerMergeBodyText(mergeType:MERGE) squashHeadline:viewerMergeHeadlineText(mergeType:SQUASH) squashBody:viewerMergeBodyText(mergeType:SQUASH) baseRef{branchProtectionRule{requiresStatusChecks requiredStatusCheckContexts requiresConversationResolution requiresApprovingReviews requiredApprovingReviewCount} refUpdateRule{requiredStatusCheckContexts requiresConversationResolution requiredApprovingReviewCount} rules(first:100){nodes{type repositoryRuleset{enforcement} parameters{...on RequiredStatusChecksParameters{requiredStatusChecks{context}} ...on PullRequestParameters{requiredApprovingReviewCount requiredReviewThreadResolution}}}}} reviewThreads(first:100){totalCount nodes{isResolved}} linked:closingIssuesReferences(first:10){nodes{$ISSUE_REF}} reviewRequests(first:20){totalCount nodes{requestedReviewer{__typename ...on User{login userName:name userAvatarUrl:avatarUrl(size:80)} ...on Bot{login userAvatarUrl:avatarUrl(size:80)} ...on Mannequin{login userAvatarUrl:avatarUrl(size:80)} ...on Team{teamName:name teamSlug:slug teamAvatarUrl:avatarUrl(size:80)}}}} latestReviews(first:20){nodes{author{...A} state authorCanPushToRepository}} latestOpinionatedReviews(first:50){totalCount nodes{author{...A} state authorCanPushToRepository}} stack{number size baseRefName} stackEntry{position} revertUrl last:commits(last:1){nodes{commit{statusCheckRollup{state contexts{checkRunCount}} deployments(first:30,orderBy:{field:CREATED_AT,direction:DESC}){totalCount nodes{environment state createdAt latestStatus{state environmentUrl description createdAt}}}}}}"
     } else { "" }
     let rules = if after.is_empty() { "viewerPermission mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed deleteBranchOnMerge viewerDefaultMergeMethod " } else { "" }
     let ev_fields = event_fields()
@@ -1947,11 +1959,13 @@ priv const CHECK_COUNTS: str = "checkRunCountsByState{state count} statusContext
 priv fn checks_fields(number: u64, after: str) -> str {
     let start = if after.is_empty() { "" } else { ",after:${quoted(after)}" }
     let required = if number == 0 { "" } else { "isRequired(pullRequestNumber:$number)" }
-    "statusCheckRollup{contexts(first:100$start){$CHECK_COUNTS pageInfo{hasNextPage endCursor} nodes{__typename ...on CheckRun{databaseId name title status conclusion startedAt completedAt detailsUrl $required annotations{totalCount} checkSuite{app{name} workflowRun{databaseId event workflow{databaseId name}}}} ...on StatusContext{context state description targetUrl createdAt $required}}}} oid"
+    "statusCheckRollup{state contexts(first:100$start){$CHECK_COUNTS pageInfo{hasNextPage endCursor} nodes{__typename ...on CheckRun{id databaseId name title status conclusion startedAt completedAt detailsUrl $required annotations{totalCount} checkSuite{app{name} workflowRun{databaseId event workflow{databaseId name}}}} ...on StatusContext{id context state description targetUrl createdAt $required}}}} oid"
 }
 
+/// The checks of exactly this commit. Only a name that isn't whole is left to GitHub to find.
 priv fn commit_status_query(sha: str, after: str, number: u64 = 0) -> str {
-    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){object(expression:${quoted(sha)}){...on Commit{${checks_fields(number, after)}}}}}"
+    let by = if sha.len() == 40 && is_hex_sha(sha) { "oid" } else { "expression" }
+    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){object($by:${quoted(sha)}){...on Commit{${checks_fields(number, after)}}}}}"
 }
 
 priv fn pull_commits_query(number: u64, after: str) -> str {
@@ -1959,6 +1973,8 @@ priv fn pull_commits_query(number: u64, after: str) -> str {
     "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){commits(first:100$start){pageInfo{hasNextPage endCursor} nodes{commit{...C statusCheckRollup{state contexts{$CHECK_COUNTS}}}}}}}} $COMMIT"
 }
 
-priv fn checks_query(number: u64, after: str) -> str {
-    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){last:commits(last:1){nodes{commit{${checks_fields(number, after)}}}}}}}"
+/// The first checks of a pull request's last commit. Those after them are asked for by that commit, as there may be
+/// another one by then.
+priv fn checks_query(number: u64) -> str {
+    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){last:commits(last:1){nodes{commit{${checks_fields(number, "")}}}}}}}"
 }

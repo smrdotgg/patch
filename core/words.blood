@@ -37,29 +37,69 @@ pub fn tally_checks(list: Vec<CheckRun>) -> (u64, u64, u64, u64) {
 /// The checks without those that another attempt came after. Each push to a pull request, and each label on it, may run
 /// a workflow again on the same commit, and GitHub's merge box only counts the last of these runs.
 ///
-/// Jobs of one run stay, also when they have the same name: those are of a matrix.
-pub fn latest_checks(list: Vec<CheckRun>) -> Vec<CheckRun> {
-    // By what is the same in all attempts: the highest run, or when it started for a check from elsewhere.
+/// Jobs of one run stay, also when they have the same name: those are of a matrix. So does one that the branch's rules
+/// need when what came after it isn't needed, as that says nothing about the rule.
+pub fn latest_checks(list: Vec<CheckRun>) -> Vec<CheckRun> { [list[i].clone() for i in latest_of(list)] }
+
+/// Which of the list those are.
+priv fn latest_of(list: Vec<CheckRun>) -> Vec<u64> {
+    // By what is the same in all attempts: the highest run, or when it started for a check from elsewhere. Those that
+    // are needed are also looked at by themselves.
     let last: Map<str, i64> = Map.new()
     for c in list {
         if c.is_status { continue }
         let (key, turn) = c.attempt()
-        if last.lookup(key) is .Some(old) && old >= turn { continue }
-        last.insert(key, turn)
+        let keys: Vec<str> = [key.clone()]
+        if c.is_needed() { keys.push("needed\n$key") }
+        for k in keys {
+            if last.lookup(k) is .Some(old) && old >= turn { continue }
+            last.insert(k.clone(), turn)
+        }
     }
-    let out: Vec<CheckRun> = []
+    let out: Vec<u64> = []
     let seen: Set<str> = Set.new()
-    for c in list {
+    for i in 0..list.len() {
+        let c = list[i]
         if !c.is_status {
             let (key, turn) = c.attempt()
-            if last.lookup(key) is .Some(newest) && newest > turn { continue }
+            let by = if c.is_needed() { "needed\n$key" } else { key }
+            if last.lookup(by) is .Some(newest) && newest > turn { continue }
             // Nothing tells two of these apart that started at once.
-            if c.run == 0 && !seen.insert(key) { continue }
+            if c.run == 0 && !seen.insert(by) { continue }
         }
-        out.push(c.clone())
+        out.push(i)
     }
     out
 }
+
+/// The same, with those that `state` is about. GitHub's own word on all checks counts runs that others came after, so it
+/// may be that some failed where the last runs all passed. What the word is about stays then.
+pub fn counted_checks(list: Vec<CheckRun>, state: Check) -> Vec<CheckRun> {
+    let keep = latest_of(list)
+    if !keep.any({ i => list[i].check.is_why(state) }) {
+        for i in 0..list.len() { if list[i].check.is_why(state) { keep.push(i) } }
+        keep.sort()
+    }
+    [list[i].clone() for i in keep]
+}
+
+/// What GitHub makes of all checks of a commit: what it said with this list of them, or else `other`.
+pub fn checks_state(list: Vec<CheckRun>, other: Check) -> Check {
+    if !list.is_empty() && list[list.len() - 1].onward is .Some(o) && o.state != .None { o.state } else { other }
+}
+
+/// Whether the list has a check that is why GitHub says `state` of all of them.
+pub fn has_why(list: Vec<CheckRun>, state: Check) -> bool { list.any { c => c.check.is_why(state) } }
+
+/// How many checks of the list were cancelled.
+pub fn count_cancelled(list: Vec<CheckRun>) -> u64 { [c.run for c in list if c.check == .Cancelled].len() }
+
+/// Whether a check like this is why GitHub says `state` of all checks. Nothing is, where they passed. For GitHub one that
+/// was cancelled is as good as failed.
+priv fn Check.is_why(c: Check, state: Check) -> bool { if state == .Failed { c is .Failed | .Cancelled } else { state.is_live() && c.is_live() } }
+
+/// Whether the rules of the branch need it, as far as GitHub says.
+priv fn CheckRun.is_needed(c: CheckRun) -> bool { c.required_known && c.required }
 
 /// What a check is an attempt at, and which one.
 priv fn CheckRun.attempt(c: CheckRun) -> (str, i64) {
@@ -68,21 +108,30 @@ priv fn CheckRun.attempt(c: CheckRun) -> (str, i64) {
 }
 
 /// What the reviews of a pull request come to. Only approvals and requests for changes by people who can write to the
-/// repository count for its rules. What others say is advice.
+/// repository count for its rules. What others say is advice, and so is that of people of whom GitHub doesn't say.
 pub struct Verdicts { pub approvals: Vec<Actor>, pub changes: Vec<Actor>, pub advice: Vec<Reviewer>, pub waiting: Vec<Actor> }
 
 pub fn Pull.verdicts(p: Pull) -> Verdicts {
     let out = Verdicts { approvals: [], changes: [], advice: [], waiting: [] }
     for r in (if p.opinions.len() > 0 { p.opinions.clone() } else { p.reviewers.clone() }) {
         match r.state {
-            .Some(.Approved) => if r.is_writer { out.approvals.push(r.who.clone()) } else { out.advice.push(r.clone()) }
-            .Some(.ChangesRequested) => if r.is_writer { out.changes.push(r.who.clone()) } else { out.advice.push(r.clone()) }
+            .Some(.Approved) => if r.is_writer == .Some(true) { out.approvals.push(r.who.clone()) } else { out.advice.push(r.clone()) }
+            .Some(.ChangesRequested) => if r.is_writer == .Some(true) { out.changes.push(r.who.clone()) } else { out.advice.push(r.clone()) }
             _ => {}
         }
     }
     for r in p.reviewers { if r.state is .None { out.waiting.push(r.who.clone()) } }
     out
 }
+
+/// Those who are asked for a review and aren't in `reviewers`, or empty. `named` is how many of them are.
+pub fn Pull.hidden_words(p: Pull, named: u64) -> str {
+    if p.hidden_requests == 0 { return "" }
+    if named == 0 { plural(p.hidden_requests, "pending reviewer", "pending reviewers") } else { plural(p.hidden_requests, "more pending reviewer", "more pending reviewers") }
+}
+
+/// A count of reviews, which is the least there are where GitHub has more.
+pub fn Pull.reviews_words(p: Pull, n: u64, one: str, many: str) -> str { if p.has_more_opinions { "At least ${plural(n, one, many)}" } else { plural(n, one, many) } }
 
 /// `Part of stack #12 (position 2 of 4)`.
 pub fn StackPlace.words(s: StackPlace) -> str {
@@ -260,12 +309,15 @@ pub fn sort_merge_checks(list: Vec<CheckRun>, required: Vec<str>) -> Vec<CheckRu
 }
 
 /// `1 failing, 2 in progress, 1 expected, 14 successful checks`.
-pub fn checks_words(good: u64, bad: u64, live: u64, other: u64, expected: u64 = 0) -> str {
+pub fn checks_words(good: u64, bad: u64, live: u64, other: u64, expected: u64 = 0, cancelled: u64 = 0) -> str {
     let parts: Vec<str> = []
+    // Those are among the others.
+    let idle = other - std.num.min(other, cancelled)
     if bad > 0 { parts.push("$bad failing") }
     if live > 0 { parts.push("$live in progress") }
     if expected > 0 { parts.push("$expected expected") }
-    if other > 0 { parts.push("$other skipped or neutral") }
+    if other > idle { parts.push("${other - idle} cancelled") }
+    if idle > 0 { parts.push("$idle skipped or neutral") }
     if good > 0 { parts.push("$good successful") }
     let n = good + bad + live + other + expected
     if n == 0 { return "0 checks" }

@@ -17,12 +17,13 @@ priv fn fold_row(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, ink: ui.Colo
 /// What the reviews come to, and who gave which. Returns whether there is anything to say of them.
 pub fn review_part(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch.Pull, is_clean: bool, is_blocked: bool, mut v: ui.View<Do>) -> bool needs { Pictures, Targets } {
     let said = p.verdicts()
-    let (yes, no, advice, waiting) = (said.approvals.len(), said.changes.len(), said.advice.len(), said.waiting.len())
-    let approved = if yes == 0 { "" } else { "${patch.plural(yes, "approving review", "approving reviews")} by reviewers with write access." }
+    // Of some GitHub only says that there are any.
+    let (yes, no, advice, waiting) = (said.approvals.len(), said.changes.len(), said.advice.len(), said.waiting.len() + p.hidden_requests)
+    let approved = if yes == 0 { "" } else { "${p.reviews_words(yes, "approving review", "approving reviews")} by reviewers with write access." }
     match p.decision {
         "APPROVED" => merge_row(mut v, l, "d", .CheckCircleFill, l.success, "Changes approved", approved)
         "CHANGES_REQUESTED" => {
-            let about = if no == 0 { "Someone with write access asked for changes." } else { "${patch.plural(no, "change", "changes")} requested by reviewers with write access." }
+            let about = if no == 0 { "Someone with write access asked for changes." } else { "${p.reviews_words(no, "change", "changes")} requested by reviewers with write access." }
             if is_clean { merge_row(mut v, l, "d", .Comment, l.muted, "Changes reviewed", about) } else { merge_row(mut v, l, "d", .XCircleFill, l.danger, "Changes requested", about) }
         }
         "REVIEW_REQUIRED" => {
@@ -32,23 +33,24 @@ pub fn review_part(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patc
         }
         // No rule of the branch asks for reviews. What was said counts all the same.
         _ => {
-            if no > 0 { merge_row(mut v, l, "d", .FileDiff, l.muted, "Changes requested", "${patch.plural(no, "review", "reviews")} requesting changes by reviewers with write access.") }
+            if no > 0 { merge_row(mut v, l, "d", .FileDiff, l.muted, "Changes requested", "${p.reviews_words(no, "review", "reviews")} requesting changes by reviewers with write access.") }
             else if yes > 0 { merge_row(mut v, l, "d", .CheckCircleFill, l.success, "Changes approved", approved) }
             else if waiting > 0 { merge_row(mut v, l, "d", .DotFill, l.warn, "Review requested", "No review that counts has been submitted yet.") }
-            else if advice > 0 { merge_row(mut v, l, "d", .Comment, l.muted, "Changes reviewed", "Only people without write access reviewed this.") }
+            else if advice > 0 { merge_row(mut v, l, "d", .Comment, l.muted, "Changes reviewed", if said.advice.any({ r => r.is_writer is .None }) { "GitHub doesn’t say whether these reviews count." } else { "Only people without write access reviewed this." }) }
             else { return false }
         }
     }
     let who: Vec<(str, Icon, ui.Color, str, Vec<patch.Actor>)> = [
-        ("no", Icon.FileDiff, l.danger, patch.plural(no, "review requesting changes", "reviews requesting changes"), said.changes),
-        ("yes", .Check, l.success, patch.plural(yes, "approval", "approvals"), said.approvals),
-        ("advice", .Comment, l.muted, patch.plural(advice, "advisory review", "advisory reviews"), [r.who.clone() for r in said.advice]),
+        ("no", Icon.FileDiff, l.danger, p.reviews_words(no, "review requesting changes", "reviews requesting changes"), said.changes),
+        ("yes", .Check, l.success, p.reviews_words(yes, "approval", "approvals"), said.approvals),
+        ("advice", .Comment, l.muted, p.reviews_words(advice, "advisory review", "advisory reviews"), [r.who.clone() for r in said.advice]),
         ("waiting", .DotFill, l.warn, patch.plural(waiting, "pending review", "pending reviews"), said.waiting),
     ]
-    if !who.any({ x => x.4.len() > 0 }) { return true }
+    if !who.any({ x => x.4.len() > 0 }) && p.hidden_requests == 0 { return true }
     v.col("reviews", ui.Box { pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 8.0, specified: true } }) { mut v =>
         for (key, sign, ink, label, people) in who {
-            if people.is_empty() { continue }
+            let hidden = if key == "waiting" { p.hidden_words(people.len()) } else { "" }
+            if people.is_empty() && hidden.is_empty() { continue }
             let fold = "reviews/$key/${repo.slug()}/${t.number}"
             let is_open = a.is_open(fold)
             fold_row(mut v, l, key, sign, ink, label, is_open, .Flip { key: fold })
@@ -57,36 +59,36 @@ pub fn review_part(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patc
                 for i in 0..people.len() {
                     v.row("p$i", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                         person(mut v, l, people[i])
-                        if key == "advice" { say(mut v, match said.advice[i].state { .Some(.Approved) => "approved, without write access", _ => "requested changes, without write access" }, regular(12.0), l.muted) }
+                        if key == "advice" { say(mut v, "${if said.advice[i].state == .Some(.Approved) { "approved" } else { "requested changes" }}, ${if said.advice[i].is_writer is .None { "write access unknown" } else { "without write access" }}", regular(12.0), l.muted) }
                     }
                 }
+                if !hidden.is_empty() { say(mut v, hidden, regular(12.0), l.muted) }
             }
         }
     }
     true
 }
 
-/// Whether nothing of the stack stands in the way, as far as GitHub was asked.
-pub fn App.is_stack_clear(a: App, repo: patch.RepoId, t: patch.Thread, p: patch.Pull) -> bool {
-    p.stack is .None || a.store.stack(repo, t.number) is .Some(_) && !a.is_stacked(repo, t, p)
-}
-
 /// Where the pull request is among those it builds on. How these are is asked once somebody wants to know.
 pub fn stack_part(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch.Pull, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let .Some(s) = p.stack else { return }
-    let q = patch.Query.Stack { repo: repo.clone(), number: t.number }
+    let q = patch.Query.Stack { repo: repo.clone(), number: t.number, stack: s.number }
     let fold = stack_fold(repo, t.number)
     let is_open = a.is_open(fold)
-    let list = a.store.stack(repo, t.number)
+    let list = a.store.stack(repo, t.number, s.number)
     let below: u64 = 0
-    if list is .Some(all) { for e in all { if e.position < s.position && e.is_open() { below += 1 } } }
+    // Those that GitHub doesn't show this account may be open too.
+    let known: u64 = 0
+    if list is .Some(all) { for e in all { if e.position < s.position { known += 1; if e.is_open() { below += 1 } } } }
+    let is_known = s.position > 0 && known + 1 >= s.position
     let blocked: Option<patch.StackEntry> = if list is .Some(all) { patch.first_blocked(all, s.position) } else { .None }
     let about = if blocked is .Some(e) { "#${e.number} has to be merged first, and it isn’t ready." }
         else if below > 0 { "${patch.plural(below, "pull request", "pull requests")} below this one ${if below == 1 { "has" } else { "have" }} to be merged first." }
-        else if list is .Some(all) && !all.is_empty() { "Nothing below this one is left to merge." }
+        else if s.position > 1 && list is .Some(_) && is_known { "Nothing below this one is left to merge." }
+        else if list is .Some(_) && !is_known { "GitHub doesn’t say how all pull requests below this one are." }
         else if s.position == 1 { "It is the first of its stack to be merged." }
         else { "Pull requests below this one may have to be merged first." }
-    let ink = if blocked is .Some(_) { l.danger } else if below > 0 || a.is_stacked(repo, t, p) { l.warn } else { l.muted }
+    let ink = if blocked is .Some(_) { l.danger } else if below > 0 || s.position != 1 && !(list is .Some(_) && is_known) { l.warn } else { l.muted }
     v.col("stack", ui.Box { gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
         v.row("h", ui.Box { gap: 12.0, align: .Start }) { mut v =>
             icon(mut v, .ListUnordered, 20.0, ink)
@@ -136,19 +138,21 @@ priv fn stack_row(l: Look, repo: patch.RepoId, e: patch.StackEntry, is_here: boo
     if !is_here { on_link(mut v, .Page { page: .Thread { repo: repo.clone(), number: e.number, tab: .Talk } }) }
 }
 
-/// What can be said of merging when nothing of the pull request itself stands in the way. It never promises that for one
-/// in a stack before those below it were looked at. `bad` and `live` are how many checks failed, and how many run.
-pub fn ready_words(p: patch.Pull, bad: u64, live: u64, is_clear: bool, is_stacked: bool) -> str {
-    let held = if is_stacked { "It is ready by itself, but others in its stack have to be merged first." } else { "It is ready by itself. The rest of its stack hasn’t been checked." }
+/// What can be said of merging when nothing of the pull request itself stands in the way. For one in a stack it promises
+/// nothing, whatever is known of the others: GitHub merges them together, and only says there whether it can. `bad` and
+/// `live` are how many checks failed, and how many run.
+pub fn ready_words(p: patch.Pull, bad: u64, live: u64) -> str {
+    let held = "It is part of a stack, which is merged on GitHub."
+    let is_stacked = p.stack is .Some(_)
     match p.merge_state {
         "UNSTABLE" => {
             let what = if bad > 0 && live > 0 { "Some non-required checks did not pass, and others haven’t completed yet" }
                 else if live > 0 { "Some checks haven’t completed yet" }
                 else { "Some non-required checks did not pass" }
-            if is_clear { "$what, but merging can still be performed." } else { "$what. $held" }
+            if is_stacked { "$what. $held" } else { "$what, but merging can still be performed." }
         }
-        "HAS_HOOKS" => if is_clear { "Pre-receive hooks will run when merging." } else { "Pre-receive hooks will run when merging. $held" }
-        _ => if is_clear { "Merging can be performed automatically." } else { held }
+        "HAS_HOOKS" => if is_stacked { "Pre-receive hooks will run when merging. $held" } else { "Pre-receive hooks will run when merging." }
+        _ => if is_stacked { held } else { "Merging can be performed automatically." }
     }
 }
 
@@ -160,12 +164,19 @@ pub fn past_state(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch
 
 priv fn past_checks(a: App, l: Look, repo: patch.RepoId, number: u64, p: patch.Pull, mut v: ui.View<Do>) needs { Pictures, Targets } {
     if p.check == .None && p.check_runs == 0 { return }
-    let (title, state): (str, patch.Check) = if a.store.look(.PullChecks { repo: repo.clone(), number }) is .Some(.Checks { checks, is_cut: false }) {
-        let (good, bad, live, other) = patch.tally_checks(patch.latest_checks(checks))
-        if good + bad + live + other == 0 { return }
-        if bad + live + other == 0 { (patch.plural(good, "check passed", "checks passed"), .Passed) } else { (patch.checks_words(good, bad, live, other), if bad > 0 { .Failed } else if live > 0 { .Running } else { .Passed }) }
+    let (title, state): (str, patch.Check) = if a.store.look(.PullChecks { repo: repo.clone(), number }) is .Some(.Checks { checks, is_cut }) && !checks.is_empty() {
+        let all = patch.checks_state(checks, p.check)
+        let list = patch.counted_checks(checks, all)
+        let (good, bad, live, other) = patch.tally_checks(list)
+        let words = patch.checks_words(good, bad, live, other, 0, patch.count_cancelled(list))
+        let is_explained = patch.has_why(list, all)
+        // Nothing here passes off as good what GitHub says isn't.
+        let state: patch.Check = if bad > 0 || all == .Failed { .Failed } else if live > 0 || all.is_live() { .Running } else { .Passed }
+        let about = if all == .Failed && !is_explained { "GitHub reports failing checks ($words)" } else if all.is_live() && !is_explained { "GitHub reports pending checks ($words)" }
+            else if is_cut { "First ${patch.commas(checks.len())} loaded: $words" } else if bad + live + other == 0 { patch.plural(good, "check passed", "checks passed") } else { words.clone() }
+        (about, state)
     } else {
-        // All of them are too many to look at here.
+        // They didn't load, or not yet.
         (if p.check_runs > 0 { patch.plural(p.check_runs, "check", "checks") } else { "Checks" }, p.check)
     }
     rule(mut v, "r-past", l.border)
@@ -195,13 +206,13 @@ priv fn past_deployments(a: App, l: Look, repo: patch.RepoId, number: u64, p: pa
             icon(mut v, .Server, 20.0, if active > 0 { l.success } else { l.muted })
             v.col("w", ui.Box { gap: 4.0 }) { mut v =>
                 prose(mut v, "t", if active > 0 { "This branch was successfully deployed" } else { "This branch was deployed" }, bold(16.0), l.fg, a.merge_w() - 32.0)
-                say(mut v, if active > 0 { patch.plural(active, "active deployment", "active deployments") } else { "No active deployments" }, regular(14.0), l.muted)
+                say(mut v, if active > 0 { patch.plural(active, "active deployment", "active deployments") } else if p.older_deployments > 0 { "No active deployments among the newest" } else { "No active deployments" }, regular(14.0), l.muted)
             }
         }
         v.row("acts", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 32.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
             if !url.is_empty() { button(mut v, l, "view", .Some(.LinkExternal), "View deployment", .None, .Small, .Link { to: .Web { url: url.clone() } }) }
             button(mut v, l, "fold", .None, if is_open { "Hide environments" } else { "Show environments" }, .None, .Small, .Plain { act: .Flip { key: fold } })
         }
-        if is_open { environments(l, p, mut v) }
+        if is_open { environments(l, p, repo, number, mut v) }
     }
 }

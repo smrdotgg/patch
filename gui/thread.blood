@@ -909,7 +909,7 @@ priv fn commit_event(a: App, l: Look, repo: patch.RepoId, i: u64, c: patch.Commi
             v.describe_click_label(if body_open { "Hide commit description" } else { "Show commit description" })
             v.space()
         }
-        if c.is_verified && !a.is_narrow() { outline_pill(mut v, "verified", "Verified", l.success, l.border) }
+        if !a.is_narrow() { signature_pill(mut v, l, c) }
         if c.check != .None {
             let (sign, ink) = check_sign(l, c.check)
             icon(mut v, sign, 14.0, ink)
@@ -928,6 +928,8 @@ priv fn commit_event(a: App, l: Look, repo: patch.RepoId, i: u64, c: patch.Commi
 priv fn merge_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch.Pull, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let (number, state) = (t.number, t.state)
     let list: Vec<patch.CheckRun> = []
+    // What GitHub makes of all checks. Nothing that is left out or found here makes that better.
+    let state_of_all = p.check
     // With the attempts that others came after.
     let n_loaded: u64 = 0
     let checks_cut = false
@@ -936,7 +938,8 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch
     let known = p.check == .None
     let checks_q = patch.Query.PullChecks { repo: repo.clone(), number }
     if a.store.look(checks_q) is .Some(.Checks { checks: found, is_cut }) {
-        list = patch.latest_checks(found)
+        state_of_all = patch.checks_state(found, p.check)
+        list = patch.counted_checks(found, state_of_all)
         n_loaded = found.len()
         checks_cut = is_cut
         loaded = true
@@ -952,8 +955,9 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch
     }
     let expected = if known { p.expected_checks(list, checks_cut) } else { [] }
     let (good, bad, live, other) = patch.tally_checks(list)
-    let rollup_bad = p.check == .Failed
-    let rollup_live = p.check.is_live()
+    let rollup_bad = state_of_all == .Failed
+    let rollup_live = state_of_all.is_live()
+    let is_explained = patch.has_why(list, state_of_all)
     let is_draft = state == .Draft || p.merge_state == "DRAFT"
     let is_conflicting = p.mergeable == "CONFLICTING" || p.merge_state == "DIRTY"
     let is_behind = !is_draft && !is_conflicting && p.merge_state == "BEHIND"
@@ -962,15 +966,15 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch
     let is_unstable = !is_draft && !is_conflicting && p.merge_state == "UNSTABLE"
     let gray = if l.dark { rgb(0x656C76) } else { rgb(0x59636E) }
     v.row("merge", ui.Box { gap: 16.0, align: .Start }) { mut v =>
-        let is_bad = if loaded { bad > 0 || (checks_cut && rollup_bad) } else { rollup_bad }
-        let is_waiting = if loaded { live > 0 || expected.len() > 0 || (checks_cut && rollup_live) } else { rollup_live || expected.len() > 0 }
+        let is_bad = bad > 0 || rollup_bad
+        let is_waiting = live > 0 || rollup_live || expected.len() > 0
         let fill = if is_draft {
             gray
         } else if is_bad {
             l.danger_fill
         } else if is_waiting || is_behind {
             l.warn
-        } else if is_conflicting || is_blocked || a.is_stacked(repo, t, p) {
+        } else if is_conflicting || is_blocked || p.stack is .Some(_) {
             gray
         } else if is_clean || is_unstable || (p.mergeable == "MERGEABLE" && p.merge_state.is_empty()) {
             l.success_fill
@@ -1031,19 +1035,23 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch
                 } else {
                     (.CheckCircleFill, l.success, "All checks have passed")
                 }
-                let tally = patch.checks_words(good, bad, live, other, expected.len())
+                let tally = patch.checks_words(good, bad, live, other, expected.len(), patch.count_cancelled(list))
                 let about = if checks_cut {
                     if list.len() == 0 {
                         if rollup_bad { "GitHub reports failing checks, but check details are incomplete." }
                         else if rollup_live { "GitHub reports checks still in progress, and check details are incomplete." }
                         else { "Only a partial list of checks was loaded." }
-                    } else if rollup_bad && bad == 0 {
+                    } else if rollup_bad && !is_explained {
                         "GitHub reports failing checks beyond the first $n_loaded loaded ($tally)."
-                    } else if rollup_live && live == 0 {
+                    } else if rollup_live && !is_explained {
                         "GitHub reports pending checks beyond the first $n_loaded loaded ($tally)."
                     } else {
                         "First $n_loaded loaded: $tally"
                     }
+                } else if rollup_bad && !is_explained {
+                    "GitHub reports failing checks that aren’t listed here ($tally)."
+                } else if rollup_live && !is_explained {
+                    "GitHub reports pending checks that aren’t listed here ($tally)."
                 } else {
                     tally
                 }
@@ -1073,7 +1081,7 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch
             }
             if has_top { rule(mut v, "r2", l.border) }
             stack_part(a, l, repo, t, p, mut v)
-            deployments(l, p, mut v)
+            deployments(l, repo, number, p, mut v)
             if is_draft {
                 let draft_about = if is_conflicting { "This branch also has conflicts that must be resolved." } else { "Draft pull requests cannot be merged." }
                 merge_row(mut v, l, "m", .GitPullRequestDraft, l.muted, "This pull request is still a work in progress", draft_about)
@@ -1121,7 +1129,7 @@ priv fn merge_box(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch
             } else if is_behind {
                 merge_row(mut v, l, "m", .Alert, l.warn, "This branch is out-of-date with the base branch", "Update the branch with the latest changes from ${p.base} before merging.")
             } else if is_unstable || is_clean || p.mergeable == "MERGEABLE" && p.merge_state != "UNKNOWN" {
-                let words = ready_words(p, if bad == 0 && rollup_bad { 1 } else { bad }, if live == 0 && rollup_live { 1 } else { live }, a.is_stack_clear(repo, t, p), a.is_stacked(repo, t, p))
+                let words = ready_words(p, if bad == 0 && rollup_bad { 1 } else { bad }, if live == 0 && rollup_live { 1 } else { live })
                 merge_row(mut v, l, "m", if is_unstable { .Alert } else { .CheckCircleFill }, if is_unstable { l.warn } else { l.success }, "No conflicts with the base branch", words)
             } else {
                 merge_row(mut v, l, "m", .DotFill, l.muted, "GitHub is still checking whether this can merge", "")
@@ -1223,7 +1231,10 @@ priv fn thread_side(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, side_w
     if t.pull is .Some(_) {
         side_pick(a, l, repo, t, .Reviewers, "Find someone…", false, mut v) { mut v =>
             let list = a.shown_reviewers(repo, t)
-            if list.len() == 0 { say(mut v, "No reviews", regular(12.0), l.muted) }
+            let named: u64 = 0
+            for r in list { if r.state is .None { named += 1 } }
+            let hidden = if t.pull is .Some(p) { p.hidden_words(named) } else { "" }
+            if list.len() == 0 && hidden.is_empty() { say(mut v, "No reviews", regular(12.0), l.muted) }
             let can_ask = can_pick(t, .Reviewers) && !a.is_archived(repo) && a.changing(repo, t.number, .Reviewers) is .None
             for r in list {
                 v.row(if r.team.is_empty() { r.who.login } else { r.key() }, ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -1240,6 +1251,13 @@ priv fn thread_side(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, side_w
                         .None => (.DotFill, l.warn)
                     }
                     icon(mut v, sign, 16.0, ink)
+                }
+            }
+            if !hidden.is_empty() {
+                v.row("hidden", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    icon(mut v, .Person, 16.0, l.muted)
+                    line(mut v, "n", hidden, regular(12.0), l.muted, .Fill)
+                    icon(mut v, .DotFill, 16.0, l.warn)
                 }
             }
         }
@@ -1409,6 +1427,7 @@ priv fn pick_rows(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, part: Th
     match part {
         .Reviewers | .Assignees => {
             let first = if part == .Assignees { t.assignees.clone() } else if t.pull is .Some(p) { [r.who.clone() for r in p.reviewers if r.state is .None && r.who.kind != .Name] } else { [] }
+            if part == .Assignees && on.len() >= patch.MAX_ASSIGNEES { prose(mut v, "full", "GitHub assigns up to ${patch.MAX_ASSIGNEES} people. Remove someone to add another.", regular(12.0), l.muted) }
             let all = first.clone()
             for x in meta.assignees { if !first.any({ y => y.login == x.login }) { all.push(x.clone()) } }
             for x in all {
@@ -1434,6 +1453,11 @@ priv fn pick_rows(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, part: Th
                     }
                     n += 1
                 }
+                let teams_q = patch.Query.FindMeta { repo: repo.clone(), kind: .Teams, words: "" }
+                // GitHub says of a repository whose teams the person may not see that it isn't there.
+                let why = if a.store.error(teams_q) is .Some(e) { "Couldn’t load teams. ${if e is .NotFound { "You may not have permission to see this repository’s teams." } else { e.message() }}" }
+                    else if meta.cut.contains(.Teams) { "Only the first ${meta.teams.len()} teams are listed." } else { "" }
+                if !why.is_empty() { prose(mut v, "no-teams", why, regular(12.0), l.muted); n += 1 }
             }
         }
         .Labels => {

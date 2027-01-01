@@ -30,6 +30,7 @@ priv fn read_issue_meta(v: std.json.Value) -> IssueMeta {
         closed_milestones: each(v, "closedMilestones.nodes") { m => read_milestone_ref(m) },
         types: read_issue_types(v),
         cut: read_meta_cuts(v),
+        has_more_closed: has_more(v, "closedMilestones"),
     }
 }
 
@@ -44,19 +45,18 @@ priv fn read_milestone_ref(m: std.json.Value) -> MilestoneRef {
 priv fn read_meta_cuts(v: std.json.Value) -> Vec<MetaKind> {
     let out: Vec<MetaKind> = []
     for (kind, name) in [(MetaKind.Labels, "labels"), (.People, "assignableUsers"), (.Milestones, "milestones")] {
-        if flag(v, "$name.pageInfo.hasNextPage") || count(v, "$name.totalCount") > size(v, "$name.nodes") { out.push(kind) }
+        if has_more(v, name) { out.push(kind) }
     }
     out
 }
 
-/// The teams of the organization that `v` is. An account of a person has none, and GitHub leaves out what the
-/// person may not see.
-priv fn read_teams(v: std.json.Value) -> IssueMeta {
-    IssueMeta {
-        has_issues: false, can_triage: false, labels: [], assignees: [],
-        teams: [x.clone() for x in each(v, "teams.nodes", { t => Team { slug: text(t, "slug"), name: either(text(t, "name"), text(t, "slug")), avatar: text(t, "avatarUrl"), about: text(t, "description") } }) if !x.slug.is_empty()],
-        cut: if flag(v, "teams.pageInfo.hasNextPage") || count(v, "teams.totalCount") > size(v, "teams.nodes") { [.Teams] } else { [] },
-    }
+/// Whether GitHub has more of a list than it gave.
+priv fn has_more(v: std.json.Value, name: str) -> bool { flag(v, "$name.pageInfo.hasNextPage") || count(v, "$name.totalCount") > size(v, "$name.nodes") }
+
+/// A team that has access to a repository.
+priv fn read_team(t: std.json.Value) -> Team {
+    let id = count(t, "id")
+    Team { slug: text(t, "slug"), name: either(text(t, "name"), text(t, "slug")), avatar: if id == 0 { "" } else { "https://avatars.githubusercontent.com/t/$id?s=80" }, about: text(t, "description") }
 }
 
 priv fn read_license_label(spdx: str, name: str) -> str {
@@ -362,7 +362,8 @@ priv fn read_commit(v: std.json.Value) -> Commit {
         author, authors,
         at: epoch(text(v, "committedDate")), check: Check.read(text(v, "statusCheckRollup.state"), ""),
         parents: each(v, "parents.nodes") { p => text(p, "oid") },
-        is_verified: flag(v, "signature.isValid"),
+        // GitHub's pages also have "Partially verified", which its API doesn't tell.
+        is_verified: flag(v, "signature.isValid"), is_signed: has(v, "signature") && text(v, "signature.state") != "UNSIGNED",
         committer: read_committer(v), is_own: !has(v, "authoredByCommitter") || flag(v, "authoredByCommitter"),
         rollup: read_rollup(v, "statusCheckRollup.contexts"),
     }
@@ -849,7 +850,7 @@ priv fn read_rules(v: std.json.Value, mut t: Thread) {
     t.pull = .Some(move p)
 }
 
-/// The deployments of a commit, which GitHub gives from the oldest. An environment that had several shows the last.
+/// The deployments of a commit, which GitHub gives from the newest. An environment that had several shows the last.
 priv fn read_deployments(v: std.json.Value) -> Vec<DeploymentInfo> {
     let all = each(v, "commit.deployments.nodes") { d =>
         DeploymentInfo {
@@ -860,10 +861,7 @@ priv fn read_deployments(v: std.json.Value) -> Vec<DeploymentInfo> {
     }
     let out: Vec<DeploymentInfo> = []
     let seen: Set<str> = Set.new()
-    for i in 0..all.len() {
-        let d = all[all.len() - 1 - i]
-        if seen.insert(d.environment.clone()) { out.push(d.clone()) }
-    }
+    for d in move all { if seen.insert(d.environment.clone()) { out.push(move d) } }
     out
 }
 
@@ -972,9 +970,13 @@ priv fn read_pull(v: std.json.Value) -> Pull {
         (Check.read(text(n, "commit.statusCheckRollup.state"), ""), count(n, "commit.statusCheckRollup.contexts.checkRunCount"))
     }) { check = c.0; check_runs = c.1 }
     let deployments: Vec<DeploymentInfo> = []
-    for list in each(v, "last.nodes", { n => read_deployments(n) }) { deployments = list.clone() }
+    let older: u64 = 0
+    for x in each(v, "last.nodes", { n => (read_deployments(n), count(n, "commit.deployments.totalCount"), size(n, "commit.deployments.nodes")) }) {
+        deployments = x.0.clone()
+        older = if x.1 > x.2 { x.1 - x.2 } else { 0 }
+    }
     let reviewers: Vec<Reviewer> = each(v, "latestReviews.nodes") { r =>
-        Reviewer { who: read_actor(r, "author"), state: .Some(read_review_state(text(r, "state"))) }
+        Reviewer { who: read_actor(r, "author"), state: .Some(read_review_state(text(r, "state"))), is_writer: read_writer(r) }
     }
     let asked = each(v, "reviewRequests.nodes") { r =>
         let login = text(r, "requestedReviewer.login")
@@ -986,13 +988,15 @@ priv fn read_pull(v: std.json.Value) -> Pull {
                 login: either(login, team_name),
                 avatar,
                 name: if login.is_empty() { "" } else { user_name },
-                kind: if login.is_empty() { .Name } else { .Account },
+                kind: if login.is_empty() { .Name } else if text(r, "requestedReviewer.__typename") == "Bot" { .Bot } else { .Account },
             },
             state: .None, team: if login.is_empty() { text(r, "requestedReviewer.teamSlug") } else { "" },
         }
     }
-    // GitHub leaves out the names of teams this account can't see.
-    for r in move asked { if !r.who.login.is_empty() { reviewers.push(move r) } }
+    // GitHub leaves out who was asked where this account can't see them, as with a team of an organization it isn't in.
+    let named: u64 = 0
+    for r in move asked { if !r.who.login.is_empty() { named += 1; reviewers.push(move r) } }
+    let asked_n = std.num.max(count(v, "reviewRequests.totalCount"), size(v, "reviewRequests.nodes"))
     let head_exists = match v.get_view("headRef") {
         .Some(hr) => !hr.is_null()
         .None => true
@@ -1023,14 +1027,19 @@ priv fn read_pull(v: std.json.Value) -> Pull {
         can_rebase: flag(v, "canBeRebased"),
         merge_title: text(v, "mergeHeadline"), merge_message: text(v, "mergeBody"),
         squash_title: text(v, "squashHeadline"), squash_message: text(v, "squashBody"),
-        deployments,
+        deployments, older_deployments: older,
+        hidden_requests: asked_n - named,
         stack: read_stack_place(v),
         opinions: [x.clone() for x in each(v, "latestOpinionatedReviews.nodes", { r =>
-            Reviewer { who: read_actor(r, "author"), state: .Some(read_review_state(text(r, "state"))), is_writer: !has(r, "authorCanPushToRepository") || flag(r, "authorCanPushToRepository") }
+            Reviewer { who: read_actor(r, "author"), state: .Some(read_review_state(text(r, "state"))), is_writer: read_writer(r) }
         }) if x.state is .Some(.Approved | .ChangesRequested)],
+        has_more_opinions: count(v, "latestOpinionatedReviews.totalCount") > size(v, "latestOpinionatedReviews.nodes"),
         revert_url: text(v, "revertUrl"),
     }
 }
+
+/// Whether the author of a review may write to the repository, if GitHub says so.
+priv fn read_writer(r: std.json.Value) -> Option<bool> { if has(r, "authorCanPushToRepository") { .Some(flag(r, "authorCanPushToRepository")) } else { .None } }
 
 priv fn read_stack_place(v: std.json.Value) -> Option<StackPlace> {
     let number = count(v, "stack.number")
@@ -1535,7 +1544,7 @@ priv fn read_check(v: std.json.Value) -> CheckRun {
     if text(v, "__typename") == "StatusContext" {
         return CheckRun {
             name: text(v, "context"), group: "", check: Check.read(text(v, "state"), ""), about: text(v, "description"),
-            started: 0, ended: 0, run: 0, job: 0, url: text(v, "targetUrl"), required, required_known, is_status: true, event: "",
+            started: 0, ended: 0, run: 0, job: 0, url: text(v, "targetUrl"), required, required_known, is_status: true, event: "", id: text(v, "id"),
         }
     }
     let run = count(v, "checkSuite.workflowRun.databaseId")
@@ -1545,26 +1554,43 @@ priv fn read_check(v: std.json.Value) -> CheckRun {
         started: epoch(text(v, "startedAt")), ended: epoch(text(v, "completedAt")), run, job: if run == 0 { 0 } else { count(v, "databaseId") },
         url: text(v, "detailsUrl"), required, required_known, is_status: false,
         event: text(v, "checkSuite.workflowRun.event"),
-        workflow: count(v, "checkSuite.workflowRun.workflow.databaseId"), notes: count(v, "annotations.totalCount"),
+        workflow: count(v, "checkSuite.workflowRun.workflow.databaseId"), notes: count(v, "annotations.totalCount"), id: text(v, "id"),
     }
 }
 
 /// Adds a page of a commit's checks to those before it, and says where the next page starts. `v` is the commit.
 priv fn read_checks_page(v: std.json.Value, sha: str, mut out: Vec<CheckRun>) -> str {
     let .Some(list) = at(v, "statusCheckRollup.contexts") else { return "" }
-    for one in move each(list, "nodes", { x => read_check(x) }) { out.push(move one) }
-    if !flag(list, "pageInfo.hasNextPage") { return "" }
-    let after = text(list, "pageInfo.endCursor")
+    join_checks(mut out, each(list, "nodes") { x => read_check(x) })
+    for c in mut out { if c.onward is .Some(_) { c.onward = .None } }
+    let after = if flag(list, "pageInfo.hasNextPage") { text(list, "pageInfo.endCursor") } else { "" }
     let n = out.len()
     if n > 0 {
-        let onward = Onward { sha: either(text(v, "oid"), sha), after: after.clone(), rollup: read_rollup(list, "") }
+        let onward = Onward { sha: either(text(v, "oid"), sha), after: after.clone(), rollup: read_rollup(list, ""), state: Check.read(text(v, "statusCheckRollup.state"), "") }
         out[n - 1].onward = .Some(move onward)
     }
     after
 }
 
-/// Takes the cuts out of a list that has more behind them.
-priv fn forget_cuts(mut list: Vec<CheckRun>) { for c in mut list { if c.onward is .Some(_) { c.onward = .None } } }
+/// Adds checks to others of the same commit. One that is there already, as when the pages of a list moved meanwhile, is
+/// replaced by how it is now.
+pub fn join_checks(mut out: Vec<CheckRun>, more: Vec<CheckRun>) {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..out.len() { let key = out[i].identity(); if !key.is_empty() { at.insert(key, i) } }
+    for c in more {
+        let key = c.identity()
+        if !key.is_empty() && at.lookup(key) is .Some(i) { out[i] = c.clone(); continue }
+        if !key.is_empty() { at.insert(key, out.len()) }
+        out.push(c.clone())
+    }
+}
+
+/// What stays the same about a check while it runs, or empty where GitHub gave nothing like that. A status is replaced by
+/// another one of its name.
+priv fn CheckRun.identity(c: CheckRun) -> str {
+    if c.is_status { return "status\n${c.name}" }
+    if !c.id.is_empty() { c.id.clone() } else if c.job > 0 { "job\n${c.job}" } else { "" }
+}
 
 priv fn workflow_file(path: str) -> str {
     let i = path.len()
@@ -1598,7 +1624,7 @@ priv fn read_job(v: std.json.Value) -> Job {
             number: count(s, "number"), name: text(s, "name"), check: Check.read(text(s, "status"), text(s, "conclusion")),
             started: epoch(text(s, "started_at")), ended: epoch(text(s, "completed_at")),
         } },
-        runner: text(v, "runner_name"),
+        runner: text(v, "runner_name"), run: count(v, "run_id"), workflow: text(v, "workflow_name"), sha: text(v, "head_sha"),
     }
 }
 
