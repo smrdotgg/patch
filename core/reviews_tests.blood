@@ -156,17 +156,28 @@ test "a review with comments is sent without words, and is thrown away" {
     assert none.len() == 0 && no is .Err(_)
 }
 
+fn own_of(said: str) -> Result<patch.Answer, patch.ApiError> {
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<patch.Answer, patch.ApiError> = provide { Hub(sent, [("pullRequest(number:7)", said.clone())]) } { try (patch.Query.OwnReview { repo: repo(), number: 7, viewer: "mona" }).run() }
+    let _ = std.sync.Channel.into_vec(move sent)
+    move got
+}
 test "the review that is being written and the last one sent are the person's own" {
     let sent = std.sync.Channel.new<str>(4)
-    let said = "{\"data\":{\"repository\":{\"pullRequest\":{\"viewerCanApplySuggestion\":true,\"pending\":{\"nodes\":[{\"id\":\"PRR_5\",\"viewerDidAuthor\":true,\"commit\":{\"oid\":\"c2\"},\"comments\":{\"totalCount\":3}}]},\"sent\":{\"nodes\":[{\"submittedAt\":\"2026-01-02T00:00:00Z\",\"commit\":{\"oid\":\"c0\"}},{\"submittedAt\":\"2026-03-01T00:00:00Z\",\"commit\":{\"oid\":\"c1\"}},{\"submittedAt\":\"2026-02-01T00:00:00Z\",\"commit\":{\"oid\":\"c2\"}},{\"submittedAt\":\"2026-04-01T00:00:00Z\",\"commit\":null}]}}}}}"
+    let said = "{\"data\":{\"repository\":{\"pullRequest\":{\"viewerCanApplySuggestion\":true,\"pending\":{\"nodes\":[{\"id\":\"PRR_5\",\"viewerDidAuthor\":true,\"commit\":{\"oid\":\"c2\"},\"comments\":{\"totalCount\":3}}]},\"sent\":{\"nodes\":[{\"submittedAt\":\"2026-01-02T00:00:00Z\",\"commit\":{\"oid\":\"c0\"}},{\"submittedAt\":\"2026-03-01T00:00:00Z\",\"commit\":{\"oid\":\"c1\"}},{\"submittedAt\":\"2026-02-01T00:00:00Z\",\"commit\":{\"oid\":\"c2\"}},{\"submittedAt\":\"2026-01-15T00:00:00Z\",\"commit\":null}]}}}}}"
     let q = patch.Query.OwnReview { repo: repo(), number: 7, viewer: "mona" }
-    let got: Result<patch.Answer, patch.ApiError> = provide { Hub(sent, [("pullRequest(number:7)", said)]) } { try q.run() }
+    let got: Result<patch.Answer, patch.ApiError> = provide { Hub(sent, [("pullRequest(number:7)", said.clone())]) } { try q.run() }
     let asked = std.sync.Channel.into_vec(move sent)
     // GitHub picks out their reviews, so that no number of other people's can push them out of the list.
     assert asked.len() == 1 && asked[0].contains("sent:reviews(author:$$viewer,last:50") && asked[0].contains("viewer=mona")
     let .Ok(answer) = got else { assert false; return }
     let .OwnReview { review } = answer else { assert false; return }
     assert review == patch.OwnReview { pending: patch.PendingReview { id: "PRR_5", oid: "c2", comments: 3 }, last_oid: "c1", can_suggest: true }
+    // The last one is the last one, also when its commit is gone. What changed since an older one isn't what is asked.
+    let lost = own_of(said.replace("2026-01-15", "2026-04-01"))
+    assert lost is .Ok(.OwnReview { review: r }) && r.last_oid == "" && r.is_last_lost
+    let none = own_of("{\"data\":{\"repository\":{\"pullRequest\":{\"pending\":{\"nodes\":[]},\"sent\":{\"nodes\":[]}}}}}")
+    assert none is .Ok(.OwnReview { review: r }) && r == patch.OwnReview {}
 
     // Until it is known who is signed in nobody can say, and not knowing isn't the same as there being none.
     let s = patch.Store.new()
@@ -185,9 +196,46 @@ test "the review that is being written and the last one sent are the person's ow
     s.count_pending(repo(), 7)
     assert s.own_review(repo(), 7) is .Some(r) && r.pending.comments == 4
     s.set_pending(repo(), 7, .None)
-    assert s.own_review(repo(), 7) is .Some(r) && r.pending.id.is_empty() && r.last_oid == "c1" && s.draft(repo(), 7) == .Absent
+    assert s.own_review(repo(), 7) is .Some(r) && r.pending.id.is_empty() && r.last_oid == "c1" && s.last_draft(repo(), 7) == .Absent
     s.count_pending(repo(), 7)
     assert s.own_review(repo(), 7) is .Some(r) && r.pending.comments == 0
+}
+
+test "what was known of the review isn't trusted while GitHub is asked again" {
+    let s = patch.Store.new()
+    let q = patch.Query.OwnReview { repo: repo(), number: 7, viewer: "mona" }
+    s.sync([.Me, q.clone()], 1, 0)
+    let _ = s.take_jobs()
+    let _ = s.land(patch.Landed { key: patch.Query.Me.key(), result: .Ok(.Me { me: patch.Actor { login: "mona", ..patch.Actor.nobody() } }) }, 0)
+    let _ = s.land(patch.Landed { key: q.key(), result: .Ok(.OwnReview { review: patch.OwnReview { last_oid: "", is_last_lost: true } }) }, 0)
+    assert s.draft(repo(), 7) == .Absent && s.is_settled(q)
+    // Asked again, as it is on every visit once it is old enough, and by hand.
+    s.refresh([q.clone()], 2, 0)
+    assert s.draft(repo(), 7) == .Loading && s.last_draft(repo(), 7) == .Absent && !s.is_settled(q)
+    let _ = s.take_jobs()
+    let _ = s.land(patch.Landed { key: q.key(), result: .Err(.NotFound) }, 0)
+    assert s.draft(repo(), 7) == .Failed { error: .NotFound } && s.last_draft(repo(), 7) == .Absent && !s.is_settled(q)
+    s.refresh([q.clone()], 3, 0)
+    assert s.draft(repo(), 7) == .Loading
+    let _ = s.take_jobs()
+    let _ = s.land(patch.Landed { key: q.key(), result: .Ok(.OwnReview { review: patch.OwnReview { pending: patch.PendingReview { id: "PRR_5", oid: "c2", comments: 1 }, is_last_lost: true } }) }, 0)
+    assert s.draft(repo(), 7) == .Present { id: "PRR_5", oid: "c2" }
+    // What is out of date is so before it is asked for again, and that keeps what else was known.
+    s.set_pending(repo(), 7, .None)
+    assert s.draft(repo(), 7) == .Loading && s.last_draft(repo(), 7) == .Absent && s.own_review(repo(), 7) is .Some(r) && r.is_last_lost
+}
+
+fn compares(from: str) -> bool { (patch.Page.Thread { repo: repo(), number: 7, tab: .Files, commit: "$from..${"b".repeat(40)}" }).wants(patch.Store.new()).any { q => q.key().starts_with("compare") } }
+test "a range from a commit that is gone asks for nothing" {
+    assert compares("a".repeat(40)) && !compares(patch.NO_COMMIT)
+}
+
+fn file(status: patch.FileStatus, url: str) -> patch.FileDiff { patch.FileDiff { path: "a", old_path: "", status, additions: 0, deletions: 0, rows: [], note: "", blob_url: url.clone() } }
+test "the files of a pull request say which commit they are of" {
+    let at = "https://github.com/blob/blob/blob"
+    assert patch.files_commit([]) == "" && patch.files_commit([file(.Modified, "")]) == ""
+    assert patch.files_commit([file(.Removed, "$at/base/a"), file(.Modified, ""), file(.Added, "$at/head/src%2Fblob%2Fa")]) == "head"
+    assert patch.files_commit([file(.Removed, "$at/base/a")]) == ""
 }
 
 /// A comment that suggests `blocks`, as GitHub makes HTML of it.

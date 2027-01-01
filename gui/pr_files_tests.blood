@@ -261,6 +261,48 @@ test "nothing is sent until it is known whether there is a review" {
     }
 }
 
+test "nothing is sent by what was known before GitHub was asked again" {
+    provide { ui.WindowHost } {
+        for failed in [false, true] {
+            let b = open()
+            b.add("one.rs", 2)
+            b.write(.LineNote, "First")
+            b.click("$INLINE/acts/Reply")
+            b.write(.TalkReply, "As you say")
+            b.act(.Pop { menu: .Review })
+            b.write(.Review, "I looked")
+            assert b.d.a.is_review_ready()
+            // They began a review in the browser meanwhile.
+            b.act(.Refresh)
+            assert b.asks("own-review") && b.d.a.last_draft_here() == .Absent && b.says("Checking for a pending review…")
+            if failed { b.learn_of(.Err(.Refused { why: "Not today." })); assert b.says("Couldn't check for a pending review") && b.has("$NOTE/end/Retry") && b.has("$PANEL/unknown/retry") }
+            for target in [patch_gui.PadTarget.LineNote, .TalkReply] { for how in [patch_gui.SendAs.Now, .InReview] { b.act(.SendNote { target, how }) } }
+            b.act(.SubmitReview)
+            assert b.d.a.errands.len() == 0 && !b.d.a.is_review_ready()
+            if failed { b.click("$PANEL/unknown/retry"); assert b.asks("own-review") }
+            b.learn(begun(2))
+            b.act(.SendNote { target: .LineNote })
+            assert b.d.a.errands.len() == 0 && b.says(patch_gui.REVIEW_CHANGED)
+            b.act(.SendNote { target: .LineNote })
+            let all = b.serve()
+            assert all.len() == 2 && sent(all[1], "input.pullRequestReviewId") == "PRR_5"
+            // Nothing changed after all: it is sent as it was meant.
+            let b = open()
+            b.add("one.rs", 2)
+            b.write(.LineNote, "First")
+            b.act(.Refresh)
+            b.load()
+            b.click("$NOTE/end/Send")
+            assert b.d.a.errands.len() == 1
+        }
+        // The buttons of a review that is there don't come and go.
+        let b = open(Want { own: begun(2) })
+        b.add("one.rs", 2)
+        b.act(.Refresh)
+        assert b.d.a.draft_here() == .Loading && b.says("Add review comment") && !b.says("Add single comment")
+    }
+}
+
 test "the panel of a review that opened too early knows the commit that it was begun at" {
     provide { ui.WindowHost } {
         let b = open(Want { deaf: "own-review" })
@@ -380,6 +422,68 @@ test "a new comment on a line isn't sent for other commits than those that were 
     }
 }
 
+/// The files as GitHub says that they are at `oid`, unless it doesn't.
+fn files_at(oid: str, says_oid: bool = true) -> Vec<patch.FileDiff> { [patch.FileDiff { blob_url: if says_oid { "https://github.com/a/b/blob/$oid/${f.path}" } else { "" }, ..f.clone() } for f in files()] }
+/// The files load, or don't.
+fn Bench.refile(mut b: Bench, files: Option<Vec<patch.FileDiff>>) needs { ui.WindowHost } {
+    let _ = b.d.a.store.take_jobs()
+    b.d.a.land(patch.Landed { key: patch.Query.PullFiles { repo: repo(), number: 7, page: 1 }.key(), result: if files is .Some(x) { .Ok(.Files { files: x.clone() }) } else { .Err(.Refused { why: "Not today." }) }, gen: b.d.a.store.account_gen })
+    b.draw()
+}
+
+test "a comment isn't taken to new commits whose files couldn't be loaded" {
+    provide { ui.WindowHost } {
+        for how in [patch_gui.SendAs.Now, .InReview] { for says_oid in [false, true] {
+            let b = open(Want { files: .Some(files_at(HEAD, says_oid)) })
+            b.add("one.rs", 2)
+            b.write(.LineNote, "First")
+            b.push(NEWER)
+            b.refile(.None)
+            // The old lines are all that there is to see, however often it is tried.
+            assert b.has(ONE)
+            for _ in 0..3 { b.act(.SendNote { target: .LineNote, how }) }
+            assert b.d.a.errands.len() == 0 && b.says(patch_gui.FILES_OLD) && b.words(.LineNote) == "First"
+            b.act(.Refresh)
+            b.act(.SendNote { target: .LineNote, how })
+            assert b.d.a.errands.len() == 0
+            b.all = files_at(NEWER, says_oid)
+            b.load()
+            // They still have to hear that the lines are others now.
+            b.act(.SendNote { target: .LineNote, how })
+            assert b.d.a.errands.len() == 0 && b.says(patch.NEW_COMMITS)
+            b.act(.SendNote { target: .LineNote, how })
+            let all = b.serve("moved")
+            assert all.len() == 2 && sent(all[1], "commitOID") == NEWER
+            // One that is begun on the old lines is no better.
+            let b = open(Want { files: .Some(files_at(HEAD, says_oid)) })
+            b.push(NEWER)
+            b.refile(.None)
+            b.add("one.rs", 2)
+            b.write(.LineNote, "First")
+            for _ in 0..3 { b.act(.SendNote { target: .LineNote, how }) }
+            assert b.d.a.errands.len() == 0 && b.says(patch_gui.FILES_OLD)
+        } }
+    }
+}
+
+test "a comment isn't taken to new commits by the files of others" {
+    provide { ui.WindowHost } {
+        let b = open(Want { files: .Some(files_at(HEAD)) })
+        b.add("one.rs", 2)
+        b.write(.LineNote, "First")
+        b.push(NEWER)
+        // GitHub answered with what it still had.
+        b.refile(.Some(files_at(HEAD)))
+        for _ in 0..3 { b.act(.SendNote { target: .LineNote }) }
+        assert b.d.a.errands.len() == 0 && b.says(patch.NEW_COMMITS) && b.asks("files1 ")
+        b.refile(.Some(files_at(NEWER)))
+        b.all = files_at(NEWER)
+        b.load()
+        b.act(.SendNote { target: .LineNote })
+        assert b.d.a.errands.len() == 1
+    }
+}
+
 // What isn't shown.
 
 /// Ways to hide the conversation on the first file, each with the way back.
@@ -415,6 +519,41 @@ test "what is being changed isn't sent once it is hidden" {
             b.act(.Suggest { act: .Commit })
             assert unless(b.d.a.errands.len() == 0, "suggestion $i") == ""
         }
+    }
+}
+
+test "a suggestion in the batch isn't committed while it is hidden" {
+    provide { ui.WindowHost } {
+        for i in 0..5 {
+            let b = open(Want { own: may(), talks: .Some(ideas()) })
+            b.click("$SUGGEST/s0/Batch")
+            b.click("$TWO/talk1/w/talk/b0/suggest/s0/Batch")
+            assert b.says("2 suggestions in batch")
+            hide(mut b, i, true)
+            // Hiding all conversations hides both.
+            let left: u64 = if i == 1 { 0 } else { 1 }
+            assert unless(b.says("${patch.plural(left, "suggestion", "suggestions")} in batch · ${2 - left} hidden, not included") && b.d.a.batch().len() == left, "bar $i") == ""
+            b.click("diffs/batch/h/Commit")
+            assert unless(b.d.a.suggest.seen.len() == left && b.d.a.suggest.is_open == (left > 0), "opened $i") == ""
+            b.act(.Suggest { act: .Close })
+            hide(mut b, i, false)
+            assert unless(b.says("2 suggestions in batch") && b.d.a.batch().len() == 2, "back $i") == ""
+            // One that is hidden after the message was begun is left out only once they know, and doesn't come back by itself.
+            b.click("diffs/batch/h/Commit")
+            hide(mut b, i, true)
+            b.act(.Suggest { act: .Commit })
+            assert unless(b.d.a.errands.len() == 0 && b.says(patch_gui.OTHER_SUGGESTIONS) && b.d.a.suggest.seen.len() == left, "commit $i") == ""
+            hide(mut b, i, false)
+            b.act(.Suggest { act: .Commit })
+            assert unless(b.d.a.errands.len() == 0, "commit $i again") == ""
+        }
+        // The list of conversations shows it as well as the diff does.
+        let b = open(Want { own: may(), talks: .Some(ideas()) })
+        b.click("$SUGGEST/s0/Batch")
+        b.act(.Type { field: .DiffFilter, text: "two" })
+        b.act(.Flip { key: "files-talks/a/b/7" })
+        b.act(.Flip { key: "files-talk-item/0" })
+        assert b.says("1 suggestion in batch") && b.d.a.batch().len() == 1
     }
 }
 
@@ -831,6 +970,26 @@ test "a branch that was rewritten doesn't say what changed since the last review
         b.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Files, commit: "${SHAS[1]}..$HEAD" } })
         b.load()
         assert b.says("These commits don't follow one another") && !b.has(TWO)
+    }
+}
+
+test "the last review is the last one, also when its commit is gone" {
+    provide { ui.WindowHost } {
+        for w in [420.0f32, 1400.0] {
+            let b = open(Want { w: w, own: patch.OwnReview { is_last_lost: true } })
+            let at = if w < 1000.0 { "$BAR/a" } else { BAR }
+            b.click("$at/commits/pick")
+            b.load()
+            b.asked.clear()
+            b.click("$at/commits/menu/list/since")
+            b.load()
+            assert b.d.a.page == .Thread { repo: repo(), number: 7, tab: .Files, commit: "${patch.NO_COMMIT}..$HEAD" } && !b.asked.any { k => k.starts_with("compare") }
+            assert b.says("This branch was rewritten since your last review") && b.says("The commit that you reviewed is gone, so there is no telling what changed since then.")
+            assert b.says(if w < 1000.0 { "Rewritten" } else { "Rewritten since your review" }) && !b.says("Changes since your last review") && !b.has(TWO) && !b.has("diffs/scope") && !b.has("diffs/changed")
+            b.click("diffs/apart/acts/all")
+            b.load()
+            assert b.d.a.page == .Thread { repo: repo(), number: 7, tab: .Files } && b.has(ONE)
+        }
     }
 }
 

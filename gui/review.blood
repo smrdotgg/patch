@@ -149,6 +149,9 @@ pub fn is_draft_known(d: patch.Draft) -> bool { d is .Absent | .Present { .. } }
 /// The review of the pull request on this page that isn't sent yet.
 pub fn App.draft_here(a: App) -> patch.Draft { if a.page is .Thread { repo, number, .. } { a.store.draft(repo, number) } else { .Loading } }
 
+/// The same as GitHub last said, which may not be so any more.
+pub fn App.last_draft_here(a: App) -> patch.Draft { if a.page is .Thread { repo, number, .. } { a.store.last_draft(repo, number) } else { .Loading } }
+
 /// The commit that a review is about: the one it was begun at, until the person took a newer one for it.
 priv fn App.oid_of(a: App, d: patch.Draft, head: str) -> str {
     if d is .Present { id, oid } && !oid.is_empty() && a.notes.taken != "$id $head" { oid.clone() } else { head.clone() }
@@ -181,10 +184,11 @@ pub fn App.meet_draft(mut a: App) {
 /// Keeps what came of something that the person did to the review that isn't sent yet. What is being written here goes on
 /// with that, as they know of it.
 priv fn App.keep_pending(mut a: App, at: Place, pending: Option<patch.PendingReview>) {
-    let was = a.store.draft(at.repo, at.number)
+    // GitHub is asked again after this, but what it just said is what they know.
+    let was = a.store.last_draft(at.repo, at.number)
     a.store.set_pending(at.repo, at.number, pending)
     if !(a.notes.repo is .Some(r) && r == at.repo && a.notes.number == at.number) { return }
-    let now = a.store.draft(at.repo, at.number)
+    let now = a.store.last_draft(at.repo, at.number)
     if a.notes.reply.draft == was { a.notes.reply.draft = now.clone() }
     if a.notes.line.draft == was { a.notes.line.draft = now.clone() }
     for n in mut a.notes.kept { if n.draft == was { n.draft = now.clone() } }
@@ -400,10 +404,15 @@ pub fn App.send_note(mut a: App, target: PadTarget, how: SendAs = .Now) {
         a.fail_note(target, REVIEW_CHANGED, "$news Nothing was sent yet.")
         return
     }
-    // A line may be somewhere else by now. Whoever was told of that has seen where it is.
+    // A line may be somewhere else by now. Whoever was told of that has seen where it is, once the new lines are here.
     let head = a.head_of(at.repo, at.number)
     if target == .LineNote && n.oid != head {
-        if n.why != patch.NEW_COMMITS || a.is_diff_loading(at) { a.fail_note(target, "Couldn't add your comment", patch.NEW_COMMITS); return }
+        let is_shown = a.is_diff_of(at, n.line.path, head)
+        if n.why != patch.NEW_COMMITS || !is_shown {
+            a.fail_note(target, "Couldn't add your comment", if !is_shown && a.is_diff_failed(at) { FILES_OLD } else { patch.NEW_COMMITS })
+            if !is_shown { a.match_files(at) }
+            return
+        }
         a.bind_note(target, head, draft)
     }
     let n = a.note(target)
@@ -417,12 +426,45 @@ pub fn App.send_note(mut a: App, target: PadTarget, how: SendAs = .Now) {
     a.sent_note(target, errand)
 }
 
-/// Whether the files of the pull request are on their way again, as after a push. Until then they show the old lines.
-priv fn App.is_diff_loading(a: App, at: Place) -> bool {
-    let .Some(t) = a.store.thread(at.repo, at.number) else { return true }
-    let .Some(p) = t.pull else { return true }
-    for page in 1..=patch.file_pages(p) { if a.store.is_loading(.PullFiles { repo: at.repo.clone(), number: at.number, page }) { return true } }
-    false
+pub const FILES_OLD: str = "New commits were pushed, but their changes couldn't be loaded. Refresh the page, then look at them and try again."
+
+/// The questions for the files of a pull request.
+priv fn App.file_queries(a: App, at: Place) -> Vec<patch.Query> {
+    let .Some(t) = a.store.thread(at.repo, at.number) else { return [] }
+    let .Some(p) = t.pull else { return [] }
+    [patch.Query.PullFiles { repo: at.repo.clone(), number: at.number, page } for page in 1..=patch.file_pages(p)]
+}
+
+/// Whether the files of the pull request couldn't be loaded again. Then they show the old lines.
+priv fn App.is_diff_failed(a: App, at: Place) -> bool { a.file_queries(at).any { q => !a.store.is_loading(q) && a.store.refresh_error(q) is .Some(_) } }
+
+/// Asks again for the pull request and its files when both are here but are of different commits, as somebody pushed
+/// between the two answers.
+priv fn App.match_files(mut a: App, at: Place) {
+    let all = a.file_queries(at)
+    if all.any({ q => !a.store.is_settled(q) }) { return }
+    a.store.outdate(.Thread { repo: at.repo.clone(), number: at.number })
+    for q in all { a.store.outdate(q) }
+    a.ask()
+}
+
+/// Whether the files are here as they are at the commit `head`, and so what they show of `path`. They show the old lines
+/// while they are on their way again, as after a push, and go on to when that fails.
+priv fn App.is_diff_of(a: App, at: Place, path: str, head: str) -> bool {
+    let all = a.file_queries(at)
+    !all.any({ q => !a.store.is_settled(q) }) && a.lines_oid(at, path, head) == head
+}
+
+/// The commit that the lines of `path` are shown of, or nothing where that isn't known. GitHub says so for most files. For
+/// the others it is `head` when there is nothing newer to come.
+priv fn App.lines_oid(a: App, at: Place, path: str, head: str) -> str {
+    for q in a.file_queries(at) {
+        let .Some(.Files { files }) = a.store.look(q) else { continue }
+        if !files.any({ f => f.path == path }) { continue }
+        let said = patch.files_commit(files)
+        return if !said.is_empty() { said } else if a.store.is_settled(q) { head.clone() } else { "" }
+    }
+    ""
 }
 
 priv fn App.bind_note(mut a: App, target: PadTarget, oid: str, draft: patch.Draft) {
@@ -480,8 +522,9 @@ pub fn is_line(r: patch.DiffRow, line: u64, is_old: bool) -> bool {
 }
 
 pub fn App.comment_on(mut a: App, line: LineAt) {
-    let oid = a.line_oid()
-    if oid.is_empty() { return }
+    let head = a.line_oid()
+    if head.is_empty() { return }
+    let .Some(at) = a.thread_place() else { return }
     let known = false
     let shut = false
     a.each_diff_file { f => if f.path == line.path { shut = a.is_shut(f); if line.line == 0 { known = true }; for r in f.rows { if is_line(r, line.line, line.is_old) { known = true } } } }
@@ -489,6 +532,8 @@ pub fn App.comment_on(mut a: App, line: LineAt) {
     // A comment on a file is written under its head, which has to be open for that.
     if shut { a.act(.Flip { key: a.file_fold(line.path).0 }) }
     let key = line_key(line)
+    // These may be the lines of an older commit than the last, which then has to be said before it is sent.
+    let oid = a.lines_oid(at, line.path, head)
     a.open_note(.LineNote, key, Note { key: key.clone(), line: line.clone(), oid, draft: a.draft_here() })
 }
 

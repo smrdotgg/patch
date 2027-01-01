@@ -16,8 +16,12 @@ pub struct PendingReview {
 @derive(Eq, Show)
 pub struct OwnReview {
     pub pending: PendingReview = PendingReview {}
-    /// The commit of the last review they sent, or empty.
+    /// The commit of the last review they sent. Empty when they sent none, and when GitHub doesn't have that commit any
+    /// more, which `is_last_lost` tells apart.
     pub last_oid: str = ""
+    /// Whether the last review they sent is of a commit that is gone, as after a force push. An older review says nothing
+    /// of what they saw since.
+    pub is_last_lost: bool = false
     /// Whether they may commit a suggestion to the head branch.
     pub can_suggest: bool = false
 }
@@ -78,7 +82,7 @@ priv fn run_own_review(repo: RepoId, number: u64, viewer: str) -> Answer needs {
     let out = OwnReview { can_suggest: flag(p, "viewerCanApplySuggestion") }
     for x in move each(p, "pending.nodes", { x => if flag(x, "viewerDidAuthor") { read_pending(x) } else { PendingReview {} } }) { if !x.id.is_empty() { out.pending = move x } }
     let latest: i64 = 0
-    for x in each(p, "sent.nodes", { x => (epoch(text(x, "submittedAt")), text(x, "commit.oid")) }) { if !x.1.is_empty() && x.0 >= latest { latest = x.0; out.last_oid = x.1.clone() } }
+    for x in each(p, "sent.nodes", { x => (epoch(text(x, "submittedAt")), text(x, "commit.oid")) }) { if x.0 >= latest { latest = x.0; out.last_oid = x.1.clone(); out.is_last_lost = x.1.is_empty() } }
     .OwnReview { review: out }
 }
 
@@ -179,19 +183,28 @@ pub fn Store.own_review(s: Store, repo: RepoId, number: u64) -> Option<view OwnR
     if a is .OwnReview { review } { .Some(review) } else { .None }
 }
 
-/// The review that the person is writing. Not knowing of one is something else than that there is none.
+/// The review that the person is writing. Not knowing of one is something else than that there is none, and what was so
+/// once isn't known to be so now: while GitHub is asked again, or when that failed, this doesn't say what it said before.
 pub fn Store.draft(s: Store, repo: RepoId, number: u64) -> Draft {
-    if s.own_review(repo, number) is .Some(r) { return if r.pending.id.is_empty() { .Absent } else { .Present { id: r.pending.id.clone(), oid: r.pending.oid.clone() } } }
     let .Some(q) = s.own_review_query(repo, number) else { return if s.error(.Me) is .Some(e) { .Failed { error: e.to_owned() } } else { .Loading } }
-    if s.error(q) is .Some(e) && !s.is_loading(q) { .Failed { error: e.to_owned() } } else { .Loading }
+    if s.is_loading(q) { return .Loading }
+    if s.refresh_error(q) is .Some(e) { return .Failed { error: e.to_owned() } }
+    if s.is_settled(q) { s.last_draft(repo, number) } else { .Loading }
+}
+
+/// The same as it was when GitHub last said. That is enough to show, but not to send anything by.
+pub fn Store.last_draft(s: Store, repo: RepoId, number: u64) -> Draft {
+    let .Some(r) = s.own_review(repo, number) else { return .Loading }
+    if r.pending.id.is_empty() { .Absent } else { .Present { id: r.pending.id.clone(), oid: r.pending.oid.clone() } }
 }
 
 /// Keeps the review that the person is writing as GitHub has it now. `.None` when it was sent or thrown away.
 pub fn Store.set_pending(mut s: Store, repo: RepoId, number: u64, pending: Option<PendingReview>) {
     let .Some(q) = s.own_review_query(repo, number) else { return }
     s.outdate(q)
-    let (last_oid, can_suggest) = if s.own_review(repo, number) is .Some(r) { (r.last_oid.clone(), r.can_suggest) } else { return }
-    s.answers.insert(q.key(), .OwnReview { review: OwnReview { pending: if pending is .Some(p) { p.clone() } else { PendingReview {} }, last_oid, can_suggest } })
+    let review: OwnReview = if s.own_review(repo, number) is .Some(r) { r.to_owned() } else { return }
+    review.pending = if pending is .Some(p) { p.clone() } else { PendingReview {} }
+    s.answers.insert(q.key(), .OwnReview { review })
 }
 
 /// One more comment in the review that the person is writing, which shows before GitHub is asked again.
