@@ -37,6 +37,8 @@ pub struct IssueTemplate {
     pub issue_type: str = ""
     /// Whether it is among those to choose from. A Markdown file that doesn't say what it is called only opens by address.
     pub is_listed: bool = true
+    /// What GitHub's API knows it by, or nothing when it doesn't: it leaves forms out, for one.
+    pub api_name: str = ""
     pub body: TemplateBody
 }
 
@@ -178,7 +180,7 @@ priv fn issue_setup_query() -> str {
     let dirs = ""
     for i in 0..TEMPLATE_DIRS.len() { dirs.push(" d$i:object(expression:${quoted("HEAD:${TEMPLATE_DIRS[i]}")}){...on Tree{entries{name type object{...on Blob{text isTruncated}}}}}") }
     for i in 0..TEMPLATE_FILES.len() { dirs.push(" f$i:object(expression:${quoted("HEAD:${TEMPLATE_FILES[i]}")}){...on Blob{text}}") }
-    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){hasIssuesEnabled isArchived isPrivate viewerPermission isBlankIssuesEnabled$dirs}}"
+    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){hasIssuesEnabled isArchived isPrivate viewerPermission isBlankIssuesEnabled issueTemplates{name filename}$dirs}}"
 }
 
 priv const TEMPLATE_DIRS: [str; 6] = [".github/ISSUE_TEMPLATE", "ISSUE_TEMPLATE", "docs/ISSUE_TEMPLATE", ".github/issue_template", "issue_template", "docs/issue_template"]
@@ -195,8 +197,22 @@ priv fn read_issue_setup(v: std.json.Value) -> IssueSetup {
     out
 }
 
-/// Adds what there is in the first folder that has any of it. False when there is nothing at all.
-fn IssueSetup.add_files(mut s: IssueSetup, v: std.json.Value) -> bool {
+/// Whether the repository has a folder or file for templates, whatever is in it. Then GitHub doesn't use its owner's.
+fn has_template_files(v: std.json.Value) -> bool {
+    for i in 0..TEMPLATE_DIRS.len() { if size(v, "d$i.entries") > 0 { return true } }
+    for i in 0..TEMPLATE_FILES.len() { if has(v, "f$i.text") { return true } }
+    false
+}
+
+/// Notes which templates GitHub's API knows, and by what name.
+fn IssueSetup.add_api_names(mut s: IssueSetup, v: std.json.Value) {
+    for (file, name) in each(v, "issueTemplates", { t => (text(t, "filename"), text(t, "name")) }) {
+        for i in 0..s.templates.len() { if s.templates[i].file == file { s.templates[i].api_name = name.clone() } }
+    }
+}
+
+/// Adds what there is in the first folder that has any of it.
+fn IssueSetup.add_files(mut s: IssueSetup, v: std.json.Value) {
     for i in 0..TEMPLATE_DIRS.len() {
         let found = false
         for f in each(v, "d$i.entries", { e => (text(e, "name"), text(e, "object.text"), flag(e, "object.isTruncated"), has(e, "object.text")) }) {
@@ -214,15 +230,14 @@ fn IssueSetup.add_files(mut s: IssueSetup, v: std.json.Value) -> bool {
             s.templates.push(t)
             found = true
         }
-        if found { return true }
+        if found { return }
     }
     for i in 0..TEMPLATE_FILES.len() {
         let words = text(v, "f$i.text")
         if words.trim().is_empty() { continue }
         s.starter = split_front(words).1
-        return true
+        return
     }
-    false
 }
 
 priv fn is_template_file(low: str) -> bool { low.ends_with(".md") || low.ends_with(".yml") || low.ends_with(".yaml") }
@@ -325,13 +340,37 @@ priv fn Front.form_part(d: Front, x: yaml.NodeId) -> Result<FormPart, str> {
     if kind == .Words { return .Ok(p) }
     if p.label.is_empty() { return .Err("A part of it has no label.") }
     if kind == .Choice {
-        for o in d.items(a, "options") { p.options.push(FormOption { label: d.scalar(o).trim() }) }
+        for o in d.items(a, "options") { p.options.push(FormOption { label: d.name(o) }) }
         p.is_many = d.is_on(a, "multiple", false)
-        if d.child(a, "default") is .Some(n) && d.doc.as_u64(n) is .Some(i) && i < p.options.len() { p.first = .Some(i) }
+        if d.child(a, "default") is .Some(n) {
+            p.first = d.doc.as_u64(n)
+            if p.first is .Some(i) { if i >= p.options.len() { p.first = .None } }
+            if p.first is .None { return .Err("The default of “${p.label}” isn't one of its options.") }
+        }
     }
-    if kind == .Checks { for o in d.items(a, "options") { p.options.push(FormOption { label: d.word(o, "label"), is_required: d.is_on(o, "required", false) }) } }
-    if (kind == .Choice || kind == .Checks) && p.options.len() == 0 { return .Err("“${p.label}” has no options.") }
+    if kind == .Checks { for o in d.items(a, "options") { p.options.push(FormOption { label: if d.child(o, "label") is .Some(y) { d.name(y) } else { "" }, is_required: d.is_on(o, "required", false) }) } }
+    if kind == .Choice || kind == .Checks {
+        if p.options.len() == 0 { return .Err("“${p.label}” has no options.") }
+        let why = p.option_trouble()
+        if !why.is_empty() { return .Err(why) }
+    }
     .Ok(p)
+}
+
+/// What GitHub wouldn't take about the options.
+priv fn FormPart.option_trouble(p: FormPart) -> str {
+    let seen: Vec<str> = []
+    for o in p.options {
+        if o.label.is_empty() { return "An option of “${p.label}” isn't text." }
+        if seen.contains(o.label) { return "“${p.label}” has the option “${o.label}” twice." }
+        if p.kind == .Choice {
+            // GitHub adds one called this to a dropdown that needn't be answered.
+            let low = std.text.ascii_lower_str(o.label)
+            if low == "none" || low == "n/a" && p.first is .Some(_) { return "“${p.label}” has the option “${o.label}”, which GitHub keeps for itself." }
+        }
+        seen.push(o.label.clone())
+    }
+    ""
 }
 
 // Reading YAML. Anything may be missing or something else than expected.
@@ -359,6 +398,17 @@ priv fn Front.items(d: Front, x: yaml.NodeId, key: str) -> Vec<yaml.NodeId> {
 }
 
 priv fn Front.scalar(d: Front, x: yaml.NodeId) -> str { if d.doc.kind(x) == .Scalar { d.doc.as_str(x) ?? "" } else { "" } }
+
+/// What an option is called, or nothing when it isn't text. GitHub refuses a bare yes or no, which YAML may take for
+/// true or false, and takes a number as it is written.
+priv fn Front.name(d: Front, x: yaml.NodeId) -> str {
+    let s = d.scalar(x).trim()
+    if d.doc.kind(x) != .Scalar || d.doc.scalar_style(x) != .Plain || d.doc.tag(x) is .Some(_) { return s }
+    match std.text.ascii_lower_str(s) {
+        "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "~" => ""
+        _ => s
+    }
+}
 
 priv fn Front.string(d: Front, x: yaml.NodeId, key: str) -> str { if d.child(x, key) is .Some(y) { d.scalar(y) } else { "" } }
 

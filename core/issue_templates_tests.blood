@@ -79,6 +79,48 @@ test "a form that Patch can't show says why, and never looks like an empty one" 
     }
 }
 
+/// A form with one dropdown, or checkboxes, that has `options` as they are in the file.
+fn choices(kind: str, options: str, extra: str) -> patch.IssueTemplate {
+    patch.read_form_template("x.yml", "name: X\nbody:\n  - type: $kind\n    attributes:\n      label: Pick\n$extra      options:\n$options")
+}
+
+test "options that GitHub wouldn't take make a form one that Patch can't show" {
+    for bad in [
+        ("        - One\n        -\n", "isn't text"),
+        ("        - One\n        - \"  \"\n", "isn't text"),
+        ("        - One\n        - ~\n", "isn't text"),
+        ("        - true\n        - One\n", "isn't text"),
+        ("        - Yes\n        - No\n", "isn't text"),
+        ("        - One\n        - off\n", "isn't text"),
+        ("        - [One, Two]\n", "isn't text"),
+        ("        - label: One\n", "isn't text"),
+        ("        - One\n        - Two\n        - \"One\"\n", "twice"),
+        ("        - One\n        - None\n", "“None”, which GitHub keeps"),
+        ("        - none\n", "which GitHub keeps"),
+        ("        []\n", "no options"),
+        ("        One\n", "no options"),
+    ] { assert why(choices("dropdown", bad.0, "")).contains(bad.1) }
+    for first in ["2", "-1", "One", "1.5", "true", "[0]", "99999999999999999999999"] { assert why(choices("dropdown", "        - One\n        - Two\n", "      default: $first\n")).contains("The default of “Pick”") }
+    assert why(choices("dropdown", "        - One\n        - N/A\n", "      default: 0\n")).contains("GitHub keeps")
+    // A quoted word is text, and so is a number.
+    let t = choices("dropdown", "        - \"Yes\"\n        - 'no'\n        - 1.10\n        - !!str on\n        - N/A\n        - y\n", "")
+    assert names(parts_of(t)[0].options) == ["Yes", "no", "1.10", "on", "N/A", "y"]
+    assert parts_of(choices("dropdown", "        - One\n        - Two\n", "      default: 1\n"))[0].first == .Some(1)
+    assert parts_of(choices("dropdown", "        - One\n", "      default:\n"))[0].first is .None
+}
+
+test "every checkbox has to say what it is for" {
+    for bad in [
+        ("        - label: One\n        - required: true\n", "isn't text"),
+        ("        - label: \"\"\n", "isn't text"),
+        ("        - label: true\n", "isn't text"),
+        ("        - label: [One]\n", "isn't text"),
+        ("        - One\n", "isn't text"),
+        ("        - label: One\n        - label: One\n", "twice"),
+    ] { assert why(choices("checkboxes", bad.0, "")).contains(bad.1) }
+    assert names(parts_of(choices("checkboxes", "        - label: None\n        - label: \"Yes\"\n", ""))[0].options) == ["None", "Yes"]
+}
+
 test "a form becomes the Markdown that GitHub makes of it" {
     let p = parts_of(patch.read_form_template("display.yml", DISPLAY))
     let a = patch.first_answers(p) { _ => "" }
@@ -153,6 +195,38 @@ test "a repository's templates come in one question" {
 test "one template for everything starts every issue" {
     let (sent, got) = setup_of([("a/b", answer(",\"d0\":null,\"f1\":{\"text\":\"---\\nname: x\\n---\\nWhat happened?\"}"))])
     assert sent.len() == 1 && got is .Ok(.IssueSetup { setup: s }) && s.starter == "What happened?" && !s.has_choices()
+}
+
+test "only the templates that GitHub's API lists have a name to send it" {
+    let entries = std.text.join([file("bug_report.md", BUG), file("display.yml", DISPLAY)], ",")
+    let listed = ",\"issueTemplates\":[{\"name\":\"API bug\",\"filename\":\"bug_report.md\"},{\"name\":\"Display fixture\",\"filename\":\"other.yml\"}]"
+    let (_, got) = setup_of([("a/b", answer("$listed,\"d0\":{\"entries\":[$entries]}"))])
+    assert got is .Ok(.IssueSetup { setup: s }) && s.templates[0].api_name == "API bug" && s.templates[1].api_name == ""
+    for none in ["", ",\"issueTemplates\":null", ",\"issueTemplates\":[]"] {
+        let (_, got) = setup_of([("a/b", answer("$none,\"d0\":{\"entries\":[$entries]}"))])
+        assert got is .Ok(.IssueSetup { setup: s }) && !s.templates.any({ t => !t.api_name.is_empty() })
+    }
+    // The owner's are those of this repository too, when GitHub says so.
+    let shared = "{\"data\":{\"repository\":{\"isPrivate\":false,\"issueTemplates\":[{\"name\":\"Theirs\",\"filename\":\"display.yml\"}],\"d0\":{\"entries\":[$entries]}}}}"
+    let (_, got) = setup_of([("a/b", answer(listed)), ("a/.github", shared)])
+    assert got is .Ok(.IssueSetup { setup: s }) && s.templates[0].api_name == "API bug" && s.templates[1].api_name == ""
+}
+
+test "a repository with any template file of its own doesn't take its owner's" {
+    let shared = "{\"data\":{\"repository\":{\"isPrivate\":false,\"d0\":{\"entries\":[${file("bug.md", BUG)}]}}}}"
+    for own in [
+        "\"d0\":{\"entries\":[${file("config.yml", "blank_issues_enabled: false\n")}]}",
+        "\"d3\":{\"entries\":[${file("config.yml", "{{{")}]}",
+        "\"d0\":{\"entries\":[${file("config.yml", CONFIG)}]}",
+        "\"d1\":{\"entries\":[${file("notes.txt", "x")}]}",
+        "\"f0\":{\"text\":\"\"}",
+    ] {
+        let (sent, got) = setup_of([("a/b", answer(",$own")), ("a/.github", shared.clone())])
+        assert sent == ["a/b"] && got is .Ok(.IssueSetup { setup: s }) && s.templates.len() == 0
+    }
+    // An empty folder can't be in Git, and GitHub says nothing of one.
+    let (sent, _) = setup_of([("a/b", answer(",\"d0\":null,\"d1\":{\"entries\":[]},\"f0\":{}")), ("a/.github", shared)])
+    assert sent.len() == 2
 }
 
 test "a repository without templates takes its owner's" {

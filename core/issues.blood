@@ -3,6 +3,7 @@ namespace patch
 
 /// Makes the issue and returns its number. Labels and people that the repository doesn't have are left out.
 pub fn create_issue(draft: IssueDraft) -> u64 needs { GitHub } fails { ApiError } {
+    if draft.assignees.len() > MAX_ASSIGNEES { fail .Refused { why: "An issue can't have more than $MAX_ASSIGNEES assignees." } }
     let v = ask(graph(draft.repo, draft.names_query()))?
     let .Some(r) = at(v, "data.repository") else { fail fail_mutation(v, "GitHub didn't find the repository.") }
     let repo_id = text(r, "id")
@@ -13,24 +14,45 @@ pub fn create_issue(draft: IssueDraft) -> u64 needs { GitHub } fails { ApiError 
         let want = std.text.ascii_lower_str(draft.assignees[i])
         for who in each(r, "a$i.nodes", { n => (text(n, "login"), text(n, "id")) }) { if std.text.ascii_lower_str(who.0) == want && !people.contains(who.1) { people.push(who.1.clone()) } }
     }
-    let v = post_issue(draft.input(repo_id, labels, people, draft.template))?
-    // GitHub's API knows only some of the templates that its site has. It made nothing when it refused one.
-    if !draft.template.is_empty() && at(v, "data.createIssue.issue") is .None && at(v, "errors") is .Some(errs) && std.text.ascii_lower_str(text(errs.at_view(0) ?? errs, "message")).contains("template") {
-        v = post_issue(draft.input(repo_id, labels, people, ""))?
-    }
+    let v = post_issue(draft.input(repo_id, labels, people))?
     let number = count(v, "data.createIssue.issue.number")
     if number > 0 { return number }
-    if at(v, "errors") is .Some(errs) && errs.is_array() && errs.len() > 0 { fail graphql_error(errs) }
-    fail unclear_issue()
+    fail issue_trouble(v)
+}
+
+/// Why there is no number in the answer. Nothing is sent again whatever it says: an error can come after GitHub made
+/// the issue, and then there would be two.
+priv fn issue_trouble(v: std.json.Value) -> ApiError {
+    let .Some(errs) = at(v, "errors") else { return unclear_issue("") }
+    let .Some(first) = errs.at_view(0) else { return unclear_issue("") }
+    for i in 0..errs.len() {
+        let .Some(e) = errs.at_view(i) else { continue }
+        if !is_refusal(e) { return unclear_issue(text(e, "message").trim()) }
+    }
+    graphql_error_item(first)
+}
+
+/// Whether an error is of a kind that GitHub only has for what it didn't do. Those with a code are from before it ran
+/// anything, as when a field doesn't exist.
+priv fn is_refusal(e: std.json.Value) -> bool {
+    match text(e, "type") {
+        "NOT_FOUND" | "FORBIDDEN" | "UNPROCESSABLE" | "RATE_LIMITED" | "INSUFFICIENT_SCOPES" | "MAX_NODE_LIMIT_EXCEEDED" => true
+        "" => !text(e, "extensions.code").is_empty()
+        _ => false
+    }
 }
 
 /// Sends it, and only once: an answer that can't be read may have come after GitHub made the issue.
 priv fn post_issue(input: str) -> std.json.Value needs { GitHub } fails { ApiError } {
     let raw = GitHub.send(.Post { path: "graphql", body: "{\"query\":${quoted(CREATE_ISSUE)},\"variables\":$input}", accept: "" })?
-    std.json.Value.parse_bytes(raw) catch { _ => fail unclear_issue() }
+    std.json.Value.parse_bytes(raw) catch { _ => fail unclear_issue("") }
 }
 
-priv fn unclear_issue() -> ApiError { .Refused { why: "GitHub didn't say whether the issue was created. Check the list of issues before you try again." } }
+/// `said` is what GitHub said instead.
+priv fn unclear_issue(said: str) -> ApiError {
+    let start = if said.is_empty() { "" } else { "GitHub answered “$said”. " }
+    .Refused { why: "${start}GitHub didn't say whether the issue was created. Check the list of issues before you try again." }
+}
 
 priv const CREATE_ISSUE: str = "mutation($$input:CreateIssueInput!){createIssue(input:$$input){issue{number}}}"
 
@@ -44,13 +66,13 @@ priv fn IssueDraft.names_query(d: IssueDraft) -> str {
 }
 
 /// What GitHub makes it of. Only what there is: from someone who may not set the rest, even an empty list can be refused.
-priv fn IssueDraft.input(d: IssueDraft, repo_id: str, labels: Vec<str>, people: Vec<str>, template: str) -> str {
+priv fn IssueDraft.input(d: IssueDraft, repo_id: str, labels: Vec<str>, people: Vec<str>) -> str {
     let out = "{\"input\":{\"repositoryId\":${quoted(repo_id)},\"title\":${quoted(d.title.trim())},\"body\":${quoted(d.body)}"
     if labels.len() > 0 { out.push(",\"labelIds\":${std.json.encode(labels)}") }
     if people.len() > 0 { out.push(",\"assigneeIds\":${std.json.encode(people)}") }
     if !d.milestone.is_empty() { out.push(",\"milestoneId\":${quoted(d.milestone)}") }
     if !d.issue_type.is_empty() { out.push(",\"issueTypeId\":${quoted(d.issue_type)}") }
-    if !template.is_empty() { out.push(",\"issueTemplate\":${quoted(template)}") }
+    if !d.template.is_empty() { out.push(",\"issueTemplate\":${quoted(d.template)}") }
     out.push("}}")
     out
 }

@@ -23,8 +23,6 @@ pub struct Draft {
     pub is_begun: bool = false
     pub template: str = ""
     pub fill: patch.IssueFill = patch.IssueFill {}
-    /// What GitHub's API calls that template.
-    pub template_name: str = ""
     /// A form has these in the place of `text`, each with its answer, and its pad when that has several lines.
     pub parts: Vec<patch.FormPart> = []
     pub answers: Vec<patch.FormAnswer> = []
@@ -39,6 +37,7 @@ pub struct Draft {
     pub is_tagged: bool = false
     pub given_labels: Vec<str> = []
     pub given_people: Vec<str> = []
+    pub given_type: str = ""
     /// Whether to go on with another one, and the last one that was created that way.
     pub wants_more: bool = false
     pub created: u64 = 0
@@ -232,7 +231,13 @@ pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub, Clipboard } {
 }
 
 /// Whether there is enough to create it, all of it is there, and nobody is doing that already.
-pub fn Draft.is_ready(d: Draft) -> bool { !d.sending && !d.text.is_waiting() && !d.areas.any({ w => w.is_waiting() }) && !d.title.trim().is_empty() }
+pub fn Draft.is_ready(d: Draft) -> bool { !d.sending && !d.is_waiting() && !d.title.trim().is_empty() }
+
+/// Whether a picture that belongs in it is still on its way.
+pub fn Draft.is_waiting(d: Draft) -> bool { d.text.is_waiting() || d.areas.any({ w => w.is_waiting() }) }
+
+/// Whether it has as many people as GitHub allows, or more: a template and an address can name any number.
+pub fn Draft.is_full(d: Draft) -> bool { d.assignees.len() >= patch.MAX_ASSIGNEES }
 
 pub fn toggle(mut list: Vec<str>, move x: str) {
     let n = list.len()
@@ -240,11 +245,15 @@ pub fn toggle(mut list: Vec<str>, move x: str) {
     if list.len() == n { list.push(x) }
 }
 
-/// On a repository's form: starts over, unless what was written is for this repository.
+/// On a repository's form: starts over, unless what was written is for this repository. What was written for another
+/// one is kept.
 pub fn App.start_draft(mut a: App) {
-    let .NewIssue { repo, .. } = a.page else { return }
-    let repo = repo.clone()
-    if !(a.draft.repo is .Some(r) && r.is_same(repo)) { a.new_draft(repo) }
+    let .NewIssue { repo, template, fill, .. } = a.page else { return }
+    let (repo, file, fill) = (repo.clone(), template_file(template), fill.clone())
+    if !(a.draft.repo is .Some(r) && r.is_same(repo)) {
+        a.keep_draft()
+        if !a.take_draft(repo, file, fill) { a.new_draft(repo) }
+    }
     a.draft.text.body.focused = false
     for w in mut a.draft.areas { w.body.focused = false }
     a.draft.created = 0
@@ -292,6 +301,11 @@ pub fn App.create(mut a: App) {
     let lacking = a.draft.lacking()
     if lacking.len() > 0 { a.point_at_lacking(lacking[0]); return }
     let issue = a.issue_draft(repo)
+    if issue.assignees.len() > patch.MAX_ASSIGNEES {
+        a.draft.error = too_many(issue.assignees.len())
+        a.draft.is_upload_error = false
+        return
+    }
     a.draft.sending = true
     a.draft.error = ""
     a.draft.is_upload_error = false
@@ -309,6 +323,8 @@ pub fn App.report(mut a: App, move r: Report) {
     if gen != a.store.account_gen { return }
     // Also when the answer comes too late to show.
     if outcome.error() is .Some(e) { a.store.note_global_error(e, a.now_ms) }
+    // For a draft that is kept, it is done in that one's place.
+    if a.kept_for(id, outcome) is .Some(i) { a.report_kept(i, id, move outcome); return }
     match move outcome {
         .Drawn { target, result } => a.show_drawn(target, id, move result)
         .Created { repo, result } => {
@@ -321,7 +337,10 @@ pub fn App.report(mut a: App, move r: Report) {
                 .Ok(number) => {
                     let is_here = a.page is .NewIssue { .. }
                     if is_here && a.draft.wants_more && a.is_form_drawn(repo) { a.start_next(repo, number); return }
+                    let file = a.draft.template.clone()
                     a.draft = Draft {}
+                    // Whoever is choosing another template by now goes on with that.
+                    if is_here && a.issue_view() is .Chooser { .. } { a.forget_form(repo, file); a.ask(); return }
                     a.close_form(repo)
                     if is_here {
                         a.page = .Thread { repo, number, tab: .Talk }
@@ -347,11 +366,18 @@ pub fn App.report(mut a: App, move r: Report) {
     }
 }
 
-/// On the form that an issue was just created from: another one of the same.
+/// On the form that an issue was just created from: another one from the same template. What the address said was for
+/// the first one.
 priv fn App.start_next(mut a: App, repo: patch.RepoId, number: u64) {
+    let file = a.draft.template.clone()
+    // Without what it said, the address of a blank one would ask what to start from.
+    let asks = a.store.issue_setup(repo) is .Some(s) && s.has_choices()
+    a.page = .NewIssue { repo: repo.clone(), template: if file.is_empty() && asks { patch.BLANK_TEMPLATE } else { file.clone() } }
     a.new_draft(repo.clone())
     a.draft.wants_more = true
-    a.begin_draft()
+    a.fill_draft(repo.clone(), file, patch.IssueFill {})
+    a.focus = .Title
+    a.tag_draft(repo)
     a.draft.created = number
     a.chores.push(.Top { offset: 0.0 })
     a.ask()
@@ -373,13 +399,12 @@ pub fn App.discard(mut a: App) {
 /// Whether a page is for a new issue in `repo`, whatever that starts from.
 priv fn is_issue_form(p: patch.Page, repo: patch.RepoId) -> bool { p is .NewIssue { repo: r, .. } && r == repo }
 
-/// Takes a repository's form out of the pages to go back and forward to. When it is the page that
-/// is shown, the list of issues comes before it.
-priv fn App.close_form(mut a: App, repo: patch.RepoId) {
+/// Takes some pages out of those to go back and forward to.
+pub fn App.drop_pages(mut a: App, is_gone: (patch.Page) -> bool) {
     let next_back: Vec<patch.Page> = []
     let next_back_scroll: Vec<f32> = []
     for i in 0..a.back.len() {
-        if !is_issue_form(a.back[i], repo) {
+        if !is_gone(a.back[i]) {
             next_back.push(a.back[i].clone())
             next_back_scroll.push(if i < a.back_scroll.len() { a.back_scroll[i] } else { 0.0 })
         }
@@ -389,13 +414,19 @@ priv fn App.close_form(mut a: App, repo: patch.RepoId) {
     let next_fwd: Vec<patch.Page> = []
     let next_fwd_scroll: Vec<f32> = []
     for i in 0..a.forward.len() {
-        if !is_issue_form(a.forward[i], repo) {
+        if !is_gone(a.forward[i]) {
             next_fwd.push(a.forward[i].clone())
             next_fwd_scroll.push(if i < a.forward_scroll.len() { a.forward_scroll[i] } else { 0.0 })
         }
     }
     a.forward = next_fwd
     a.forward_scroll = next_fwd_scroll
+}
+
+/// Takes a repository's form out of the pages to go back and forward to. When it is the page that
+/// is shown, the list of issues comes before it.
+priv fn App.close_form(mut a: App, repo: patch.RepoId) {
+    a.drop_pages({ p => is_issue_form(p, repo) })
     if !is_issue_form(a.page, repo) { return }
     let n = a.back.len()
     if n > 0 && a.back[n - 1] is .Tickets { repo: r, pulls: false, .. } && r == repo { return }
@@ -559,6 +590,15 @@ priv fn pickers(a: App, l: Look, repo: patch.RepoId, w: f32, mut v: ui.View<Do>)
         let n: u64 = 0
         for x in meta.assignees {
             if !std.text.ascii_lower_str(x.login.clone()).contains(low) { continue }
+            if d.is_full() && !d.assignees.contains(x.login) {
+                v.row_ix(n, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+                    v.spacer("tick", .Fixed(16.0), .Fixed(16.0))
+                    avatar(mut v, l, "p", x, 20.0)
+                    line(mut v, "n", x.login, medium(12.0), l.muted, .Fill)
+                }
+                n += 1
+                continue
+            }
             pick_row(mut v, l, n, d.assignees.contains(x.login), .Assign { login: x.login.clone() }) { mut v =>
                 avatar(mut v, l, "p", x, 20.0)
                 line(mut v, "n", x.login, medium(12.0), l.fg, .Fill)
@@ -567,6 +607,7 @@ priv fn pickers(a: App, l: Look, repo: patch.RepoId, w: f32, mut v: ui.View<Do>)
         }
         n
     }) { mut v =>
+        if d.assignees.len() > patch.MAX_ASSIGNEES { prose(mut v, "most", too_many(d.assignees.len()), medium(12.0), l.danger) } else if d.is_full() { say(mut v, "${patch.MAX_ASSIGNEES} people at most", regular(12.0), l.muted) }
         for login in d.assignees {
             v.row(login, ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 avatar(mut v, l, "p", known(meta, me, login), 20.0)
@@ -651,9 +692,23 @@ priv fn label_chips(mut v: ui.View<Do>, l: Look, meta: patch.IssueMeta, names: V
     if chosen.len() == 0 { say(mut v, "None yet", regular(12.0), l.muted) } else { chips(mut v, l, chosen, w) }
 }
 
-/// The same parts for someone who can't change them: what the template says.
+/// Why an issue for `n` people can't be sent.
+priv fn too_many(n: u64) -> str { "An issue can have ${patch.MAX_ASSIGNEES} assignees at most. Remove ${n - patch.MAX_ASSIGNEES}." }
+
+/// The same parts for someone who can't change them: what GitHub will take from the template. That is only what its API
+/// says it takes, the labels and people of a template that it knows.
 priv fn given_parts(a: App, l: Look, meta: patch.IssueMeta, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    let (labels, people, kind): (Vec<str>, Vec<str>, str) = if a.issue_template() is .Some(t) { (t.labels.clone(), t.assignees.clone(), t.issue_type.clone()) } else { ([], [], "") }
+    let labels: Vec<str> = []
+    let people: Vec<str> = []
+    // What the template says and the issue won't have.
+    let lost: Vec<str> = []
+    if a.issue_template() is .Some(t) {
+        if t.api_name.is_empty() {
+            if t.labels.len() > 0 { lost.push("labels") }
+            if t.assignees.len() > 0 { lost.push("assignees") }
+        } else { labels = t.labels.clone(); people = t.assignees.clone() }
+        if !t.issue_type.is_empty() { lost.push("type") }
+    }
     side_part(mut v, l, "Assignees", false) { mut v =>
         for login in people {
             v.row(login, ui.Box { gap: 8.0, align: .Center }) { mut v => avatar(mut v, l, "p", known(meta, .None, login), 20.0); line(mut v, "n", login, bold(12.0), l.fg, .Hug) }
@@ -661,14 +716,16 @@ priv fn given_parts(a: App, l: Look, meta: patch.IssueMeta, w: f32, mut v: ui.Vi
         if people.len() == 0 { say(mut v, "No one assigned", regular(12.0), l.muted) }
     }
     side_part(mut v, l, "Labels", true) { mut v => label_chips(mut v, l, meta, labels, w) }
-    if !kind.is_empty() {
-        let color = ""
-        for x in meta.types { if std.text.ascii_lower_str(x.name) == std.text.ascii_lower_str(kind) { color = x.color.clone() } }
-        side_part(mut v, l, "Type", true) { mut v => v.row("chosen", ui.Box {}) { mut v => issue_type_pill(mut v, l, "t", kind, color) } }
-    }
     rule(mut v, "note-r", l.soft)
-    let is_given = labels.len() > 0 || people.len() > 0 || !kind.is_empty()
-    v.col("note", ui.Box { pad: ui.Insets.xy(0.0, 16.0) }) { mut v => prose(mut v, "n", if is_given { "These come from the template. Only people with write access to this repository can change them." } else { "These are set by people with write access to this repository." }, regular(12.0), l.muted) }
+    v.col("note", ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+        if lost.len() > 0 {
+            let n = lost.len()
+            let what = if n == 1 { lost[0].clone() } else { "${std.text.join([lost[i].clone() for i in 0..(n - 1)], ", ")} and ${lost[n - 1]}" }
+            prose(mut v, "lost", "GitHub's API doesn't set this template's $what for people without write access. GitHub's own form does.", regular(12.0), l.muted)
+            link(mut v, "browser", "Open this form on GitHub", regular(12.0), l.accent, l.accent, .Hug, .Web { url: a.page.url() })
+        }
+        if labels.len() > 0 || people.len() > 0 { prose(mut v, "n", "These come from the template. Only people with write access to this repository can change them.", regular(12.0), l.muted) } else if lost.len() == 0 { prose(mut v, "n", "These are set by people with write access to this repository.", regular(12.0), l.muted) }
+    }
 }
 
 /// Someone's picture, when it is known.

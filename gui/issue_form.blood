@@ -64,32 +64,33 @@ pub fn App.can_tag(a: App, repo: patch.RepoId) -> bool {
 
 // Starting a draft.
 
-/// Fills in what the form starts with, once that is known. What was written in the same form stays. `arrives` is
-/// whether the page was just opened.
+/// Fills in what the form starts with, once that is known. What was written in the same form stays, or comes back. What
+/// was written in another one is kept. `arrives` is whether the page was just opened.
 pub fn App.begin_draft(mut a: App, arrives: bool = false) {
     let .NewIssue { repo, template, fill, .. } = a.page else { return }
     let is_form = match a.issue_view() { .Blank => false, .Template => true, _ => return }
     let (repo, file, fill) = (repo.clone(), if is_form { template.clone() } else { "" }, fill.clone())
     let d = a.draft
-    if !(d.is_begun && d.template == file && (fill.is_empty() || fill == d.fill)) {
+    if !(d.is_begun && d.is_from(file, fill)) {
         let more = d.wants_more
-        a.new_draft(repo.clone())
-        a.draft.wants_more = more
-        a.fill_draft(repo, file, fill)
+        if d.is_begun { a.keep_draft() }
+        if !a.take_draft(repo, file, fill) {
+            a.new_draft(repo.clone())
+            a.draft.wants_more = more
+            a.fill_draft(repo, file, fill)
+        }
         // Not from a menu that was opened meanwhile.
         if arrives || !a.menu_visible() { a.focus = .Title }
     } else if arrives { a.focus = .Title }
     a.tag_draft(repo)
 }
 
-priv fn App.fill_draft(mut a: App, repo: patch.RepoId, move file: str, move fill: patch.IssueFill) {
+pub fn App.fill_draft(mut a: App, repo: patch.RepoId, move file: str, move fill: patch.IssueFill) {
     let .Some(setup) = a.store.issue_setup(repo) else { return }
     let title = fill.get("title")
     let body = fill.get("body")
-    let name = ""
     let parts: Vec<patch.FormPart> = []
     if setup.template(file) is .Some(t) {
-        name = t.name.clone()
         if title.is_empty() { title = t.title.clone() }
         match t.body {
             .Markdown { text } => if body.is_empty() { body = text.clone() }
@@ -110,23 +111,23 @@ priv fn App.fill_draft(mut a: App, repo: patch.RepoId, move file: str, move fill
     a.draft.parts = parts
     a.draft.answers = answers
     a.draft.template = file
-    a.draft.template_name = name
     a.draft.fill = fill
     a.draft.is_begun = true
     a.settle_pads()
 }
 
-/// Gives the draft the labels and people that its template and its address name, for those who may say so. GitHub
-/// does that for anyone else.
-priv fn App.tag_draft(mut a: App, repo: patch.RepoId) {
+/// Gives the draft the labels and people that its template and its address name, for those who may say so.
+pub fn App.tag_draft(mut a: App, repo: patch.RepoId) {
     if a.draft.is_tagged || !a.draft.is_begun || !a.can_tag(repo) { return }
     let (.Some(setup), .Some(meta)) = (a.store.issue_setup(repo), a.store.issue_meta(repo)) else { return }
     let labels: Vec<str> = []
     let people: Vec<str> = []
     let kind = a.draft.fill.get("type")
+    let given = ""
     if setup.template(a.draft.template) is .Some(t) {
         labels = known_names(t.labels, [x.name.clone() for x in meta.labels])
         people = known_names(t.assignees, [x.login.clone() for x in meta.assignees])
+        given = std.text.ascii_lower_str(t.issue_type)
         if kind.is_empty() { kind = t.issue_type.clone() }
     }
     a.draft.given_labels = labels.clone()
@@ -135,7 +136,12 @@ priv fn App.tag_draft(mut a: App, repo: patch.RepoId) {
     for x in known_names(patch.comma_list(a.draft.fill.get("assignees")), [x.login.clone() for x in meta.assignees]) { if !people.contains(x) { people.push(x.clone()) } }
     let (kind, place) = (std.text.ascii_lower_str(kind), a.draft.fill.get("milestone"))
     let issue_type: Option<patch.IssueType> = .None
-    for x in meta.types { if std.text.ascii_lower_str(x.name) == kind { issue_type = .Some(x.clone()) } }
+    a.draft.given_type = ""
+    for x in meta.types {
+        let name = std.text.ascii_lower_str(x.name)
+        if name == kind { issue_type = .Some(x.clone()) }
+        if name == given { a.draft.given_type = x.id.clone() }
+    }
     let milestone: Option<patch.MilestoneRef> = .None
     for m in meta.milestones { if m.title == place { milestone = .Some(m.clone()) } }
     a.draft.was_labels = labels.clone()
@@ -222,25 +228,20 @@ pub fn Draft.is_written(d: Draft) -> bool {
 priv fn Draft.issue_id(d: Draft) -> str { if d.issue_type is .Some(x) { x.id.clone() } else { "" } }
 priv fn Draft.milestone_id(d: Draft) -> str { if d.milestone is .Some(m) { m.id.clone() } else { "" } }
 
-/// Whether opening `to` starts over what was written. Choosing a template doesn't yet.
-pub fn App.drops_draft(a: App, to: patch.Page) -> bool {
-    let .NewIssue { repo, choose, template, fill } = to else { return false }
-    let d = a.draft
-    if !d.is_written() { return false }
-    if !(d.repo is .Some(r) && r == repo) { return true }
-    let asks = choose || template.is_empty() && fill.is_empty() && a.store.issue_setup(repo) is .Some(s) && (s.has_choices() || !s.is_blank_enabled)
-    !asks && (d.template != (if template == patch.BLANK_TEMPLATE { "" } else { template.clone() }) || !fill.is_empty() && fill != d.fill)
-}
-
-/// What is sent to GitHub.
+/// What is sent to GitHub. What the person may not say, or no longer, isn't: GitHub could refuse the issue for it.
 pub fn App.issue_draft(a: App, repo: patch.RepoId) -> patch.IssueDraft {
     let d = a.draft
-    // Without what the person took away again. GitHub would add it back.
-    let is_whole = !a.can_tag(repo) || !d.given_labels.any({ x => !d.labels.contains(x) }) && !d.given_people.any({ x => !d.assignees.contains(x) })
-    patch.IssueDraft {
-        repo: repo.clone(), title: d.title.trim(), body: d.issue_body(), labels: d.labels.clone(), assignees: d.assignees.clone(),
-        milestone: d.milestone_id(), issue_type: d.issue_id(), template: if is_whole { d.template_name.clone() } else { "" },
-    }
+    let out = patch.IssueDraft { repo: repo.clone(), title: d.title.trim(), body: d.issue_body(), labels: [], assignees: [] }
+    let name = if a.store.issue_setup(repo) is .Some(s) && s.template(d.template) is .Some(t) { t.api_name.clone() } else { "" }
+    if !a.can_tag(repo) { out.template = name; return out }
+    out.labels = d.labels.clone()
+    out.assignees = d.assignees.clone()
+    out.milestone = d.milestone_id()
+    out.issue_type = d.issue_id()
+    // Without the template when the person took something of it away. GitHub would add it back.
+    let is_whole = !d.given_labels.any({ x => !d.labels.contains(x) }) && !d.given_people.any({ x => !d.assignees.contains(x) }) && (d.given_type.is_empty() || d.given_type == out.issue_type)
+    if is_whole { out.template = name }
+    out
 }
 
 pub fn App.issue_act(mut a: App, move act: IssueAct) {
@@ -432,7 +433,7 @@ priv fn code_box(a: App, l: Look, i: u64, mut v: ui.View<Do>) needs { Pictures, 
     let target = PadTarget.Area { i }
     let w = a.writing(target)
     let st = v.style(ui.Style { border: .Some(if w.body.focused { l.accent } else { l.border }), border_w: 1.0, radius: 6.0 })
-    v.col("write", ui.Box { pad: ui.Insets.all(1.0), style: st }) { mut v => pad(target, w.body, a.sheet(target), l, target.label(), a.pad_name(target), a.draft.parts[i].placeholder, ui.Id.none(), a.keymap, mut v) }
+    v.col("write", ui.Box { pad: ui.Insets.all(1.0), style: st }) { mut v => pad(target, w.body, a.sheet(target), l, target.label(), a.pad_name(target), a.draft.parts[i].placeholder, ui.Id.none(), a.keymap, false, mut v) }
 }
 
 /// Options to choose from, which open in the page.
