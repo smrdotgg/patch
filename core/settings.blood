@@ -1,0 +1,1152 @@
+/// A repository's settings: what GitHub's API has of them, and how each is changed.
+///
+/// Only an admin may read most of this, so a page asks for it once it knows that the viewer is one (see `is_repo_admin`).
+namespace patch
+
+/// The sections, as GitHub has them. `Other` is an address below `/settings` that Patch has no section for.
+@derive(Copy, Eq, Hash, Show)
+pub enum SettingsTab { General, Access, Branches, Rules, Actions, Hooks, Environments, Pages, Security, Keys, Secrets, Variables, Autolinks, Other }
+
+/// A heading of the sidebar with the sections below it. The first has no heading.
+pub struct SettingsGroup { pub title: str, pub tabs: Vec<SettingsTab> }
+
+pub fn settings_groups() -> Vec<SettingsGroup> {
+    [
+        SettingsGroup { title: "", tabs: [.General] },
+        SettingsGroup { title: "Access", tabs: [.Access] },
+        SettingsGroup { title: "Code and automation", tabs: [.Branches, .Rules, .Actions, .Hooks, .Environments, .Pages] },
+        SettingsGroup { title: "Security", tabs: [.Security, .Keys, .Secrets] },
+        SettingsGroup { title: "Integrations", tabs: [.Autolinks] },
+    ]
+}
+
+/// What the sidebar calls it. Secrets and variables share an entry.
+pub fn SettingsTab.title(t: SettingsTab) -> str {
+    match t {
+        .General => "General"
+        .Access => "Collaborators"
+        .Branches => "Branches"
+        .Rules => "Rulesets"
+        .Actions => "Actions"
+        .Hooks => "Webhooks"
+        .Environments => "Environments"
+        .Pages => "Pages"
+        .Security => "Code security"
+        .Keys => "Deploy keys"
+        .Secrets | .Variables => "Secrets and variables"
+        .Autolinks => "Autolink references"
+        .Other => "Settings"
+    }
+}
+
+/// What its address has after `/settings/`. Empty for General.
+pub fn SettingsTab.path(t: SettingsTab) -> str {
+    match t {
+        .General | .Other => ""
+        .Access => "access"
+        .Branches => "branches"
+        .Rules => "rules"
+        .Actions => "actions"
+        .Hooks => "hooks"
+        .Environments => "environments"
+        .Pages => "pages"
+        .Security => "security_analysis"
+        .Keys => "keys"
+        .Secrets => "secrets/actions"
+        .Variables => "variables/actions"
+        .Autolinks => "key_links"
+    }
+}
+
+priv const ALL_SETTINGS_TABS: [SettingsTab; 13] = [.General, .Access, .Branches, .Rules, .Actions, .Hooks, .Environments, .Pages, .Security, .Keys, .Secrets, .Variables, .Autolinks]
+
+/// The page at an address below `/settings/`. What Patch has no section for keeps `tail` as it is, so that it still leads
+/// there on github.com.
+priv fn read_settings_address(repo: RepoId, tail: str) -> Page {
+    let path = std.text.join([x.clone() for x in without_query(tail).split("/") if !x.is_empty()], "/")
+    for t in ALL_SETTINGS_TABS { if t.path() == path { return .Settings { repo: repo.clone(), tab: t } } }
+    if path.starts_with("rules/") {
+        let id = path[6..path.len()].clone()
+        if (std.num.parse_u64(id) ?? 0) > 0 { return .Settings { repo: repo.clone(), tab: .Rules, sub: id } }
+    }
+    .Settings { repo: repo.clone(), tab: .Other, sub: tail.clone() }
+}
+
+/// Where a section is on github.com.
+pub fn settings_url(repo: RepoId, tab: SettingsTab, sub: str = "") -> str {
+    let home = "https://github.com/${encoded(repo.slug())}/settings"
+    let path = tab.path()
+    if !path.is_empty() { home.push("/$path") }
+    if !sub.is_empty() { home.push("/$sub") }
+    home
+}
+
+/// Whether GitHub lets this role see and change the settings.
+pub fn is_repo_admin(permission: str) -> bool { permission == "ADMIN" }
+
+/// What can be changed with `PATCH /repos/{owner}/{repo}` alone. Its value is text, or `true` or `false` for a switch.
+@derive(Copy, Eq, Hash, Show)
+pub enum RepoField {
+    About, Homepage, Template, Wiki, Issues, Projects, Discussions
+    Merge
+    /// How a commit is worded unless someone writes it: GitHub's names for its title and for its message, with a space
+    /// between them. See `merge_wordings`.
+    MergeWords
+    Squash, SquashWords, Rebase, UpdateBranch, AutoMerge, DeleteHeads, SignOff
+    SecretScanning, PushProtection
+}
+
+pub fn RepoField.api(f: RepoField) -> str {
+    match f {
+        .About => "description"
+        .Homepage => "homepage"
+        .Template => "is_template"
+        .Wiki => "has_wiki"
+        .Issues => "has_issues"
+        .Projects => "has_projects"
+        .Discussions => "has_discussions"
+        .Merge => "allow_merge_commit"
+        .MergeWords => "merge_commit_title"
+        .Squash => "allow_squash_merge"
+        .SquashWords => "squash_merge_commit_title"
+        .Rebase => "allow_rebase_merge"
+        .UpdateBranch => "allow_update_branch"
+        .AutoMerge => "allow_auto_merge"
+        .DeleteHeads => "delete_branch_on_merge"
+        .SignOff => "web_commit_signoff_required"
+        .SecretScanning => "secret_scanning"
+        .PushProtection => "secret_scanning_push_protection"
+    }
+}
+
+priv fn RepoField.is_text(f: RepoField) -> bool { f is .About | .Homepage }
+
+/// The wordings GitHub offers for a commit that merges, with what it calls them.
+pub fn merge_wordings() -> Vec<(str, str)> {
+    [
+        ("MERGE_MESSAGE PR_TITLE", "Default message"),
+        ("PR_TITLE BLANK", "Pull request title"),
+        ("PR_TITLE PR_BODY", "Pull request title and description"),
+    ]
+}
+
+/// The same for a commit that squashes.
+pub fn squash_wordings() -> Vec<(str, str)> {
+    [
+        ("COMMIT_OR_PR_TITLE COMMIT_MESSAGES", "Default message"),
+        ("PR_TITLE BLANK", "Pull request title"),
+        ("PR_TITLE COMMIT_MESSAGES", "Pull request title and commit details"),
+        ("PR_TITLE PR_BODY", "Pull request title and description"),
+    ]
+}
+
+/// A repository as its settings show it.
+pub struct RepoSettings {
+    pub id: RepoId
+    pub about: str
+    pub homepage: str
+    pub topics: Vec<str>
+    pub branch: str
+    /// `public`, `private` or `internal`.
+    pub visibility: str
+    pub is_archived: bool
+    pub is_fork: bool
+    /// Whether an organization owns it. In a person's own repository, everyone who is added can write.
+    pub is_org: bool
+    /// What is on.
+    pub on: Vec<RepoField>
+    pub merge_words: str
+    pub squash_words: str
+    /// The parts of `security_and_analysis` and whether each is `enabled` or `disabled`. GitHub leaves out those that
+    /// the repository can't have.
+    pub security: Vec<(str, str)>
+    /// What the sign-in may do, if it is one that says so.
+    pub scopes: Option<Vec<str>>
+}
+
+pub fn RepoSettings.is_on(r: RepoSettings, f: RepoField) -> bool { r.on.contains(f) }
+
+/// The value of a field, as `SettingsChange.Repo` takes it.
+pub fn RepoSettings.value(r: RepoSettings, f: RepoField) -> str {
+    match f {
+        .About => r.about.clone()
+        .Homepage => r.homepage.clone()
+        .MergeWords => r.merge_words.clone()
+        .SquashWords => r.squash_words.clone()
+        _ => if r.is_on(f) { "true" } else { "false" }
+    }
+}
+
+/// `enabled`, `disabled`, or nothing where the repository can't have it.
+pub fn RepoSettings.security_status(r: RepoSettings, name: str) -> str {
+    for x in r.security { if x.0 == name { return x.1.clone() } }
+    ""
+}
+
+/// Whether the sign-in is known to lack a scope.
+pub fn RepoSettings.lacks_scope(r: RepoSettings, scope: str) -> bool { r.scopes is .Some(all) && !all.contains(scope) }
+
+priv const SWITCHES: [RepoField; 14] = [.Template, .Wiki, .Issues, .Projects, .Discussions, .Merge, .Squash, .Rebase, .UpdateBranch, .AutoMerge, .DeleteHeads, .SignOff, .SecretScanning, .PushProtection]
+priv const SECURITY_PARTS: [str; 5] = ["secret_scanning", "secret_scanning_push_protection", "dependabot_security_updates", "secret_scanning_non_provider_patterns", "secret_scanning_validity_checks"]
+
+priv fn read_repo_settings(v: std.json.Value, head: str) -> RepoSettings {
+    let security: Vec<(str, str)> = []
+    for name in SECURITY_PARTS {
+        let status = text(v, "security_and_analysis.$name.status")
+        if !status.is_empty() { security.push((name.clone(), status)) }
+    }
+    let on: Vec<RepoField> = []
+    for f in SWITCHES {
+        let is_on = match f {
+            .SecretScanning | .PushProtection => text(v, "security_and_analysis.${f.api()}.status") == "enabled"
+            _ => flag(v, f.api())
+        }
+        if is_on { on.push(f) }
+    }
+    RepoSettings {
+        id: RepoId { owner: text(v, "owner.login"), name: text(v, "name") },
+        about: text(v, "description"),
+        homepage: text(v, "homepage"),
+        topics: each(v, "topics") { x => text(x, "") },
+        branch: text(v, "default_branch"),
+        visibility: either(text(v, "visibility"), if flag(v, "private") { "private" } else { "public" }),
+        is_archived: flag(v, "archived"),
+        is_fork: flag(v, "fork"),
+        is_org: text(v, "owner.type") == "Organization",
+        on,
+        merge_words: "${either(text(v, "merge_commit_title"), "MERGE_MESSAGE")} ${either(text(v, "merge_commit_message"), "PR_TITLE")}",
+        squash_words: "${either(text(v, "squash_merge_commit_title"), "COMMIT_OR_PR_TITLE")} ${either(text(v, "squash_merge_commit_message"), "COMMIT_MESSAGES")}",
+        security,
+        scopes: read_scopes(head),
+    }
+}
+
+/// The scopes that an answer's headers say the sign-in has. A fine-grained token has none to tell.
+priv fn read_scopes(head: str) -> Option<Vec<str>> {
+    for line in head.split("\n") {
+        let low = std.text.ascii_lower_str(line)
+        if !low.starts_with("x-oauth-scopes:") { continue }
+        let all = [x.trim() for x in low[15..low.len()].clone().split(",") if !x.trim().is_empty()]
+        return if all.len() == 0 { .None } else { .Some(all) }
+    }
+    .None
+}
+
+/// Someone with access to the repository itself. `role` is GitHub's name for it: `read`, `triage`, `write`, `maintain`,
+/// `admin`, or one that the organization made.
+pub struct Collaborator { pub who: Actor, pub role: str }
+pub struct Invitation { pub id: u64, pub who: Actor, pub role: str, pub at: i64, pub is_expired: bool }
+
+/// The roles that someone can be given, with what GitHub's API takes for them.
+pub fn access_roles() -> Vec<(str, str, str)> {
+    [
+        ("read", "pull", "Can read and clone this repository. Can also open and comment on issues and pull requests."),
+        ("triage", "triage", "Can also manage issues and pull requests."),
+        ("write", "push", "Can also push to this repository."),
+        ("maintain", "maintain", "Can also manage some repository settings."),
+        ("admin", "admin", "Can also manage settings and add collaborators."),
+    ]
+}
+
+/// `write` → `Write`.
+pub fn role_title(role: str) -> str {
+    if role.is_empty() || !role.is_char_boundary(1) { return role.clone() }
+    let first = std.text.ascii_upper_str(role[0..1].clone())
+    first.push(role[1..role.len()].clone())
+    first
+}
+
+/// What keeps a branch as it is.
+pub struct Protection {
+    /// `.None` where no pull request is needed.
+    pub reviews: Option<ReviewRule>
+    pub checks: Option<CheckRule>
+    pub admins: bool
+    pub linear: bool
+    pub signed: bool
+    pub conversations: bool
+    pub force_pushes: bool
+    pub deletions: bool
+    pub locked: bool
+    pub block_creations: bool
+    /// Who may push, if not everyone who can write.
+    pub pushers: Option<Vec<str>>
+}
+pub struct ReviewRule { pub count: u64, pub dismiss_stale: bool, pub code_owners: bool, pub last_push: bool }
+pub struct CheckRule { pub is_strict: bool, pub names: Vec<str> }
+
+priv fn read_protection(v: std.json.Value) -> Protection {
+    let reviews: Option<ReviewRule> = .None
+    if at(v, "required_pull_request_reviews") is .Some(r) {
+        reviews = .Some(ReviewRule { count: count(r, "required_approving_review_count"), dismiss_stale: flag(r, "dismiss_stale_reviews"), code_owners: flag(r, "require_code_owner_reviews"), last_push: flag(r, "require_last_push_approval") })
+    }
+    let checks: Option<CheckRule> = .None
+    if at(v, "required_status_checks") is .Some(c) {
+        let names = each(c, "checks") { x => text(x, "context") }
+        if names.len() == 0 { names = each(c, "contexts") { x => text(x, "") } }
+        checks = .Some(CheckRule { is_strict: flag(c, "strict"), names })
+    }
+    let pushers: Option<Vec<str>> = .None
+    if at(v, "restrictions") is .Some(r) {
+        let who = each(r, "users") { x => text(x, "login") }
+        for x in each(r, "teams", { t => text(t, "name") }) { who.push(x.clone()) }
+        for x in each(r, "apps", { t => text(t, "name") }) { who.push(x.clone()) }
+        pushers = .Some(who)
+    }
+    Protection {
+        reviews, checks, pushers,
+        admins: flag(v, "enforce_admins.enabled"),
+        linear: flag(v, "required_linear_history.enabled"),
+        signed: flag(v, "required_signatures.enabled"),
+        conversations: flag(v, "required_conversation_resolution.enabled"),
+        force_pushes: flag(v, "allow_force_pushes.enabled"),
+        deletions: flag(v, "allow_deletions.enabled"),
+        locked: flag(v, "lock_branch.enabled"),
+        block_creations: flag(v, "block_creations.enabled"),
+    }
+}
+
+/// What a protected branch needs and refuses, a line for each.
+pub fn Protection.lines(p: Protection) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.reviews is .Some(r) {
+        out.push("Require a pull request before merging")
+        if r.count > 0 { out.push("Require ${plural(r.count, "approval", "approvals")}") }
+        if r.dismiss_stale { out.push("Dismiss stale approvals when new commits are pushed") }
+        if r.code_owners { out.push("Require review from Code Owners") }
+        if r.last_push { out.push("Require approval of the most recent push") }
+    }
+    if p.checks is .Some(c) {
+        out.push(if c.names.len() == 0 { "Require status checks to pass" } else { "Require status checks to pass: ${std.text.join(c.names, ", ")}" })
+        if c.is_strict { out.push("Require branches to be up to date before merging") }
+    }
+    if p.conversations { out.push("Require conversation resolution before merging") }
+    if p.signed { out.push("Require signed commits") }
+    if p.linear { out.push("Require linear history") }
+    if p.locked { out.push("Lock branch: nobody can push to it") }
+    if p.admins { out.push("Do not allow bypassing the above settings, also for administrators") }
+    if p.pushers is .Some(who) { out.push(if who.len() == 0 { "Restrict who can push: nobody" } else { "Restrict who can push: ${std.text.join(who, ", ")}" }) }
+    if p.block_creations { out.push("Restrict pushes that create matching branches") }
+    out.push(if p.force_pushes { "Force pushes are allowed" } else { "Force pushes are blocked" })
+    out.push(if p.deletions { "Deletion is allowed" } else { "Deletion is blocked" })
+    out
+}
+
+pub struct SettingsBranch { pub name: str, pub is_protected: bool }
+
+/// `enforcement` is `active`, `evaluate` or `disabled`, and `target` `branch`, `tag` or `push`. `source` is who made it
+/// where that isn't the repository.
+pub struct Ruleset { pub id: u64, pub name: str, pub target: str, pub enforcement: str, pub source: str, pub url: str }
+
+/// `bypass` is who may ignore the rules, and when.
+pub struct RulesetDetail { pub set: Ruleset, pub include: Vec<str>, pub exclude: Vec<str>, pub bypass: Vec<(str, str)>, pub rules: Vec<str> }
+
+priv fn read_ruleset(v: std.json.Value) -> Ruleset {
+    Ruleset {
+        id: count(v, "id"), name: text(v, "name"), target: either(text(v, "target"), "branch"), enforcement: text(v, "enforcement"),
+        source: if text(v, "source_type") is "" | "Repository" { "" } else { text(v, "source") },
+        url: text(v, "_links.html.href"),
+    }
+}
+
+priv fn read_ruleset_detail(v: std.json.Value) -> RulesetDetail {
+    let include: Vec<str> = []
+    let exclude: Vec<str> = []
+    for kind in ["ref_name", "repository_name"] {
+        for x in each(v, "conditions.$kind.include", { x => named_refs(text(x, "")) }) { include.push(x.clone()) }
+        for x in each(v, "conditions.$kind.exclude", { x => named_refs(text(x, "")) }) { exclude.push(x.clone()) }
+    }
+    RulesetDetail { set: read_ruleset(v), include, exclude, bypass: each(v, "bypass_actors", { x => read_bypass(x) }), rules: each(v, "rules", { x => rule_line(x) }) }
+}
+
+/// `refs/heads/main` → `main`, and GitHub's words for all of them and the default one.
+priv fn named_refs(s: str) -> str {
+    match s {
+        "~DEFAULT_BRANCH" => "Default branch"
+        "~ALL" => "All"
+        _ => if s.starts_with("refs/heads/") { s[11..s.len()].clone() } else if s.starts_with("refs/tags/") { s[10..s.len()].clone() } else { s.clone() }
+    }
+}
+
+priv fn read_bypass(v: std.json.Value) -> (str, str) {
+    let id = count(v, "actor_id")
+    let who = match text(v, "actor_type") {
+        "OrganizationAdmin" => "Organization admins"
+        "EnterpriseOwner" => "Enterprise owners"
+        "DeployKey" => "Deploy keys"
+        "RepositoryRole" => match id { 2 => "Maintain role", 4 => "Write role", 5 => "Repository admin role", _ => "Repository role $id" }
+        "Team" => "Team $id"
+        "Integration" => "App $id"
+        "User" => "User $id"
+        other => "$other $id"
+    }
+    (who, match text(v, "bypass_mode") { "pull_request" => "For pull requests only", "exempt" => "Exempt", _ => "Always" })
+}
+
+/// A rule in GitHub's words, with what it asks for. One that is new says its name.
+priv fn rule_line(v: std.json.Value) -> str {
+    let kind = text(v, "type")
+    match kind {
+        "creation" => "Restrict creations"
+        "update" => "Restrict updates"
+        "deletion" => "Restrict deletions"
+        "required_linear_history" => "Require linear history"
+        "required_signatures" => "Require signed commits"
+        "non_fast_forward" => "Block force pushes"
+        "merge_queue" => "Require merge queue"
+        "required_deployments" => "Require deployments to succeed${listed(each(v, "parameters.required_deployment_environments", { x => text(x, "") }))}"
+        "required_status_checks" => "Require status checks to pass${listed(each(v, "parameters.required_status_checks", { x => text(x, "context") }))}${if flag(v, "parameters.strict_required_status_checks_policy") { ". Branches must be up to date" } else { "" }}"
+        "pull_request" => {
+            let more: Vec<str> = []
+            let n = count(v, "parameters.required_approving_review_count")
+            if n > 0 { more.push(plural(n, "approval", "approvals")) }
+            if flag(v, "parameters.dismiss_stale_reviews_on_push") { more.push("dismiss stale approvals") }
+            if flag(v, "parameters.require_code_owner_review") { more.push("review from Code Owners") }
+            if flag(v, "parameters.require_last_push_approval") { more.push("approval of the most recent push") }
+            if flag(v, "parameters.required_review_thread_resolution") { more.push("conversation resolution") }
+            "Require a pull request before merging${listed(more)}"
+        }
+        "workflows" => "Require workflows to pass${listed(each(v, "parameters.workflows", { x => text(x, "path") }))}"
+        "code_scanning" => "Require code scanning results${listed(each(v, "parameters.code_scanning_tools", { x => text(x, "tool") }))}"
+        "code_quality" => "Require code quality results"
+        "copilot_code_review" => "Automatically request Copilot code review"
+        "commit_message_pattern" => "Restrict commit messages${pattern_of(v)}"
+        "commit_author_email_pattern" => "Restrict commit author emails${pattern_of(v)}"
+        "committer_email_pattern" => "Restrict committer emails${pattern_of(v)}"
+        "branch_name_pattern" => "Restrict branch names${pattern_of(v)}"
+        "tag_name_pattern" => "Restrict tag names${pattern_of(v)}"
+        "file_path_restriction" => "Restrict file paths${listed(each(v, "parameters.restricted_file_paths", { x => text(x, "") }))}"
+        "file_extension_restriction" => "Restrict file extensions${listed(each(v, "parameters.restricted_file_extensions", { x => text(x, "") }))}"
+        "max_file_path_length" => "Restrict file path length: ${count(v, "parameters.max_file_path_length")}"
+        "max_file_size" => "Restrict file size: ${count(v, "parameters.max_file_size")} MB"
+        _ => role_title(kind.replace("_", " "))
+    }
+}
+
+priv fn listed(names: Vec<str>) -> str { if names.len() == 0 { "" } else { ": ${std.text.join(names, ", ")}" } }
+
+priv fn pattern_of(v: std.json.Value) -> str {
+    let pattern = text(v, "parameters.pattern")
+    if pattern.is_empty() { return "" }
+    ": ${if flag(v, "parameters.negate") { "not " } else { "" }}${text(v, "parameters.operator").replace("_", " ")} $pattern"
+}
+
+/// `allowed` is `all`, `local_only` or `selected`. What is selected is only known for that one.
+@derive(Eq)
+pub struct ActionsPolicy {
+    pub is_on: bool
+    pub allowed: str
+    pub is_pinned: bool
+    pub can_write: bool
+    pub can_approve: bool
+    pub github_owned: bool = false
+    pub verified: bool = false
+    pub patterns: Vec<str> = []
+}
+
+/// What a webhook's last delivery came to is in `code` and `status`. GitHub never says what its secret is.
+pub struct Webhook { pub id: u64, pub url: str, pub is_form: bool, pub is_active: bool, pub events: Vec<str>, pub is_insecure: bool, pub has_secret: bool, pub code: u64, pub status: str }
+
+priv fn read_hook(v: std.json.Value) -> Webhook {
+    // The API has had it as a number too.
+    let insecure = text(v, "config.insecure_ssl") == "1" || count(v, "config.insecure_ssl") == 1
+    Webhook {
+        id: count(v, "id"), url: text(v, "config.url"), is_form: text(v, "config.content_type") != "json", is_active: flag(v, "active"),
+        events: each(v, "events") { x => text(x, "") }, is_insecure: insecure, has_secret: !text(v, "config.secret").is_empty(),
+        code: count(v, "last_response.code"), status: text(v, "last_response.status"),
+    }
+}
+
+/// The events that a webhook's form offers one by one, with GitHub's words for them.
+pub fn hook_events() -> Vec<(str, str)> {
+    [
+        ("push", "Pushes"), ("pull_request", "Pull requests"), ("pull_request_review", "Pull request reviews"), ("issues", "Issues"),
+        ("issue_comment", "Issue comments"), ("release", "Releases"), ("create", "Branch or tag creation"), ("delete", "Branch or tag deletion"),
+        ("workflow_run", "Workflow runs"), ("check_run", "Check runs"), ("deployment", "Deployments"), ("discussion", "Discussions"),
+        ("fork", "Forks"), ("star", "Stars"),
+    ]
+}
+
+/// `wait` is in minutes. `branches` is which ones may deploy to it: `all`, `protected` or `custom`.
+pub struct Environment { pub name: str, pub wait: u64, pub reviewers: Vec<str>, pub no_self_review: bool, pub admins_bypass: bool, pub branches: str, pub other_rules: u64, pub updated: i64 }
+
+priv fn read_environment(v: std.json.Value) -> Environment {
+    let e = Environment {
+        name: text(v, "name"), wait: 0, reviewers: [], no_self_review: false, admins_bypass: flag(v, "can_admins_bypass"), other_rules: 0, updated: epoch(text(v, "updated_at")),
+        branches: if flag(v, "deployment_branch_policy.protected_branches") { "protected" } else if flag(v, "deployment_branch_policy.custom_branch_policies") { "custom" } else { "all" },
+    }
+    let .Some(rules) = at(v, "protection_rules") else { return e }
+    if !rules.is_array() { return e }
+    for i in 0..rules.len() {
+        let .Some(r) = rules.at_view(i) else { continue }
+        match text(r, "type") {
+            "wait_timer" => e.wait = count(r, "wait_timer")
+            "required_reviewers" => {
+                e.no_self_review = flag(r, "prevent_self_review")
+                for x in each(r, "reviewers", { x => either(text(x, "reviewer.login"), text(x, "reviewer.name")) }) { e.reviewers.push(x.clone()) }
+            }
+            "branch_policy" => {}
+            _ => e.other_rules += 1
+        }
+    }
+    e
+}
+
+/// A GitHub Pages site. `status` is `built`, `building`, `errored`, or empty where GitHub doesn't say.
+pub struct PagesSite { pub url: str, pub status: str, pub is_workflow: bool, pub branch: str, pub path: str, pub domain: str, pub is_https: bool, pub is_public: bool }
+
+/// `fixes` is `.None` where GitHub says nothing about security updates.
+pub struct AlertSettings { pub is_on: bool, pub fixes: Option<bool>, pub is_paused: bool }
+
+pub struct DeployKey { pub id: u64, pub title: str, pub kind: str, pub fingerprint: str, pub is_read_only: bool, pub by: str, pub at: i64, pub used: i64 }
+
+priv fn read_key(v: std.json.Value) -> DeployKey {
+    let (kind, print) = key_fingerprint(text(v, "key"))
+    DeployKey { id: count(v, "id"), title: text(v, "title"), kind, fingerprint: print, is_read_only: flag(v, "read_only"), by: text(v, "added_by"), at: epoch(text(v, "created_at")), used: epoch(text(v, "last_used")) }
+}
+
+/// The kind of a public key in OpenSSH's format, and `SHA256:…` as `ssh-keygen -l` writes it. That is empty for what
+/// isn't one.
+pub fn key_fingerprint(key: str) -> (str, str) {
+    let parts = [x.clone() for x in key.trim().split(" ") if !x.is_empty()]
+    if parts.len() < 2 { return ("", "") }
+    let raw = std.enc.base64_decode_vec_with(std.bytes.of_str(parts[1]), .Standard, .Strict) catch { _ => return (parts[0].clone(), "") }
+    let sum = std.crypto.sha256(raw)
+    (parts[0].clone(), "SHA256:${std.enc.base64_str(sum, .StandardNoPad)}")
+}
+
+/// GitHub never says what a secret holds.
+pub struct ActionsSecret { pub name: str, pub updated: i64 }
+pub struct ActionsVariable { pub name: str, pub value: str, pub updated: i64 }
+
+/// `url` has `<num>` where the number goes.
+pub struct Autolink { pub id: u64, pub prefix: str, pub url: str, pub is_alphanumeric: bool }
+
+/// One part of the settings, with the requests it takes.
+@derive(Eq, Hash)
+pub enum SettingsAsk {
+    Repo
+    /// All branches, as many as `MAX_SETTINGS_ROWS`.
+    Branches
+    ProtectedBranches
+    Protection { branch: str }
+    People, Invitations, Rulesets
+    Ruleset { id: u64 }
+    Actions, Hooks, Environments, Pages, Alerts, Keys, Secrets, Variables, Autolinks
+}
+
+pub fn SettingsAsk.key(x: SettingsAsk) -> str {
+    match x {
+        .Repo => "repo"
+        .Branches => "branches"
+        .ProtectedBranches => "protected"
+        .Protection { branch } => "protection $branch"
+        .People => "people"
+        .Invitations => "invitations"
+        .Rulesets => "rulesets"
+        .Ruleset { id } => "ruleset $id"
+        .Actions => "actions"
+        .Hooks => "hooks"
+        .Environments => "environments"
+        .Pages => "pages"
+        .Alerts => "alerts"
+        .Keys => "keys"
+        .Secrets => "secrets"
+        .Variables => "variables"
+        .Autolinks => "autolinks"
+    }
+}
+
+/// `is_cut` is whether there are more than are listed.
+pub enum SettingsAnswer {
+    Repo { repo: RepoSettings }
+    Branches { branches: Vec<SettingsBranch>, is_cut: bool }
+    /// `.None` is a branch that only rulesets protect.
+    Protection { rules: Option<Protection> }
+    People { people: Vec<Collaborator>, is_cut: bool }
+    Invitations { all: Vec<Invitation> }
+    Rulesets { sets: Vec<Ruleset> }
+    Ruleset { detail: RulesetDetail }
+    Actions { policy: ActionsPolicy }
+    Hooks { hooks: Vec<Webhook> }
+    Environments { all: Vec<Environment> }
+    /// `.None` is a repository without one.
+    Pages { site: Option<PagesSite> }
+    Alerts { alerts: AlertSettings }
+    Keys { keys: Vec<DeployKey> }
+    Secrets { secrets: Vec<ActionsSecret>, is_cut: bool }
+    Variables { variables: Vec<ActionsVariable>, is_cut: bool }
+    Autolinks { links: Vec<Autolink> }
+}
+
+/// How many pages of a list are asked for, and how many rows that comes to at 100 a page.
+priv const SETTINGS_PAGES: u64 = 3
+pub const MAX_SETTINGS_ROWS: u64 = 300
+/// How many protected branches have their rules shown. Each takes a request.
+pub const MAX_PROTECTIONS: u64 = 20
+
+/// Reads a list a page at a time. `list` is where it is in the answer, and `by` how many GitHub has on a page.
+priv fn ask_list<T>(path: str, list: str, by: u64, f: std.json.Value -> T from { f }) -> (Vec<T>, bool) needs { GitHub } fails { ApiError } {
+    let out: Vec<T> = []
+    let pages = SETTINGS_PAGES * 100 / by
+    for page in 1..=pages {
+        let v = ask(rest("$path${if path.contains("?") { "&" } else { "?" }}per_page=$by${if page > 1 { "&page=$page" } else { "" }}"))?
+        for x in move each(v, list, f) { out.push(move x) }
+        if size(v, list) < by { return (move out, false) }
+    }
+    (move out, true)
+}
+
+/// What `f` answers, or `.None` where GitHub has nothing there.
+priv fn ask_or_none(path: str) -> Option<std.json.Value> needs { GitHub } fails { ApiError } {
+    let v = ask(rest(path)) catch { ApiError.NotFound => return .None, _ => ? }
+    .Some(v)
+}
+
+pub fn SettingsAsk.run(x: SettingsAsk, repo: RepoId) -> SettingsAnswer needs { GitHub } fails { ApiError } {
+    let home = "repos/${encoded(repo.slug())}"
+    match x {
+        .Repo => {
+            // With its headers, as they say what the sign-in may do.
+            let whole = std.text.from_utf8_lossy(GitHub.send(.Rest { path: home, accept: "", head: true })?)
+            let (head, body) = if whole.starts_with("HTTP/") { split_head(whole) } else { ("", whole) }
+            let v = std.json.Value.parse(body) catch { _ => fail .Refused { why: "GitHub's answer couldn't be read." } }
+            .Repo { repo: read_repo_settings(v, head) }
+        }
+        .Branches | .ProtectedBranches => {
+            let (branches, is_cut) = ask_list("$home/branches${if x == .ProtectedBranches { "?protected=true" } else { "" }}", "", 100, { b => SettingsBranch { name: text(b, "name"), is_protected: flag(b, "protected") } })?
+            .Branches { branches, is_cut }
+        }
+        .Protection { branch } => {
+            let got = ask_or_none("$home/branches/${encoded_name(branch)}/protection")?
+            .Protection { rules: if got is .Some(v) { .Some(read_protection(v)) } else { .None } }
+        }
+        .People => {
+            let (people, is_cut) = ask_list("$home/collaborators?affiliation=direct", "", 100, { p => Collaborator { who: read_actor(p, ""), role: text(p, "role_name") } })?
+            .People { people, is_cut }
+        }
+        .Invitations => {
+            let (all, _) = ask_list("$home/invitations", "", 100, { i =>
+                // Someone who was invited by email has no account there.
+                let who = if has(i, "invitee.login") { read_actor(i, "invitee") } else { Actor { login: either(text(i, "email"), "Someone"), avatar: "", kind: .Name } }
+                Invitation { id: count(i, "id"), who, role: text(i, "permissions"), at: epoch(text(i, "created_at")), is_expired: flag(i, "expired") }
+            })?
+            .Invitations { all }
+        }
+        .Rulesets => {
+            let (sets, _) = ask_list("$home/rulesets", "", 100, { r => read_ruleset(r) })?
+            .Rulesets { sets }
+        }
+        .Ruleset { id } => .Ruleset { detail: read_ruleset_detail(ask(rest("$home/rulesets/$id"))?) }
+        .Actions => {
+            let v = ask(rest("$home/actions/permissions"))?
+            let w = ask(rest("$home/actions/permissions/workflow"))?
+            let policy = ActionsPolicy {
+                is_on: flag(v, "enabled"), allowed: either(text(v, "allowed_actions"), "all"), is_pinned: flag(v, "sha_pinning_required"),
+                can_write: text(w, "default_workflow_permissions") == "write", can_approve: flag(w, "can_approve_pull_request_reviews"),
+            }
+            if policy.is_on && policy.allowed == "selected" {
+                let s = ask(rest("$home/actions/permissions/selected-actions"))?
+                policy.github_owned = flag(s, "github_owned_allowed")
+                policy.verified = flag(s, "verified_allowed")
+                policy.patterns = each(s, "patterns_allowed") { p => text(p, "") }
+            }
+            .Actions { policy }
+        }
+        .Hooks => {
+            let (hooks, _) = ask_list("$home/hooks", "", 100, { h => read_hook(h) })?
+            .Hooks { hooks }
+        }
+        .Environments => {
+            let (all, _) = ask_list("$home/environments", "environments", 100, { e => read_environment(e) })?
+            .Environments { all }
+        }
+        .Pages => {
+            let .Some(v) = ask_or_none("$home/pages")? else { return .Pages { site: .None } }
+            .Pages { site: .Some(PagesSite {
+                url: text(v, "html_url"), status: text(v, "status"), is_workflow: text(v, "build_type") == "workflow", branch: text(v, "source.branch"), path: text(v, "source.path"),
+                domain: text(v, "cname"), is_https: flag(v, "https_enforced"), is_public: flag(v, "public"),
+            }) }
+        }
+        .Alerts => {
+            // There is nothing in the answer. That there is one says it.
+            let is_on = match try GitHub.send(rest("$home/vulnerability-alerts")) { .Ok(_) => true, .Err(.NotFound) => false, .Err(e) => fail e }
+            let fixes = ask_or_none("$home/automated-security-fixes")?
+            .Alerts { alerts: AlertSettings { is_on, fixes: if fixes is .Some(v) { .Some(flag(v, "enabled")) } else { .None }, is_paused: fixes is .Some(v) && flag(v, "paused") } }
+        }
+        .Keys => {
+            let (keys, _) = ask_list("$home/keys", "", 100, { k => read_key(k) })?
+            .Keys { keys }
+        }
+        .Secrets => {
+            let (secrets, is_cut) = ask_list("$home/actions/secrets", "secrets", 100, { s => ActionsSecret { name: text(s, "name"), updated: epoch(text(s, "updated_at")) } })?
+            .Secrets { secrets, is_cut }
+        }
+        .Variables => {
+            // GitHub has at most 30 of these on a page.
+            let (variables, is_cut) = ask_list("$home/actions/variables", "variables", 30, { s => ActionsVariable { name: text(s, "name"), value: text(s, "value"), updated: epoch(text(s, "updated_at")) } })?
+            .Variables { variables, is_cut }
+        }
+        .Autolinks => {
+            // These come all at once.
+            let v = ask(rest("$home/autolinks"))?
+            .Autolinks { links: each(v, "", { l => Autolink { id: count(l, "id"), prefix: text(l, "key_prefix"), url: text(l, "url_template"), is_alphanumeric: !has(l, "is_alphanumeric") || flag(l, "is_alphanumeric") } }) }
+        }
+    }
+}
+
+/// What a section asks for. The rules of each protected branch come after the list of them.
+pub fn SettingsTab.asks(t: SettingsTab, sub: str) -> Vec<SettingsAsk> {
+    match t {
+        .General => [.Repo, .Branches]
+        .Access => [.Repo, .People, .Invitations]
+        .Branches => [.Repo, .ProtectedBranches]
+        .Rules => if (std.num.parse_u64(sub) ?? 0) > 0 { [.Rulesets, .Ruleset { id: std.num.parse_u64(sub) ?? 0 }] } else { [.Rulesets] }
+        .Actions => [.Actions]
+        .Hooks => [.Hooks]
+        .Environments => [.Environments]
+        .Pages => [.Pages]
+        .Security => [.Repo, .Alerts]
+        .Keys => [.Keys]
+        .Secrets => [.Secrets]
+        .Variables => [.Variables]
+        .Autolinks => [.Autolinks]
+        .Other => []
+    }
+}
+
+/// Adds what a settings page asks for, once the viewer is known to be an admin. GitHub refuses everyone else.
+priv fn push_settings_wants(s: Store, repo: RepoId, tab: SettingsTab, sub: str, mut out: Vec<Query>) {
+    if !(s.repo(repo) is .Some(info) && is_repo_admin(info.permission)) { return }
+    for x in tab.asks(sub) { out.push(.Settings { repo: repo.clone(), ask: x.clone() }) }
+    if tab != .Branches { return }
+    if s.settings(repo, .ProtectedBranches) is .Some(.Branches { branches, .. }) {
+        for i in 0..std.num.min(branches.len(), MAX_PROTECTIONS) { out.push(.Settings { repo: repo.clone(), ask: .Protection { branch: branches[i].name.clone() } }) }
+    }
+}
+
+pub fn Store.settings(s: Store, repo: RepoId, ask: SettingsAsk) -> Option<view SettingsAnswer> from { s } {
+    let .Some(a) = s.look(.Settings { repo: repo.clone(), ask: ask.clone() }) else { return .None }
+    if a is .Settings { answer } { .Some(answer) } else { .None }
+}
+
+/// Something to change in a repository's settings.
+@derive(Eq)
+pub enum SettingsChange {
+    Repo { set: Vec<(RepoField, str)> }
+    Topics { names: Vec<str> }
+    Rename { to: str }
+    DefaultBranch { to: str }
+    /// `public`, `private` or `internal`.
+    Visibility { to: str }
+    Archive { on: bool }
+    Transfer { to: str }
+    Delete
+    /// Invites someone, or changes the role of someone who has access. `role` is one of `access_roles`.
+    SetAccess { login: str, role: str }
+    RemovePerson { login: str }
+    CancelInvitation { id: u64 }
+    Unprotect { branch: str }
+    ActionsPolicy { is_on: bool, allowed: str, is_pinned: bool }
+    AllowedActions { github_owned: bool, verified: bool, patterns: Vec<str> }
+    WorkflowPolicy { can_write: bool, can_approve: bool }
+    AddHook { url: str, is_form: bool, secret: str, is_insecure: bool, events: Vec<str> }
+    SetHookActive { id: u64, on: bool }
+    /// Sends a `ping` event, which any webhook gets.
+    PingHook { id: u64 }
+    /// Sends the latest push again. GitHub only does so for a webhook that gets pushes.
+    TestHook { id: u64 }
+    DeleteHook { id: u64 }
+    AddEnvironment { name: str }
+    DeleteEnvironment { name: str }
+    Alerts { on: bool }
+    SecurityFixes { on: bool }
+    AddKey { title: str, key: str, can_write: bool }
+    DeleteKey { id: u64 }
+    DeleteSecret { name: str }
+    AddVariable { name: str, value: str }
+    EditVariable { name: str, to: str, value: str }
+    DeleteVariable { name: str }
+    AddAutolink { prefix: str, url: str, is_alphanumeric: bool }
+    DeleteAutolink { id: u64 }
+}
+
+priv fn refuse(why: str) -> ApiError { .Refused { why: why.clone() } }
+
+/// What a name for a repository becomes: GitHub puts a `-` for anything but letters, digits, `.`, `-` and `_`.
+pub fn clean_repo_name(s: str) -> str {
+    let out = ""
+    let was_bad = false
+    let t = s.trim()
+    for i in 0..t.len() {
+        let n = t.byte(i)
+        let ok = n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' || n >= '0' && n <= '9' || n == '.' || n == '-' || n == '_'
+        if ok { out.push_byte(n) } else if !was_bad { out.push("-") }
+        was_bad = !ok
+    }
+    out
+}
+
+/// A topic as GitHub keeps it, or why it can't be one.
+pub fn clean_topic(s: str) -> Result<str, str> {
+    let t = std.text.ascii_lower_str(s.trim()).replace(" ", "-")
+    if t.is_empty() { return .Err("Type a topic first.") }
+    if t.len() > 50 { return .Err("A topic has at most 50 characters.") }
+    if t.byte(0) == '-' { return .Err("A topic starts with a letter or a number.") }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-') { return .Err("A topic only has lowercase letters, numbers and hyphens.") }
+    }
+    .Ok(t)
+}
+
+pub const MAX_TOPICS: u64 = 20
+
+/// Why GitHub wouldn't take a name for a variable, or nothing.
+pub fn variable_name_trouble(name: str) -> str {
+    let n = name.trim()
+    if n.is_empty() { return "Give the variable a name." }
+    for i in 0..n.len() {
+        let b = n.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_') { return "A name only has letters, numbers and underscores." }
+    }
+    if n.byte(0) >= '0' && n.byte(0) <= '9' { return "A name can't start with a number." }
+    if std.text.ascii_upper_str(n).starts_with("GITHUB_") { return "A name can't start with GITHUB_." }
+    ""
+}
+
+priv fn is_http_address(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s)
+    !s.contains(" ") && (low.starts_with("https://") && s.len() > 8 || low.starts_with("http://") && s.len() > 7)
+}
+
+/// The request that makes the change. Fails for what GitHub would certainly refuse, in words that say what to do.
+pub fn SettingsChange.request(c: SettingsChange, repo: RepoId) -> Request fails { ApiError } {
+    if repo.owner.is_empty() || repo.name.is_empty() { fail refuse("Missing repository.") }
+    let home = "repos/${encoded(repo.slug())}"
+    match c {
+        .Repo { set } => {
+            if set.len() == 0 { fail refuse("There is nothing to save.") }
+            .Patch { path: home, body: repo_json(set), accept: "" }
+        }
+        .Topics { names } => {
+            if names.len() > MAX_TOPICS { fail refuse("A repository has at most $MAX_TOPICS topics.") }
+            .Put { path: "$home/topics", body: "{\"names\":${names_json(names)}}", accept: "" }
+        }
+        .Rename { to } => {
+            let name = clean_repo_name(to)
+            if name.is_empty() || name is "." | ".." { fail refuse("Type a name first.") }
+            if name.len() > 100 { fail refuse("A name has at most 100 characters.") }
+            .Patch { path: home, body: "{\"name\":${quoted(name)}}", accept: "" }
+        }
+        .DefaultBranch { to } => {
+            if to.is_empty() { fail refuse("Choose a branch first.") }
+            .Patch { path: home, body: "{\"default_branch\":${quoted(to)}}", accept: "" }
+        }
+        .Visibility { to } => {
+            if !(to is "public" | "private" | "internal") { fail refuse("Choose a visibility first.") }
+            .Patch { path: home, body: "{\"visibility\":${quoted(to)}}", accept: "" }
+        }
+        .Archive { on } => .Patch { path: home, body: "{\"archived\":${json_bool(on)}}", accept: "" }
+        .Transfer { to } => {
+            let who = to.trim()
+            if who.is_empty() || who.contains("/") || who.contains(" ") { fail refuse("Type the name of the account or organization to transfer it to.") }
+            .Post { path: "$home/transfer", body: "{\"new_owner\":${quoted(who)}}", accept: "" }
+        }
+        .Delete => .Delete { path: home, accept: "" }
+        .SetAccess { login, role } => {
+            let who = plain_name(login)
+            if who.is_empty() || who.contains("/") || who.contains(" ") { fail refuse("Type a username first.") }
+            for r in access_roles() {
+                if r.0 == role { return .Put { path: "$home/collaborators/${encoded_name(who)}", body: "{\"permission\":${quoted(r.1)}}", accept: "" } }
+            }
+            fail refuse("Choose a role first.")
+        }
+        .RemovePerson { login } => {
+            if plain_name(login).is_empty() { fail refuse("Missing username.") }
+            .Delete { path: "$home/collaborators/${encoded_name(plain_name(login))}", accept: "" }
+        }
+        .CancelInvitation { id } => .Delete { path: "$home/invitations/$id", accept: "" }
+        .Unprotect { branch } => {
+            if branch.is_empty() { fail refuse("Missing branch.") }
+            .Delete { path: "$home/branches/${encoded_name(branch)}/protection", accept: "" }
+        }
+        .ActionsPolicy { is_on, allowed, is_pinned } => {
+            // Which ones are allowed says nothing while none is, and GitHub refuses it then.
+            let more = if is_on { ",\"allowed_actions\":${quoted(allowed)},\"sha_pinning_required\":${json_bool(is_pinned)}" } else { "" }
+            .Put { path: "$home/actions/permissions", body: "{\"enabled\":${json_bool(is_on)}$more}", accept: "" }
+        }
+        .AllowedActions { github_owned, verified, patterns } =>
+            .Put { path: "$home/actions/permissions/selected-actions", body: "{\"github_owned_allowed\":${json_bool(github_owned)},\"verified_allowed\":${json_bool(verified)},\"patterns_allowed\":${names_json(patterns)}}", accept: "" }
+        .WorkflowPolicy { can_write, can_approve } =>
+            .Put { path: "$home/actions/permissions/workflow", body: "{\"default_workflow_permissions\":${quoted(if can_write { "write" } else { "read" })},\"can_approve_pull_request_reviews\":${json_bool(can_approve)}}", accept: "" }
+        .AddHook { url, is_form, secret, is_insecure, events } => {
+            if !is_http_address(url.trim()) { fail refuse("The payload URL starts with https:// or http://.") }
+            if events.len() == 0 { fail refuse("Choose at least one event.") }
+            let config = "{\"url\":${quoted(url.trim())},\"content_type\":${quoted(if is_form { "form" } else { "json" })},\"insecure_ssl\":${quoted(if is_insecure { "1" } else { "0" })}${if secret.is_empty() { "" } else { ",\"secret\":${quoted(secret)}" }}}"
+            .Post { path: "$home/hooks", body: "{\"name\":\"web\",\"active\":true,\"events\":${names_json(events)},\"config\":$config}", accept: "" }
+        }
+        .SetHookActive { id, on } => .Patch { path: "$home/hooks/$id", body: "{\"active\":${json_bool(on)}}", accept: "" }
+        .PingHook { id } => .Post { path: "$home/hooks/$id/pings", body: "{}", accept: "" }
+        .TestHook { id } => .Post { path: "$home/hooks/$id/tests", body: "{}", accept: "" }
+        .DeleteHook { id } => .Delete { path: "$home/hooks/$id", accept: "" }
+        .AddEnvironment { name } => {
+            if name.trim().is_empty() { fail refuse("Give the environment a name.") }
+            .Put { path: "$home/environments/${encoded_name(name.trim())}", body: "", accept: "" }
+        }
+        .DeleteEnvironment { name } => {
+            if name.is_empty() { fail refuse("Missing environment.") }
+            .Delete { path: "$home/environments/${encoded_name(name)}", accept: "" }
+        }
+        .Alerts { on } => on_or_off("$home/vulnerability-alerts", on)
+        .SecurityFixes { on } => on_or_off("$home/automated-security-fixes", on)
+        .AddKey { title, key, can_write } => {
+            if title.trim().is_empty() { fail refuse("Give the key a title.") }
+            if key.trim().contains("PRIVATE KEY") { fail refuse("This is a private key. Paste the public one, which mostly ends in .pub.") }
+            if key_fingerprint(key).1.is_empty() { fail refuse("This isn't a public key in OpenSSH's format. It starts with ssh-ed25519, ssh-rsa or the like.") }
+            .Post { path: "$home/keys", body: "{\"title\":${quoted(title.trim())},\"key\":${quoted(key.trim())},\"read_only\":${json_bool(!can_write)}}", accept: "" }
+        }
+        .DeleteKey { id } => .Delete { path: "$home/keys/$id", accept: "" }
+        .DeleteSecret { name } => {
+            if name.is_empty() { fail refuse("Missing secret.") }
+            .Delete { path: "$home/actions/secrets/${encoded_name(name)}", accept: "" }
+        }
+        .AddVariable { name, value } => {
+            check_variable(name, value)?
+            .Post { path: "$home/actions/variables", body: "{\"name\":${quoted(name.trim())},\"value\":${quoted(value)}}", accept: "" }
+        }
+        .EditVariable { name, to, value } => {
+            if name.is_empty() { fail refuse("Missing variable.") }
+            check_variable(to, value)?
+            .Patch { path: "$home/actions/variables/${encoded_name(name)}", body: "{\"name\":${quoted(to.trim())},\"value\":${quoted(value)}}", accept: "" }
+        }
+        .DeleteVariable { name } => {
+            if name.is_empty() { fail refuse("Missing variable.") }
+            .Delete { path: "$home/actions/variables/${encoded_name(name)}", accept: "" }
+        }
+        .AddAutolink { prefix, url, is_alphanumeric } => {
+            if prefix.trim().is_empty() { fail refuse("Type a reference prefix, like TICKET-.") }
+            if !is_http_address(url.trim()) { fail refuse("The target URL starts with https:// or http://.") }
+            if !url.contains("<num>") { fail refuse("The target URL has <num> where the number goes.") }
+            .Post { path: "$home/autolinks", body: "{\"key_prefix\":${quoted(prefix.trim())},\"url_template\":${quoted(url.trim())},\"is_alphanumeric\":${json_bool(is_alphanumeric)}}", accept: "" }
+        }
+        .DeleteAutolink { id } => .Delete { path: "$home/autolinks/$id", accept: "" }
+    }
+}
+
+priv fn check_variable(name: str, value: str) fails { ApiError } {
+    let why = variable_name_trouble(name)
+    if !why.is_empty() { fail refuse(why) }
+    if value.is_empty() { fail refuse("Give the variable a value.") }
+}
+
+/// `@mona` → `mona`.
+priv fn plain_name(login: str) -> str {
+    let who = login.trim()
+    if who.starts_with("@") { who[1..who.len()].clone() } else { who }
+}
+
+priv fn on_or_off(path: str, on: bool) -> Request { if on { .Put { path: path.clone(), body: "", accept: "" } } else { .Delete { path: path.clone(), accept: "" } } }
+
+priv fn json_bool(b: bool) -> str { if b { "true" } else { "false" } }
+
+priv fn repo_json(set: Vec<(RepoField, str)>) -> str {
+    let parts: Vec<str> = []
+    let security: Vec<str> = []
+    for x in set {
+        let f = x.0
+        let value = x.1.clone()
+        match f {
+            .MergeWords | .SquashWords => {
+                let words = value.split(" ")
+                let message = if f == .MergeWords { "merge_commit_message" } else { "squash_merge_commit_message" }
+                parts.push("\"${f.api()}\":${quoted(words[0])},\"$message\":${quoted(if words.len() > 1 { words[1].clone() } else { "BLANK" })}")
+            }
+            .SecretScanning | .PushProtection => security.push("\"${f.api()}\":{\"status\":${quoted(if value == "true" { "enabled" } else { "disabled" })}}")
+            _ => parts.push("\"${f.api()}\":${if f.is_text() { quoted(value.trim()) } else if value == "true" { "true" } else { "false" }}")
+        }
+    }
+    if security.len() > 0 { parts.push("\"security_and_analysis\":{${std.text.join(security, ",")}}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Makes the change, and says where the repository is after it: a new name moves it.
+pub fn change_settings(repo: RepoId, c: SettingsChange) -> RepoId needs { GitHub } fails { ApiError } {
+    let r = c.request(repo)?
+    if c is .AddEnvironment { name } {
+        // To GitHub this is the same request as one that takes all protection from an environment that is there.
+        let there = ask_or_none("repos/${encoded(repo.slug())}/environments/${encoded_name(name.trim())}")?
+        if there is .Some(_) { fail refuse("There is an environment ${name.trim()} already.") }
+    }
+    let body = change(r) catch { ApiError.NotFound => fail refuse("Not Found. It may be gone already, or your account can't change it."), _ => ? }
+    if c is .Rename { to } {
+        let v = std.json.Value.parse_bytes(body) catch { _ => std.json.Value.Null }
+        return RepoId.parse(text(v, "full_name")) ?? RepoId { owner: repo.owner.clone(), name: clean_repo_name(to) }
+    }
+    repo.clone()
+}
+
+/// What to ask again after a change.
+pub fn SettingsChange.outdates(c: SettingsChange) -> Vec<SettingsAsk> {
+    match c {
+        .Repo { .. } | .Topics { .. } | .Visibility { .. } | .Archive { .. } | .Transfer { .. } | .Delete | .Rename { .. } => [.Repo]
+        .DefaultBranch { .. } => [.Repo, .Branches]
+        .SetAccess { .. } => [.People, .Invitations]
+        .RemovePerson { .. } => [.People]
+        .CancelInvitation { .. } => [.Invitations]
+        .Unprotect { branch } => [.Branches, .ProtectedBranches, .Protection { branch: branch.clone() }]
+        .ActionsPolicy { .. } | .AllowedActions { .. } | .WorkflowPolicy { .. } => [.Actions]
+        .AddHook { .. } | .SetHookActive { .. } | .PingHook { .. } | .TestHook { .. } | .DeleteHook { .. } => [.Hooks]
+        .AddEnvironment { .. } | .DeleteEnvironment { .. } => [.Environments]
+        // Security updates need the alerts, so turning those off turns these off as well.
+        .Alerts { .. } | .SecurityFixes { .. } => [.Alerts, .Repo]
+        .AddKey { .. } | .DeleteKey { .. } => [.Keys]
+        .DeleteSecret { .. } => [.Secrets]
+        .AddVariable { .. } | .EditVariable { .. } | .DeleteVariable { .. } => [.Variables]
+        .AddAutolink { .. } | .DeleteAutolink { .. } => [.Autolinks]
+    }
+}
+
+/// Shows a change as done until GitHub is asked again: what was set, and a list without what was deleted. What was added
+/// isn't there before that, as only GitHub knows the rest of it.
+pub fn Store.apply_settings(mut s: Store, repo: RepoId, c: SettingsChange) {
+    for x in c.outdates() {
+        let key = Query.Settings { repo: repo.clone(), ask: x.clone() }.key()
+        let .Some(old) = s.answers.remove(key) else { continue }
+        let next: Answer = match move old { .Settings { answer } => .Settings { answer: applied(move answer, c) }, other => other }
+        s.answers.insert(key, move next)
+    }
+}
+
+priv fn applied(move answer: SettingsAnswer, c: SettingsChange) -> SettingsAnswer {
+    match move answer {
+        .Repo { repo } => {
+            let r = repo
+            match c {
+                .Repo { set } => for x in set { r.set(x.0, x.1) }
+                .Topics { names } => r.topics = names.clone()
+                .DefaultBranch { to } => r.branch = to.clone()
+                .Visibility { to } => r.visibility = to.clone()
+                .Archive { on } => r.is_archived = on
+                _ => {}
+            }
+            .Repo { repo: move r }
+        }
+        .People { people, is_cut } => {
+            let left = people
+            match c {
+                .RemovePerson { login } => left.retain { p => p.who.login != login }
+                .SetAccess { login, role } => for p in mut left { if p.who.login == login { p.role = role.clone() } }
+                _ => {}
+            }
+            .People { people: move left, is_cut }
+        }
+        .Invitations { all } => {
+            let left = all
+            if c is .CancelInvitation { id } { left.retain { x => x.id != id } }
+            .Invitations { all: move left }
+        }
+        .Branches { branches, is_cut } => {
+            let left = branches
+            if c is .Unprotect { branch } { for b in mut left { if b.name == branch { b.is_protected = false } } }
+            .Branches { branches: move left, is_cut }
+        }
+        .Actions { policy } => {
+            let p = policy
+            match c {
+                .ActionsPolicy { is_on, allowed, is_pinned } => { p.is_on = is_on; if is_on { p.allowed = allowed.clone(); p.is_pinned = is_pinned } }
+                .AllowedActions { github_owned, verified, patterns } => { p.github_owned = github_owned; p.verified = verified; p.patterns = patterns.clone() }
+                .WorkflowPolicy { can_write, can_approve } => { p.can_write = can_write; p.can_approve = can_approve }
+                _ => {}
+            }
+            .Actions { policy: move p }
+        }
+        .Hooks { hooks } => {
+            let left = hooks
+            match c {
+                .DeleteHook { id } => left.retain { h => h.id != id }
+                .SetHookActive { id, on } => for h in mut left { if h.id == id { h.is_active = on } }
+                _ => {}
+            }
+            .Hooks { hooks: move left }
+        }
+        .Environments { all } => {
+            let left = all
+            if c is .DeleteEnvironment { name } { left.retain { e => e.name != name } }
+            .Environments { all: move left }
+        }
+        .Alerts { alerts } => {
+            let x = alerts
+            match c {
+                .Alerts { on } => { x.is_on = on; if !on { x.fixes = .Some(false) } }
+                .SecurityFixes { on } => { x.fixes = .Some(on); x.is_paused = false }
+                _ => {}
+            }
+            .Alerts { alerts: move x }
+        }
+        .Keys { keys } => {
+            let left = keys
+            if c is .DeleteKey { id } { left.retain { k => k.id != id } }
+            .Keys { keys: move left }
+        }
+        .Secrets { secrets, is_cut } => {
+            let left = secrets
+            if c is .DeleteSecret { name } { left.retain { x => x.name != name } }
+            .Secrets { secrets: move left, is_cut }
+        }
+        .Variables { variables, is_cut } => {
+            let left = variables
+            match c {
+                .DeleteVariable { name } => left.retain { x => x.name != name }
+                .EditVariable { name, to, value } => for x in mut left { if x.name == name { x.name = to.trim(); x.value = value.clone() } }
+                _ => {}
+            }
+            .Variables { variables: move left, is_cut }
+        }
+        .Autolinks { links } => {
+            let left = links
+            if c is .DeleteAutolink { id } { left.retain { x => x.id != id } }
+            .Autolinks { links: move left }
+        }
+        other => other
+    }
+}
+
+priv fn RepoSettings.set(mut r: RepoSettings, f: RepoField, value: str) {
+    match f {
+        .About => r.about = value.trim()
+        .Homepage => r.homepage = value.trim()
+        .MergeWords => r.merge_words = value.clone()
+        .SquashWords => r.squash_words = value.clone()
+        _ => {
+            r.on.retain { x => x != f }
+            if value == "true" { r.on.push(f) }
+            for x in mut r.security { if x.0 == f.api() { x.1 = if value == "true" { "enabled" } else { "disabled" } } }
+        }
+    }
+}
+
+/// Has the store ask again for what a change is about. What it has stays on screen until then.
+pub fn Store.outdate_settings(mut s: Store, repo: RepoId, c: SettingsChange) {
+    let old: Vec<Query> = [.Settings { repo: repo.clone(), ask: x.clone() } for x in c.outdates()]
+    match c {
+        // What the repository's other pages show of it.
+        .Repo { .. } | .Topics { .. } | .Visibility { .. } | .Archive { .. } | .Transfer { .. } | .Delete | .Rename { .. } | .DefaultBranch { .. } => {
+            old.push(.Repo { repo: repo.clone() })
+            old.push(.MyRepos)
+            old.push(.AllMyRepos)
+            old.push(.Profile { login: repo.owner.clone() })
+        }
+        _ => {}
+    }
+    // Their forms are only there while these are on, and the default branch is what an empty name stands for.
+    if c is .Repo { .. } { old.push(.IssueMeta { repo: repo.clone() }) }
+    if c is .DefaultBranch { .. } { s.outdate_refs(repo) }
+    for q in old {
+        let key = q.key()
+        s.outdate(q)
+        s.disk_loads = [x.clone() for x in s.disk_loads if x.key() != key]
+        s.prefetch_queue = [x.clone() for x in s.prefetch_queue if x.key() != key]
+        if s.prefetch_inflight.contains(key) { let _ = s.prefetch_stale.insert(key) }
+    }
+}

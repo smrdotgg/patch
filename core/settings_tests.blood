@@ -1,0 +1,450 @@
+namespace patch.settings_tests
+
+fn repo(name: str = "b") -> patch.RepoId { patch.RepoId { owner: "a", name: name.clone() } }
+
+/// GitHub with these answers by method and path, which finds nothing anywhere else. It keeps what it was sent.
+layer Hub(sent: std.sync.Channel<str>, move answers: Vec<(str, Result<str, patch.ApiError>)>): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let (to, body): (str, str) = match r {
+            .Graph { query, .. } => ("GRAPH", query.clone())
+            .Rest { path, .. } => ("GET $path", "")
+            .Post { path, body, .. } => ("POST $path", body.clone())
+            .Patch { path, body, .. } => ("PATCH $path", body.clone())
+            .Put { path, body, .. } => ("PUT $path", body.clone())
+            .Delete { path, body, .. } => ("DELETE $path", body.clone())
+            .Upload { url, .. } => ("UPLOAD $url", "")
+        }
+        let _ = sent.try_send(if body.is_empty() { to.clone() } else { "$to $body" })
+        for x in answers {
+            if x.0 != to { continue }
+            return match x.1 { .Ok(s) => std.bytes.of_str(s), .Err(e) => fail e.clone() }
+        }
+        fail .NotFound
+    }
+}
+
+fn asked(ask: patch.SettingsAsk, answers: Vec<(str, Result<str, patch.ApiError>)>) -> (Result<patch.SettingsAnswer, patch.ApiError>, Vec<str>) {
+    let sent = std.sync.Channel.new<str>(0)
+    let got: Result<patch.Answer, patch.ApiError> = provide { Hub(sent, answers.clone()) } { try patch.Query.Settings { repo: repo(), ask: ask.clone() }.run() }
+    let out: Result<patch.SettingsAnswer, patch.ApiError> = match move got {
+        .Ok(a) => match move a { .Settings { answer } => .Ok(answer), _ => .Err(.NotFound) }
+        .Err(e) => .Err(e)
+    }
+    (move out, std.sync.Channel.into_vec(move sent))
+}
+
+fn changed(c: patch.SettingsChange, answers: Vec<(str, Result<str, patch.ApiError>)>) -> (Result<patch.RepoId, patch.ApiError>, Vec<str>) {
+    let sent = std.sync.Channel.new<str>(0)
+    let got: Result<patch.RepoId, patch.ApiError> = provide { Hub(sent, answers.clone()) } { try patch.change_settings(repo(), c) }
+    (move got, std.sync.Channel.into_vec(move sent))
+}
+
+/// The one request that a change comes to, where GitHub takes it.
+fn sent_for(c: patch.SettingsChange) -> str {
+    let r: Result<patch.Request, patch.ApiError> = try c.request(repo())
+    match r {
+        .Ok(.Post { path, body, .. }) => "POST $path $body"
+        .Ok(.Patch { path, body, .. }) => "PATCH $path $body"
+        .Ok(.Put { path, body, .. }) => if body.is_empty() { "PUT $path" } else { "PUT $path $body" }
+        .Ok(.Delete { path, body, .. }) => if body.is_empty() { "DELETE $path" } else { "DELETE $path $body" }
+        .Ok(_) => "a read"
+        .Err(e) => "refused: ${e.message()}"
+    }
+}
+
+fn is_refused(r: Result<patch.RepoId, patch.ApiError>, why: str) -> bool { r is .Err(.Refused { why: got }) && got == why }
+
+const PATHS: [(str, patch.SettingsTab); 13] = [
+    ("", .General), ("/access", .Access), ("/branches", .Branches), ("/rules", .Rules), ("/hooks", .Hooks), ("/keys", .Keys), ("/actions", .Actions),
+    ("/environments", .Environments), ("/secrets/actions", .Secrets), ("/variables/actions", .Variables), ("/pages", .Pages),
+    ("/security_analysis", .Security), ("/key_links", .Autolinks),
+]
+
+test "every settings address opens its section and leads back to itself" {
+    for x in PATHS {
+        let url = "https://github.com/a/b/settings${x.0}"
+        let want = patch.Page.Settings { repo: repo(), tab: x.1 }
+        assert patch.Page.parse(url) == .Some(want.clone())
+        assert want.url() == url
+        // However it is written.
+        assert patch.Page.typed("a/b/settings${x.0}") == .Some(want.clone())
+        assert patch.Page.parse("$url/") == .Some(want.clone())
+        assert patch.Page.parse("$url?tab=x#top") == .Some(want.clone())
+        assert want.repo() == .Some(repo())
+    }
+    assert patch.Page.Settings { repo: repo() }.title() == "Settings · a/b"
+    assert patch.Page.Settings { repo: repo(), tab: .Hooks }.title() == "Webhooks · Settings · a/b"
+}
+
+test "a settings address that Patch has no section for keeps all of it" {
+    for tail in ["copilot/code_review", "hooks/123", "rules/new?target=tag", "environments/42/edit", "secrets/codespaces", "branch_protection_rules/7", "a%20b"] {
+        let url = "https://github.com/a/b/settings/$tail"
+        let p = patch.Page.parse(url)
+        assert p == .Some(.Settings { repo: repo(), tab: .Other, sub: tail.clone() })
+        assert p is .Some(x) && x.url() == url
+    }
+    // One ruleset is open in its section.
+    let one = patch.Page.parse("https://github.com/a/b/settings/rules/99")
+    assert one == .Some(.Settings { repo: repo(), tab: .Rules, sub: "99" })
+    assert one is .Some(x) && x.url() == "https://github.com/a/b/settings/rules/99"
+    // Someone's own settings are no repository's.
+    assert patch.Page.parse("https://github.com/settings/profile") is .None
+}
+
+test "the sidebar has every section once" {
+    let seen: Vec<patch.SettingsTab> = []
+    for g in patch.settings_groups() { for t in g.tabs { assert !seen.contains(t); seen.push(t) } }
+    for x in PATHS { assert seen.contains(x.1) || x.1 == .Variables }
+    assert patch.settings_groups()[2].title == "Code and automation"
+}
+
+/// A store that has asked for these and got them.
+fn store_with(all: Vec<(patch.Query, patch.Answer)>) -> patch.Store {
+    let s = patch.Store.new()
+    s.sync([x.0.clone() for x in all], 1, 1_000)
+    let _ = s.take_jobs()
+    for x in all { s.land(patch.Landed { key: x.0.key(), result: .Ok(x.1.clone()) }, 1_000) }
+    s
+}
+
+fn about(permission: str) -> patch.RepoInfo { patch.RepoInfo { permission: permission.clone(), ..patch.store_tests.repo_info(repo(), 1) } }
+
+fn keys(p: patch.Page, s: patch.Store) -> Vec<str> { [q.key() for q in p.wants(s)] }
+
+test "only an admin's page asks for settings" {
+    let s = patch.Store.new()
+    for x in PATHS {
+        // Not before the role is known either.
+        assert keys(.Settings { repo: repo(), tab: x.1 }, s) == ["me", "repo a/b"]
+    }
+    for role in ["READ", "TRIAGE", "WRITE", "MAINTAIN", ""] {
+        let s = store_with([(.Repo { repo: repo() }, .Repo { info: about(role) })])
+        for x in PATHS { assert keys(.Settings { repo: repo(), tab: x.1 }, s) == ["me", "repo a/b"] }
+        assert !patch.is_repo_admin(role)
+    }
+    let s = store_with([(.Repo { repo: repo() }, .Repo { info: about("ADMIN") })])
+    assert keys(.Settings { repo: repo() }, s) == ["me", "repo a/b", "settings a/b repo", "settings a/b branches"]
+    assert keys(.Settings { repo: repo(), tab: .Access }, s) == ["me", "repo a/b", "settings a/b repo", "settings a/b people", "settings a/b invitations"]
+    assert keys(.Settings { repo: repo(), tab: .Rules, sub: "9" }, s) == ["me", "repo a/b", "settings a/b rulesets", "settings a/b ruleset 9"]
+    assert keys(.Settings { repo: repo(), tab: .Other, sub: "x" }, s) == ["me", "repo a/b"]
+    // The rules of a branch once it is known to be protected.
+    assert keys(.Settings { repo: repo(), tab: .Branches }, s) == ["me", "repo a/b", "settings a/b repo", "settings a/b protected"]
+    let s = store_with([
+        (.Repo { repo: repo() }, .Repo { info: about("ADMIN") }),
+        (.Settings { repo: repo(), ask: .ProtectedBranches }, .Settings { answer: .Branches { branches: [patch.SettingsBranch { name: "x/y", is_protected: true }], is_cut: false } }),
+    ])
+    assert keys(.Settings { repo: repo(), tab: .Branches }, s).contains("settings a/b protection x/y")
+}
+
+const REPO: str = r#"{"name":"b","owner":{"login":"a","type":"User"},"description":"It works","homepage":"https://b.dev","topics":["blood","gui"],"default_branch":"main","visibility":"private","private":true,"archived":false,"fork":false,"is_template":true,"has_issues":true,"has_projects":false,"has_wiki":true,"has_discussions":false,"allow_merge_commit":true,"allow_squash_merge":true,"allow_rebase_merge":false,"allow_auto_merge":true,"allow_update_branch":false,"delete_branch_on_merge":true,"web_commit_signoff_required":false,"merge_commit_title":"PR_TITLE","merge_commit_message":"PR_BODY","squash_merge_commit_title":"COMMIT_OR_PR_TITLE","squash_merge_commit_message":"COMMIT_MESSAGES","security_and_analysis":{"secret_scanning":{"status":"enabled"},"secret_scanning_push_protection":{"status":"disabled"},"dependabot_security_updates":{"status":"disabled"}}}"#
+
+test "the repository's own settings are read with what the sign-in may do" {
+    let (got, sent) = asked(.Repo, [("GET repos/a/b", .Ok("HTTP/2.0 200 OK\r\nX-Oauth-Scopes: repo, workflow\r\n\r\n$REPO"))])
+    assert sent == ["GET repos/a/b"]
+    let .Ok(.Repo { repo: r }) = got else { assert false; return }
+    assert r.id == repo() && r.about == "It works" && r.homepage == "https://b.dev" && r.topics == ["blood", "gui"] && r.branch == "main" && r.visibility == "private"
+    assert !r.is_archived && !r.is_org && !r.is_fork
+    assert r.is_on(.Template) && r.is_on(.Issues) && r.is_on(.Wiki) && !r.is_on(.Projects) && !r.is_on(.Discussions)
+    assert r.is_on(.Merge) && r.is_on(.Squash) && !r.is_on(.Rebase) && r.is_on(.AutoMerge) && !r.is_on(.UpdateBranch) && r.is_on(.DeleteHeads) && !r.is_on(.SignOff)
+    assert r.value(.MergeWords) == "PR_TITLE PR_BODY" && r.value(.SquashWords) == "COMMIT_OR_PR_TITLE COMMIT_MESSAGES" && r.value(.Rebase) == "false" && r.value(.About) == "It works"
+    assert r.is_on(.SecretScanning) && !r.is_on(.PushProtection) && r.security_status("secret_scanning") == "enabled" && r.security_status("secret_scanning_validity_checks").is_empty()
+    assert r.lacks_scope("delete_repo") && !r.lacks_scope("repo")
+    // Every wording has a name.
+    assert patch.merge_wordings().any { x => x.0 == r.merge_words } && patch.squash_wordings().any { x => x.0 == r.squash_words }
+    // A token that doesn't say what it may do isn't known to lack anything, and GitHub leaves out what there isn't.
+    let (bare, _) = asked(.Repo, [("GET repos/a/b", .Ok(r#"{"name":"b","owner":{"login":"a","type":"Organization"},"private":false,"description":null,"homepage":null}"#))])
+    let .Ok(.Repo { repo: r }) = bare else { assert false; return }
+    assert !r.lacks_scope("delete_repo") && r.is_org && r.visibility == "public" && r.about.is_empty() && r.security.len() == 0
+}
+
+test "branches come a page at a time until there are no more" {
+    let page = "[${std.text.join(["{\"name\":\"b$i\",\"protected\":${i == 0}}" for i in 0..100], ",")}]"
+    let (got, sent) = asked(.Branches, [("GET repos/a/b/branches?per_page=100", .Ok(page.clone())), ("GET repos/a/b/branches?per_page=100&page=2", .Ok(r#"[{"name":"last","protected":false}]"#))])
+    assert sent == ["GET repos/a/b/branches?per_page=100", "GET repos/a/b/branches?per_page=100&page=2"]
+    assert got is .Ok(.Branches { branches, is_cut: false }) && branches.len() == 101 && branches[0].is_protected && branches[100].name == "last"
+    let (got, sent) = asked(.Branches, [("GET repos/a/b/branches?per_page=100", .Ok(page.clone())), ("GET repos/a/b/branches?per_page=100&page=2", .Ok(page.clone())), ("GET repos/a/b/branches?per_page=100&page=3", .Ok(page.clone()))])
+    assert sent.len() == 3 && got is .Ok(.Branches { branches, is_cut: true }) && branches.len() == patch.MAX_SETTINGS_ROWS
+    let (_, sent) = asked(.ProtectedBranches, [("GET repos/a/b/branches?protected=true&per_page=100", .Ok("[]"))])
+    assert sent == ["GET repos/a/b/branches?protected=true&per_page=100"]
+}
+
+const PROTECTION: str = r#"{"required_status_checks":{"strict":true,"contexts":["build"],"checks":[{"context":"build","app_id":null},{"context":"test","app_id":1}]},"required_pull_request_reviews":{"dismiss_stale_reviews":true,"require_code_owner_reviews":true,"require_last_push_approval":false,"required_approving_review_count":2},"required_signatures":{"enabled":true},"enforce_admins":{"enabled":true},"required_linear_history":{"enabled":true},"allow_force_pushes":{"enabled":false},"allow_deletions":{"enabled":true},"required_conversation_resolution":{"enabled":true},"lock_branch":{"enabled":false}}"#
+
+test "a branch's protection is read, and one that only rulesets protect has none" {
+    let (got, sent) = asked(.Protection { branch: "release/1.0" }, [("GET repos/a/b/branches/release%2F1.0/protection", .Ok(PROTECTION))])
+    assert sent == ["GET repos/a/b/branches/release%2F1.0/protection"]
+    let .Ok(.Protection { rules: .Some(p) }) = got else { assert false; return }
+    assert p.reviews is .Some(r) && r.count == 2 && r.dismiss_stale && r.code_owners && !r.last_push
+    assert p.checks is .Some(c) && c.is_strict && c.names == ["build", "test"]
+    assert p.lines() == [
+        "Require a pull request before merging", "Require 2 approvals", "Dismiss stale approvals when new commits are pushed", "Require review from Code Owners",
+        "Require status checks to pass: build, test", "Require branches to be up to date before merging", "Require conversation resolution before merging",
+        "Require signed commits", "Require linear history", "Do not allow bypassing the above settings, also for administrators", "Force pushes are blocked", "Deletion is allowed",
+    ]
+    assert asked(.Protection { branch: "main" }, []).0 is .Ok(.Protection { rules: .None })
+    assert asked(.Protection { branch: "main" }, [("GET repos/a/b/branches/main/protection", .Err(.Offline))]).0 is .Err(.Offline)
+    // Nobody in particular may push is not the same as everybody may.
+    let (got, _) = asked(.Protection { branch: "m" }, [("GET repos/a/b/branches/m/protection", .Ok(r#"{"restrictions":{"users":[{"login":"mona"}],"teams":[{"name":"Core"}],"apps":[]},"allow_force_pushes":{"enabled":true}}"#))])
+    assert got is .Ok(.Protection { rules: .Some(p) }) && p.lines() == ["Restrict who can push: mona, Core", "Force pushes are allowed", "Deletion is blocked"]
+}
+
+test "people and invitations are read with their roles" {
+    let (got, _) = asked(.People, [("GET repos/a/b/collaborators?affiliation=direct&per_page=100", .Ok(r#"[{"login":"mona","avatar_url":"https://a/1","type":"User","role_name":"admin"},{"login":"hubot","avatar_url":"","type":"User","role_name":"write"}]"#))])
+    assert got is .Ok(.People { people, is_cut: false }) && people.len() == 2 && people[0].who.login == "mona" && people[0].who.avatar == "https://a/1" && people[0].role == "admin" && people[1].role == "write"
+    let (got, _) = asked(.Invitations, [("GET repos/a/b/invitations?per_page=100", .Ok(r#"[{"id":7,"invitee":{"login":"octo","avatar_url":"x"},"permissions":"write","created_at":"2026-01-02T00:00:00Z","expired":false},{"id":8,"invitee":null,"email":"o@x.dev","permissions":"read","expired":true}]"#))])
+    assert got is .Ok(.Invitations { all }) && all.len() == 2 && all[0].id == 7 && all[0].who.login == "octo" && all[0].at > 0 && !all[0].is_expired && all[1].who.login == "o@x.dev" && all[1].who.kind == .Name && all[1].is_expired
+    assert patch.role_title("maintain") == "Maintain" && patch.role_title("") == ""
+}
+
+const RULESET: str = r#"{"id":5,"name":"Main","target":"branch","source_type":"Repository","source":"a/b","enforcement":"active","_links":{"html":{"href":"https://github.com/a/b/rules/5"}},"conditions":{"ref_name":{"include":["~DEFAULT_BRANCH","refs/heads/release/*"],"exclude":["refs/heads/tmp"]}},"bypass_actors":[{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"always"},{"actor_id":1,"actor_type":"OrganizationAdmin","bypass_mode":"pull_request"}],"rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true,"required_review_thread_resolution":true}},{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"required_status_checks":[{"context":"build"}]}},{"type":"commit_message_pattern","parameters":{"operator":"starts_with","pattern":"fix","negate":true}},{"type":"some_new_rule"}]}"#
+
+test "rulesets are read with what they apply to, who may bypass them and what they ask" {
+    let (got, _) = asked(.Rulesets, [("GET repos/a/b/rulesets?per_page=100", .Ok(r#"[{"id":5,"name":"Main","target":"branch","source_type":"Repository","source":"a/b","enforcement":"active"},{"id":6,"name":"Tags","target":"tag","source_type":"Organization","source":"a","enforcement":"evaluate"}]"#))])
+    assert got is .Ok(.Rulesets { sets }) && sets.len() == 2 && sets[0].source.is_empty() && sets[0].enforcement == "active" && sets[1].source == "a" && sets[1].target == "tag"
+    let (got, _) = asked(.Ruleset { id: 5 }, [("GET repos/a/b/rulesets/5", .Ok(RULESET))])
+    let .Ok(.Ruleset { detail: d }) = got else { assert false; return }
+    assert d.include == ["Default branch", "release/*"] && d.exclude == ["tmp"] && d.set.url == "https://github.com/a/b/rules/5"
+    assert d.bypass == [("Repository admin role", "Always"), ("Organization admins", "For pull requests only")]
+    assert d.rules == [
+        "Restrict deletions", "Block force pushes", "Require a pull request before merging: 1 approval, dismiss stale approvals, conversation resolution",
+        "Require status checks to pass: build. Branches must be up to date", "Restrict commit messages: not starts with fix", "Some new rule",
+    ]
+}
+
+test "what Actions may do takes another request only where some are selected" {
+    let workflow = ("GET repos/a/b/actions/permissions/workflow", Result<str, patch.ApiError>.Ok(r#"{"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}"#))
+    let (got, sent) = asked(.Actions, [("GET repos/a/b/actions/permissions", .Ok(r#"{"enabled":true,"allowed_actions":"all","sha_pinning_required":true}"#)), workflow.clone()])
+    assert sent.len() == 2
+    assert got is .Ok(.Actions { policy }) && policy == patch.ActionsPolicy { is_on: true, allowed: "all", is_pinned: true, can_write: true, can_approve: true }
+    let (got, sent) = asked(.Actions, [
+        ("GET repos/a/b/actions/permissions", .Ok(r#"{"enabled":true,"allowed_actions":"selected"}"#)), workflow.clone(),
+        ("GET repos/a/b/actions/permissions/selected-actions", .Ok(r#"{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":["octo/*"]}"#)),
+    ])
+    assert sent.len() == 3 && got is .Ok(.Actions { policy }) && policy.github_owned && !policy.verified && policy.patterns == ["octo/*"]
+    let (got, sent) = asked(.Actions, [("GET repos/a/b/actions/permissions", .Ok(r#"{"enabled":false}"#)), workflow])
+    assert sent.len() == 2 && got is .Ok(.Actions { policy }) && !policy.is_on
+}
+
+test "webhooks are read without their secret" {
+    let (got, _) = asked(.Hooks, [("GET repos/a/b/hooks?per_page=100", .Ok(r#"[{"id":1,"active":true,"events":["push","issues"],"config":{"url":"https://x.dev/h","content_type":"json","insecure_ssl":"0","secret":"********"},"last_response":{"code":200,"status":"active","message":"OK"}},{"id":2,"active":false,"events":["*"],"config":{"url":"http://y","content_type":"form","insecure_ssl":"1"},"last_response":{"code":null,"status":"unused"}}]"#))])
+    let .Ok(.Hooks { hooks }) = got else { assert false; return }
+    assert hooks.len() == 2
+    assert hooks[0].id == 1 && hooks[0].url == "https://x.dev/h" && hooks[0].is_active && !hooks[0].is_form && hooks[0].events == ["push", "issues"] && !hooks[0].is_insecure && hooks[0].has_secret && hooks[0].code == 200
+    assert !hooks[1].is_active && hooks[1].is_form && hooks[1].is_insecure && !hooks[1].has_secret && hooks[1].code == 0 && hooks[1].status == "unused"
+}
+
+test "environments are read with what protects them" {
+    let (got, _) = asked(.Environments, [("GET repos/a/b/environments?per_page=100", .Ok(r#"{"total_count":2,"environments":[{"name":"preview","can_admins_bypass":true,"protection_rules":[],"deployment_branch_policy":null},{"name":"production","can_admins_bypass":false,"protection_rules":[{"type":"wait_timer","wait_timer":30},{"type":"required_reviewers","prevent_self_review":true,"reviewers":[{"type":"User","reviewer":{"login":"mona"}},{"type":"Team","reviewer":{"name":"Core"}}]},{"type":"branch_policy"},{"type":"custom"}],"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}]}"#))])
+    let .Ok(.Environments { all }) = got else { assert false; return }
+    assert all.len() == 2 && all[0].name == "preview" && all[0].branches == "all" && all[0].wait == 0 && all[0].admins_bypass
+    assert all[1].wait == 30 && all[1].reviewers == ["mona", "Core"] && all[1].no_self_review && !all[1].admins_bypass && all[1].branches == "custom" && all[1].other_rules == 1
+}
+
+test "a repository without Pages is no failure" {
+    assert asked(.Pages, []).0 is .Ok(.Pages { site: .None })
+    assert asked(.Pages, [("GET repos/a/b/pages", .Err(.Refused { why: "No" }))]).0 is .Err(.Refused { .. })
+    let (got, _) = asked(.Pages, [("GET repos/a/b/pages", .Ok(r#"{"html_url":"https://a.github.io/b/","status":"built","build_type":"legacy","source":{"branch":"main","path":"/docs"},"cname":"b.dev","https_enforced":true,"public":true}"#))])
+    assert got is .Ok(.Pages { site: .Some(s) }) && s.url == "https://a.github.io/b/" && s.status == "built" && !s.is_workflow && s.branch == "main" && s.path == "/docs" && s.domain == "b.dev" && s.is_https && s.is_public
+    let (got, _) = asked(.Pages, [("GET repos/a/b/pages", .Ok(r#"{"html_url":"u","build_type":"workflow","cname":null}"#))])
+    assert got is .Ok(.Pages { site: .Some(s) }) && s.is_workflow && s.domain.is_empty()
+}
+
+test "alerts are on where GitHub answers with nothing, and off where it finds nothing" {
+    let fixes = ("GET repos/a/b/automated-security-fixes", Result<str, patch.ApiError>.Ok(r#"{"enabled":true,"paused":true}"#))
+    let (got, _) = asked(.Alerts, [("GET repos/a/b/vulnerability-alerts", .Ok("")), fixes])
+    assert got is .Ok(.Alerts { alerts }) && alerts.is_on && alerts.fixes == .Some(true) && alerts.is_paused
+    let (got, _) = asked(.Alerts, [])
+    assert got is .Ok(.Alerts { alerts }) && !alerts.is_on && alerts.fixes is .None && !alerts.is_paused
+    assert asked(.Alerts, [("GET repos/a/b/vulnerability-alerts", .Err(.Offline))]).0 is .Err(.Offline)
+}
+
+const KEY: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHIRkTMhFrrnFULXYmUQt3SY0mbqsUBAcGFlwEQz/Y7V t"
+
+test "deploy keys have the fingerprint that ssh-keygen gives them" {
+    assert patch.key_fingerprint(KEY) == ("ssh-ed25519", "SHA256:ogu6o2+wMiH+CU8uAGk1Am/AmWWeJUr161atusvgU4M")
+    assert patch.key_fingerprint("hello").1.is_empty() && patch.key_fingerprint("ssh-rsa ???").1.is_empty() && patch.key_fingerprint("").1.is_empty()
+    let (got, _) = asked(.Keys, [("GET repos/a/b/keys?per_page=100", .Ok("[{\"id\":3,\"title\":\"CI\",\"key\":\"$KEY\",\"read_only\":true,\"added_by\":\"mona\",\"created_at\":\"2026-01-02T00:00:00Z\",\"last_used\":null}]"))])
+    assert got is .Ok(.Keys { keys }) && keys.len() == 1 && keys[0].id == 3 && keys[0].title == "CI" && keys[0].is_read_only && keys[0].by == "mona" && keys[0].at > 0 && keys[0].used == 0 && keys[0].fingerprint.starts_with("SHA256:ogu6")
+}
+
+test "secrets, variables and autolinks are read" {
+    let (got, _) = asked(.Secrets, [("GET repos/a/b/actions/secrets?per_page=100", .Ok(r#"{"total_count":1,"secrets":[{"name":"TOKEN","updated_at":"2026-01-02T00:00:00Z"}]}"#))])
+    assert got is .Ok(.Secrets { secrets, is_cut: false }) && secrets.len() == 1 && secrets[0].name == "TOKEN" && secrets[0].updated > 0
+    let (got, _) = asked(.Variables, [("GET repos/a/b/actions/variables?per_page=30", .Ok(r#"{"total_count":1,"variables":[{"name":"HOST","value":"x.dev","updated_at":"2026-01-02T00:00:00Z"}]}"#))])
+    assert got is .Ok(.Variables { variables, .. }) && variables.len() == 1 && variables[0].name == "HOST" && variables[0].value == "x.dev"
+    let (got, _) = asked(.Autolinks, [("GET repos/a/b/autolinks", .Ok(r#"[{"id":1,"key_prefix":"T-","url_template":"https://t/<num>","is_alphanumeric":false},{"id":2,"key_prefix":"J-","url_template":"https://j/<num>"}]"#))])
+    assert got is .Ok(.Autolinks { links }) && links.len() == 2 && links[0].prefix == "T-" && !links[0].is_alphanumeric && links[1].is_alphanumeric
+    let (got, _) = asked(.Autolinks, [("GET repos/a/b/autolinks", .Ok("nonsense"))])
+    assert got is .Err(.Refused { .. })
+}
+
+test "every change is the request that GitHub documents" {
+    let cases: Vec<(patch.SettingsChange, str)> = [
+        (.Repo { set: [(.About, " A \"b\" "), (.Homepage, "")] }, r#"PATCH repos/a/b {"description":"A \"b\"","homepage":""}"#),
+        (.Repo { set: [(.Wiki, "true"), (.Discussions, "false"), (.SignOff, "true")] }, r#"PATCH repos/a/b {"has_wiki":true,"has_discussions":false,"web_commit_signoff_required":true}"#),
+        (.Repo { set: [(.MergeWords, "PR_TITLE BLANK")] }, r#"PATCH repos/a/b {"merge_commit_title":"PR_TITLE","merge_commit_message":"BLANK"}"#),
+        (.Repo { set: [(.SquashWords, "PR_TITLE PR_BODY")] }, r#"PATCH repos/a/b {"squash_merge_commit_title":"PR_TITLE","squash_merge_commit_message":"PR_BODY"}"#),
+        (.Repo { set: [(.PushProtection, "true")] }, r#"PATCH repos/a/b {"security_and_analysis":{"secret_scanning_push_protection":{"status":"enabled"}}}"#),
+        (.Topics { names: ["blood", "gui"] }, r#"PUT repos/a/b/topics {"names":["blood","gui"]}"#),
+        (.Rename { to: " my app! " }, r#"PATCH repos/a/b {"name":"my-app-"}"#),
+        (.DefaultBranch { to: "dev" }, r#"PATCH repos/a/b {"default_branch":"dev"}"#),
+        (.Visibility { to: "private" }, r#"PATCH repos/a/b {"visibility":"private"}"#),
+        (.Archive { on: true }, r#"PATCH repos/a/b {"archived":true}"#),
+        (.Archive { on: false }, r#"PATCH repos/a/b {"archived":false}"#),
+        (.Transfer { to: "octo" }, r#"POST repos/a/b/transfer {"new_owner":"octo"}"#),
+        (.Delete, "DELETE repos/a/b"),
+        (.SetAccess { login: "@mona", role: "write" }, r#"PUT repos/a/b/collaborators/mona {"permission":"push"}"#),
+        (.SetAccess { login: "mona", role: "read" }, r#"PUT repos/a/b/collaborators/mona {"permission":"pull"}"#),
+        (.RemovePerson { login: "mona" }, "DELETE repos/a/b/collaborators/mona"),
+        (.CancelInvitation { id: 7 }, "DELETE repos/a/b/invitations/7"),
+        (.Unprotect { branch: "release/1" }, "DELETE repos/a/b/branches/release%2F1/protection"),
+        (.ActionsPolicy { is_on: true, allowed: "local_only", is_pinned: true }, r#"PUT repos/a/b/actions/permissions {"enabled":true,"allowed_actions":"local_only","sha_pinning_required":true}"#),
+        (.ActionsPolicy { is_on: false, allowed: "all", is_pinned: false }, r#"PUT repos/a/b/actions/permissions {"enabled":false}"#),
+        (.AllowedActions { github_owned: true, verified: false, patterns: ["octo/*"] }, r#"PUT repos/a/b/actions/permissions/selected-actions {"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":["octo/*"]}"#),
+        (.WorkflowPolicy { can_write: false, can_approve: true }, r#"PUT repos/a/b/actions/permissions/workflow {"default_workflow_permissions":"read","can_approve_pull_request_reviews":true}"#),
+        (.AddHook { url: " https://x.dev ", is_form: false, secret: "s\"1", is_insecure: false, events: ["push"] }, r#"POST repos/a/b/hooks {"name":"web","active":true,"events":["push"],"config":{"url":"https://x.dev","content_type":"json","insecure_ssl":"0","secret":"s\"1"}}"#),
+        (.AddHook { url: "http://x", is_form: true, secret: "", is_insecure: true, events: ["*"] }, r#"POST repos/a/b/hooks {"name":"web","active":true,"events":["*"],"config":{"url":"http://x","content_type":"form","insecure_ssl":"1"}}"#),
+        (.SetHookActive { id: 4, on: false }, r#"PATCH repos/a/b/hooks/4 {"active":false}"#),
+        (.PingHook { id: 4 }, "POST repos/a/b/hooks/4/pings {}"),
+        (.TestHook { id: 4 }, "POST repos/a/b/hooks/4/tests {}"),
+        (.DeleteHook { id: 4 }, "DELETE repos/a/b/hooks/4"),
+        (.AddEnvironment { name: "a/b c" }, "PUT repos/a/b/environments/a%2Fb%20c"),
+        (.DeleteEnvironment { name: "prod" }, "DELETE repos/a/b/environments/prod"),
+        (.Alerts { on: true }, "PUT repos/a/b/vulnerability-alerts"),
+        (.Alerts { on: false }, "DELETE repos/a/b/vulnerability-alerts"),
+        (.SecurityFixes { on: true }, "PUT repos/a/b/automated-security-fixes"),
+        (.SecurityFixes { on: false }, "DELETE repos/a/b/automated-security-fixes"),
+        (.AddKey { title: "CI", key: "$KEY\n", can_write: false }, "POST repos/a/b/keys {\"title\":\"CI\",\"key\":\"$KEY\",\"read_only\":true}"),
+        (.DeleteKey { id: 3 }, "DELETE repos/a/b/keys/3"),
+        (.DeleteSecret { name: "TOKEN" }, "DELETE repos/a/b/actions/secrets/TOKEN"),
+        (.AddVariable { name: " HOST ", value: " x " }, r#"POST repos/a/b/actions/variables {"name":"HOST","value":" x "}"#),
+        (.EditVariable { name: "HOST", to: "URL", value: "y" }, r#"PATCH repos/a/b/actions/variables/HOST {"name":"URL","value":"y"}"#),
+        (.DeleteVariable { name: "HOST" }, "DELETE repos/a/b/actions/variables/HOST"),
+        (.AddAutolink { prefix: "T-", url: "https://t/<num>", is_alphanumeric: false }, r#"POST repos/a/b/autolinks {"key_prefix":"T-","url_template":"https://t/<num>","is_alphanumeric":false}"#),
+        (.DeleteAutolink { id: 1 }, "DELETE repos/a/b/autolinks/1"),
+    ]
+    for x in cases { assert sent_for(x.0) == x.1 }
+}
+
+test "what GitHub would certainly refuse isn't sent" {
+    let cases: Vec<(patch.SettingsChange, str)> = [
+        (.Repo { set: [] }, "There is nothing to save."),
+        (.Topics { names: ["t$i" for i in 0..21] }, "A repository has at most 20 topics."),
+        (.Rename { to: "  " }, "Type a name first."),
+        (.Rename { to: ".." }, "Type a name first."),
+        (.DefaultBranch { to: "" }, "Choose a branch first."),
+        (.Visibility { to: "secret" }, "Choose a visibility first."),
+        (.Transfer { to: "a/b" }, "Type the name of the account or organization to transfer it to."),
+        (.SetAccess { login: " @ ", role: "write" }, "Type a username first."),
+        (.SetAccess { login: "mona", role: "owner" }, "Choose a role first."),
+        (.RemovePerson { login: "" }, "Missing username."),
+        (.Unprotect { branch: "" }, "Missing branch."),
+        (.AddHook { url: "x.dev", is_form: false, secret: "", is_insecure: false, events: ["push"] }, "The payload URL starts with https:// or http://."),
+        (.AddHook { url: "https://x.dev", is_form: false, secret: "", is_insecure: false, events: [] }, "Choose at least one event."),
+        (.AddEnvironment { name: " " }, "Give the environment a name."),
+        (.DeleteEnvironment { name: "" }, "Missing environment."),
+        (.AddKey { title: "", key: KEY, can_write: false }, "Give the key a title."),
+        (.AddKey { title: "x", key: "-----BEGIN OPENSSH PRIVATE KEY-----", can_write: false }, "This is a private key. Paste the public one, which mostly ends in .pub."),
+        (.DeleteSecret { name: "" }, "Missing secret."),
+        (.AddVariable { name: "1A", value: "x" }, "A name can't start with a number."),
+        (.AddVariable { name: "github_x", value: "x" }, "A name can't start with GITHUB_."),
+        (.AddVariable { name: "a-b", value: "x" }, "A name only has letters, numbers and underscores."),
+        (.AddVariable { name: "A", value: "" }, "Give the variable a value."),
+        (.DeleteVariable { name: "" }, "Missing variable."),
+        (.AddAutolink { prefix: "", url: "https://t/<num>", is_alphanumeric: true }, "Type a reference prefix, like TICKET-."),
+        (.AddAutolink { prefix: "T-", url: "https://t/", is_alphanumeric: true }, "The target URL has <num> where the number goes."),
+    ]
+    for x in cases {
+        let (got, sent) = changed(x.0, [])
+        assert is_refused(got, x.1)
+        assert sent.len() == 0
+    }
+    assert patch.clean_topic(" Machine Learning ") == .Ok("machine-learning") && patch.clean_topic("-x") is .Err(_) && patch.clean_topic("c++") is .Err(_)
+}
+
+test "an environment that is there keeps its protection" {
+    let (got, sent) = changed(.AddEnvironment { name: "prod" }, [("GET repos/a/b/environments/prod", .Ok("{}")), ("PUT repos/a/b/environments/prod", .Ok("{}"))])
+    assert sent == ["GET repos/a/b/environments/prod"]
+    assert is_refused(got, "There is an environment prod already.")
+    let (got, sent) = changed(.AddEnvironment { name: "prod" }, [("PUT repos/a/b/environments/prod", .Ok("{}"))])
+    assert got is .Ok(_) && sent == ["GET repos/a/b/environments/prod", "PUT repos/a/b/environments/prod"]
+    // Not knowing whether it is there is no reason to go ahead.
+    let (got, sent) = changed(.AddEnvironment { name: "prod" }, [("GET repos/a/b/environments/prod", .Err(.Offline))])
+    assert got is .Err(.Offline) && sent.len() == 1
+}
+
+test "a new name moves the repository, and a refusal says what GitHub said" {
+    let (got, _) = changed(.Rename { to: "my app" }, [("PATCH repos/a/b", .Ok(r#"{"name":"my-app","full_name":"a/my-app"}"#))])
+    assert got == .Ok(repo("my-app"))
+    let (got, _) = changed(.Repo { set: [(.Wiki, "true")] }, [("PATCH repos/a/b", .Ok("{}"))])
+    assert got == .Ok(repo())
+    let (got, _) = changed(.Delete, [("DELETE repos/a/b", .Err(.Refused { why: "Must have admin rights to Repository. (HTTP 403)" }))])
+    assert is_refused(got, "Must have admin rights to Repository.")
+    let (got, _) = changed(.DeleteHook { id: 1 }, [])
+    assert is_refused(got, "Not Found. It may be gone already, or your account can't change it.")
+    assert changed(.Delete, [("DELETE repos/a/b", .Err(.Offline))]).0 is .Err(.Offline)
+}
+
+fn why(stderr: str, answer: str) -> str { match patch.read_write_error(stderr, answer) { .Refused { why } => why.clone(), other => "other: ${other.message()}" } }
+
+test "a refused change says which part GitHub minds and which scope is missing" {
+    assert why("gh: Validation Failed (HTTP 422)\n", r#"{"message":"Validation Failed","errors":[{"resource":"Repository","code":"custom","field":"name","message":"name already exists on this account"}]}"#) == "Validation Failed: name already exists on this account (HTTP 422)"
+    assert why("gh: Validation Failed (HTTP 422)\n", r#"{"message":"Validation Failed","errors":[{"resource":"Hook","code":"already_exists","field":"url"},{"code":"missing_field","field":"x"},{"code":"odd","field":"y"}]}"#) == "Validation Failed: url already exists; x is missing; y: odd (HTTP 422)"
+    assert why("gh: Validation Failed (HTTP 422)\n", r#"{"message":"Validation Failed","errors":["Hook is bad","Hook is bad"]}"#) == "Validation Failed: Hook is bad (HTTP 422)"
+    assert why("gh: Validation Failed (HTTP 422)\n", r#"{"message":"Validation Failed","errors":"No"}"#) == "Validation Failed: No (HTTP 422)"
+    // As before where there is no more to say.
+    assert why("gh: Validation Failed (HTTP 422)\n", "") == "Validation Failed (HTTP 422)"
+    assert patch.read_write_error("gh: Not Found (HTTP 404)", "{}") is .NotFound
+    let scope = "gh: This API operation needs the \"delete_repo\" scope. To request it, run:  gh auth refresh -h github.com -s delete_repo"
+    assert why("gh: Must have admin rights to Repository. (HTTP 403)\n$scope", r#"{"message":"Must have admin rights to Repository."}"#) == "Must have admin rights to Repository. The GitHub CLI may need the delete_repo scope: run gh auth refresh -h github.com -s delete_repo in a terminal, then try again. (HTTP 403)"
+    assert why("gh: Not Found (HTTP 404)\n$scope", "").starts_with("Not Found. It may be gone already. The GitHub CLI may need the delete_repo scope")
+    assert patch.read_write_error("gh: Bad credentials (HTTP 401)", "") is .SignedOut
+}
+
+fn everything() -> Vec<patch.Query> {
+    [
+        .Repo { repo: repo() }, .Settings { repo: repo(), ask: .Repo }, .Settings { repo: repo(), ask: .Branches }, .Settings { repo: repo(), ask: .Hooks }, .Settings { repo: repo(), ask: .Variables },
+        .Settings { repo: repo("other"), ask: .Hooks }, .Refs { repo: repo(), find: "x" },
+    ]
+}
+
+/// What is asked for again after a change, of all that is known.
+fn asked_after(c: patch.SettingsChange) -> Vec<str> {
+    let all = everything()
+    let s = store_with([(q.clone(), patch.Answer.Settings { answer: .Invitations { all: [] } }) for q in all])
+    s.sync(all.clone(), 1, 1_000)
+    assert s.take_jobs().len() == 0
+    s.outdate_settings(repo(), c)
+    // What was there stays on screen.
+    for q in all { assert s.look(q) is .Some(_) }
+    s.sync(move all, 1, 1_000)
+    [q.key() for q in s.take_jobs()]
+}
+
+test "a change has its section asked for again, and the pages that show it" {
+    assert asked_after(.DeleteHook { id: 1 }) == ["settings a/b hooks"]
+    assert asked_after(.AddVariable { name: "A", value: "b" }) == ["settings a/b variables"]
+    assert asked_after(.Repo { set: [(.Issues, "false")] }) == ["repo a/b", "settings a/b repo"]
+    assert asked_after(.DefaultBranch { to: "dev" }) == ["repo a/b", "settings a/b repo", "settings a/b branches", "refs a/b x"]
+    assert patch.SettingsChange.Unprotect { branch: "m" }.outdates().contains(.Protection { branch: "m" })
+}
+
+fn stored(ask: patch.SettingsAsk, answer: patch.SettingsAnswer, c: patch.SettingsChange) -> patch.Store {
+    let s = store_with([(.Settings { repo: repo(), ask: ask.clone() }, .Settings { answer: answer.clone() })])
+    s.outdate_settings(repo(), c)
+    s.apply_settings(repo(), c)
+    s
+}
+
+test "a change shows before GitHub is asked again" {
+    let left = stored(.Secrets, .Secrets { secrets: [patch.ActionsSecret { name: "A", updated: 1 }, patch.ActionsSecret { name: "B", updated: 1 }], is_cut: false }, .DeleteSecret { name: "A" })
+    assert left.settings(repo(), .Secrets) is .Some(.Secrets { secrets, .. }) && secrets.len() == 1 && secrets[0].name == "B"
+    let value = stored(.Variables, .Variables { variables: [patch.ActionsVariable { name: "A", value: "1", updated: 1 }], is_cut: false }, .EditVariable { name: "A", to: "C", value: "2" })
+    assert value.settings(repo(), .Variables) is .Some(.Variables { variables, .. }) && variables[0].name == "C" && variables[0].value == "2"
+    let off = stored(.Alerts, .Alerts { alerts: patch.AlertSettings { is_on: true, fixes: .Some(true), is_paused: false } }, .Alerts { on: false })
+    assert off.settings(repo(), .Alerts) is .Some(.Alerts { alerts }) && !alerts.is_on && alerts.fixes == .Some(false)
+    // What isn't there yet is only asked for.
+    let none = patch.Store.new()
+    none.apply_settings(repo(), .DeleteHook { id: 1 })
+    assert none.settings(repo(), .Hooks) is .None
+}
