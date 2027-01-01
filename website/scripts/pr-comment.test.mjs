@@ -23,13 +23,16 @@ const build = (run, prefix = "0.0.0") => ({
   published_at: "2027-01-01T10:57:58.220Z",
 })
 
-/** GitHub and the web as they would be. `runs` is the commit that each run of Apps built. */
+/** GitHub and the web as they would be. `runs` is the commit that each finished run of Apps built. */
 function world({ prs = [pull()], comments = [], manifests = {}, runs = {}, sites = {} } = {}) {
   const it = { prs, comments, manifests, runs, sites, calls: [] }
   it.gh = {
     pull: async (number) => it.prs.find((pr) => pr.number === number),
     pulls: async (name, state) => it.prs.filter((pr) => pr.head.ref === name && (state === "all" || pr.state === state)),
-    builtBy: async (run, { sha }) => it.runs[run] === sha,
+    builds: async ({ sha }) =>
+      Object.keys(it.runs)
+        .filter((run) => it.runs[run] === sha)
+        .map((run) => ({ run_number: Number(run), conclusion: "success" })),
     comments: async (number) => it.comments.filter((comment) => comment.number === number),
     create: async (number, body) => {
       it.calls.push("create")
@@ -124,9 +127,9 @@ test("opened when the branch is already built and deployed", async () => {
 })
 
 test("ready needs the build, the channel and the commit", () => {
-  const all = { pr: pull(), manifest: build(1), built: true, live: { commit: one, channel } }
+  const all = { pr: pull(), manifest: build(1), builds: [{ run_number: 1 }], live: { commit: one, channel } }
   assert.equal(stateOf(all).kind, "ready")
-  const lacking = { built: false, live: undefined }
+  const lacking = { builds: [{ run_number: 2 }], live: undefined }
   for (const [key, value] of Object.entries(lacking)) assert.equal(stateOf({ ...all, [key]: value }).kind, "building")
   assert.equal(stateOf({ ...all, live: { commit: one, channel: "stable" } }).installs, "stable")
   assert.equal(stateOf({ ...all, live: { commit: two, channel } }).installs, "0.0.0-preview.1")
@@ -149,11 +152,77 @@ test("waits for a deployment to be everywhere, and not without one", async () =>
 })
 
 test("an expired build is not one that is being made", async () => {
-  const it = world({ sites: { [host]: { commit: one, channel } } })
-  assert.equal((await it.update(opened))[0].state, "expired")
-  assert.deepEqual(commands(it.comments[0].body), [])
-  it.prs = [pull({}, { sha: two })]
+  // Also when the website was deployed again since, which puts it on `stable`.
+  for (const on of [channel, "stable"]) {
+    const it = world({ runs: { 161: one }, sites: { [host]: { commit: one, channel: on } } })
+    for (const target of [opened, deployed]) assert.equal((await it.update(target))[0].state, "expired")
+    assert.match(it.comments[0].body, /Preview: expired/)
+    assert.deepEqual(commands(it.comments[0].body), [])
+    it.prs = [pull({}, { sha: two })]
+    assert.equal((await it.update(opened))[0].state, "building")
+  }
+  // Nor is one that failed, or that is made again.
+  for (const conclusion of ["failure", "cancelled", null]) {
+    const state = stateOf({ pr: pull(), builds: [{ run_number: 161, conclusion }], live: { commit: one, channel: "stable" } })
+    assert.equal(state.kind, "building")
+  }
+})
+
+test("a merge takes the preview of every pull request of the branch", async () => {
+  const other = pull({ number: 8 })
+  const it = world({
+    prs: [pull(), other, pull({ number: 9 })],
+    manifests: { [channel]: build(161) },
+    runs: { 161: one },
+    sites: { [host]: { commit: one, channel } },
+  })
+  await it.update(opened)
+  await it.update({ branch, number: 8 })
+  const merged = pull({ state: "closed", merged_at: "2027-01-02T00:00:00Z", merged: true })
+  it.prs[0] = merged
+  it.sites = {}
+  const target = targetOf({ name: "pull_request", event: { action: "closed", pull_request: merged }, repo })
+  assert.deepEqual(await it.update(target), [
+    { number: 7, state: "removed", did: "edited" },
+    { number: 8, state: "removed", did: "edited" },
+    { number: 9, state: "removed", did: "no comment" },
+  ])
+  assert.equal(it.comments.length, 2)
+  assert.match(it.comments[0].body, /This pull request was merged/)
+  assert.match(it.comments[1].body, /Another pull request of this branch was merged/)
+  for (const { body } of it.comments) assert.deepEqual(commands(body), [])
+
+  // `preview` is not taken away, so only the merged one changes.
+  const preview = { ...merged, head: { ...merged.head, ref: "preview" } }
+  assert.deepEqual(targetOf({ name: "pull_request", event: { action: "closed", pull_request: preview }, repo }), {
+    branch: "preview",
+    number: 7,
+  })
+  const closed = pull({ state: "closed", merged: false })
+  assert.deepEqual(targetOf({ name: "pull_request", event: { action: "closed", pull_request: closed }, repo }), opened)
+})
+
+test("a website that can't be reached for a moment", async () => {
+  const it = world({ manifests: { [channel]: build(161) }, runs: { 161: one } })
+  let asked = 0
+  let waits = 0
+  const answer = { failures: 2 }
+  const { live } = web({
+    wait: async () => void waits++,
+    fetch: async (url) => {
+      if (url.endsWith("/install.sh")) return new Response(`channel="${channel}"\n`)
+      if (++asked === 1) throw new TypeError("fetch failed")
+      return asked <= answer.failures ? new Response("", { status: 503 }) : new Response(`<html data-commit="${one}">`)
+    },
+  })
+  it.site.live = live
+  assert.equal((await it.update(opened))[0].state, "ready")
+  assert.deepEqual([asked, waits], [3, 2])
+  // And it gives up.
+  asked = 0
+  answer.failures = Infinity
   assert.equal((await it.update(opened))[0].state, "building")
+  assert.equal(asked, 3)
 })
 
 test("closed without a merge keeps its comment until the branch is deleted", async () => {
@@ -242,7 +311,12 @@ test("GitHub's pages, and its refusals", async () => {
     asked.push([method, url, body])
     if (url.includes("/pulls/9")) return new Response("no", { status: 403 })
     if (url.includes("/runs?")) {
-      return Response.json({ workflow_runs: [{ run_number: 5, head_sha: one, head_branch: branch }] })
+      return Response.json({
+        workflow_runs: [
+          { run_number: 5, head_sha: one, head_branch: branch, event: "push" },
+          { run_number: 6, head_sha: one, head_branch: branch, event: "pull_request" },
+        ],
+      })
     }
     const page = Number(new URL(url).searchParams.get("page"))
     return Response.json(Array.from({ length: page === 1 ? 100 : 1 }, (_, id) => ({ id })))
@@ -251,9 +325,8 @@ test("GitHub's pages, and its refusals", async () => {
   assert.equal((await gh.comments(7)).length, 101)
   await gh.pulls("a&b", "open")
   assert.match(asked.at(-1)[1], /pulls\?state=open&head=smrdotgg%3Aa%26b&per_page=100&page=2$/)
-  assert.equal(await gh.builtBy(5, { ref: branch, sha: one }), true)
-  assert.equal(await gh.builtBy(5, { ref: "other", sha: one }), false)
-  assert.equal(await gh.builtBy(4, { ref: branch, sha: one }), false)
+  assert.deepEqual((await gh.builds({ ref: branch, sha: one })).map((it) => it.run_number), [5])
+  assert.deepEqual(await gh.builds({ ref: "other", sha: one }), [])
   await gh.edit(3, "hi")
   assert.deepEqual(asked.at(-1), ["PATCH", `https://api.github.com/repos/${repo}/issues/comments/3`, '{"body":"hi"}'])
   await assert.rejects(gh.pull(9), /403/)
@@ -266,9 +339,12 @@ test("what is published and deployed", async () => {
     [`https://${host}/`]: () => new Response(`<html lang="en" data-commit="${one}">`),
     [`https://${host}/install.sh`]: () => new Response(`set -eu\nchannel="${channel}"\n`),
   }
-  const site = web(async (url) => {
-    if (url.includes("nowhere")) throw new TypeError("fetch failed")
-    return answers[url]?.() ?? new Response("", { status: 404 })
+  const site = web({
+    wait: async () => {},
+    fetch: async (url) => {
+      if (url.includes("nowhere")) throw new TypeError("fetch failed")
+      return answers[url]?.() ?? new Response("", { status: 404 })
+    },
   })
   assert.equal((await site.manifest(channel)).version, "0.0.0-preview.1")
   assert.equal(await site.manifest("gone"), undefined)

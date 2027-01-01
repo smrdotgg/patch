@@ -20,25 +20,28 @@ export function runOf(version) {
 /**
  * Which state a pull request's preview is in. Nothing if its comment should stay as it is.
  *
- * - `removal` is why the website is gone whatever the pull request says: `deleted` or `manual`.
- * - `manifest` is what is on the branch's channel, and `built` whether that is of the head commit.
+ * - `removal` is why the branch's website is gone: `merged` (any pull request of it), `deleted` or `manual`.
+ * - `manifest` is what is on the branch's channel.
+ * - `builds` are the runs of Apps for the head commit.
  * - `live` is the commit and the channel of the website that is up.
  */
-export function stateOf({ pr, removal, manifest, built, live }) {
+export function stateOf({ pr, removal, manifest, builds = [], live }) {
   const { ref: branch, sha } = pr.head
   // website.yml keeps the site of `preview` when it is merged.
   if (pr.merged_at && branch !== "preview") return { kind: "removed", why: "merged" }
-  if (removal) return { kind: "removed", why: removal }
+  if (removal) return { kind: "removed", why: removal === "merged" ? "shared" : removal }
   if (pr.merged_at) return { kind: "kept" }
   if (pr.state !== "open") return undefined
   const ours = live?.channel === channelOf(branch)
+  const run = runOf(manifest?.version)
+  const built = run !== undefined && builds.some((it) => it.run_number === run)
   if (built && ours && live.commit === sha) {
     return { kind: "ready", sha, version: manifest.version, published: manifest.published_at }
   }
-  // The website only has the branch's own channel once a build was on it.
-  if (ours && !manifest && live.commit === sha) return { kind: "expired", sha }
+  // Apps only succeeds once it has published. Running it again makes it unfinished, and so "building".
+  if (!manifest && builds.some((it) => it.conclusion === "success")) return { kind: "expired", sha }
   // An earlier commit's build can be there to install while this one's is made.
-  return { kind: "building", sha, built: Boolean(built), installs: ours && manifest ? manifest.version : "stable" }
+  return { kind: "building", sha, built, installs: ours && manifest ? manifest.version : "stable" }
 }
 
 const fence = (language, command) => `\`\`\`${language}\n${command}\n\`\`\``
@@ -99,7 +102,12 @@ export function format({ branch, repo, state }) {
         state.why === "deleted" && branch === "preview"
           ? `The branch was deleted, so ${host} gets no more builds.` // website.yml leaves this site up.
           : `${
-              { merged: "This pull request was merged", deleted: "The branch was deleted", manual: "It was taken down by hand" }[state.why]
+              {
+                merged: "This pull request was merged",
+                shared: "Another pull request of this branch was merged",
+                deleted: "The branch was deleted",
+                manual: "It was taken down by hand",
+              }[state.why]
             }, so ${host} and its installers are gone.`,
       )
       break
@@ -110,8 +118,11 @@ export function format({ branch, repo, state }) {
 /** What a run of website.yml is about. Nothing if it has no pull request to comment on. */
 export function targetOf({ name, event, ref, repo }) {
   if (name === "pull_request") {
-    const { number, head } = event.pull_request
-    return head.repo?.full_name === repo && head.ref !== "main" ? { branch: head.ref, number } : undefined
+    const { number, head, merged } = event.pull_request
+    if (head.repo?.full_name !== repo || head.ref === "main") return undefined
+    // That took the website away from every pull request of the branch. The one of `preview` stays.
+    if (event.action === "closed" && merged && head.ref !== "preview") return { branch: head.ref, removal: "merged" }
+    return { branch: head.ref, number }
   }
   let target
   if (name === "delete") target = event.ref_type === "branch" && { branch: event.ref, removal: "deleted" }
@@ -149,10 +160,10 @@ export function github({ repo, token, api = "https://api.github.com", fetch = gl
     pull: (number) => call("GET", `/pulls/${number}`),
     pulls: (branch, state) =>
       all(`/pulls?state=${state}&head=${encodeURIComponent(`${repo.split("/")[0]}:${branch}`)}`),
-    /** Whether that run of Apps was of this commit of this branch. */
-    async builtBy(run, { ref, sha }) {
+    /** The runs of Apps that publish a build of this commit of this branch. Those of pull requests don't. */
+    async builds({ ref, sha }) {
       const { workflow_runs } = await call("GET", `/actions/workflows/apps.yml/runs?head_sha=${sha}&per_page=100`)
-      return workflow_runs.some((it) => it.run_number === run && it.head_sha === sha && it.head_branch === ref)
+      return workflow_runs.filter((it) => it.head_sha === sha && it.head_branch === ref && it.event !== "pull_request")
     },
     comments: (number) => all(`/issues/${number}/comments`),
     create: (number, body) => call("POST", `/issues/${number}/comments`, { body }),
@@ -160,8 +171,8 @@ export function github({ repo, token, api = "https://api.github.com", fetch = gl
   }
 }
 
-export function web(fetch = globalThis.fetch) {
-  const get = (url) => fetch(url, { headers: { "cache-control": "no-cache" }, signal: AbortSignal.timeout(20_000) })
+export function web({ fetch = globalThis.fetch, wait = () => sleep(2000) } = {}) {
+  const get = (url) => fetch(url, { headers: { "cache-control": "no-cache" }, signal: AbortSignal.timeout(10_000) })
   return {
     /** What is on a channel. Nothing if it has no build, or had one that expired. */
     async manifest(channel) {
@@ -172,32 +183,39 @@ export function web(fetch = globalThis.fetch) {
       return response.json()
     },
     /** The website that is up. Nothing if there is none: a new host has no address yet. */
-    async live(host) {
-      try {
-        const [page, script] = await Promise.all(
-          ["", "install.sh"].map(async (path) => {
-            const response = await get(`https://${host}/${path}`)
-            return response.ok ? response.text() : ""
-          }),
-        )
-        return {
-          commit: /data-commit="([0-9a-f]+)"/.exec(page)?.[1],
-          channel: /^channel="([a-z0-9-]+)"$/m.exec(script)?.[1],
+    async live(host, attempts = 3) {
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        if (attempt > 1) await wait()
+        try {
+          const [page, script] = await Promise.all(
+            ["", "install.sh"].map(async (path) => {
+              const response = await get(`https://${host}/${path}`)
+              if (response.status === 429 || response.status >= 500) throw new Error(`${response.status}`)
+              return response.ok ? response.text() : ""
+            }),
+          )
+          return {
+            commit: /data-commit="([0-9a-f]+)"/.exec(page)?.[1],
+            channel: /^channel="([a-z0-9-]+)"$/m.exec(script)?.[1],
+          }
+        } catch {
+          // It can't be reached right now, or at all.
         }
-      } catch {
-        return undefined
       }
+      return undefined
     },
   }
 }
 
-async function look({ pr, removal, gh, site }) {
+async function look({ pr, removal, gh, site, attempts }) {
   if (pr.state !== "open" || removal) return stateOf({ pr, removal })
   const branch = pr.head.ref
-  const [manifest, live] = await Promise.all([site.manifest(channelOf(branch)), site.live(hostOf(branch))])
-  const run = runOf(manifest?.version)
-  const built = run !== undefined && (await gh.builtBy(run, pr.head))
-  return stateOf({ pr, manifest, built, live })
+  const [manifest, builds, live] = await Promise.all([
+    site.manifest(channelOf(branch)),
+    gh.builds(pr.head),
+    site.live(hostOf(branch), attempts),
+  ])
+  return stateOf({ pr, manifest, builds, live })
 }
 
 /** Brings the comments of a target up to date. Gives back what it did, for the log. */
@@ -212,7 +230,7 @@ export async function update({ target, repo, gh, site, tries = 15, wait = () => 
     // A deployment takes a moment to be everywhere, and nothing runs this again after it.
     for (let left = tries; deployed && state.kind === "building" && state.built && left > 0; left--) {
       await wait()
-      state = await look({ pr, removal, gh, site })
+      state = await look({ pr, removal, gh, site, attempts: 1 })
     }
     if (!state) continue
     const body = format({ branch, repo, state })
