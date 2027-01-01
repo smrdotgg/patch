@@ -673,8 +673,8 @@ fn star(slug: str, language: str, stars: u64, pushed: str) -> str {
     "{\"owner\":{\"login\":\"${id.owner}\"},\"name\":\"${id.name}\",\"description\":\"About ${id.name}\",\"primaryLanguage\":{\"name\":\"$language\",\"color\":\"#dea584\"},\"stargazerCount\":$stars,\"forkCount\":1,\"isPrivate\":false,\"isFork\":false,\"isArchived\":false,\"isTemplate\":false,\"pushedAt\":\"$pushed\"}"
 }
 
-fn stars_json(nodes: Vec<str>, total: u64, next: str = "") -> str {
-    "{\"data\":{\"user\":{\"starredRepositories\":{\"totalCount\":$total,\"pageInfo\":{\"hasNextPage\":${!next.is_empty()},\"endCursor\":\"$next\"},\"nodes\":[${std.text.join(nodes, ",")}]}}}}"
+fn stars_json(nodes: Vec<str>, total: u64, next: str = "", start: str = "") -> str {
+    "{\"data\":{\"user\":{\"starredRepositories\":{\"totalCount\":$total,\"pageInfo\":{\"hasNextPage\":${!next.is_empty()},\"hasPreviousPage\":${!start.is_empty()},\"startCursor\":\"$start\",\"endCursor\":\"$next\"},\"nodes\":[${std.text.join(nodes, ",")}]}}}}"
 }
 
 fn people_json(from: u64, n: u64, total: u64, next: str = "", role: str = "null") -> str {
@@ -704,23 +704,25 @@ fn knowing(q: patch.Query, move a: patch.Answer) -> patch.Store {
 test "a page of stars comes in the order of starring" {
     let q = patch.Query.ProfileStars { login: "Octo" }
     let (reqs, ans) = run_query(q.clone(), stars_json([star("a/one", "Rust", 5, "2026-05-01T10:00:00Z"), star("b/two", "Go", 9, "2026-06-01T10:00:00Z")], 61, "C1"))
-    assert reqs.len() == 1 && reqs[0].contains("user(login:$$login){starredRepositories(first:30,orderBy:{field:STARRED_AT,direction:DESC}){totalCount pageInfo{hasNextPage endCursor}") && reqs[0].contains("login=Octo")
+    assert reqs.len() == 1 && reqs[0].contains("user(login:$$login){starredRepositories(first:30,orderBy:{field:STARRED_AT,direction:DESC}){totalCount pageInfo{hasNextPage hasPreviousPage startCursor endCursor}") && reqs[0].contains("login=Octo")
     // GitHub takes long to count what is open, and doesn't show it there either.
     assert !reqs[0].contains("issues(") && !reqs[0].contains("pullRequests(") && reqs[0].contains("repositoryTopics(first:7)")
-    assert ans is .Ok(.ProfileStars { repos, total: 61, more: true, is_capped: false }) && [r.id.slug() for r in repos] == ["a/one", "b/two"]
-    // The second page comes with the first.
-    let (reqs2, ans2) = run_query(.ProfileStars { login: "Octo", page: 2 }, stars_json([star("a/r$i", "Rust", i, "2026-05-01T10:00:00Z") for i in 0..32u64], 32))
-    assert reqs2.len() == 1 && reqs2[0].contains("first:60,")
-    assert ans2 is .Ok(.ProfileStars { repos, total: 32, more: false, .. }) && [r.id.name.clone() for r in repos] == ["r30", "r31"]
+    assert ans is .Ok(.ProfileStars { repos, total: 61, more: true, is_capped: false, end_cursor: "C1", has_previous: false, .. }) && [r.id.slug() for r in repos] == ["a/one", "b/two"]
+    // Others are after or before a star, which also leads on from there.
+    let (reqs2, ans2) = run_query(.ProfileStars { login: "Octo", after: "C1" }, stars_json([star("a/r$i", "Rust", i, "2026-05-01T10:00:00Z") for i in 30..32u64], 32, "C3", "C2"))
+    assert reqs2.len() == 1 && reqs2[0].contains("starredRepositories(first:30,after:\"C1\",orderBy:")
+    assert ans2 is .Ok(.ProfileStars { repos, total: 32, more: true, start_cursor: "C2", end_cursor: "C3", has_previous: true, .. }) && [r.id.name.clone() for r in repos] == ["r30", "r31"]
+    let (reqs3, _) = run_query(.ProfileStars { login: "Octo", before: "C\"2" }, stars_json([], 0))
+    assert reqs3.len() == 1 && reqs3[0].contains("starredRepositories(last:30,before:\"C\\\"2\",orderBy:")
     let (_, nobody) = run_query(q, NOBODY)
     assert nobody is .Err(.NotFound)
 }
 
-test "later pages of stars and the order of activity come from REST" {
+test "the order of activity comes from REST, page by page" {
     let rest = "HTTP/2.0 200 OK\nLink: <https://api.github.com/x?page=96>; rel=\"next\"\n\n[{\"name\":\"one\",\"owner\":{\"login\":\"a\"},\"stargazers_count\":7,\"pushed_at\":\"2026-05-01T10:00:00Z\"}]"
-    let (reqs, ans) = run_seq(.ProfileStars { login: "octo", page: 95 }, [.Ok(stars_meta(false)), .Ok(rest.clone())])
+    let (reqs, ans) = run_seq(.ProfileStars { login: "octo", sort: .RecentlyActive, page: 95 }, [.Ok(stars_meta(false)), .Ok(rest.clone())])
     // Nothing is asked about each of them after that.
-    assert reqs.len() == 2 && reqs[1].starts_with("GET users/octo/starred?per_page=30&page=95 ")
+    assert reqs.len() == 2 && reqs[1].starts_with("GET users/octo/starred?per_page=30&page=95&sort=updated ")
     assert ans is .Ok(.ProfileStars { repos, total: 2935, more: true, .. }) && repos.len() == 1 && repos[0].id.slug() == "a/one" && repos[0].stars == 7
     // Only one's own list has private repositories.
     let (own, _) = run_seq(.ProfileStars { login: "octo", sort: .RecentlyActive }, [.Ok(stars_meta(true)), .Ok(rest)])
@@ -737,6 +739,8 @@ test "stars are searched, filtered and sorted among all of them" {
     let s = knowing(q, move a)
     // One answer serves all of these, so only the first of them asks GitHub.
     assert names(s, "", "", .MostStars) == ["web-kit", "book", "web"]
+    // What a filter finds begins with the most stars, unless another order was chosen.
+    assert names(s, "web", "", .Default) == ["web-kit", "web"] && names(s, "", "rust", .Default) == ["web-kit", "web"]
     assert names(s, "WEB", "", .RecentlyStarred) == ["web", "web-kit"]
     assert names(s, "web about", "rust", .RecentlyActive) == ["web-kit", "web"]
     assert names(s, "", "jupyter-notebook", .RecentlyStarred) == ["book"] && names(s, "", "Jupyter Notebook", .RecentlyStarred) == ["book"]
@@ -761,16 +765,23 @@ test "no more than 300 stars are looked through, and that is said" {
 }
 
 test "the people of an organization come with their roles, page by page" {
-    let (reqs, ans) = run_query(.OrgPeople { login: "acme" }, people_json(0, 30, 250, "C1", "\"ADMIN\""))
-    assert reqs.len() == 1 && reqs[0].contains("organization(login:$$login){membersWithRole(first:30){totalCount pageInfo{hasNextPage endCursor} edges{role node{login name avatarUrl(size:80)}}}}")
-    assert ans is .Ok(.OrgPeople { members, total: 250, has_more: true, is_capped: false, is_private: false }) && members.len() == 30 && members[0] == patch.OrgMember { login: "user0", name: "Person 0", avatar: "https://a/0", role: "ADMIN" } && members[0].is_owner()
-    // To the fifth page, past 120 people who aren't asked for.
-    let (reqs5, ans5) = run_seq(.OrgPeople { login: "acme", page: 5 }, [.Ok(people_json(0, 0, 250, "C1")), .Ok(people_json(0, 0, 250, "C2")), .Ok(people_json(120, 30, 250, "C3"))])
-    assert reqs5.len() == 3 && reqs5[0].contains("first:100)") && !reqs5[0].contains("edges") && reqs5[1].contains("first:20,after:\"C1\")") && reqs5[2].contains("first:30,after:\"C2\")")
+    // With more than can be listed they come as GitHub gives them.
+    let (reqs, ans) = run_query(.OrgPeople { login: "acme" }, people_json(0, 100, 2_500, "C1", "\"ADMIN\""))
+    assert reqs.len() == 1 && reqs[0].contains("organization(login:$$login){membersWithRole(first:100){totalCount pageInfo{hasNextPage endCursor} edges{role node{login name avatarUrl(size:80) viewerIsFollowing viewerCanFollow}}}}")
+    assert ans is .Ok(.OrgPeople { members, total: 2500, has_more: true, is_capped: false, is_private: false, is_complete: false }) && members.len() == 30 && members[0] == patch.OrgMember { login: "user0", name: "Person 0", avatar: "https://a/0", role: "ADMIN" } && members[0].is_owner()
+    // The fourth page begins with the last of the first hundred.
+    let (reqs4, ans4) = run_seq(.OrgPeople { login: "acme", page: 4 }, [.Ok(people_json(0, 100, 2_500, "C1")), .Ok(people_json(100, 20, 2_500, "C2"))])
+    assert reqs4.len() == 2 && reqs4[1].contains("first:20,after:\"C1\")")
+    assert ans4 is .Ok(.OrgPeople { members: m4, has_more: true, .. }) && [m.login.clone() for m in m4] == ["user$i" for i in 90..120u64]
+    // To the fifth page, past 20 more people who aren't asked for.
+    let (reqs5, ans5) = run_seq(.OrgPeople { login: "acme", page: 5 }, [.Ok(people_json(0, 100, 2_500, "C1")), .Ok(people_json(0, 0, 2_500, "C2")), .Ok(people_json(120, 30, 2_500, "C3"))])
+    assert reqs5.len() == 3 && !reqs5[1].contains("edges") && reqs5[1].contains("first:20,after:\"C1\")") && reqs5[2].contains("first:30,after:\"C2\")")
     assert ans5 is .Ok(.OrgPeople { members: m5, has_more: true, .. }) && m5.len() == 30 && m5[0].login == "user120" && !m5[0].is_owner()
     // Past the end.
-    let (_, ans9) = run_seq(.OrgPeople { login: "acme", page: 9 }, [.Ok(people_json(0, 0, 50))])
-    assert ans9 is .Ok(.OrgPeople { members: m9, total: 50, has_more: false, .. }) && m9.len() == 0
+    let past_end = patch.Query.OrgPeople { login: "acme", page: 9 }
+    let (_, ans9) = run_seq(past_end.clone(), [.Ok(people_json(0, 50, 50))])
+    let .Ok(a9) = ans9 else { assert false; return }
+    assert knowing(past_end, move a9).org_people("acme", "", 9) is .Some((x, false)) && x.items.len() == 0 && !x.more && x.total == 50
     let (_, nobody) = run_query(.OrgPeople { login: "acme" }, NOBODY)
     assert nobody is .Err(.NotFound)
 }
@@ -823,28 +834,30 @@ test "a profile says what GitHub honours someone for, whom they sponsor, and wha
 }
 
 test "what takes many requests isn't asked for again at once" {
-    for q in [patch.Query.ProfileStars { login: "octo", search: "x" }, .ProfileStars { login: "octo" }, .OrgPeople { login: "acme" }, .ProfileContributions { login: "octo", year: 2025 }] {
+    for q in [patch.Query.ProfileStars { login: "octo", search: "x" }, .ProfileStars { login: "octo" }, .OrgPeople { login: "acme" }, .ProfileContributions { login: "octo", year: 2025 }, .ProfileDayActivity { login: "octo", date: "2026-01-19" }] {
         assert q.stale_time_ms() == patch.ALL_REPOS_STALE_MS
     }
 }
 
 test "the last of a thousand people are on a page of their own" {
     assert patch.MAX_PEOPLE_LISTED == 1_000 && patch.MAX_PEOPLE_PAGE == 34
-    let way: Vec<Result<str, patch.ApiError>> = [.Ok(people_json(0, 0, 1_000, "C$k")) for k in 0..10u64]
-    let whole = way.clone()
-    whole.push(.Ok(people_json(990, 10, 1_000)))
-    let (reqs, ans) = run_seq(.OrgPeople { login: "acme", page: 34 }, whole)
-    assert reqs.len() == 11 && reqs[9].contains("first:90,after:\"C8\")") && reqs[10].contains("first:10,after:\"C9\")")
-    assert ans is .Ok(.OrgPeople { members, total: 1000, has_more: false, is_capped: false, .. }) && members.len() == 10 && members[0].login == "user990" && members[9].login == "user999"
-    // The page before leads there.
-    let before = way.clone()
-    before.push(.Ok(people_json(960, 30, 1_000, "C10")))
-    assert run_seq(.OrgPeople { login: "acme", page: 33 }, before).1 is .Ok(.OrgPeople { members: m33, has_more: true, is_capped: false, .. }) && m33.len() == 30
+    // A thousand are all there, and in order.
+    let all = patch.Query.OrgPeople { login: "acme", page: 34 }
+    let (reqs, ans) = run_seq(all.clone(), [.Ok(people_json(k * 100, 100, 1_000, if k < 9 { "C$k" } else { "" })) for k in 0..10u64])
+    assert reqs.len() == 10 && reqs[9].contains("first:100,after:\"C8\")")
+    let .Ok(a) = ans else { assert false; return }
+    assert a is .OrgPeople { total: 1000, has_more: false, is_capped: false, is_complete: true, .. }
+    let s = knowing(all, move a)
+    assert s.org_people("acme", "", 34) is .Some((last, false)) && last.items.len() == 10 && !last.more && !last.is_capped && last.items[9].login == "user999"
+    assert s.org_people("acme", "", 33) is .Some((m33, false)) && m33.items.len() == 30 && m33.more
     // With more people than that it is the last one, too, and says so.
+    let way: Vec<Result<str, patch.ApiError>> = [.Ok(people_json(0, if k == 0 { 100 } else { 0 }, 5_000, "C$k")) for k in 0..10u64]
     way.push(.Ok(people_json(990, 10, 5_000, "C10")))
-    assert run_seq(.OrgPeople { login: "acme", page: 34 }, way).1 is .Ok(.OrgPeople { has_more: false, is_capped: true, .. })
-    let (none, past) = run_seq(.OrgPeople { login: "acme", page: 35 }, [])
-    assert none.len() == 0 && past is .Ok(.OrgPeople { is_capped: true, .. })
+    let (past, last) = run_seq(.OrgPeople { login: "acme", page: 34 }, way)
+    assert past.len() == 11 && past[9].contains("first:90,after:\"C8\")") && past[10].contains("first:10,after:\"C9\")")
+    assert last is .Ok(.OrgPeople { members, has_more: false, is_capped: true, .. }) && members.len() == 10 && members[0].login == "user990"
+    let (none, beyond) = run_seq(.OrgPeople { login: "acme", page: 35 }, [])
+    assert none.len() == 0 && beyond is .Ok(.OrgPeople { is_capped: true, .. })
 }
 
 test "prefetching counts as many requests as stars and people take" {
@@ -852,16 +865,140 @@ test "prefetching counts as many requests as stars and people take" {
     for page in 1..35u64 {
         let q = patch.Query.OrgPeople { login: "acme", page }
         let (reqs, ans) = run_seq(q.clone(), [.Ok(people_json(0, 0, 5_000, "C$k")) for k in 0..12u64])
-        assert ans is .Ok(_) && q.prefetch_cost() == reqs.len()
+        // As many as it takes to get everyone when there are fewer of them.
+        assert ans is .Ok(_) && q.prefetch_cost() == std.num.max(reqs.len(), 10)
     }
-    assert patch.Query.OrgPeople { login: "acme", page: 33 }.prefetch_cost() == 11 && patch.Query.OrgPeople { login: "acme", page: 4 }.prefetch_cost() == 2
+    assert patch.Query.OrgPeople { login: "acme", page: 33 }.prefetch_cost() == 11 && run_seq(.OrgPeople { login: "acme" }, [.Ok(people_json(0, 1, 1_000, "C$k")) for k in 0..12u64]).0.len() == 10
     let search = patch.Query.OrgPeople { login: "acme", search: "ann" }
     assert run_seq(search.clone(), [.Ok(people_json(0, 1, 5_000, "C$k")) for k in 0..12u64]).0.len() == search.prefetch_cost() && search.prefetch_cost() == 10
     for q in [patch.Query.ProfileStars { login: "octo", search: "x" }, .ProfileStars { login: "octo", language: "Rust" }, .ProfileStars { login: "octo", sort: .MostStars }] {
         assert run_seq(q.clone(), [.Ok(stars_json([], 5_000, "C$k")) for k in 0..12u64]).0.len() == q.prefetch_cost() && q.prefetch_cost() == 3
     }
-    for page in 1..4u64 { assert patch.Query.ProfileStars { login: "octo", page }.prefetch_cost() == 1 }
-    for q in [patch.Query.ProfileStars { login: "octo", page: 4 }, .ProfileStars { login: "octo", sort: .RecentlyActive }] {
+    for q in [patch.Query.ProfileStars { login: "octo" }, .ProfileStars { login: "octo", after: "C" }, .ProfileStars { login: "octo", before: "C" }] {
+        assert run_seq(q.clone(), [.Ok(stars_json([], 5_000, "C"))]).0.len() == q.prefetch_cost() && q.prefetch_cost() == 1
+    }
+    for q in [patch.Query.ProfileStars { login: "octo", sort: .RecentlyActive, page: 4 }, .ProfileStars { login: "octo", sort: .RecentlyActive }] {
         assert run_seq(q.clone(), [.Ok(stars_meta(false)), .Ok(rest.clone())]).0.len() == q.prefetch_cost() && q.prefetch_cost() == 2
     }
+}
+
+/// A star with more to say, as GitHub gives it.
+fn star_with(slug: str, more: str, topics: Vec<str> = []) -> str {
+    let plain = star(slug, "Blood", 1, "2026-05-01T10:00:00Z")
+    let nodes = std.text.join(["{\"topic\":{\"name\":\"$t\"}}" for t in topics], ",")
+    "${plain[0..plain.len() - 1]},\"repositoryTopics\":{\"nodes\":[$nodes]}$more}".replace("\"isPrivate\":false,\"isFork\":false,\"isArchived\":false,\"isTemplate\":false,", "")
+}
+
+test "stars are found by their topics" {
+    let q = patch.Query.ProfileStars { login: "octo", search: "patch" }
+    let (reqs, ans) = run_seq(q.clone(), [.Ok(stars_json([star_with("smrdotgg/patch", ""), star_with("smrdotgg/bdiff", "", ["diff", "Patch"]), star_with("a/other", "", ["web"])], 3))])
+    assert reqs.len() == 1 && reqs[0].contains("first:100,") && reqs[0].contains("repositoryTopics(first:7){nodes{topic{name}}}") && reqs[0].contains("isMirror")
+    let .Ok(a) = ans else { assert false; return }
+    let s = knowing(q, move a)
+    assert names(s, "patch", "", .RecentlyStarred) == ["patch", "bdiff"] && names(s, "PATCH", "", .Default) == ["patch", "bdiff"]
+    // Each word can be somewhere else.
+    assert names(s, "bdiff patch", "", .Default) == ["bdiff"] && names(s, "web patch", "", .Default) == []
+}
+
+test "stars are filtered by type" {
+    let q = patch.Query.ProfileStars { login: "octo", repo_type: .Forks }
+    let (reqs, ans) = run_seq(q.clone(), [.Ok(stars_json([
+        star_with("a/plain", ""), star_with("a/secret", ",\"isPrivate\":true"), star_with("a/fork", ",\"isFork\":true"),
+        star_with("a/mirror", ",\"isMirror\":true"), star_with("a/template", ",\"isTemplate\":true"),
+    ], 5))])
+    assert reqs.len() == 1 && reqs[0].contains("first:100,")
+    let .Ok(a) = ans else { assert false; return }
+    let s = knowing(q, move a)
+    for x in [
+        (patch.RepoTypeFilter.Public, "plain fork mirror template"), (.Private, "secret"), (.Sources, "plain secret mirror template"),
+        (.Forks, "fork"), (.Mirrors, "mirror"), (.Templates, "template"),
+    ] {
+        assert s.profile_stars("octo", "", "", .RecentlyStarred, 1, x.0) is .Some(found) && std.text.join([r.id.name.clone() for r in found.items], " ") == x.1 && found.total == found.items.len()
+    }
+    for t in patch.STAR_TYPES { assert patch.RepoTypeFilter.parse(t.param()) == t }
+    // GitHub's search knows mirrors, which the lists of repositories don't.
+    let (found, _) = run_query(.ProfileRepos { login: "octo", repo_type: .Mirrors }, "{\"data\":{\"search\":{\"repositoryCount\":0,\"nodes\":[]}}}")
+    assert found[0].contains("user:octo mirror:true fork:true")
+}
+
+fn people_named(logins: Vec<str>, total: u64, next: str = "") -> str {
+    let edges = ["{\"role\":\"MEMBER\",\"node\":{\"login\":\"$x\",\"name\":\"\",\"avatarUrl\":\"\",\"viewerIsFollowing\":${x == "mxie"},\"viewerCanFollow\":${x != "me"}}}" for x in logins]
+    "{\"data\":{\"organization\":{\"membersWithRole\":{\"totalCount\":$total,\"pageInfo\":{\"hasNextPage\":${!next.is_empty()},\"endCursor\":\"$next\"},\"edges\":[${std.text.join(edges, ",")}]}}}}"
+}
+
+test "an organization's people are in the order of their logins once all of them are here" {
+    let q = patch.Query.OrgPeople { login: "cli" }
+    let (reqs, ans) = run_seq(q.clone(), [.Ok(people_named(["mxie", "williammartin", "cmbrose"], 5, "C1")), .Ok(people_named(["BagToad", "babakks"], 5))])
+    assert reqs.len() == 2 && reqs[1].contains("first:100,after:\"C1\")")
+    let .Ok(a) = ans else { assert false; return }
+    let s = knowing(q, move a)
+    assert s.org_people("cli", "", 1) is .Some((x, false)) && [m.login.clone() for m in x.items] == ["babakks", "BagToad", "cmbrose", "mxie", "williammartin"] && x.total == 5 && !x.more
+    // Who is followed comes with them.
+    assert s.org_people("cli", "", 1) is .Some((y, _)) && [m.viewer_is_following for m in y.items] == [false, false, false, true, false] && !y.items.any({ m => !m.viewer_can_follow })
+    // Nobody is asked for again to search them or to go to another page.
+    assert s.org_people("cli", "ba", 1) is .Some((z, _)) && [m.login.clone() for m in z.items] == ["babakks", "BagToad"]
+    for p in [patch.Page.Profile { login: "CLI", tab: .People, search: "ba" }, .Profile { login: "cli", tab: .People, page: 2 }] {
+        assert [q.key() for q in p.wants(s) if q is .OrgPeople { .. }] == ["org-people1 cli"]
+    }
+    // A search gets everyone too, and its answer then has the pages.
+    let all = patch.Query.OrgPeople { login: "rust-lang", search: "x" }
+    let (_, found) = run_seq(all.clone(), [.Ok(people_named(["alexcrichton", "0xPoe"], 2))])
+    let .Ok(f) = found else { assert false; return }
+    let s2 = knowing(all, move f)
+    assert s2.org_people("rust-lang", "", 1) is .Some((w, _)) && w.items[0].login == "0xPoe"
+}
+
+test "a part of an organization's people stays in GitHub's order" {
+    let q = patch.Query.OrgPeople { login: "big" }
+    let (reqs, ans) = run_seq(q.clone(), [.Ok(people_named(["zed", "amy"], 1_001, "C1"))])
+    assert reqs.len() == 1
+    let .Ok(a) = ans else { assert false; return }
+    assert knowing(q, move a).org_people("big", "", 1) is .Some((x, _)) && [m.login.clone() for m in x.items] == ["zed", "amy"]
+    // Nor is the first thousand that a search goes through sorted, as others may belong between them.
+    let all = patch.Query.OrgPeople { login: "big", search: "e" }
+    let (_, found) = run_seq(all.clone(), [.Ok(people_named(["zed$k", "ame$k"], 1_001, "C$k")) for k in 0..12u64])
+    let .Ok(f) = found else { assert false; return }
+    assert f is .OrgPeople { is_capped: true, is_complete: false, .. }
+    assert knowing(all, move f).org_people("big", "e", 1) is .Some((y, _)) && y.items[0].login == "zed0" && y.items[1].login == "ame0" && y.is_capped
+}
+
+fn is_followed(s: patch.Store, who: str) -> bool { s.org_member("CLI", who) is .Some(m) && m.viewer_is_following }
+
+test "following a member shows in the list of an organization's people" {
+    let q = patch.Query.OrgPeople { login: "cli" }
+    let (_, ans) = run_seq(q.clone(), [.Ok(people_named(["mxie", "me", "babakks"], 3))])
+    let .Ok(a) = ans else { assert false; return }
+    let s = knowing(q, move a)
+    assert is_followed(s, "mxie") && !is_followed(s, "babakks") && s.org_member("cli", "nobody") is .None && s.org_member("other", "mxie") is .None
+    assert s.org_member("cli", "me") is .Some(me) && !me.viewer_can_follow
+    // Nobody's profile has to be here for that, and the list isn't asked for again.
+    assert s.apply_follow("BABAKKS", true) && is_followed(s, "babakks") && s.apply_follow("mxie", false) && !is_followed(s, "mxie")
+    assert !s.apply_follow("nobody", true)
+    s.sync([patch.Query.OrgPeople { login: "cli" }], 1, 2_000)
+    assert s.take_jobs().len() == 0
+}
+
+const DAY_JSON: str = "{\"totalCommitContributions\":47,\"totalIssueContributions\":1,\"totalPullRequestContributions\":0,\"totalPullRequestReviewContributions\":2,\"totalRepositoryContributions\":1,\"restrictedContributionsCount\":3,\"commitContributionsByRepository\":[{\"repository\":{\"nameWithOwner\":\"antirez/linenoise\"},\"contributions\":{\"totalCount\":1}},{\"repository\":{\"nameWithOwner\":\"antirez/iris.c\"},\"contributions\":{\"totalCount\":46}}],\"issueContributionsByRepository\":[{\"repository\":{\"nameWithOwner\":\"redis/redis\"},\"contributions\":{\"totalCount\":1}}],\"pullRequestContributionsByRepository\":[],\"pullRequestReviewContributionsByRepository\":[{\"repository\":{\"nameWithOwner\":\"redis/redis\"},\"contributions\":{\"totalCount\":2}}]}"
+
+test "what someone did on a day is asked for by itself, with the repositories it was in" {
+    let q = patch.Query.ProfileDayActivity { login: "Antirez", date: "2026-01-19" }
+    assert q.key() == "profile-day2026-01-19 antirez" && q.prefetch_cost() == 1
+    let (reqs, ans) = run_query(q, "{\"data\":{\"user\":{\"contributionsCollection\":$DAY_JSON}}}")
+    assert reqs.len() == 1 && reqs[0].contains("user(login:$$login){contributionsCollection(from:\"2026-01-19T00:00:00Z\",to:\"2026-01-19T23:59:59Z\"){") && reqs[0].contains("login=Antirez")
+    for f in ["commitContributionsByRepository", "issueContributionsByRepository", "pullRequestContributionsByRepository", "pullRequestReviewContributionsByRepository"] {
+        assert reqs[0].contains("$f(maxRepositories:25){repository{nameWithOwner} contributions{totalCount}}")
+    }
+    let .Ok(.ProfileDayActivity { activity: x }) = ans else { assert false; return }
+    // The repository with the most comes first.
+    assert x.commits == [patch.RepoContribution { repo: "antirez/iris.c", count: 46 }, patch.RepoContribution { repo: "antirez/linenoise", count: 1 }]
+    assert x.issues == [patch.RepoContribution { repo: "redis/redis", count: 1 }] && x.pulls == [] && x.reviews == [patch.RepoContribution { repo: "redis/redis", count: 2 }]
+    assert x.totals == patch.ContributionActivity { commits: 47, commit_repos: 2, issues: 1, reviews: 2, repos: 1, restricted: 3 }
+    // Only a day can be a part of the question.
+    for d in ["", "2026-1-19", "2026-01-19\"){x}", "2026/01/19", "yesterday!"] {
+        let (none, bad) = run_query(.ProfileDayActivity { login: "antirez", date: d.clone() }, "{}")
+        assert none.len() == 0 && bad is .Err(.Refused { .. })
+    }
+    assert patch.long_day(patch.epoch("2026-01-19T00:00:00Z")) == "January 19, 2026"
+    let (_, nobody) = run_query(.ProfileDayActivity { login: "x", date: "2026-01-19" }, NOBODY)
+    assert nobody is .Err(.NotFound)
 }

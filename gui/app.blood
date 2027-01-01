@@ -227,8 +227,10 @@ pub enum Do {
     PickYear { year: u32 }
     /// The pointer is over a day of the calendar, like `2026-12-31`, or over none.
     PointDay { date: str }
-    /// Keep saying what a day was like, or stop.
+    /// Keep saying what a day was like and show what was done on it, or stop.
     PickDay { date: str }
+    /// A picture has the keyboard, or not any more, and says who it is of.
+    ShowTip { key: str, on: bool }
     /// Press the page's scrollbar, `y` down from its top, and drag and let go of it. That has no place when the press
     /// is taken back.
     GrabBar { y: f32 }
@@ -463,6 +465,8 @@ pub struct App {
     /// The day of the calendar that the pointer is over, and the one that was clicked.
     pub day_pointed: str
     pub day_kept: str
+    /// The picture that has the keyboard, by `tip_link`'s key.
+    pub tip: str = ""
     /// Original unsplit page retained after eager canonicalization from a cached/disk-hydrated
     /// `Query.ResolveRef` answer until fresh network revalidation settles.
     pub resolve_origin: Option<patch.Page> = .None
@@ -624,7 +628,10 @@ pub fn App.page_wants(a: App) -> Vec<patch.Query> {
         qs.push(rq)
     }
     if a.menu == .Refs && a.page.repo() is .Some(repo) { qs.push(.Refs { repo, find: a.ref_find() }) }
-    if a.contribution_year > 0 && a.page is .Profile { login, tab: .Overview, .. } { qs.push(.ProfileContributions { login: login.clone(), year: a.contribution_year }) }
+    if a.page is .Profile { login, tab: .Overview, .. } {
+        if a.contribution_year > 0 { qs.push(.ProfileContributions { login: login.clone(), year: a.contribution_year }) }
+        if !a.day_kept.is_empty() { qs.push(.ProfileDayActivity { login: login.clone(), date: a.day_kept.clone() }) }
+    }
     if !a.file_words.is_empty() && a.page is .Code { repo, rev, .. } | .File { repo, rev, .. } {
         qs.push(.Paths { repo: repo.clone(), rev: rev.clone() })
     }
@@ -685,8 +692,7 @@ pub fn App.menu_visible(a: App) -> bool {
         .CloseReason | .Comment | .React => !a.is_signed_out() && a.thread_menu_visible()
         .Review | .PullCommits | .CommitChecks => !a.is_signed_out() && a.review_menu_visible()
         .NotifRepos | .NotifReason => !a.is_signed_out() && a.page is .Notifications { .. } && !a.has_inbox_side()
-        .RepoType => !a.is_signed_out() && a.has_repo_controls()
-        .RepoLanguage | .RepoSort => !a.is_signed_out() && (a.has_repo_controls() || a.profile_tab() == .Some(.Stars))
+        .RepoType | .RepoLanguage | .RepoSort => !a.is_signed_out() && (a.has_repo_controls() || a.profile_tab() == .Some(.Stars))
     }
 }
 
@@ -850,7 +856,10 @@ pub fn App.resolve_ref_error(a: App, q: patch.Query) -> Option<patch.ApiError> {
 pub fn App.go(mut a: App, move page: patch.Page) {
     let page = a.settled_profile(page)
     // The overview that is here already may have been reached by another address.
-    if page is .Profile { login, tab: .Overview, .. } && a.page is .Profile { login: here, tab: .Overview, .. } && is_same_login(login, here) { page = a.page.clone() }
+    let refilters = false
+    if page is .Profile { login, tab: .Overview, search, repo_type, language, sort, .. } && a.page is .Profile { login: here, tab: .Overview, search: s, repo_type: t, language: lang, sort: o, .. } && is_same_login(login, here) {
+        if search == s && repo_type == t && language == lang && sort == o { page = a.page.clone() } else { refilters = true }
+    }
     let orig = page.clone()
     let page = a.canonical_page(page)
     let next_origin: Option<patch.Page> = if page != orig { .Some(orig) } else { .None }
@@ -889,6 +898,16 @@ pub fn App.go(mut a: App, move page: patch.Page) {
     a.forward.clear()
     a.forward_scroll.clear()
     a.arrive(keep_notif, same_tab_unanchored, next_origin)
+    // Only the list of repositories changes then, which is below everything else.
+    if refilters { a.keep_scroll(saved_scroll) }
+}
+
+/// Has the page where it was scrolled to before it arrived.
+priv fn App.keep_scroll(mut a: App, at: f32) {
+    if at <= 0.0 { return }
+    a.scroll = std.f32.floor(at / STRIDE) * STRIDE
+    a.scrolled = at
+    a.chores.push(.RestoreScroll { offset: at })
 }
 
 /// Releases any active reveal pin and strips queued pin reveal chores so manual scrolling is never overridden.
@@ -993,6 +1012,7 @@ pub fn App.arrive(mut a: App, keep_notif: bool = false, clear_target: bool = fal
     a.contribution_year = 0
     a.day_pointed = ""
     a.day_kept = ""
+    a.tip = ""
     a.laid.clear()
     a.rows.clear()
     a.start_draft()
@@ -1051,11 +1071,7 @@ pub fn App.act(mut a: App, move act: Do) {
             a.forward.push(std.mem.replace(mut a.page, move last))
             a.forward_scroll.push(cur_scroll)
             a.arrive()
-            if saved_scroll > 0.0 {
-                a.scroll = std.f32.floor(saved_scroll / STRIDE) * STRIDE
-                a.scrolled = saved_scroll
-                a.chores.push(.RestoreScroll { offset: saved_scroll })
-            }
+            a.keep_scroll(saved_scroll)
         }
         .Forward => {
             let n = a.forward.len()
@@ -1071,11 +1087,7 @@ pub fn App.act(mut a: App, move act: Do) {
             a.back.push(std.mem.replace(mut a.page, move last))
             a.back_scroll.push(cur_scroll)
             a.arrive()
-            if saved_scroll > 0.0 {
-                a.scroll = std.f32.floor(saved_scroll / STRIDE) * STRIDE
-                a.scrolled = saved_scroll
-                a.chores.push(.RestoreScroll { offset: saved_scroll })
-            }
+            a.keep_scroll(saved_scroll)
         }
         .Swipe { dx, at } => a.swipe_by(dx, at)
         .Follow { href } => {
@@ -1400,7 +1412,8 @@ pub fn App.act(mut a: App, move act: Do) {
             a.ask()
         }
         .PointDay { date } => a.day_pointed = date
-        .PickDay { date } => a.day_kept = if a.day_kept == date { "" } else { date }
+        .PickDay { date } => { a.day_kept = if a.day_kept == date { "" } else { date }; a.ask() }
+        .ShowTip { key, on } => if on { a.tip = key } else if a.tip == key { a.tip = "" }
         .GrabBar { y } => a.grab_bar(y)
         .DragBar { y } => a.drag_bar(y)
         .DropBar { y } => a.drop_bar(y)
@@ -1465,13 +1478,13 @@ priv fn App.submit(mut a: App, field: Field) {
             else if a.page is .Home { .. } {
                 if patch.Page.typed(words) is .Some(page) { a.go(page) } else { a.go(.Home { search: words }) }
             }
-            else if a.page is .Profile { login, language, star_sort, .. } && a.profile_tab() == .Some(.Stars) {
-                a.go(.Profile { login: login.clone(), tab: .Stars, search: words, language: language.clone(), star_sort })
-            }
+            else if a.profile_tab() == .Some(.Stars) && a.stars_here() is .Some(x) { a.go(StarsView { search: words, ..x.first() }.page()) }
             else if a.page is .Profile { login, .. } && a.profile_tab() == .Some(.People) { a.go(.Profile { login: login.clone(), tab: .People, search: words, org_hint: true }) }
             else if a.page is .Profile { login, repo_type, language, sort, org_hint, .. } {
                 let next_sort = if patch.has_sort_qualifier(words) { patch.RepoSort.Pushed } else { sort }
-                a.go(.Profile { login: login.clone(), tab: .Repositories, search: words, repo_type, language: language.clone(), sort: next_sort, page: 1, org_hint: org_hint || a.is_org() })
+                // An organization's overview has its latest repositories, and shows what is found in their place.
+                let tab: patch.ProfileTab = if a.profile_tab() == .Some(.Overview) { .Overview } else { .Repositories }
+                a.go(.Profile { login: login.clone(), tab, search: words, repo_type, language: language.clone(), sort: next_sort, page: 1, org_hint: org_hint || a.is_org() })
             }
         }
         .File => {
