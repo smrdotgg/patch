@@ -183,6 +183,20 @@ pub fn RepoSettings.security_status(r: RepoSettings, name: str) -> str {
     ""
 }
 
+/// The scope that a change needs and that the sign-in is known to lack, or nothing.
+pub fn RepoSettings.missing_scope(r: RepoSettings, c: SettingsChange) -> str {
+    let is_all = !r.lacks_scope("repo") || r.visibility == "public" && !(c is .Visibility { .. }) && !r.lacks_scope("public_repo")
+    if c is .Delete { if r.lacks_scope("delete_repo") { "delete_repo" } else { "" } } else if is_all { "" } else { "repo" }
+}
+
+/// What to tell someone whose sign-in lacks a scope.
+pub fn scope_words(scope: str) -> str {
+    "The GitHub CLI isn’t allowed to ${if scope == "delete_repo" { "delete repositories" } else { "change this repository" }} yet. Run gh auth refresh -h github.com -s $scope in a terminal, then refresh this page."
+}
+
+/// Whether a switch is one of the ways to merge. GitHub wants one of them on.
+pub fn RepoField.is_merge_way(f: RepoField) -> bool { f is .Merge | .Squash | .Rebase }
+
 /// Whether the sign-in is known to lack a scope.
 pub fn RepoSettings.lacks_scope(r: RepoSettings, scope: str) -> bool { r.scopes is .Some(all) && !all.contains(scope) }
 
@@ -603,16 +617,19 @@ priv fn ask_or_none(path: str) -> Option<std.json.Value> needs { GitHub } fails 
     .Some(v)
 }
 
+/// The repository's own settings, and whether the viewer is an admin of it.
+priv fn ask_repo_settings(repo: RepoId) -> (RepoSettings, bool) needs { GitHub } fails { ApiError } {
+    // With its headers, as they say what the sign-in may do.
+    let whole = std.text.from_utf8_lossy(GitHub.send(.Rest { path: "repos/${encoded(repo.slug())}", accept: "", head: true })?)
+    let (head, body) = if whole.starts_with("HTTP/") { split_head(whole) } else { ("", whole) }
+    let v = std.json.Value.parse(body) catch { _ => fail .Refused { why: "GitHub's answer couldn't be read." } }
+    (read_repo_settings(v, head), flag(v, "permissions.admin"))
+}
+
 pub fn SettingsAsk.run(x: SettingsAsk, repo: RepoId) -> SettingsAnswer needs { GitHub } fails { ApiError } {
     let home = "repos/${encoded(repo.slug())}"
     match x {
-        .Repo => {
-            // With its headers, as they say what the sign-in may do.
-            let whole = std.text.from_utf8_lossy(GitHub.send(.Rest { path: home, accept: "", head: true })?)
-            let (head, body) = if whole.starts_with("HTTP/") { split_head(whole) } else { ("", whole) }
-            let v = std.json.Value.parse(body) catch { _ => fail .Refused { why: "GitHub's answer couldn't be read." } }
-            .Repo { repo: read_repo_settings(v, head) }
-        }
+        .Repo => .Repo { repo: ask_repo_settings(repo)?.0 }
         .Branches | .ProtectedBranches => {
             let (branches, is_cut) = ask_list("$home/branches${if x == .ProtectedBranches { "?protected=true" } else { "" }}", "", 100, { b => SettingsBranch { name: text(b, "name"), is_protected: flag(b, "protected") } })?
             .Branches { branches, is_cut }
@@ -715,9 +732,14 @@ pub fn SettingsTab.asks(t: SettingsTab, sub: str) -> Vec<SettingsAsk> {
     }
 }
 
+/// Whether GitHub says that the viewer is an admin of the repository. What the disk says may be long over.
+pub fn Store.is_live_admin(s: Store, repo: RepoId) -> bool {
+    s.is_confirmed(.Repo { repo: repo.clone() }) && s.repo(repo) is .Some(info) && is_repo_admin(info.permission)
+}
+
 /// Adds what a settings page asks for, once the viewer is known to be an admin. GitHub refuses everyone else.
 priv fn push_settings_wants(s: Store, repo: RepoId, tab: SettingsTab, sub: str, mut out: Vec<Query>) {
-    if !(s.repo(repo) is .Some(info) && is_repo_admin(info.permission)) { return }
+    if !s.is_live_admin(repo) { return }
     for x in tab.asks(sub) { out.push(.Settings { repo: repo.clone(), ask: x.clone() }) }
     if tab != .Branches { return }
     if s.settings(repo, .ProtectedBranches) is .Some(.Branches { branches, .. }) {
@@ -742,8 +764,9 @@ pub enum SettingsChange {
     Archive { on: bool }
     Transfer { to: str }
     Delete
-    /// Invites someone, or changes the role of someone who has access. `role` is one of `access_roles`.
-    SetAccess { login: str, role: str }
+    /// Invites someone, or where `is_known` changes the role of someone who has access. GitHub takes both the same way, so
+    /// an invitation is only sent once it says that they have none. `role` is one of `access_roles`.
+    SetAccess { login: str, role: str, is_known: bool = false }
     RemovePerson { login: str }
     CancelInvitation { id: u64 }
     Unprotect { branch: str }
@@ -770,6 +793,13 @@ pub enum SettingsChange {
     AddAutolink { prefix: str, url: str, is_alphanumeric: bool }
     DeleteAutolink { id: u64 }
 }
+
+/// Whether a change is about the repository as a whole, so that others made at the same time may be meant for what it no
+/// longer is.
+pub fn SettingsChange.is_sweeping(c: SettingsChange) -> bool { c is .Rename { .. } | .Visibility { .. } | .Archive { .. } | .Transfer { .. } | .Delete }
+
+/// Whether an archived repository takes a change too.
+pub fn SettingsChange.works_archived(c: SettingsChange) -> bool { c is .Archive { on: false } | .Transfer { .. } | .Delete }
 
 priv fn refuse(why: str) -> ApiError { .Refused { why: why.clone() } }
 
@@ -854,7 +884,7 @@ pub fn SettingsChange.request(c: SettingsChange, repo: RepoId) -> Request fails 
             .Post { path: "$home/transfer", body: "{\"new_owner\":${quoted(who)}}", accept: "" }
         }
         .Delete => .Delete { path: home, accept: "" }
-        .SetAccess { login, role } => {
+        .SetAccess { login, role, .. } => {
             let who = plain_name(login)
             if who.is_empty() || who.contains("/") || who.contains(" ") { fail refuse("Type a username first.") }
             for r in access_roles() {
@@ -941,7 +971,7 @@ priv fn check_variable(name: str, value: str) fails { ApiError } {
 }
 
 /// `@mona` → `mona`.
-priv fn plain_name(login: str) -> str {
+pub fn plain_name(login: str) -> str {
     let who = login.trim()
     if who.starts_with("@") { who[1..who.len()].clone() } else { who }
 }
@@ -970,9 +1000,36 @@ priv fn repo_json(set: Vec<(RepoField, str)>) -> str {
     "{${std.text.join(parts, ",")}}"
 }
 
-/// Makes the change, and says where the repository is after it: a new name moves it.
-pub fn change_settings(repo: RepoId, c: SettingsChange) -> RepoId needs { GitHub } fails { ApiError } {
+/// Where the repository is after a change: a new name moves it. `was_there` is whether someone who was given access had it
+/// before, or got it at once as there was no need to invite them.
+pub struct SettingsDone { pub repo: RepoId, pub was_there: bool = false }
+
+/// What keeps someone from being invited who has access.
+pub fn has_access_words(login: str) -> str { "@${plain_name(login)} already has access. Inviting them again would only change their role." }
+
+/// Asks GitHub whether a change is still for what it was meant for. The repository may have another name, be archived or be
+/// someone else's since the page was loaded.
+priv fn check_change(repo: RepoId, c: SettingsChange) needs { GitHub } fails { ApiError } {
+    let (now_, is_admin) = ask_repo_settings(repo) catch { ApiError.NotFound => fail refuse("${repo.slug()} is gone, or your account can't see it any more. Nothing was changed."), _ => ? }
+    if !now_.id.is_same(repo) { fail refuse("${repo.slug()} is ${now_.id.slug()} now. Nothing was changed.") }
+    if !is_admin { fail refuse("You aren’t an admin of ${repo.slug()} any more. Nothing was changed.") }
+    if now_.is_archived && !c.works_archived() { fail refuse("${repo.slug()} is archived, so nothing was changed.") }
+    let scope = now_.missing_scope(c)
+    if !scope.is_empty() { fail refuse(scope_words(scope)) }
+    if c is .Repo { set } && set.any({ x => x.0.is_merge_way() }) {
+        for x in set { now_.set(x.0, x.1) }
+        if !now_.on.any({ f => f.is_merge_way() }) { fail refuse("At least one way to merge has to be on.") }
+    }
+}
+
+/// Makes the change, if GitHub says that it is still for what it was meant for.
+pub fn change_settings(repo: RepoId, c: SettingsChange) -> SettingsDone needs { GitHub } fails { ApiError } {
     let r = c.request(repo)?
+    check_change(repo, c)?
+    if c is .SetAccess { login, is_known: false, .. } {
+        let there = try GitHub.send(rest("repos/${encoded(repo.slug())}/collaborators/${encoded_name(plain_name(login))}"))
+        match there { .Ok(_) => fail refuse(has_access_words(login)), .Err(.NotFound) => {}, .Err(e) => fail e.clone() }
+    }
     if c is .AddEnvironment { name } {
         // To GitHub this is the same request as one that takes all protection from an environment that is there.
         let there = ask_or_none("repos/${encoded(repo.slug())}/environments/${encoded_name(name.trim())}")?
@@ -981,9 +1038,10 @@ pub fn change_settings(repo: RepoId, c: SettingsChange) -> RepoId needs { GitHub
     let body = change(r) catch { ApiError.NotFound => fail refuse("Not Found. It may be gone already, or your account can't change it."), _ => ? }
     if c is .Rename { to } {
         let v = std.json.Value.parse_bytes(body) catch { _ => std.json.Value.Null }
-        return RepoId.parse(text(v, "full_name")) ?? RepoId { owner: repo.owner.clone(), name: clean_repo_name(to) }
+        return SettingsDone { repo: RepoId.parse(text(v, "full_name")) ?? RepoId { owner: repo.owner.clone(), name: clean_repo_name(to) } }
     }
-    repo.clone()
+    // An invitation comes back, and nothing where there was no need for one.
+    SettingsDone { repo: repo.clone(), was_there: c is .SetAccess { .. } && std.text.from_utf8_lossy(body).trim().is_empty() }
 }
 
 /// What to ask again after a change.
@@ -1036,7 +1094,7 @@ priv fn applied(move answer: SettingsAnswer, c: SettingsChange) -> SettingsAnswe
             let left = people
             match c {
                 .RemovePerson { login } => left.retain { p => p.who.login != login }
-                .SetAccess { login, role } => for p in mut left { if p.who.login == login { p.role = role.clone() } }
+                .SetAccess { login, role, .. } => for p in mut left { if std.text.ascii_lower_str(p.who.login) == std.text.ascii_lower_str(plain_name(login)) { p.role = role.clone() } }
                 _ => {}
             }
             .People { people: move left, is_cut }

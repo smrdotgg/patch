@@ -123,7 +123,7 @@ priv fn SettingsPart.fields(p: SettingsPart) -> Vec<SettingField> {
 /// The repository whose settings show, if the viewer may see them.
 pub fn App.settings_repo(a: App) -> Option<patch.RepoId> {
     let .Settings { repo, .. } = a.page else { return .None }
-    if a.store.repo(repo) is .Some(info) && patch.is_repo_admin(info.permission) { .Some(repo.clone()) } else { .None }
+    if a.store.is_live_admin(repo) { .Some(repo.clone()) } else { .None }
 }
 
 pub fn App.repo_settings(a: App) -> Option<view patch.RepoSettings> {
@@ -213,8 +213,9 @@ pub fn App.is_sure(a: App) -> bool {
     let .Some(c) = a.settings.sure else { return false }
     let .Some(repo) = a.settings_repo() else { return false }
     if a.is_settings_busy(c.part) { return false }
+    // Also where the repository was archived, or got another name, since this was asked.
+    if !a.may_change(repo, c.change) { return false }
     if c.change is .Transfer { .. } && a.setting(.NewOwner).trim().is_empty() { return false }
-    if c.change is .Delete && a.repo_settings() is .Some(r) && r.lacks_scope("delete_repo") { return false }
     !c.typed || a.setting(.Sure).trim() == repo.slug()
 }
 
@@ -238,14 +239,39 @@ pub fn App.can_switch_branch(a: App) -> bool {
     a.can_set(.Branch) && a.repo_settings() is .Some(_) && a.page is .Settings { repo, .. } && a.store.settings(repo, .Branches) is .Some(.Branches { branches, .. }) && branches.len() > 1
 }
 
+/// Whether the whole repository is being renamed, archived or the like. Until that is done nothing else of it can change, as
+/// it may be meant for what the repository no longer is.
+pub fn App.is_settings_locked(a: App, repo: patch.RepoId) -> bool { a.settings.queue.any({ s => s.repo.is_same(repo) && s.change.is_sweeping() }) }
+
+/// Whether a change can be sent as far as is known here. GitHub is asked once more right before it is: see
+/// `patch.change_settings`.
+priv fn App.may_change(a: App, repo: patch.RepoId, c: patch.SettingsChange) -> bool {
+    if !a.store.is_live_admin(repo) || a.is_settings_locked(repo) { return false }
+    if c.is_sweeping() && a.settings.queue.any({ s => s.repo.is_same(repo) }) { return false }
+    if a.is_settings_archived() && !c.works_archived() { return false }
+    !(a.repo_settings() is .Some(r) && !r.missing_scope(c).is_empty())
+}
+
+/// Whether a switch can change now. The last way to merge that is on can't go off.
+pub fn App.can_switch(a: App, field: patch.RepoField) -> bool {
+    if !a.can_toggle() { return false }
+    if !field.is_merge_way() || !a.is_set(.Repo { field }) { return true }
+    let on: u64 = 0
+    for f in [patch.RepoField.Merge, .Squash, .Rebase] { if a.is_set(.Repo { field: f }) { on += 1 } }
+    on > 1
+}
+
 /// Whether a part can change now.
 pub fn App.can_set(a: App, part: SettingsPart) -> bool { a.can_toggle() && !a.is_settings_busy(part) }
 
 /// Whether something that is set at once can be. It waits for its turn where others are on their way.
-pub fn App.can_toggle(a: App) -> bool { a.settings_repo() is .Some(_) && !a.is_settings_archived() }
+pub fn App.can_toggle(a: App) -> bool {
+    let .Some(repo) = a.settings_repo() else { return false }
+    !a.is_settings_archived() && !a.is_settings_locked(repo) && !(a.repo_settings() is .Some(r) && !r.missing_scope(.Repo { set: [] }).is_empty())
+}
 
 /// Starts over for another repository. What was written for this one stays while its sections are gone through, but
-/// for what was only meant for the one before.
+/// for confirmations and what was to be added, which may have secrets in it.
 pub fn App.start_settings(mut a: App) {
     let here: Option<patch.RepoId> = if a.page is .Settings { repo, .. } { .Some(repo.clone()) } else { .None }
     if here is .Some(repo) && !(a.settings.repo is .Some(r) && r.is_same(repo)) {
@@ -256,7 +282,8 @@ pub fn App.start_settings(mut a: App) {
     a.settings.sure = .None
     a.settings.open = .None
     a.settings.editing = ""
-    a.settings.drop([.Sure, .NewOwner, .BranchFind, .HookSecret])
+    a.settings.drop([.Sure, .NewOwner, .BranchFind])
+    for part in [SettingsPart.People, .Hooks, .Environments, .Keys, .Variables, .Autolinks] { a.settings.drop(part.fields()) }
     a.settings.done_in = .None
     a.settings.done = ""
     if here is .Some(_) { a.hush_settings() }
@@ -308,7 +335,7 @@ pub fn App.settings_act(mut a: App, move act: SettingsAct) {
     match move act {
         .Hush => {}
         .Toggle { part, field } => {
-            if !a.can_toggle() { return }
+            if !a.can_switch(field) { return }
             let value = if a.is_set(.Repo { field }) { "false" } else { "true" }
             a.send_setting(repo, part, .Repo { set: [(field, value)] }, "")
         }
@@ -354,13 +381,14 @@ pub fn App.settings_act(mut a: App, move act: SettingsAct) {
         }
         .Ask { ask } => {
             a.set_menu(.None)
-            if a.is_settings_busy(ask.part) { return }
+            if a.is_settings_busy(ask.part) || a.is_settings_locked(repo) { return }
             // An archived repository can only be let out of the archive, moved and deleted.
-            if a.is_settings_archived() && !(ask.change is .Archive { .. } | .Transfer { .. } | .Delete) { return }
+            if a.is_settings_archived() && !ask.change.works_archived() { return }
             a.hush_settings()
             a.settings.done_in = .None
             a.settings.drop([.Sure, .NewOwner, .BranchFind])
-            if ask.typed { a.focus = .At { id: a.settings_main_id().child("danger").child("sure").child(if ask.change is .Transfer { .. } { "owner" } else { "typed" }).child("f") } }
+            let box = if ask.part == .Name { a.settings_main_id().child("sure name") } else { a.settings_main_id().child("danger").child("sure") }
+            if ask.typed { a.focus = .At { id: box.child(if ask.change is .Transfer { .. } { "owner" } else { "typed" }).child("f") } }
             a.settings.sure = .Some(ask)
         }
         .Confirm => {
@@ -392,7 +420,7 @@ priv fn App.save_settings(mut a: App, repo: patch.RepoId, part: SettingsPart) {
             a.settings_act(.Ask { ask: SettingsConfirm {
                 part: .Name, key: "name", title: "Rename this repository to $name?",
                 about: "GitHub redirects what goes to ${repo.slug()}, until there is another repository with that name. Anything that runs its actions or uses its Pages site by name needs the new one.",
-                go: "Rename", change: .Rename { to: name },
+                go: "Rename", change: .Rename { to: name }, typed: true,
             } })
             return
         }
@@ -413,7 +441,17 @@ priv fn App.save_settings(mut a: App, repo: patch.RepoId, part: SettingsPart) {
             }
             changes.push(.Topics { names })
         }
-        .People => changes.push(.SetAccess { login: a.setting(.Person), role: a.setting(.Role) })
+        .People => {
+            let (login, role) = (patch.plain_name(a.setting(.Person)), a.setting(.Role))
+            if std.text.ascii_lower_str(login) == std.text.ascii_lower_str(repo.owner) { a.trouble_setting(.People, "", "@$login owns this repository."); return }
+            // For someone who has access this would change their role at once.
+            if a.role_of(repo, login) is .Some(now_) {
+                if now_ == role { a.trouble_setting(.People, "", "@$login has the ${patch.role_title(role)} role already."); return }
+                a.settings_act(.Ask { ask: ask_role(login, role, "add") })
+                return
+            }
+            changes.push(.SetAccess { login, role })
+        }
         .Actions => {
             if !a.is_dirty(.Actions) { return }
             let allowed = a.setting(.Allowed)
@@ -448,6 +486,24 @@ priv fn App.save_settings(mut a: App, repo: patch.RepoId, part: SettingsPart) {
         if r is .Err(e) { a.trouble_setting(part, "", e.message()); return }
     }
     for c in move changes { a.send_setting(repo, part, move c, "") }
+    // It is on its way, and nowhere else from here on.
+    a.settings.drop([.HookSecret])
+}
+
+/// The role of someone who has access already, in whatever case their name is written.
+priv fn App.role_of(a: App, repo: patch.RepoId, login: str) -> Option<str> {
+    let .Some(.People { people, .. }) = a.store.settings(repo, .People) else { return .None }
+    let low = std.text.ascii_lower_str(login)
+    for p in people { if std.text.ascii_lower_str(p.who.login) == low { return .Some(p.role.clone()) } }
+    .None
+}
+
+/// Asks before someone who has access gets another role. `key` is where that shows.
+pub fn ask_role(login: str, role: str, key: str) -> SettingsConfirm {
+    SettingsConfirm {
+        part: .People, key: key.clone(), title: "Change the role of $login to ${patch.role_title(role)}?", about: if key == "add" { "@$login has access to this repository already. This changes what they can do at once." } else { "" },
+        go: "Change role", change: .SetAccess { login: login.clone(), role: role.clone(), is_known: true },
+    }
 }
 
 priv fn App.trouble_setting(mut a: App, part: SettingsPart, key: str, why: str) {
@@ -458,6 +514,7 @@ priv fn App.trouble_setting(mut a: App, part: SettingsPart, key: str, why: str) 
 }
 
 priv fn App.send_setting(mut a: App, repo: patch.RepoId, part: SettingsPart, move change: patch.SettingsChange, key: str) {
+    if !a.may_change(repo, change) { return }
     if a.settings.trouble_in == .Some(part) { a.hush_settings() }
     a.settings.done_in = .None
     a.settings.queue.push(SettingsStep { repo: repo.clone(), part, change, key: key.clone() })
@@ -472,7 +529,7 @@ priv fn App.send_next_setting(mut a: App) {
 }
 
 /// Takes what came of a change. Where it failed, what was written is still there to try again.
-pub fn App.report_setting(mut a: App, id: u64, repo: patch.RepoId, change: patch.SettingsChange, move result: Result<patch.RepoId, patch.ApiError>) {
+pub fn App.report_setting(mut a: App, id: u64, repo: patch.RepoId, change: patch.SettingsChange, move result: Result<patch.SettingsDone, patch.ApiError>) {
     // Also when it failed: GitHub may have made part of it, or all.
     a.store.outdate_settings(repo, change)
     if result is .Ok(_) { a.store.apply_settings(repo, change) }
@@ -486,11 +543,21 @@ pub fn App.report_setting(mut a: App, id: u64, repo: patch.RepoId, change: patch
         .Err(e) => {
             // What comes after it in the same part was meant to follow it.
             if part is .Actions | .Topics { a.settings.queue.retain { s => s.part != part || !s.repo.is_same(repo) } }
-            if is_here { a.trouble_setting(part, step.key, e.message()) }
+            // What is known of the repository may be why.
+            a.store.outdate(.Repo { repo: repo.clone() })
+            a.store.outdate(.Settings { repo: repo.clone(), ask: .Repo })
+            if is_here && a.settings.open == .Some(.People) && change is .SetAccess { login, role, is_known: false } && e is .Refused { why } && why == patch.has_access_words(login) {
+                // They got access since the list was loaded, or have it from their organization.
+                a.settings.sure = .Some(ask_role(patch.plain_name(login), role, "add"))
+            } else if is_here {
+                let lost = if change is .AddHook { secret, .. } && !secret.is_empty() { " The secret wasn’t kept, so type it again." } else { "" }
+                a.trouble_setting(part, step.key, "${e.message()}$lost")
+            }
         }
-        .Ok(now_) => {
-            if is_here && !a.settings.queue.any({ s => s.part == part && s.repo.is_same(repo) }) { a.finish_setting(part, step.key, change) }
-            if change is .Rename { .. } { a.follow_rename(repo, now_) }
+        .Ok(made) => {
+            if is_here && !a.settings.queue.any({ s => s.part == part && s.repo.is_same(repo) }) { a.finish_setting(part, step.key, change, made.was_there) }
+            if change is .Rename { .. } { a.follow_rename(repo, made.repo) }
+            if change is .Delete { a.store.forget_repo(repo) }
             if change is .Delete && a.page.repo() is .Some(r) && r.is_same(repo) {
                 a.page = .Home { search: "" }
                 a.arrive()
@@ -502,14 +569,14 @@ pub fn App.report_setting(mut a: App, id: u64, repo: patch.RepoId, change: patch
 }
 
 /// Closes what the change was made in, and says that it went well where nothing else shows that.
-priv fn App.finish_setting(mut a: App, part: SettingsPart, key: str, change: patch.SettingsChange) {
+priv fn App.finish_setting(mut a: App, part: SettingsPart, key: str, change: patch.SettingsChange, was_there: bool) {
     let was_form = a.settings.open == .Some(part) && (change is .SetAccess { .. } | .AddHook { .. } | .AddEnvironment { .. } | .AddKey { .. } | .AddVariable { .. } | .EditVariable { .. } | .AddAutolink { .. })
     if was_form || part is .About | .Actions | .Workflow | .Name { a.settings.drop(part.fields()) }
     if change is .Topics { .. } { a.settings.drop([.Topic]) }
     if was_form { a.settings.open = .None; a.settings.editing = "" }
     if a.settings.sure is .Some(c) && c.part == part && c.key == key { a.settings.sure = .None; a.settings.drop([.Sure, .NewOwner]) }
     let said = match change {
-        .SetAccess { login, .. } => if was_form { "Invited ${login.trim()}. They have access once they accept." } else { "" }
+        .SetAccess { login, .. } => if was_there { "Updated access for @${patch.plain_name(login)}." } else { "Invitation sent to @${patch.plain_name(login)}." }
         .PingHook { .. } => "Sent a ping. Its answer shows here once GitHub has it."
         .TestHook { .. } => "Sent the latest push again. Its answer shows here once GitHub has it."
         .Transfer { to } => "GitHub is transferring this repository to ${to.trim()}. They may have to accept it first."
@@ -521,13 +588,34 @@ priv fn App.finish_setting(mut a: App, part: SettingsPart, key: str, change: pat
     a.settings.done_in = if a.settings.done.is_empty() { .None } else { .Some(part) }
 }
 
-/// Shows the repository under its new name, on whatever page of it is open.
+/// Goes on under a repository's new name wherever its old one is: on this page, whichever that is by now, on those before and
+/// after it, and in what is being written.
 priv fn App.follow_rename(mut a: App, old: patch.RepoId, to: patch.RepoId) {
-    for s in mut a.settings.queue { if s.repo.is_same(old) { s.repo = to.clone() } }
-    let .Settings { repo, tab, sub } = a.page else { return }
-    if !repo.is_same(old) { return }
-    a.page = .Settings { repo: to.clone(), tab, sub: sub.clone() }
-    a.arrive()
+    a.store.forget_repo(old)
+    a.back = [p.moved(old, to) for p in a.back]
+    a.forward = [p.moved(old, to) for p in a.forward]
+    if a.from_notification_page is .Some(p) { a.from_notification_page = .Some(p.moved(old, to)) }
+    if a.resolve_origin is .Some(p) { a.resolve_origin = .Some(p.moved(old, to)) }
+    a.draft.repo = moved_repo(a.draft.repo, old, to)
+    for d in mut a.drafts { d.repo = moved_repo(d.repo, old, to) }
+    a.pull.repo = moved_repo(a.pull.repo, old, to)
+    a.compose.repo = moved_repo(a.compose.repo, old, to)
+    a.notes.repo = moved_repo(a.notes.repo, old, to)
+    a.form.repo = moved_repo(a.form.repo, old, to)
+    a.settings.repo = moved_repo(a.settings.repo, old, to)
+    let next = a.page.moved(old, to)
+    if next == a.page { return }
+    a.page = next
+    if a.page is .Settings { .. } { a.arrive(); return }
+    // In place, as something may be half written here.
+    a.visit_epoch += 1
+    a.laid.clear()
+    a.rows.clear()
+    a.mark_layout_dirty()
+}
+
+priv fn moved_repo(r: Option<patch.RepoId>, old: patch.RepoId, to: patch.RepoId) -> Option<patch.RepoId> {
+    if r is .Some(x) && x.is_same(old) { .Some(to.clone()) } else { r.clone() }
 }
 
 /// The main column of the settings.

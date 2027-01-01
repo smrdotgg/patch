@@ -33,9 +33,20 @@ fn asked(ask: patch.SettingsAsk, answers: Vec<(str, Result<str, patch.ApiError>)
     (move out, std.sync.Channel.into_vec(move sent))
 }
 
-fn changed(c: patch.SettingsChange, answers: Vec<(str, Result<str, patch.ApiError>)>) -> (Result<patch.RepoId, patch.ApiError>, Vec<str>) {
+/// What the repository is like when GitHub is asked once more before a change.
+const NOW_IT_IS: str = r#"{"name":"b","owner":{"login":"a"},"permissions":{"admin":true},"allow_merge_commit":true}"#
+
+/// Makes a change in a repository that is as it was, and gives back what was sent for that after looking.
+fn changed(c: patch.SettingsChange, answers: Vec<(str, Result<str, patch.ApiError>)>) -> (Result<patch.SettingsDone, patch.ApiError>, Vec<str>) {
+    let all = answers.clone()
+    all.push(("GET repos/a/b", .Ok(NOW_IT_IS)))
+    let (got, sent) = changed_in(c, all)
+    (move got, if sent.len() > 0 && sent[0] == "GET repos/a/b" { [x.clone() for x in sent.slice(1, sent.len())] } else { sent.clone() })
+}
+
+fn changed_in(c: patch.SettingsChange, answers: Vec<(str, Result<str, patch.ApiError>)>) -> (Result<patch.SettingsDone, patch.ApiError>, Vec<str>) {
     let sent = std.sync.Channel.new<str>(0)
-    let got: Result<patch.RepoId, patch.ApiError> = provide { Hub(sent, answers.clone()) } { try patch.change_settings(repo(), c) }
+    let got: Result<patch.SettingsDone, patch.ApiError> = provide { Hub(sent, answers.clone()) } { try patch.change_settings(repo(), c) }
     (move got, std.sync.Channel.into_vec(move sent))
 }
 
@@ -52,7 +63,7 @@ fn sent_for(c: patch.SettingsChange) -> str {
     }
 }
 
-fn is_refused(r: Result<patch.RepoId, patch.ApiError>, why: str) -> bool { r is .Err(.Refused { why: got }) && got == why }
+fn is_refused(r: Result<patch.SettingsDone, patch.ApiError>, why: str) -> bool { r is .Err(.Refused { why: got }) && got == why }
 
 const PATHS: [(str, patch.SettingsTab); 13] = [
     ("", .General), ("/access", .Access), ("/branches", .Branches), ("/rules", .Rules), ("/hooks", .Hooks), ("/keys", .Keys), ("/actions", .Actions),
@@ -375,9 +386,9 @@ test "an environment that is there keeps its protection" {
 
 test "a new name moves the repository, and a refusal says what GitHub said" {
     let (got, _) = changed(.Rename { to: "my app" }, [("PATCH repos/a/b", .Ok(r#"{"name":"my-app","full_name":"a/my-app"}"#))])
-    assert got == .Ok(repo("my-app"))
+    assert got is .Ok(x) && x.repo == repo("my-app")
     let (got, _) = changed(.Repo { set: [(.Wiki, "true")] }, [("PATCH repos/a/b", .Ok("{}"))])
-    assert got == .Ok(repo())
+    assert got is .Ok(x) && x.repo == repo()
     let (got, _) = changed(.Delete, [("DELETE repos/a/b", .Err(.Refused { why: "Must have admin rights to Repository. (HTTP 403)" }))])
     assert is_refused(got, "Must have admin rights to Repository.")
     let (got, _) = changed(.DeleteHook { id: 1 }, [])
@@ -447,4 +458,174 @@ test "a change shows before GitHub is asked again" {
     let none = patch.Store.new()
     none.apply_settings(repo(), .DeleteHook { id: 1 })
     assert none.settings(repo(), .Hooks) is .None
+}
+
+test "GitHub is asked once more right before a change, and nothing is sent where the repository isn't what it was" {
+    let gone = "a/b is gone, or your account can't see it any more. Nothing was changed."
+    for (now_, c, want) in [
+        (r#"{"name":"c","owner":{"login":"a"},"permissions":{"admin":true}}"#, patch.SettingsChange.Delete, "a/b is a/c now. Nothing was changed."),
+        (r#"{"name":"b","owner":{"login":"a"},"permissions":{"admin":false}}"#, .DeleteHook { id: 1 }, "You aren’t an admin of a/b any more. Nothing was changed."),
+        (r#"{"name":"b","owner":{"login":"a"}}"#, .Delete, "You aren’t an admin of a/b any more. Nothing was changed."),
+        (r#"{"name":"b","owner":{"login":"a"},"permissions":{"admin":true},"archived":true}"#, .Repo { set: [(.Wiki, "true")] }, "a/b is archived, so nothing was changed."),
+        (r#"{"name":"b","owner":{"login":"a"},"permissions":{"admin":true},"archived":true}"#, .Visibility { to: "private" }, "a/b is archived, so nothing was changed."),
+        (r#"{"name":"b","owner":{"login":"a"},"permissions":{"admin":true},"archived":true}"#, .Archive { on: true }, "a/b is archived, so nothing was changed."),
+        (r#"{"name":"b","owner":{"login":"a"},"permissions":{"admin":true},"allow_squash_merge":true}"#, .Repo { set: [(.Squash, "false")] }, "At least one way to merge has to be on."),
+    ] {
+        let (got, sent) = changed_in(c, [("GET repos/a/b", .Ok(now_.clone())), ("DELETE repos/a/b", .Ok("")), ("PATCH repos/a/b", .Ok("{}"))])
+        assert is_refused(got, want) && sent == ["GET repos/a/b"]
+    }
+    let (got, sent) = changed_in(.Delete, [("DELETE repos/a/b", .Ok(""))])
+    assert is_refused(got, gone) && sent == ["GET repos/a/b"]
+    let (got, sent) = changed_in(.Delete, [("GET repos/a/b", .Err(.Offline)), ("DELETE repos/a/b", .Ok(""))])
+    assert got is .Err(.Offline) && sent.len() == 1
+    // What an archived one takes too, and however GitHub writes its name.
+    let old = r#"{"name":"B","owner":{"login":"A"},"permissions":{"admin":true},"archived":true}"#
+    for (c, to) in [(patch.SettingsChange.Archive { on: false }, "PATCH repos/a/b"), (.Delete, "DELETE repos/a/b"), (.Transfer { to: "x" }, "POST repos/a/b/transfer")] {
+        let (got, sent) = changed_in(c, [("GET repos/a/b", .Ok(old.clone())), (to.clone(), .Ok(""))])
+        assert got is .Ok(_) && sent.len() == 2
+    }
+    // One way to merge may go as long as another is left.
+    let (got, _) = changed_in(.Repo { set: [(.Squash, "false"), (.Rebase, "true")] }, [("GET repos/a/b", .Ok(NOW_IT_IS)), ("PATCH repos/a/b", .Ok("{}"))])
+    assert got is .Ok(_)
+}
+
+test "a sign-in without the scope for a change is told which one" {
+    for (scopes, visibility, c, want) in [
+        ("repo", "private", patch.SettingsChange.Delete, "delete_repo"), ("repo, delete_repo", "private", .Delete, ""), ("gist", "private", .DeleteHook { id: 1 }, "repo"), ("gist", "public", .DeleteHook { id: 1 }, "repo"),
+        ("public_repo", "public", .DeleteHook { id: 1 }, ""), ("public_repo", "private", .DeleteHook { id: 1 }, "repo"), ("public_repo", "public", .Visibility { to: "private" }, "repo"), ("", "private", .Delete, ""),
+    ] {
+        let now_ = "HTTP/2.0 200 OK\r\nX-Oauth-Scopes: $scopes\r\n\r\n{\"name\":\"b\",\"owner\":{\"login\":\"a\"},\"visibility\":\"$visibility\",\"permissions\":{\"admin\":true}}"
+        let (got, sent) = changed_in(c, [("GET repos/a/b", .Ok(now_)), ("DELETE repos/a/b", .Ok("")), ("DELETE repos/a/b/hooks/1", .Ok("")), ("PATCH repos/a/b", .Ok("{}"))])
+        if want.is_empty() { assert got is .Ok(_) && sent.len() == 2 } else { assert is_refused(got, patch.scope_words(want)) && sent.len() == 1 }
+    }
+}
+
+test "someone who has access is never invited, and GitHub's answer says whether anyone was" {
+    let path = "repos/a/b/collaborators/Mona"
+    let (got, sent) = changed(.SetAccess { login: "@Mona", role: "read" }, [("GET $path", .Ok("")), ("PUT $path", .Ok(""))])
+    assert is_refused(got, patch.has_access_words("Mona")) && sent == ["GET $path"]
+    // Not knowing is no reason to go ahead.
+    let (got, sent) = changed(.SetAccess { login: "Mona", role: "read" }, [("GET $path", .Err(.Offline)), ("PUT $path", .Ok(""))])
+    assert got is .Err(.Offline) && sent.len() == 1
+    let (got, sent) = changed(.SetAccess { login: "Mona", role: "read" }, [("PUT $path", .Ok("{\"id\":1}"))])
+    assert got is .Ok(x) && !x.was_there && sent.len() == 2
+    let (got, _) = changed(.SetAccess { login: "Mona", role: "read" }, [("PUT $path", .Ok(""))])
+    assert got is .Ok(x) && x.was_there
+    // Confirmed as a change of role.
+    let (got, sent) = changed(.SetAccess { login: "Mona", role: "read", is_known: true }, [("GET $path", .Ok("")), ("PUT $path", .Ok("\n"))])
+    assert got is .Ok(x) && x.was_there && sent == ["PUT $path {\"permission\":\"pull\"}"]
+}
+
+test "what only the disk says of an admin opens no settings" {
+    let about_ = patch.Query.Repo { repo: repo() }
+    // It is from a moment ago, so that it would count as new.
+    let s = patch.Store.new()
+    s.seed_disk([(about_.key(), 1_000_000)], 1_000, 1_000_500)
+    let page = patch.Page.Settings { repo: repo() }
+    s.sync(page.wants(s), 1, 1_000)
+    assert s.take_disk_loads().len() == 1
+    assert s.hydrate(about_, .Repo { info: about("ADMIN") }, 1, 1_000)
+    assert s.repo(repo()) is .Some(_) && !s.is_confirmed(about_) && !s.is_live_admin(repo())
+    assert keys(page, s) == ["me", "repo a/b"]
+    let _ = s.take_jobs()
+    s.distrust(about_)
+    s.sync(page.wants(s), 1, 1_000)
+    assert [q.key() for q in s.take_jobs()] == ["repo a/b"]
+    // Asking once is enough, also where that fails.
+    s.distrust(about_)
+    s.sync(page.wants(s), 1, 1_000)
+    assert s.take_jobs().len() == 0
+    s.land(patch.Landed { key: about_.key(), result: .Err(.Refused { why: "No" }) }, 1_100)
+    s.distrust(about_)
+    s.sync(page.wants(s), 1, 1_100)
+    assert s.take_jobs().len() == 0 && !s.is_live_admin(repo())
+    s.refresh([about_.clone()], 2, 1_200)
+    s.land(patch.Landed { key: about_.key(), result: .Ok(.Repo { info: about("ADMIN") }) }, 1_300)
+    assert s.is_live_admin(repo()) && keys(page, s).contains("settings a/b repo")
+    // Until GitHub says otherwise. Being offline says nothing.
+    for (e, is_over) in [(patch.ApiError.Offline, false), (.NotFound, true), (.Refused { why: "No" }, true)] {
+        s.refresh([about_.clone()], 3, 1_400)
+        for _ in 0..5 { s.land(patch.Landed { key: about_.key(), result: .Err(e.clone()) }, 1_500); s.tick(99_000) }
+        assert s.is_live_admin(repo()) != is_over
+        s.refresh([about_.clone()], 4, 1_600)
+        s.land(patch.Landed { key: about_.key(), result: .Ok(.Repo { info: about("ADMIN") }) }, 1_700)
+    }
+}
+
+const ASKS: [patch.SettingsAsk; 17] = [
+    .Repo, .Branches, .ProtectedBranches, .Protection { branch: "main" }, .People, .Invitations, .Rulesets, .Ruleset { id: 9 }, .Actions, .Hooks, .Environments, .Pages, .Alerts, .Keys, .Secrets, .Variables, .Autolinks,
+]
+
+test "no settings are written to the disk, or asked for before someone opens them" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+        let jobs = std.sync.Channel.new<(patch.Query, u64)>(0)
+        let out = std.sync.Channel.new<patch.Landed>(0)
+        let sent = std.sync.Channel.new<str>(0)
+        let s = patch.Store.new()
+        let all = [patch.Query.Settings { repo: repo(), ask: x.clone() } for x in ASKS]
+        s.sync(all.clone(), 1, 1_000)
+        for q in move s.take_jobs() { let _ = jobs.try_send((move q, 0)) }
+        let _ = jobs.try_send((.Workflows { repo: repo() }, 0))
+        jobs.close()
+        // Every list is empty, and so is every other answer.
+        let answers: Vec<(str, Result<str, patch.ApiError>)> = [("GET repos/a/b/${x}", .Ok("{}")) for x in ["actions/workflows?per_page=100", "actions/permissions", "actions/permissions/workflow", "rulesets/9", "pages", "vulnerability-alerts"]]
+        for x in ["hooks", "keys", "rulesets", "invitations", "branches"] { answers.push(("GET repos/a/b/$x?per_page=100", .Ok("[]"))) }
+        for x in ["autolinks", "branches?protected=true&per_page=100", "collaborators?affiliation=direct&per_page=100"] { answers.push(("GET repos/a/b/$x", .Ok("[]"))) }
+        for x in ["environments?per_page=100", "actions/secrets?per_page=100", "actions/variables?per_page=30"] { answers.push(("GET repos/a/b/$x", .Ok("{}"))) }
+        answers.push(("GET repos/a/b", .Ok(NOW_IT_IS)))
+        provide { Hub(sent, answers) } { patch.work_cached("/cache/x", jobs, out) { => {} } }
+        let ok: u64 = 0
+        let kept: u64 = 0
+        let landed = std.sync.Channel.into_vec(move out)
+        for l in move landed {
+            if l.key.starts_with("settings ") { assert l.result is .Ok(_) && l.disk is .None; ok += 1 } else if l.disk is .Some(_) { kept += 1 }
+            s.land(move l, 1_100)
+        }
+        // The one that isn't about settings shows that the disk works.
+        assert ok == ASKS.len() && kept == 1
+        for x in s.take_disk_saves() { assert !x.0.starts_with("settings ") }
+        std.sync.Channel.release(move sent)
+        std.sync.Channel.release(move jobs)
+    }
+    let s = store_with([(.Repo { repo: repo() }, .Repo { info: about("ADMIN") })])
+    for x in PATHS { assert [q.key() for q in patch.Page.Settings { repo: repo(), tab: x.1 }.prefetch_wants(s)] == ["repo a/b"] }
+    let all = [patch.Query.Settings { repo: repo(), ask: x.clone() } for x in ASKS]
+    assert s.prefetch_eligible(all, 2_000).len() == 0 && s.prefetch_cost(all, 2_000) == 0
+    s.prefetch(move all, 2_000)
+    assert s.take_prefetch_jobs(2_000).len() == 0
+}
+
+test "a page follows its repository to another name" {
+    let (old, to) = (repo("B"), repo("new"))
+    for url in [
+        "", "/tree/dev/src", "/blob/dev/src/x.rs", "/commits/dev/src", "/commit/abcdef0", "/releases", "/issues?q=is%3Aopen+x", "/pulls", "/milestone/3", "/issues/new/choose", "/issues/new?template=x.yml&title=Hi", "/compare/main...dev?expand=1",
+        "/pull/7/files", "/issues/7", "/actions", "/actions/runs/8", "/actions/runs/8/job/9", "/settings", "/settings/rules/9", "/settings/copilot",
+    ] {
+        let .Some(p) = patch.Page.parse("https://github.com/a/b$url") else { assert false; return }
+        let .Some(want) = patch.Page.parse("https://github.com/a/new$url") else { assert false; return }
+        assert p.moved(old, to) == want && p.moved(repo("x"), to) == p
+    }
+    let inbox = patch.Page.Notifications { repo: "A/b", search: "x" }
+    assert inbox.moved(old, to) == .Notifications { repo: "a/new", search: "x" } && inbox.moved(repo("x"), to) == inbox
+    assert patch.Page.Home { search: "a/b" }.moved(old, to) == .Home { search: "a/b" }
+}
+
+test "nothing is left of a repository's old name" {
+    let all = everything()
+    let s = store_with([(q.clone(), patch.Answer.Settings { answer: .Invitations { all: [] } }) for q in all])
+    s.seed_disk([("thread A/b 7", 1_000_000), ("thread a/other 7", 1_000_000)], 1_000, 1_000_500)
+    s.forget_repo(repo())
+    for q in all { assert (s.look(q) is .Some(_)) == (q.key() == "settings a/other hooks") }
+    assert !s.has_disk("thread A/b 7", 1_000) && s.has_disk("thread a/other 7", 1_000)
+    // What is on its way doesn't come back either.
+    let late = patch.Query.Settings { repo: repo(), ask: .Hooks }
+    s.sync([late.clone(), .Settings { repo: repo("other"), ask: .Keys }], 2, 2_000)
+    s.forget_repo(repo())
+    assert s.flying == 1 && [q.key() for q in s.take_jobs()] == ["settings a/other keys"]
+    s.land(patch.Landed { key: "settings a/other keys", result: .Ok(.Settings { answer: .Keys { keys: [] } }) }, 2_050)
+    s.sync([late.clone()], 3, 2_060)
+    assert s.take_jobs().len() == 1
+    s.forget_repo(repo())
+    s.land(patch.Landed { key: late.key(), result: .Ok(.Settings { answer: .Hooks { hooks: [] } }) }, 2_100)
+    assert s.look(late) is .None && s.flying == 0
 }
