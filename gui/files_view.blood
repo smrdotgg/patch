@@ -134,6 +134,7 @@ pub fn App.show_file(mut a: App, path: str) {
     a.store.each_file(a.page) { x => if x.path == path && !a.matches_diff_filter(x) { hidden = true } }
     if hidden { a.diff_filter = ""; a.mark_layout_dirty() }
     if a.view.single && a.view.path != path { a.view.path = path.clone(); a.unselect(); a.mark_layout_dirty() }
+    a.drop_hidden_focus()
 }
 
 /// After what is listed changed: the first of the files comes into sight where the page was further down.
@@ -141,6 +142,7 @@ pub fn App.type_diff_filter(mut a: App, text: str) {
     if a.diff_filter == text { return }
     a.diff_filter = text.clone()
     a.mark_layout_dirty()
+    a.drop_hidden_focus()
     let top = a.long_top - a.lid()
     if a.is_stuck() && a.scrolled > top { a.chores.push(.Top { offset: std.num.max(top, a.sticky_from() + 1.0) }) }
 }
@@ -151,6 +153,7 @@ pub fn App.set_hide_blanks(mut a: App, on: bool) {
     a.rows.clear()
     a.mark_layout_dirty()
     a.unselect()
+    a.drop_hidden_focus()
     a.ask()
 }
 
@@ -241,6 +244,23 @@ pub fn App.since_review(a: App, repo: patch.RepoId, number: u64) -> Option<str> 
     .Some("${r.last_oid}..$head")
 }
 
+/// Whether what changed between the two ends of `commit` can't be told: the later one doesn't come after the other, or
+/// GitHub doesn't have that any more. That is so once a branch was force-pushed.
+pub fn App.is_range_apart(a: App, repo: patch.RepoId, commit: str) -> bool {
+    let .Some((base, head)) = patch.commit_range(commit) else { return false }
+    if a.store.comparison(repo, base, head) is .Some(c) { return c.is_apart() }
+    a.store.error(.Compare { repo: repo.clone(), base, head }) is .Some(.NotFound)
+}
+
+/// In place of the files between two such commits: why there are none, and the way to all of them.
+pub fn range_apart(a: App, l: Look, repo: patch.RepoId, number: u64, commit: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let is_review = a.since_review(repo, number) == .Some(commit.clone())
+    blank_with(mut v, l, "apart", .Alert, if is_review { "This branch was rewritten since your last review" } else { "These commits don't follow one another" }) { mut v =>
+        prose(mut v, "why", if is_review { "It was force-pushed, so there is no telling what changed since then." } else { "There is no telling what changed between them. The branch may have been force-pushed." }, regular(14.0), l.muted, a.diff_w() - 48.0)
+        v.row("acts", ui.Box { w: .Hug, pad: ui.Insets.xy(0.0, 8.0) }) { mut v => button(mut v, l, "all", .None, "View all changes", .None, .Primary, .Link { to: .Page { page: .Thread { repo: repo.clone(), number, tab: .Files } } }) }
+    }
+}
+
 /// What the files of `commit` are, in a sentence.
 pub fn App.scope_words(a: App, repo: patch.RepoId, number: u64, commit: str) -> str {
     if a.since_review(repo, number) == .Some(commit.clone()) { return "Showing changes since your last review" }
@@ -260,15 +280,8 @@ pub const FILES_BAR_H: f32 = 48.0
 /// Whether the menu that is open is drawn in that bar.
 pub fn App.is_menu_pinned(a: App) -> bool { a.view.is_pinned && a.menu is .Review | .DiffSettings | .FileTree && a.is_stuck() }
 
-/// Has the menu that just opened hang from where it was asked for. One that the window has no room for under the bar
-/// opens in the page, which can be scrolled.
-pub fn App.pin_menu(mut a: App) {
-    a.view.is_pinned = a.is_stuck() && a.is_on_files()
-    if a.menu == .Review && a.view.is_pinned && a.review_panel_h() + a.lid() + 120.0 > a.h {
-        a.view.is_pinned = false
-        a.chores.push(.Top { offset: 0.0 })
-    }
-}
+/// Has the menu that just opened hang from where it was asked for.
+pub fn App.pin_menu(mut a: App) { a.view.is_pinned = a.is_stuck() && a.is_on_files() }
 
 // How large the files are that have no lines.
 
@@ -282,22 +295,56 @@ pub fn App.size_object(a: App, f: patch.FileDiff) -> str {
     if rev.is_empty() { "" } else { "$rev:${f.path}" }
 }
 
-pub fn App.sizes_query(a: App) -> Option<patch.Query> {
-    let .Thread { repo, tab: .Files, .. } = a.page else { return .None }
-    let objects: Vec<str> = []
+/// The most questions about sizes at once.
+priv const SIZE_CHUNKS: u64 = 4
+
+/// What GitHub is asked about the sizes of all files without lines, in parts that stay the same whatever is shown.
+priv fn App.size_chunks(a: App) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
     a.store.each_file(a.page) { f =>
-        if !f.is_binary || objects.len() >= patch.MAX_SIZES { return }
+        if !f.is_binary { return }
         let o = a.size_object(f)
-        if !o.is_empty() { objects.push(o) }
+        if o.is_empty() { return }
+        if out.len() == 0 || out[out.len() - 1].len() >= patch.MAX_SIZES { out.push([]) }
+        out[out.len() - 1].push(o)
     }
-    if objects.len() == 0 { .None } else { .Some(.FileSizes { repo: repo.clone(), objects }) }
+    out
+}
+
+/// Asks for the sizes of the files that are shown, first of those that come next on the page.
+pub fn App.sizes_queries(a: App) -> Vec<patch.Query> {
+    let .Thread { repo, tab: .Files, .. } = a.page else { return [] }
+    let chunks = a.size_chunks()
+    if chunks.len() == 0 { return [] }
+    let top = a.file_at_top()
+    let (before, after): (Vec<str>, Vec<str>) = ([], [])
+    let is_past = false
+    a.each_shown_file { f =>
+        if f.path == top { is_past = true }
+        if f.is_binary { if is_past { after.push(a.size_object(f)) } else { before.push(a.size_object(f)) } }
+    }
+    let out: Vec<patch.Query> = []
+    let picked: Set<u64> = Set.new()
+    for list in [after, before] {
+        for o in list {
+            if picked.len() >= SIZE_CHUNKS { break }
+            for i in 0..chunks.len() { if chunks[i].contains(o) { if picked.insert(i) { out.push(.FileSizes { repo: repo.clone(), objects: chunks[i].clone() }) }; break } }
+        }
+    }
+    out
 }
 
 /// Why a file has no lines, and how large it is if that is known.
 pub fn App.file_note(a: App, f: patch.FileDiff) -> str {
     if f.note.is_empty() { return "Nothing to show" }
+    let .Thread { repo, .. } = a.page else { return f.note.clone() }
     if !f.is_binary { return f.note.clone() }
-    if a.sizes_query() is .Some(q) && a.store.look(q) is .Some(.FileSizes { sizes }) && sizes.lookup(a.size_object(f)) is .Some(n) { "${f.note} ${patch.file_size(n)}" } else { f.note.clone() }
+    let o = a.size_object(f)
+    for objects in a.size_chunks() {
+        if !objects.contains(o) { continue }
+        if a.store.look(.FileSizes { repo: repo.clone(), objects: objects.clone() }) is .Some(.FileSizes { sizes }) && sizes.lookup(o) is .Some(n) { return "${f.note} ${patch.file_size(n)}" }
+    }
+    f.note.clone()
 }
 
 // The bars.
@@ -378,7 +425,7 @@ pub fn files_pin(a: App, l: Look, w: f32, top: f32, mut v: ui.View<Do>) needs { 
         file_steps(a, l, mut v)
         if a.diff_w() >= 480.0 || !a.is_single() { single_button(a, l, mut v) }
         if a.diff_w() >= (if a.is_single() { 640.0 } else { 480.0 }) { diff_settings(a, l, true, mut v) }
-        review_button(a, l, true, mut v)
+        review_button(a, l, true, mut v, room + FILES_BAR_H - 40.0 - 16.0)
     }
     v.col("line", ui.Box { w: .Fixed(w), h: .Fixed(0.0), style: raised(mut v, true) }) { mut v => rule(mut v, "r", l.border) }
 }

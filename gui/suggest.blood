@@ -5,8 +5,9 @@ namespace patch_gui
 pub struct Suggest {
     /// Those that go in one commit together.
     pub picks: Vec<patch.Pick> = []
-    /// The one that is committed by itself.
-    pub one: Option<patch.Pick> = .None
+    /// What the message is being written for, as it was when the person last looked: one, or all of `picks`. Only just
+    /// these are committed.
+    pub seen: Vec<patch.Pick> = []
     /// Whether the message of a commit is being written, and if that is for all of `picks`.
     pub is_open: bool = false
     pub is_batch: bool = false
@@ -36,12 +37,39 @@ pub enum SuggestAct {
 pub fn App.suggestions(a: App, t: patch.ReviewThread, c: patch.Comment) -> Vec<patch.Pick> {
     let none: Vec<patch.Pick> = []
     if t.id.is_empty() || c.id.is_empty() || t.is_outdated || t.is_resolved || t.is_file || t.line == 0 || t.is_old || t.start_line != 0 && t.start_is_old || c.is_pending { return none }
-    if !c.raw.contains("suggestion") { return none }
+    if c.suggested.len() == 0 { return none }
     let .Thread { repo, number, tab: .Files, commit: "", .. } = a.page else { return none }
     if a.store.thread(repo, number) is .Some(th) && !(th.state is .Open | .Draft) || a.is_signed_out() || a.is_archived(repo) { return none }
     if !(a.store.own_review(repo, number) is .Some(r) && r.can_suggest) { return none }
     let out: Vec<patch.Pick> = []
-    for lines in patch.suggestions_in(c.raw) { out.push(patch.Pick { thread: t.id.clone(), comment: c.id.clone(), index: out.len(), lines: lines.clone() }) }
+    let from = if t.start_line == 0 { t.line } else { t.start_line }
+    let was = a.lines_of(t.path, from, t.line)
+    // Nobody commits what they can't compare with what is there.
+    if from > t.line || was.len() != t.line - from + 1 { return none }
+    for lines in c.suggested { out.push(patch.Pick { thread: t.id.clone(), comment: c.id.clone(), index: out.len(), path: t.path.clone(), from, to: t.line, was: was.clone(), lines: lines.clone() }) }
+    out
+}
+
+/// What lines `from..=to` of a new file say, as far as the diff on this page has them.
+priv fn App.lines_of(a: App, path: str, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    a.store.each_file(a.page) { f => if f.path == path { for r in f.rows { if r.is_code() && r.kind != .Removed && r.new >= from && r.new <= to { out.push(r.text.clone()) } } } }
+    out
+}
+
+/// Whether two are the same block of the same comment, whatever that says by now.
+priv fn is_same_block(x: patch.Pick, y: patch.Pick) -> bool { x.thread == y.thread && x.comment == y.comment && x.index == y.index }
+
+/// What the message is being written for as it is now. What is hidden can't be committed.
+priv fn App.picks_now(a: App) -> Vec<patch.Pick> {
+    if a.suggest.is_batch { return a.batch() }
+    let out: Vec<patch.Pick> = []
+    let .Thread { repo, number, .. } = a.page else { return out }
+    let .Some(.ReviewThreads { threads, .. }) = a.store.look(.ReviewThreads { repo: repo.clone(), number }) else { return out }
+    for p in a.suggest.seen { for k in 0..threads.len() {
+        if threads[k].id != p.thread || a.talk_place(k, threads[k]) == .None { continue }
+        for c in threads[k].comments { if c.id == p.comment { for x in a.suggestions(threads[k], c) { if is_same_block(x, p) { out.push(x.clone()) } } } }
+    } }
     out
 }
 
@@ -56,9 +84,58 @@ pub fn App.batch(a: App) -> Vec<patch.Pick> {
 }
 
 /// Whether the message for a suggestion by itself is being written under it.
-priv fn App.is_suggesting(a: App, p: patch.Pick) -> bool { a.suggest.is_open && !a.suggest.is_batch && a.suggest.one is .Some(x) && x == p }
+priv fn App.is_suggesting(a: App, p: patch.Pick) -> bool { a.suggest.is_open && !a.suggest.is_batch && a.suggest.seen.any { x => is_same_block(x, p) } }
 
-priv fn App.suggest_form_h(a: App, w: f32) -> f32 { 128.0 + if a.suggest.error.is_empty() { 0.0 } else { trouble_h(a.suggest.why, w) + 8.0 } }
+// What a commit changes, which is shown before it is made.
+
+priv const CHANGE_HEAD: f32 = 28.0
+/// The most of it that shows at once. The rest is a scroll away.
+priv const CHANGES_H: f32 = 320.0
+
+/// The lines that go away and those that come, as a diff has them.
+priv fn change_rows(p: patch.Pick) -> Vec<patch.DiffRow> {
+    let out: Vec<patch.DiffRow> = []
+    for i in 0..p.was.len() { out.push(patch.DiffRow { kind: .Removed, old: p.from + i, new: 0, text: p.was[i].clone(), tones: [], from: 0, to: 0 }) }
+    for i in 0..p.lines.len() { out.push(patch.DiffRow { kind: .Added, old: 0, new: p.from + i, text: patch.untab(p.lines[i], 0), tones: [], from: 0, to: 0 }) }
+    out
+}
+
+priv fn App.change_cols(a: App, w: f32) -> u64 { columns(w - DIFF_GUTTER - 12.0, a.adv) }
+
+/// How tall all of it is.
+priv fn App.changes_all_h(a: App, w: f32) -> f32 {
+    let cols = a.change_cols(w)
+    let h: f32 = 0.0
+    for p in a.suggest.seen {
+        h += CHANGE_HEAD
+        for r in change_rows(p) { h += patch.rows_for(r.text, cols).to_f32() * ROW }
+    }
+    h
+}
+
+priv fn changes(a: App, l: Look, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let cols = a.change_cols(w)
+    v.scroll("changes", ui.Box { w: .Fixed(w), h: .Fixed(std.num.min(CHANGES_H, a.changes_all_h(w)) + 2.0), pad: ui.Insets.all(1.0), style: v.style(ui.Style { border: .Some(l.border), border_w: 1.0, radius: 6.0 }) }) { mut v =>
+        for i in 0..a.suggest.seen.len() {
+            let p = a.suggest.seen[i]
+            let words = "${p.path} ${if p.from == p.to { "line ${p.to}" } else { "lines ${p.from}–${p.to}" }}${if (p.lines.any { x => patch.has_hidden_chars(x) }) { " · Has invisible characters" } else { "" }}"
+            v.row("h$i", ui.Box { h: .Fixed(CHANGE_HEAD), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v => line(mut v, "n", words, regular(12.0), l.muted, .Fill) }
+            let rows = change_rows(p)
+            let h: f32 = 0.0
+            for r in rows { h += patch.rows_for(r.text, cols).to_f32() * ROW }
+            v.stack("code$i", ui.Box { h: .Fixed(h) }) { mut v =>
+                let y: f32 = 0.0
+                for r in rows {
+                    let rh = patch.rows_for(r.text, cols).to_f32() * ROW
+                    whole_line(a, l, r, y, rh, cols, w - 2.0, mut v)
+                    y += rh
+                }
+            }
+        }
+    }
+}
+
+priv fn App.suggest_form_h(a: App, w: f32) -> f32 { 128.0 + std.num.min(CHANGES_H, a.changes_all_h(w)) + 10.0 + if a.suggest.error.is_empty() { 0.0 } else { trouble_h(a.suggest.why, w) + 8.0 } }
 
 /// How tall the suggestions of a comment are, with the room over them.
 pub fn App.suggest_h(a: App, t: patch.ReviewThread, c: patch.Comment, w: f32) -> f32 {
@@ -94,22 +171,24 @@ priv fn suggest_form(a: App, l: Look, w: f32, name: str, mut v: ui.View<Do>) nee
     let s = a.suggest
     let on = s.out == 0
     v.col("form", ui.Box { w: .Fixed(w), h: .Fixed(a.suggest_form_h(w) - 8.0), gap: 8.0 }) { mut v =>
+        changes(a, l, w, mut v)
         edit_field(mut v, l, "Commit message", "Commit message", s.title, .SuggestTitle, on)
         edit_field(mut v, l, "Extended description", "Add an optional extended description…", s.about, .SuggestAbout, on)
         if !s.error.is_empty() { trouble_box(mut v, l, s.error, s.why, w) }
         v.row("end", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
             v.space()
             act_button(mut v, l, "Cancel", .None, "Cancel", .Plain, on, .Suggest { act: .Close })
-            act_button(mut v, l, "Confirm", .None, if on { name } else { "Committing…" }, .Primary, on && !s.title.trim().is_empty(), .Suggest { act: .Commit })
+            act_button(mut v, l, "Confirm", .None, if on { name } else { "Committing…" }, .Primary, on && !s.title.trim().is_empty() && s.seen.len() > 0, .Suggest { act: .Commit })
         }
     }
 }
 
-/// Over the files: the suggestions that go in one commit, once there are any.
+/// Over the files: the suggestions that go in one commit, once there are any. It stays while the message is written, as
+/// nothing would say otherwise that they are gone.
 pub fn suggest_bar(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    let n = a.batch().len()
-    if n == 0 { return }
     let s = a.suggest
+    let n = if s.is_open && s.is_batch { s.seen.len() } else { a.batch().len() }
+    if n == 0 && !(s.is_open && s.is_batch) { return }
     let w = a.diff_w() - 26.0
     v.col("batch", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style: frame(mut v, l) }) { mut v =>
         v.row("h", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
@@ -125,12 +204,16 @@ pub fn suggest_bar(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Target
 pub fn App.do_suggest(mut a: App, act: SuggestAct) {
     if a.suggest.out != 0 { return }
     match act {
-        .Open { pick, path } => a.open_suggest(.Some(pick.clone()), "Update ${patch.base_name(path)}")
-        .OpenBatch => if a.batch().len() > 0 { a.open_suggest(.None, "Apply suggestions from code review") }
+        .Open { pick, path } => a.open_suggest([pick.clone()], false, "Update ${patch.base_name(path)}")
+        .OpenBatch => { let all = a.batch(); if all.len() > 0 { a.open_suggest(all, true, "Apply suggestions from code review") } }
         .Batch { pick, on } => {
             a.suggest.picks.retain { p => p != pick }
             if on { a.suggest.picks.push(pick.clone()) }
-            if a.suggest.is_open && a.suggest.is_batch && a.batch().len() == 0 { a.close_suggest() }
+            if a.suggest.is_open && a.suggest.is_batch {
+                a.suggest.seen.retain { p => p != pick }
+                if on { a.suggest.seen.push(pick.clone()) }
+                if a.suggest.seen.len() == 0 { a.close_suggest() }
+            }
         }
         .Clear => { a.suggest.picks.clear(); if a.suggest.is_batch { a.close_suggest() } }
         .Close => a.close_suggest()
@@ -139,11 +222,11 @@ pub fn App.do_suggest(mut a: App, act: SuggestAct) {
     a.mark_layout_dirty()
 }
 
-priv fn App.open_suggest(mut a: App, one: Option<patch.Pick>, title: str) {
+priv fn App.open_suggest(mut a: App, seen: Vec<patch.Pick>, is_batch: bool, title: str) {
     let .Thread { repo, number, .. } = a.page else { return }
     let oid = a.head_of(repo, number)
-    a.suggest.is_batch = one is .None
-    a.suggest.one = if one is .Some(p) { .Some(p.clone()) } else { .None }
+    a.suggest.is_batch = is_batch
+    a.suggest.seen = seen.clone()
     a.suggest.is_open = true
     a.suggest.title = title.clone()
     a.suggest.about = ""
@@ -152,15 +235,32 @@ priv fn App.open_suggest(mut a: App, one: Option<patch.Pick>, title: str) {
     a.suggest.why = ""
 }
 
-priv fn App.close_suggest(mut a: App) { a.suggest.is_open = false; a.suggest.one = .None; a.suggest.error = ""; a.suggest.why = "" }
+priv fn App.close_suggest(mut a: App) { a.suggest.is_open = false; a.suggest.seen.clear(); a.suggest.error = ""; a.suggest.why = "" }
 
+/// Said where what was about to be committed isn't what it was any more.
+pub const OTHER_SUGGESTIONS: str = "What is suggested changed since you opened this. Look at it again, then commit it."
+
+/// Commits what the person looked at. Where that changed, is hidden or is gone they get to see what there is now instead,
+/// and have to say so again.
 priv fn App.commit_suggest(mut a: App) {
     let .Some(at) = a.thread_place() else { return }
     if !a.suggest.is_open || a.suggest.title.trim().is_empty() { return }
     let .Some(t) = a.store.thread(at.repo, at.number) else { return }
     let pull = t.id.clone()
-    let picks: Vec<patch.Pick> = if a.suggest.is_batch { a.batch() } else if a.suggest.one is .Some(p) { [p.clone()] } else { [] }
-    if picks.len() == 0 { return }
+    if a.suggest.seen.len() == 0 { return }
+    let picks = a.picks_now()
+    let head = a.head_of(at.repo, at.number)
+    let is_new = a.suggest.oid != head
+    // GitHub may have said so first.
+    let is_told = a.suggest.why == patch.NEW_COMMITS
+    if picks != a.suggest.seen || is_new && !is_told {
+        a.suggest.error = if a.suggest.seen.len() == 1 { "Couldn't commit the suggestion" } else { "Couldn't commit the suggestions" }
+        a.suggest.why = if is_new { patch.NEW_COMMITS } else { OTHER_SUGGESTIONS }
+        a.suggest.seen = picks
+        a.suggest.oid = head
+        return
+    }
+    a.suggest.oid = head
     let errand = a.run(.Review { at, act: .Suggest { pull, oid: a.suggest.oid.clone(), picks, title: a.suggest.title.clone(), about: a.suggest.about.clone() } })
     a.suggest.out = errand
     a.suggest.error = ""

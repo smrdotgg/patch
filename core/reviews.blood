@@ -22,6 +22,16 @@ pub struct OwnReview {
     pub can_suggest: bool = false
 }
 
+/// What is known of the review that the person is writing.
+@derive(Eq, Show)
+pub enum Draft {
+    Loading
+    Failed { error: ApiError }
+    Absent
+    /// The review, and the commit it was begun at.
+    Present { id: str, oid: str }
+}
+
 /// A new comment on a diff. Without a `line` it is on the whole file.
 @derive(Eq, Show)
 pub struct DraftThread {
@@ -54,19 +64,21 @@ pub fn DraftThread.check(t: DraftThread) fails { ApiError } {
 
 pub const NEW_COMMITS: str = "New commits were pushed since you started this. Look at the latest changes, then try again."
 
-/// Reads what the person has to do with the reviews of a pull request.
+/// Reads what `viewer` has to do with the reviews of a pull request. Of those that were sent only theirs are asked for, as
+/// theirs can be older than any number of others.
 priv fn own_review_query(number: u64) -> str {
-    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){viewerCanApplySuggestion pending:reviews(first:10,states:[PENDING]){nodes{id viewerDidAuthor commit{oid} comments{totalCount}}} sent:reviews(last:100,states:[APPROVED,CHANGES_REQUESTED,COMMENTED,DISMISSED]){nodes{viewerDidAuthor commit{oid}}}}}}"
+    "query($$o:String!,$$n:String!,$$viewer:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){viewerCanApplySuggestion pending:reviews(first:10,states:[PENDING]){nodes{id viewerDidAuthor commit{oid} comments{totalCount}}} sent:reviews(author:$$viewer,last:50,states:[APPROVED,CHANGES_REQUESTED,COMMENTED,DISMISSED]){nodes{submittedAt commit{oid}}}}}}"
 }
 
 priv fn read_pending(v: std.json.Value) -> PendingReview { PendingReview { id: text(v, "id"), oid: text(v, "commit.oid"), comments: count(v, "comments.totalCount") } }
 
-priv fn run_own_review(repo: RepoId, number: u64) -> Answer needs { GitHub } fails { ApiError } {
-    let v = ask(graph(repo, own_review_query(number)))?
+priv fn run_own_review(repo: RepoId, number: u64, viewer: str) -> Answer needs { GitHub } fails { ApiError } {
+    let v = ask(.Graph { query: own_review_query(number), vars: [("o", repo.owner.clone()), ("n", repo.name.clone()), ("viewer", viewer.clone())] })?
     let .Some(p) = at(v, "data.repository.pullRequest") else { fail .NotFound }
     let out = OwnReview { can_suggest: flag(p, "viewerCanApplySuggestion") }
     for x in move each(p, "pending.nodes", { x => if flag(x, "viewerDidAuthor") { read_pending(x) } else { PendingReview {} } }) { if !x.id.is_empty() { out.pending = move x } }
-    for oid in each(p, "sent.nodes", { x => if flag(x, "viewerDidAuthor") { text(x, "commit.oid") } else { "" } }) { if !oid.is_empty() { out.last_oid = oid.clone() } }
+    let latest: i64 = 0
+    for x in each(p, "sent.nodes", { x => (epoch(text(x, "submittedAt")), text(x, "commit.oid")) }) { if !x.1.is_empty() && x.0 >= latest { latest = x.0; out.last_oid = x.1.clone() } }
     .OwnReview { review: out }
 }
 
@@ -80,11 +92,12 @@ priv fn require_head(pull_id: str, oid: str) needs { GitHub } fails { ApiError }
     if now != oid { fail .Refused { why: NEW_COMMITS } }
 }
 
-/// Begins a review of a pull request as it was at `oid`. Nobody else sees it, nor `thread`, until it is sent.
+/// Begins a review of a pull request as it was at `oid`. Nobody else sees it, nor `thread`, until it is sent. `thread` is
+/// on a line of the latest changes, so `oid` has to be their head. A review without one can be of older changes.
 pub fn start_pull_review(pull_id: str, oid: str, thread: Option<DraftThread> = .None) -> PendingReview needs { GitHub } fails { ApiError } {
     if pull_id.trim().is_empty() { fail .Refused { why: "Missing pull request ID." } }
     if oid.trim().is_empty() { fail .Refused { why: "Missing head commit." } }
-    if thread is .Some(t) { t.check()? }
+    if thread is .Some(t) { t.check()?; require_head(pull_id, oid)? }
     // GitHub takes a comment on a file only once there is a review to add it to.
     let first = if thread is .Some(t) && !t.is_file() { "[{${t.fields()}}]" } else { "null" }
     let query = "mutation($$pullRequestId:ID!,$$commitOID:GitObjectID!,$$threads:[DraftPullRequestReviewThread]){addPullRequestReview(input:{pullRequestId:$$pullRequestId,commitOID:$$commitOID,threads:$$threads}){pullRequestReview{id commit{oid} comments{totalCount}}}}"
@@ -94,7 +107,7 @@ pub fn start_pull_review(pull_id: str, oid: str, thread: Option<DraftThread> = .
     if out.id.is_empty() { fail fail_mutation(v, "GitHub didn't return the new review.") }
     if out.oid.is_empty() { out.oid = oid.clone() }
     if thread is .Some(t) && t.is_file() {
-        add_to_review(pull_id, oid, out.id, t) catch { e => { drop_quietly(out.id); fail e } }
+        add_thread(out.id, t) catch { e => { drop_quietly(out.id); fail e } }
         out.comments += 1
     }
     out
@@ -108,6 +121,10 @@ pub fn add_to_review(pull_id: str, oid: str, review_id: str, t: DraftThread) nee
     if review_id.trim().is_empty() { fail .Refused { why: "Missing review ID." } }
     t.check()?
     require_head(pull_id, oid)?
+    add_thread(review_id, t)?
+}
+
+priv fn add_thread(review_id: str, t: DraftThread) needs { GitHub } fails { ApiError } {
     let v = mutate_raw("mutation($$input:AddPullRequestReviewThreadInput!){addPullRequestReviewThread(input:$$input){thread{id}}}", "{\"input\":{\"pullRequestReviewId\":${quoted(review_id)},${t.fields()}}}")?
     if !text(v, "data.addPullRequestReviewThread.thread.id").is_empty() { return }
     fail fail_mutation(v, "GitHub didn't return the new comment.")
@@ -119,7 +136,8 @@ pub fn add_file_comment(pull_id: str, oid: str, t: DraftThread) needs { GitHub }
     submit_pending_review(pull_id, oid, review, .Comment, "") catch { e => { drop_quietly(review.id); fail e } }
 }
 
-/// Answers a conversation in a review that begins with that.
+/// Answers a conversation in a review that begins with that. Commits that were pushed meanwhile don't matter, as with every
+/// reply: GitHub knows the conversation by its id, wherever its line is by now.
 pub fn start_review_with_reply(pull_id: str, oid: str, thread_id: str, body: str) -> (PendingReview, Comment) needs { GitHub } fails { ApiError } {
     if thread_id.trim().is_empty() { fail .Refused { why: "Missing conversation ID." } }
     if body.trim().is_empty() { fail .Refused { why: "The reply can't be empty." } }
@@ -149,15 +167,28 @@ pub fn delete_pull_review(review_id: str) needs { GitHub } fails { ApiError } {
     fail fail_mutation(v, "GitHub didn't confirm discarding the review.")
 }
 
+/// The question about the reviews of a pull request by who is signed in, if that is known.
+pub fn Store.own_review_query(s: Store, repo: RepoId, number: u64) -> Option<Query> {
+    if s.look(.Me) is .Some(.Me { me }) && !me.login.is_empty() { .Some(.OwnReview { repo: repo.clone(), number, viewer: me.login.clone() }) } else { .None }
+}
+
 /// What the person has to do with the reviews of a pull request, if it is known.
 pub fn Store.own_review(s: Store, repo: RepoId, number: u64) -> Option<view OwnReview> {
-    let .Some(a) = s.look(.OwnReview { repo: repo.clone(), number }) else { return .None }
+    let .Some(q) = s.own_review_query(repo, number) else { return .None }
+    let .Some(a) = s.look(q) else { return .None }
     if a is .OwnReview { review } { .Some(review) } else { .None }
+}
+
+/// The review that the person is writing. Not knowing of one is something else than that there is none.
+pub fn Store.draft(s: Store, repo: RepoId, number: u64) -> Draft {
+    if s.own_review(repo, number) is .Some(r) { return if r.pending.id.is_empty() { .Absent } else { .Present { id: r.pending.id.clone(), oid: r.pending.oid.clone() } } }
+    let .Some(q) = s.own_review_query(repo, number) else { return if s.error(.Me) is .Some(e) { .Failed { error: e.to_owned() } } else { .Loading } }
+    if s.error(q) is .Some(e) && !s.is_loading(q) { .Failed { error: e.to_owned() } } else { .Loading }
 }
 
 /// Keeps the review that the person is writing as GitHub has it now. `.None` when it was sent or thrown away.
 pub fn Store.set_pending(mut s: Store, repo: RepoId, number: u64, pending: Option<PendingReview>) {
-    let q = Query.OwnReview { repo: repo.clone(), number }
+    let .Some(q) = s.own_review_query(repo, number) else { return }
     s.outdate(q)
     let (last_oid, can_suggest) = if s.own_review(repo, number) is .Some(r) { (r.last_oid.clone(), r.can_suggest) } else { return }
     s.answers.insert(q.key(), .OwnReview { review: OwnReview { pending: if pending is .Some(p) { p.clone() } else { PendingReview {} }, last_oid, can_suggest } })

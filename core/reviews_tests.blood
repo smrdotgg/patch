@@ -66,10 +66,10 @@ fn on_file() -> patch.DraftThread { patch.DraftThread { path: "src/a.rs", body: 
 
 test "a review begins with a comment that only its author sees" {
     let (reqs, got) = run(.Start { t: .Some(on_line(9, 7)) }, all())
-    assert got == .Ok("PRR_1 abc 1") && reqs.len() == 1
+    assert got == .Ok("PRR_1 abc 1") && reqs.len() == 2 && reqs[0].contains("{headRefOid}")
     // Without an event it isn't sent.
-    assert !reqs[0].contains("event")
-    let v = vars(reqs[0])
+    assert !reqs[1].contains("event")
+    let v = vars(reqs[1])
     assert patch.text(v, "pullRequestId") == "PR_1" && patch.text(v, "commitOID") == "abc"
     let .Some(ts) = patch.at(v, "threads") else { assert false; return }
     let .Some(t) = ts.at_view(0) else { assert false; return }
@@ -77,7 +77,7 @@ test "a review begins with a comment that only its author sees" {
     assert patch.count(t, "startLine") == 7 && patch.text(t, "startSide") == "RIGHT" && patch.text(t, "body") == "Why?"
     // One line has no start.
     let (one, _) = run(.Start { t: .Some(on_line(9)) }, all())
-    assert !one[0].contains("startLine\\\"") && !one[0].contains("\"startLine\"")
+    assert !one[1].contains("startLine\\\"") && !one[1].contains("\"startLine\"")
     for t in [on_line(3, 3), on_line(3, 4), patch.DraftThread { body: " ", ..on_line(3) }, patch.DraftThread { path: "", ..on_line(3) }] {
         let (none, bad) = run(.Start { t: .Some(t.clone()) }, all())
         assert none.len() == 0 && bad is .Err(.Refused { .. })
@@ -97,6 +97,23 @@ test "a comment on a whole file is added to the review, which goes away again wh
     assert ok is .Ok(_) && single.len() == 5 && single[4].contains("submitPullRequestReview(") && patch.text(vars(single[4]), "event") == "COMMENT"
     let (half, unsent) = run(.Comment { t: on_file() }, without("submitPullRequestReview("))
     assert why(unsent) == "Nope." && half[half.len() - 1].contains("deletePullRequestReview(")
+}
+
+test "a new comment on a line is refused once the head moved on, whatever it goes in" {
+    for t in [on_line(4), on_file()] {
+        for q in [Ask.Start { t: .Some(t.clone()) }, .Comment { t: t.clone() }, .Add { oid: "abc", t: t.clone() }] {
+            let moved = without("{headRefOid}")
+            moved.push(("{headRefOid}", HEAD.replace("abc", "def")))
+            let (reqs, got) = run(q, move moved)
+            assert why(got) == patch.NEW_COMMITS && reqs.len() == 1
+            // Nor when GitHub doesn't say where the head is.
+            let (also, unknown) = run(q, without("{headRefOid}"))
+            assert unknown is .Err(_) && also.len() == 1
+        }
+    }
+    // A reply stays with its conversation, and so goes without asking.
+    let (reqs, _) = run(.Reply, all())
+    for r in reqs { assert !r.contains("{headRefOid}") }
 }
 
 test "a comment goes in the review only while the head is the one that was looked at" {
@@ -141,23 +158,74 @@ test "a review with comments is sent without words, and is thrown away" {
 
 test "the review that is being written and the last one sent are the person's own" {
     let sent = std.sync.Channel.new<str>(4)
-    let said = "{\"data\":{\"repository\":{\"pullRequest\":{\"viewerCanApplySuggestion\":true,\"pending\":{\"nodes\":[{\"id\":\"PRR_5\",\"viewerDidAuthor\":true,\"commit\":{\"oid\":\"c2\"},\"comments\":{\"totalCount\":3}}]},\"sent\":{\"nodes\":[{\"viewerDidAuthor\":true,\"commit\":{\"oid\":\"c0\"}},{\"viewerDidAuthor\":true,\"commit\":{\"oid\":\"c1\"}},{\"viewerDidAuthor\":false,\"commit\":{\"oid\":\"c2\"}},{\"viewerDidAuthor\":true,\"commit\":null}]}}}}}"
-    let q = patch.Query.OwnReview { repo: repo(), number: 7 }
+    let said = "{\"data\":{\"repository\":{\"pullRequest\":{\"viewerCanApplySuggestion\":true,\"pending\":{\"nodes\":[{\"id\":\"PRR_5\",\"viewerDidAuthor\":true,\"commit\":{\"oid\":\"c2\"},\"comments\":{\"totalCount\":3}}]},\"sent\":{\"nodes\":[{\"submittedAt\":\"2026-01-02T00:00:00Z\",\"commit\":{\"oid\":\"c0\"}},{\"submittedAt\":\"2026-03-01T00:00:00Z\",\"commit\":{\"oid\":\"c1\"}},{\"submittedAt\":\"2026-02-01T00:00:00Z\",\"commit\":{\"oid\":\"c2\"}},{\"submittedAt\":\"2026-04-01T00:00:00Z\",\"commit\":null}]}}}}}"
+    let q = patch.Query.OwnReview { repo: repo(), number: 7, viewer: "mona" }
     let got: Result<patch.Answer, patch.ApiError> = provide { Hub(sent, [("pullRequest(number:7)", said)]) } { try q.run() }
-    assert std.sync.Channel.into_vec(move sent).len() == 1
+    let asked = std.sync.Channel.into_vec(move sent)
+    // GitHub picks out their reviews, so that no number of other people's can push them out of the list.
+    assert asked.len() == 1 && asked[0].contains("sent:reviews(author:$$viewer,last:50") && asked[0].contains("viewer=mona")
     let .Ok(answer) = got else { assert false; return }
     let .OwnReview { review } = answer else { assert false; return }
     assert review == patch.OwnReview { pending: patch.PendingReview { id: "PRR_5", oid: "c2", comments: 3 }, last_oid: "c1", can_suggest: true }
 
+    // Until it is known who is signed in nobody can say, and not knowing isn't the same as there being none.
     let s = patch.Store.new()
-    s.sync([q.clone()], 1, 0)
+    assert s.own_review_query(repo(), 7) is .None && s.draft(repo(), 7) == .Loading
+    s.sync([.Me], 1, 0)
+    for j in s.take_jobs() { s.land(patch.Landed { key: j.key(), result: .Ok(.Me { me: patch.Actor { login: "mona", ..patch.Actor.nobody() } }) }, 0) }
+    assert s.own_review_query(repo(), 7) == .Some(q.clone()) && s.draft(repo(), 7) == .Loading
+    s.sync([.Me, q.clone()], 2, 0)
+    assert s.draft(repo(), 7) == .Loading
+    for j in s.take_jobs() { s.land(patch.Landed { key: j.key(), result: .Err(.NotFound) }, 0) }
+    assert s.draft(repo(), 7) == .Failed { error: .NotFound }
+    s.refresh([q.clone()], 3, 0)
+    assert s.draft(repo(), 7) == .Loading
     for j in s.take_jobs() { s.land(patch.Landed { key: j.key(), result: .Ok(.OwnReview { review: review.clone() }) }, 0) }
+    assert s.draft(repo(), 7) == .Present { id: "PRR_5", oid: "c2" }
     s.count_pending(repo(), 7)
     assert s.own_review(repo(), 7) is .Some(r) && r.pending.comments == 4
     s.set_pending(repo(), 7, .None)
-    assert s.own_review(repo(), 7) is .Some(r) && r.pending.id.is_empty() && r.last_oid == "c1"
+    assert s.own_review(repo(), 7) is .Some(r) && r.pending.id.is_empty() && r.last_oid == "c1" && s.draft(repo(), 7) == .Absent
     s.count_pending(repo(), 7)
     assert s.own_review(repo(), 7) is .Some(r) && r.pending.comments == 0
+}
+
+/// A comment that suggests `blocks`, as GitHub makes HTML of it.
+fn html_of(blocks: Vec<Vec<str>>) -> str {
+    let out = "<p dir=\"auto\">Try:</p>"
+    for lines in blocks {
+        out.push("<div class=\"my-2 border rounded-2 js-suggested-changes-blob diff-view js-check-bidi\"><div class=\"f6 p-2\"><span>Suggested change</span></div><div itemprop=\"text\" class=\"blob-wrapper data file\"><table class=\"d-table tab-size mb-0 width-full\" data-paste-markdown-skip=\"\"><tbody>")
+        out.push("<tr class=\"border-0\"><td class=\"blob-num blob-num-deletion\" data-line-number=\"2\"></td><td class=\"blob-code-inner blob-code-deletion js-blob-code-deletion\">was</td></tr>")
+        for l in lines { out.push("<tr class=\"border-0\"><td class=\"blob-num blob-num-addition\" data-line-number=\"2\"></td><td class=\"blob-code-inner blob-code-addition js-blob-code-addition\"><span class=\"x x-first\">${l.replace("&", "&amp;").replace("<", "&lt;")}</span></td></tr>") }
+        out.push("</tbody></table></div><div class=\"js-apply-changes\"></div></div>")
+    }
+    out
+}
+
+test "only a suggestion that everybody sees is one" {
+    let one = "```suggestion\nx\n```"
+    let hidden: Vec<(str, Vec<Vec<str>>)> = [
+        ("<!--\n```suggestion\nevil\n```\n-->\nLooks good", []),
+        ("<!-- a\nb --> c\n<!-- ```suggestion\nevil\n``` -->", []),
+        ("<!--\n```suggestion\nevil\n```\n-->\n$one", [["x"]]),
+        ("$one\n\n  <!-- one line -->\n$one", [["x"], ["x"]]),
+        ("$one\n```suggestion\nevil", [["x"]]),
+    ]
+    for (raw, want) in hidden { assert patch.suggestions_in(raw, html_of(want)) == want }
+    // What GitHub shows has to be just that.
+    assert patch.suggestions_in(one, html_of([["x"]])) == [["x"]]
+    let others: Vec<Vec<Vec<str>>> = [[], [["y"]], [["x", "y"]], [[]], [["x"], ["x"]], [["x "]]]
+    for blocks in others { assert patch.suggestions_in(one, html_of(blocks)) == [] }
+    // Other ways to hide it than a comment.
+    assert patch.suggestions_in("<details hidden>\n$one\n</details>", "<p>Fine</p>") == [] && patch.suggestions_in(one, "") == []
+    // A tab isn't the spaces that it looks like.
+    assert patch.suggestions_in("```suggestion\n\t字\tif a < b && c\n```", html_of([["\t字\tif a < b && c"]])).len() == 1
+    assert patch.suggestions_in("```suggestion\n\tx\n```", html_of([["    x"]])) == []
+    // A comment gets them when it is read.
+    let reply = ("addPullRequestReviewThreadReply(", "{\"data\":{\"addPullRequestReviewThreadReply\":{\"comment\":{\"id\":\"RC_9\",\"body\":${patch.quoted("<!--\n$one\n-->\n${one.replace("x", "z")}")},\"bodyHTML\":${patch.quoted(html_of([["z"]]))}}}}}")
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<patch.Comment, patch.ApiError> = provide { Hub(sent, [reply]) } { try patch.reply_review_thread("T", "x") }
+    assert std.sync.Channel.into_vec(move sent).len() == 1 && got is .Ok(c) && c.suggested == [["z"]]
 }
 
 test "the blocks of a comment that suggest something" {
@@ -169,13 +237,14 @@ test "the blocks of a comment that suggest something" {
         ("````suggestion\n```\nx\n```\n````", [["```", "x", "```"]]),
         ("~~~ suggestion\na\n```\n~~~", [["a", "```"]]),
         ("```suggestion\na\n```\n```rust\nb\n```\n```suggestion\nc\n```", [["a"], ["c"]]),
-        ("```suggestion\na", [["a"]]),
+        // One that is never closed goes on to the end, for all that anybody knows.
+        ("```suggestion\na", []),
         ("```rust\n```suggestion\nx\n```", []),
         ("    ```suggestion\n    a", []),
         ("``` `suggestion` ```\n", []),
         ("suggestion", []),
     ]
-    for (raw, want) in cases { assert patch.suggestions_in(raw) == want }
+    for (raw, want) in cases { assert patch.suggestions_in(raw, html_of(want)) == want }
 }
 
 // Committing suggestions.
@@ -183,20 +252,29 @@ test "the blocks of a comment that suggest something" {
 const PULL: str = "\"pull\":{\"state\":\"OPEN\",\"headRefOid\":\"abc\",\"headRefName\":\"fix/it\",\"viewerCanApplySuggestion\":true,\"headRepository\":{\"nameWithOwner\":\"fork/b\"}}"
 
 fn thread(id: str, path: str, start: str, line: u64, says: str, more: str = "") -> str {
-    "{\"id\":\"$id\",\"path\":\"$path\",\"line\":$line,\"startLine\":$start,\"diffSide\":\"RIGHT\",\"isOutdated\":false,\"subjectType\":\"LINE\"$more,\"comments\":{\"nodes\":[{\"id\":\"C$id\",\"body\":${patch.quoted(says)},\"viewerDidAuthor\":false,\"author\":{\"login\":\"lisa\",\"databaseId\":7}}]}}"
+    let blocks: Vec<Vec<str>> = []
+    for part in says.split("```suggestion\n") {
+        if !part.contains("```") { continue }
+        let lines = part.split("```")[0].split("\n")
+        let _ = try lines.pop()
+        blocks.push(move lines)
+    }
+    "{\"id\":\"$id\",\"path\":\"$path\",\"line\":$line,\"startLine\":$start,\"diffSide\":\"RIGHT\",\"isOutdated\":false,\"isResolved\":false,\"subjectType\":\"LINE\"$more,\"comments\":{\"nodes\":[{\"id\":\"C$id\",\"body\":${patch.quoted(says)},\"bodyHTML\":${patch.quoted(html_of(blocks))},\"viewerDidAuthor\":false,\"author\":{\"login\":\"lisa\",\"databaseId\":7}}]}}"
 }
 
 /// GitHub with the conversations `threads`, where each file has `bytes`.
-fn hub(threads: str, bytes: str, pull: str = PULL, mode: u64 = 33_188) -> Vec<(str, str)> {
+fn hub(threads: str, bytes: str, pull: str = PULL, mode: u64 = 33_188, binary: str = "false") -> Vec<(str, str)> {
     [
         ("viewerCanApplySuggestion", "{\"data\":{$pull,\"nodes\":[$threads]}}"),
-        ("tree:object", "{\"data\":{\"repository\":{\"blob\":{\"oid\":\"${"a".repeat(40)}\",\"isBinary\":false},\"tree\":{\"entries\":[{\"name\":\"a.rs\",\"mode\":$mode},{\"name\":\"b.rs\",\"mode\":$mode}]}}}}"),
+        ("tree:object", "{\"data\":{\"repository\":{\"blob\":{\"oid\":\"${"a".repeat(40)}\",\"isBinary\":$binary},\"tree\":{\"entries\":[{\"name\":\"a.rs\",\"mode\":$mode},{\"name\":\"b.rs\",\"mode\":$mode}]}}}}"),
         ("GET repos/fork/b/git/blobs/", bytes.clone()),
         ("createCommitOnBranch(", "{\"data\":{\"createCommitOnBranch\":{\"commit\":{\"oid\":\"new1\"}}}}"),
     ]
 }
 
-fn pick(id: str, lines: Vec<str>) -> patch.Pick { patch.Pick { thread: id.clone(), comment: "C$id", lines: lines.clone() } }
+fn pick(id: str, lines: Vec<str>, line: u64 = 2, from: u64 = 0, path: str = "src/a.rs") -> patch.Pick {
+    patch.Pick { thread: id.clone(), comment: "C$id", path: path.clone(), from: if from == 0 { line } else { from }, to: line, lines: lines.clone() }
+}
 
 /// The files of the commit that was sent, by path.
 fn committed(reqs: Vec<str>) -> Vec<(str, str)> {
@@ -232,7 +310,7 @@ test "line ends stay as they are, and a file ends as it did" {
     ]
     for (bytes, start, line, lines, want) in cases {
         let says = "```suggestion\n${std.text.join(["$x\n" for x in lines], "")}```"
-        let (reqs, got) = run(.Commit { picks: [pick("T1", lines)], title: "t", body: "" }, hub(thread("T1", "src/a.rs", start, line, says), bytes))
+        let (reqs, got) = run(.Commit { picks: [pick("T1", lines, line, if start == "1" { 1 } else { 0 })], title: "t", body: "" }, hub(thread("T1", "src/a.rs", start, line, says), bytes))
         assert got == .Ok("new1") && committed(reqs) == [("src/a.rs", want.clone())]
     }
 }
@@ -240,13 +318,13 @@ test "line ends stay as they are, and a file ends as it did" {
 test "several suggestions are one commit, and two on the same lines are none" {
     let says = "```suggestion\nx\n```"
     let threads = "${thread("T1", "src/a.rs", "null", 3, says)},${thread("T2", "src/a.rs", "null", 1, says)},${thread("T3", "src/b.rs", "null", 2, says)}"
-    let (reqs, got) = run(.Commit { picks: [pick("T1", ["x"]), pick("T2", ["x"]), pick("T3", ["x"])], title: "t", body: "" }, hub(threads, "1\n2\n3\n"))
+    let (reqs, got) = run(.Commit { picks: [pick("T1", ["x"], 3), pick("T2", ["x"], 1), pick("T3", ["x"], 2, 0, "src/b.rs")], title: "t", body: "" }, hub(threads, "1\n2\n3\n"))
     assert got == .Ok("new1") && committed(reqs) == [("src/a.rs", "x\n2\nx\n"), ("src/b.rs", "1\nx\n3\n")]
     let n: u64 = 0
     for r in reqs { if r.contains("createCommitOnBranch(") { n += 1 } }
     assert n == 1
     let same = "${thread("T1", "src/a.rs", "1", 3, says)},${thread("T2", "src/a.rs", "null", 2, says)}"
-    let (sent, no) = run(.Commit { picks: [pick("T1", ["x"]), pick("T2", ["x"])], title: "t", body: "" }, hub(same, "1\n2\n3\n"))
+    let (sent, no) = run(.Commit { picks: [pick("T1", ["x"], 3, 1), pick("T2", ["x"])], title: "t", body: "" }, hub(same, "1\n2\n3\n"))
     assert why(no).contains("same lines") && !sent[sent.len() - 1].contains("createCommitOnBranch(")
 }
 
@@ -263,7 +341,14 @@ test "nothing is committed when anything isn't as it was seen" {
         (fine.replace("RIGHT", "LEFT"), PULL, 33_188, "deleted"),
         (fine.replace("LINE", "FILE"), PULL, 33_188, "outdated"),
         (fine.replace("\\nx\\n", "\\ny\\n"), PULL, 33_188, "edited"),
-        (fine.replace("\"line\":2", "\"line\":9"), PULL, 33_188, "anymore"),
+        (fine.clone(), PULL, 33_261, patch.EXECUTABLE),
+        (fine.replace("\"isResolved\":false", "\"isResolved\":true"), PULL, 33_188, "resolved"),
+        (fine.replace("\"line\":2", "\"line\":3"), PULL, 33_188, "moved"),
+        (fine.replace("\"startLine\":null", "\"startLine\":1"), PULL, 33_188, "moved"),
+        (fine.replace("a.rs", "b.rs"), PULL, 33_188, "moved"),
+        // It still is there, but not for anybody to see.
+        (fine.replace("\"body\":\"", "\"body\":\"<!--\\n").replace("js-suggested-changes-blob", ""), PULL, 33_188, "edited"),
+        (fine.replace("js-suggested-changes-blob", ""), PULL, 33_188, "edited"),
         ("", PULL, 33_188, "anymore"),
     ] {
         let (reqs, got) = run(.Commit { picks: [pick("T1", ["x"])], title: "t", body: "" }, hub(threads, "1\n2\n3\n", pull, mode))
@@ -279,6 +364,60 @@ test "nothing is committed when anything isn't as it was seen" {
     }
 }
 
+test "a file is only changed when it surely is text in UTF-8" {
+    let fine = thread("T1", "src/a.rs", "null", 2, "```suggestion\nx\n```")
+    for (binary, words) in [("true", "text file"), ("null", "text file"), ("\"\"", "text file")] {
+        let (reqs, got) = run(.Commit { picks: [pick("T1", ["x"])], title: "t", body: "" }, hub(fine, "1\n2\n", PULL, 33_188, binary))
+        assert why(got).contains(words) && !reqs[reqs.len() - 1].contains("GET ") && !reqs[reqs.len() - 1].contains("createCommitOnBranch(")
+    }
+    // "é" in Latin-1, and the start of UTF-16.
+    let odd: Vec<(Vec<u8>, str)> = [([0xE9u8, 0x0A, 0x32, 0x0A], "UTF-8"), ([0xFF, 0xFE, 0x31, 0x00, 0x0A, 0x00], "UTF-8"), ([0x31, 0x00, 0x0A, 0x00, 0x32, 0x00], "text file")]
+    for (bytes, words) in odd {
+        let sent = std.sync.Channel.new<str>(16)
+        let got: Result<str, patch.ApiError> = provide { Raw(sent, hub(fine, ""), bytes.clone()) } { try Ask.Commit { picks: [pick("T1", ["x"])], title: "t", body: "" }.run() }
+        assert why(got).contains(words)
+        for r in std.sync.Channel.into_vec(move sent) { assert !r.contains("createCommitOnBranch(") }
+    }
+}
+
+/// As `Hub`, where every file has `bytes`.
+layer Raw(sent: std.sync.Channel<str>, move said: Vec<(str, str)>, move bytes: Vec<u8>): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let words = match r { .Graph { query, .. } => query.clone(), .Rest { path, .. } => "GET $path", .Post { body, .. } => body.clone(), _ => fail .NotFound }
+        let _ = sent.try_send(words.clone())
+        if words.contains("/git/blobs/") { return bytes.clone() }
+        for x in said { if words.contains(x.0) { return std.bytes.of_str(x.1) } }
+        fail .NotFound
+    }
+}
+
+test "the mark that a file starts with stays, once" {
+    let bom = "\u{FEFF}"
+    let cases: Vec<(str, u64, u64, Vec<str>, str)> = [
+        ("${bom}one\ntwo\n", 1u64, 1u64, ["x"], "${bom}x\ntwo\n"),
+        ("${bom}one\ntwo\n", 1, 1, ["${bom}x"], "${bom}x\ntwo\n"),
+        ("${bom}one\r\ntwo\r\n", 1, 2, ["x", "y"], "${bom}x\r\ny\r\n"),
+        ("${bom}one\ntwo\n", 1, 1, [], "${bom}two\n"),
+        ("${bom}one\ntwo\n", 2, 2, ["x"], "${bom}one\nx\n"),
+        ("one\ntwo\n", 1, 1, ["x"], "x\ntwo\n"),
+    ]
+    for (bytes, from, to, lines, want) in cases {
+        let says = "```suggestion\n${std.text.join(["$x\n" for x in lines], "")}```"
+        let (reqs, got) = run(.Commit { picks: [pick("T1", lines, to, from)], title: "t", body: "" }, hub(thread("T1", "src/a.rs", if from == to { "null" } else { "$from" }, to, says), bytes))
+        assert got == .Ok("new1") && committed(reqs) == [("src/a.rs", want.clone())]
+    }
+}
+
+test "the lines that go away are those that were shown" {
+    let fine = thread("T1", "src/a.rs", "1", 2, "```suggestion\nx\n```")
+    let cases: Vec<(Vec<str>, bool)> = [(["\u{FEFF}   one", "two"], true), ([], true), (["\u{FEFF}   one", "tw"], false), (["two"], false)]
+    for (seen, ok) in cases {
+        let (reqs, got) = run(.Commit { picks: [patch.Pick { was: seen.clone(), ..pick("T1", ["x"], 2, 1) }], title: "t", body: "" }, hub(fine, "\u{FEFF}\tone\r\ntwo\r\n3\r\n"))
+        assert (got is .Ok(_)) == ok && (ok || why(got).contains("what you saw"))
+        if ok { assert committed(reqs) == [("src/a.rs", "\u{FEFF}x\r\n3\r\n")] }
+    }
+}
+
 // What changed in some commits, and in spaces.
 
 test "the changes of a range of commits have an address of their own" {
@@ -289,6 +428,24 @@ test "the changes of a range of commits have an address of their own" {
     let qs = p.wants(patch.Store.new())
     assert qs.any { q => q == patch.Query.Compare { repo: repo(), base: "abc1234", head: "def5678" } }
     assert !qs.any { q => q is .Commit { .. } | .ReviewThreads { .. } }
+}
+
+test "what two commits have apart isn't shown as the changes between them" {
+    let q = patch.Query.Compare { repo: repo(), base: "abc1234", head: "def5678" }
+    let p = patch.Page.Thread { repo: repo(), number: 7, tab: .Files, commit: "abc1234..def5678" }
+    for (status, apart) in [("ahead", false), ("identical", false), ("behind", true), ("diverged", true), ("anything", true)] {
+        let sent = std.sync.Channel.new<str>(4)
+        let got: Result<patch.Answer, patch.ApiError> = provide { Hub(sent, [("compare/abc1234...def5678", "{\"status\":\"$status\",\"commits\":[],\"files\":[{\"filename\":\"a.rs\",\"status\":\"modified\",\"patch\":\"@@ -1 +1 @@\\n-a\\n+b\"}]}")]) } { try q.run() }
+        assert std.sync.Channel.into_vec(move sent).len() == 1
+        let .Ok(answer) = got else { assert false; return }
+        let s = patch.Store.new()
+        s.sync([q.clone()], 1, 0)
+        let _ = s.take_jobs()
+        s.land(patch.Landed { key: q.key(), result: .Ok(move answer) }, 0)
+        let n: u64 = 0
+        s.each_file(p) { _ => n += 1 }
+        assert s.comparison(repo(), "abc1234", "def5678") is .Some(c) && c.is_apart() == apart && (n == 0) == apart
+    }
 }
 
 fn shown(rows: Vec<patch.DiffRow>) -> str { std.text.join(["${match r.kind { .Hunk => "@", .Same => "=", .Added => "+", .Removed => "-", .NoNewline => "\\" }}${r.old}/${r.new} ${r.text}" for r in rows if r.kind != .Hunk], "\n") }

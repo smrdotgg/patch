@@ -79,8 +79,8 @@ test "a comment begins a review, and what comes after goes in it" {
         b.click("$NOTE/end/Review")
         assert b.d.a.errands.len() == 1 && b.says("Commenting…")
         let all = b.serve()
-        assert all.len() == 1 && all[0].contains("addPullRequestReview(") && !all[0].contains("event") && sent(all[0], "commitOID") == HEAD && sent(all[0], "pullRequestId") == "PR_7"
-        assert all[0].contains("\"threads\":[{\"path\":\"one.rs\",\"line\":1,\"side\":\"RIGHT\",\"body\":\"First\"}]")
+        assert all.len() == 2 && all[0].contains("{headRefOid}") && all[1].contains("addPullRequestReview(") && !all[1].contains("event") && sent(all[1], "commitOID") == HEAD && sent(all[1], "pullRequestId") == "PR_7"
+        assert all[1].contains("\"threads\":[{\"path\":\"one.rs\",\"line\":1,\"side\":\"RIGHT\",\"body\":\"First\"}]")
         assert b.says("Review changes (1 pending)") && !b.has("$ONE/note") && b.asks("own-review") && b.asked.any { k => k.starts_with("review-threads") }
         // From now on there is only one way.
         b.add("two.rs", 3)
@@ -150,7 +150,7 @@ test "the keys publish a comment, or add it to the review there is" {
             b.d.key(.Enter, CMD)
             b.draw()
             let all = b.serve()
-            if own.pending.id.is_empty() { assert all.len() == 1 && sent(all[0], "event") == "COMMENT" } else { assert all.len() == 2 && sent(all[1], "input.pullRequestReviewId") == "PRR_5" }
+            if own.pending.id.is_empty() { assert all.len() == 2 && sent(all[1], "event") == "COMMENT" } else { assert all.len() == 2 && sent(all[1], "input.pullRequestReviewId") == "PRR_5" }
         }
     }
 }
@@ -222,6 +222,221 @@ test "a review that was begun is thrown away, once that is confirmed" {
     }
 }
 
+test "nothing is sent until it is known whether there is a review" {
+    provide { ui.WindowHost } {
+        for failed in [false, true] {
+            let b = open(Want { deaf: "own-review" })
+            b.add("one.rs", 2)
+            b.write(.LineNote, "First")
+            b.click("$INLINE/acts/Reply")
+            b.write(.TalkReply, "As you say")
+            if failed { b.learn_of(.Err(.Refused { why: "Not today." })) }
+            assert b.says(if failed { "Couldn't check for a pending review" } else { "Checking for a pending review…" })
+            // Neither the buttons nor the keys.
+            if !failed { for name in ["$NOTE/end/Send", "$NOTE/end/Review", "$INLINE/reply/end/Send", "$INLINE/reply/end/Review"] { b.click(name) } }
+            for target in [patch_gui.PadTarget.LineNote, .TalkReply] { for how in [patch_gui.SendAs.Now, .InReview] { b.act(.SendNote { target, how }) } }
+            if failed {
+                assert b.has("$NOTE/end/Retry") && b.has("$INLINE/reply/end/Retry") && !b.has("$NOTE/end/Send")
+                b.click("$NOTE/end/Retry")
+                assert b.asks("own-review")
+                b.learn_of(.Err(.Refused { why: "Not today." }))
+            }
+            b.click("$BAR/review/Review changes")
+            b.write(.Review, "I looked")
+            b.click("$PANEL/end/Submit")
+            b.act(.SubmitReview)
+            assert b.d.a.errands.len() == 0 && b.has("$PANEL/unknown/retry") == failed
+            // There is one, at an older commit. What was written was meant for the others to read, or not for that.
+            b.learn(begun(2, SHAS[0]))
+            assert b.has("$PANEL/old") && b.says("Your pending review changed. You have a pending review that you started somewhere else.") && !b.d.a.is_review_ready()
+            b.act(.SubmitReview)
+            assert b.d.a.errands.len() == 0
+            b.click("$PANEL/old/latest")
+            assert !b.has("$PANEL/old") && b.d.a.is_review_ready()
+            b.act(.Pop { menu: .Review })
+            b.click("$NOTE/end/Review")
+            let all = b.serve()
+            assert all.len() == 2 && sent(all[1], "input.pullRequestReviewId") == "PRR_5"
+        }
+    }
+}
+
+test "the panel of a review that opened too early knows the commit that it was begun at" {
+    provide { ui.WindowHost } {
+        let b = open(Want { deaf: "own-review" })
+        b.act(.Pop { menu: .Review })
+        assert b.d.a.notes.review.oid == HEAD && b.says("Checking for a pending review…")
+        b.learn(begun(2, SHAS[0]))
+        // Nothing is written, but its comments are about other lines.
+        assert b.d.a.notes.review.oid == SHAS[0] && b.says(PUSHED) && !b.d.a.is_review_ready()
+        b.act(.Pop { menu: .Review })
+        b.learn(begun(2))
+        b.act(.Pop { menu: .Review })
+        assert b.d.a.notes.review.oid == HEAD && !b.has("$PANEL/old") && b.d.a.is_review_ready()
+    }
+}
+
+test "what is written for one review doesn't go in another" {
+    provide { ui.WindowHost } {
+        let other = patch.OwnReview { pending: patch.PendingReview { id: "PRR_6", oid: HEAD, comments: 1 } }
+        for (was, now, news) in [(begun(2), other, "It was replaced by another one since you started writing."), (begun(2), patch.OwnReview {}, "It was submitted or discarded somewhere else since you started writing."), (patch.OwnReview {}, begun(2), "You have a pending review that you started somewhere else.")] {
+            let b = open(Want { own: was.clone() })
+            b.add("one.rs", 2)
+            b.write(.LineNote, "First")
+            b.click("$INLINE/acts/Reply")
+            b.write(.TalkReply, "As you say")
+            b.act(.Pop { menu: .Review })
+            b.write(.Review, "I looked")
+            b.learn(now)
+            assert b.has("$PANEL/old") && b.says("Your pending review changed. $news")
+            b.act(.SubmitReview)
+            assert b.d.a.errands.len() == 0
+            b.click("$PANEL/old/latest")
+            assert !b.has("$PANEL/old") && b.d.a.is_review_ready() && b.words(.Review) == "I looked"
+            b.act(.Pop { menu: .Review })
+            // The others say so once, when they would be sent.
+            for target in [patch_gui.PadTarget.LineNote, .TalkReply] {
+                b.act(.SendNote { target })
+                assert b.d.a.errands.len() == 0 && b.says(patch_gui.REVIEW_CHANGED) && b.d.a.note(target).why.contains(news)
+                b.act(.SendNote { target })
+                let all = b.serve()
+                let last = all[all.len() - 1]
+                assert unless(all.len() > 0 && (now.pending.id.is_empty() || last.contains(now.pending.id)) && !last.contains(if was.pending.id.is_empty() { "nothing" } else { "PRR_5" }), last) == ""
+            }
+        }
+        // The same review with more comments is the same, and so is one that the person just began here.
+        let b = open(Want { own: begun(2) })
+        b.act(.Pop { menu: .Review })
+        b.write(.Review, "I looked")
+        b.learn(begun(5))
+        assert !b.has("$PANEL/old") && b.d.a.is_review_ready()
+        let b = open()
+        b.click("$INLINE/acts/Reply")
+        b.write(.TalkReply, "As you say")
+        b.act(.Pop { menu: .Review })
+        b.write(.Review, "I looked")
+        b.act(.Pop { menu: .Review })
+        b.add("one.rs", 2)
+        b.write(.LineNote, "First")
+        b.click("$NOTE/end/Review")
+        let _ = b.serve()
+        b.click("$INLINE/reply/end/Review")
+        assert b.d.a.errands.len() == 1 && sent(b.serve()[0], "reviewId") == "PRR_9"
+        b.click("$BAR/review/Review changes")
+        assert !b.has("$PANEL/old") && b.d.a.is_review_ready()
+    }
+}
+
+test "a review isn't thrown away in place of the one that was asked about" {
+    provide { ui.WindowHost } {
+        let b = open(Want { own: begun(2) })
+        b.click("$BAR/review/Review changes")
+        b.write(.Review, "I looked")
+        b.click("$PANEL/end/Discard")
+        assert b.has("$PANEL/discard")
+        b.learn(patch.OwnReview { pending: patch.PendingReview { id: "PRR_6", oid: HEAD, comments: 9 } })
+        b.act(.DiscardReview)
+        assert !b.has("$PANEL/discard") && b.d.a.errands.len() == 0
+    }
+}
+
+test "a new comment on a line isn't sent for other commits than those that were looked at" {
+    provide { ui.WindowHost } {
+        for how in [patch_gui.SendAs.Now, .InReview] {
+            // Somebody pushed since the page loaded.
+            let b = open()
+            b.add("one.rs", 2)
+            b.write(.LineNote, "First")
+            b.act(.SendNote { target: .LineNote, how })
+            let all = b.serve("moved")
+            assert all.len() == 1 && all[0].contains("{headRefOid}") && b.says(patch.NEW_COMMITS) && b.words(.LineNote) == "First"
+            // The page has the new commits now, and the person knows.
+            b.push(NEWER)
+            b.load()
+            b.act(.SendNote { target: .LineNote, how })
+            let all = b.serve("moved")
+            assert all.len() == 2 && sent(all[1], "commitOID") == NEWER
+            // The page learns of it first.
+            let b = open()
+            b.add("one.rs", 2)
+            b.write(.LineNote, "First")
+            b.push(NEWER)
+            b.act(.SendNote { target: .LineNote, how })
+            assert b.d.a.errands.len() == 0 && b.says(patch.NEW_COMMITS)
+            // Its lines aren't there yet.
+            b.act(.SendNote { target: .LineNote, how })
+            assert b.d.a.errands.len() == 0
+            b.load()
+            b.act(.SendNote { target: .LineNote, how })
+            assert b.d.a.errands.len() == 1
+            // An answer has nothing to do with lines.
+            let b = open()
+            b.click("$INLINE/acts/Reply")
+            b.write(.TalkReply, "As you say")
+            b.push(NEWER)
+            b.act(.SendNote { target: .TalkReply, how })
+            assert b.d.a.errands.len() == 1
+        }
+    }
+}
+
+// What isn't shown.
+
+/// Ways to hide the conversation on the first file, each with the way back.
+fn hide(mut b: Bench, i: u64, on: bool) needs { ui.WindowHost } {
+    match i {
+        0 => b.act(.Type { field: .DiffFilter, text: if on { "two" } else { "" } })
+        1 => b.act(.HideTalks { on })
+        2 => b.act(.Flip { key: "file/one.rs" })
+        3 => b.act(.Flip { key: "talk/0" })
+        _ => { b.act(.SingleFile { on }); if on { b.act(.StepFile { down: true }) } }
+    }
+}
+
+test "what is being changed isn't sent once it is hidden" {
+    provide { ui.WindowHost } {
+        for i in 0..5 {
+            let b = open(Want { own: may(), talks: .Some(ideas()) })
+            b.act(.EditComment { target: .ReviewComment, id: "RC_1", raw: "was" })
+            b.act(.Write { target: .Edit, stroke: .Focus { on: true } })
+            b.write(.Edit, "now")
+            assert b.d.a.focused_pad() == .Some(.Edit)
+            hide(mut b, i, true)
+            assert unless(b.d.a.focused_pad() is .None && b.d.a.spot("RC_1") == .None && b.d.w.rect_of(b.d.a.write_id(.Edit)) is .None, "edit $i") == ""
+            b.act(.SaveEdit)
+            assert unless(b.d.a.errands.len() == 0, "edit $i") == ""
+            hide(mut b, i, false)
+            b.act(.SaveEdit)
+            assert unless(b.d.a.errands.len() == 1, "edit $i again") == ""
+            // Nor is what it suggests.
+            let b = open(Want { own: may(), talks: .Some(ideas()) })
+            b.click("$SUGGEST/s0/Commit")
+            hide(mut b, i, true)
+            b.act(.Suggest { act: .Commit })
+            assert unless(b.d.a.errands.len() == 0, "suggestion $i") == ""
+        }
+    }
+}
+
+test "a comment in the list is only changed while the list has it" {
+    provide { ui.WindowHost } {
+        let theirs = patch.ReviewThread { comments: [patch.Comment { is_mine: false, ..talk().comments[0].clone() }], ..talk() }
+        let b = open(Want { talks: .Some([theirs]) })
+        b.act(.Type { field: .DiffFilter, text: "two" })
+        b.act(.Flip { key: "files-talks/a/b/7" })
+        b.act(.Flip { key: "files-talk-item/0" })
+        b.act(.EditComment { target: .ReviewComment, id: "RC_1", raw: "was" })
+        b.write(.Edit, "now")
+        assert b.d.a.spot("RC_1") != .None && b.d.w.rect_of(b.d.a.write_id(.Edit)) is .Some(_)
+        b.act(.FilterTalks { only: .Mine })
+        b.act(.SaveEdit)
+        assert b.d.a.errands.len() == 0 && b.d.a.spot("RC_1") == .None
+        b.act(.FilterTalks { only: .Open })
+        b.act(.SaveEdit)
+        assert b.d.a.errands.len() == 1
+    }
+}
+
 // Files and several lines.
 
 test "a file is commented on as a whole" {
@@ -234,7 +449,7 @@ test "a file is commented on as a whole" {
             b.click("$NOTE/end/Send")
             let all = b.serve()
             // GitHub takes it only in a review, which is sent right away.
-            assert all.len() == 5 && all[0].contains("addPullRequestReview(") && all[2].contains("addPullRequestReviewThread(") && all[4].contains("submitPullRequestReview(") && sent(all[4], "event") == "COMMENT"
+            assert all.len() == 5 && all[1].contains("addPullRequestReview(") && all[2].contains("addPullRequestReviewThread(") && all[4].contains("submitPullRequestReview(") && sent(all[4], "event") == "COMMENT"
             assert sent(all[2], "input.subjectType") == "FILE" && sent(all[2], "input.path") == "one.rs" && !all[2].contains("\"line\"") && !all[2].contains("\"side\"")
             assert !b.has("$ONE/note") && b.d.a.pending_here().id == ""
             b.click("$ONE/head/Comment on this file")
@@ -283,7 +498,7 @@ test "several lines are commented on" {
         assert b.says("Comment on lines L1 to R3") && !b.d.a.can_stretch(true)
         b.click("$NOTE/end/Send")
         let all = b.serve()
-        assert all.len() == 1 && all[0].contains("\"threads\":[{\"path\":\"one.rs\",\"line\":3,\"side\":\"RIGHT\",\"startLine\":1,\"startSide\":\"LEFT\",\"body\":\"These\"}]")
+        assert all.len() == 2 && all[1].contains("\"threads\":[{\"path\":\"one.rs\",\"line\":3,\"side\":\"RIGHT\",\"startLine\":1,\"startSide\":\"LEFT\",\"body\":\"These\"}]")
         // Upwards, in a review.
         b.add("one.rs", 4)
         b.add("one.rs", 3, SHIFT)
@@ -305,7 +520,7 @@ test "several lines of a split diff are all on one side" {
         assert b.says("Comment on lines L1 to L3")
         b.write(.LineNote, "These")
         b.click("$NOTE/end/Send")
-        assert b.serve()[0].contains("\"line\":3,\"side\":\"LEFT\",\"startLine\":1,\"startSide\":\"LEFT\"")
+        assert b.serve()[1].contains("\"line\":3,\"side\":\"LEFT\",\"startLine\":1,\"startSide\":\"LEFT\"")
     }
 }
 
@@ -314,8 +529,8 @@ test "several lines of a split diff are all on one side" {
 /// Two comments that suggest something.
 fn ideas() -> Vec<patch.ReviewThread> {
     let (one, two) = (talk(), talk())
-    one.comments = [patch.Comment { raw: SAYS_ONE, is_mine: false, ..one.comments[0].clone() }]
-    two.comments = [patch.Comment { id: "RC_5", raw: SAYS_TWO, is_mine: false, ..two.comments[0].clone() }]
+    one.comments = [patch.Comment { raw: SAYS_ONE, suggested: [["let count = 3"]], is_mine: false, ..one.comments[0].clone() }]
+    two.comments = [patch.Comment { id: "RC_5", raw: SAYS_TWO, suggested: [["fn d() {}"]], is_mine: false, ..two.comments[0].clone() }]
     [one, patch.ReviewThread { id: "RT_2", path: "two.rs", line: 9, ..two }]
 }
 fn may() -> patch.OwnReview { patch.OwnReview { can_suggest: true } }
@@ -357,6 +572,89 @@ test "a suggestion is committed" {
         assert !b.has("$SUGGEST/form") && b.asks("thread ") && b.asked.any { k => k.starts_with("review-threads") }
     }
 }
+
+test "what a commit changes is shown before it is made" {
+    provide { ui.WindowHost } {
+        for w in [360.0f32, 1400.0] {
+            let b = open(Want { w: w, own: may(), talks: .Some(ideas()) })
+            b.click("$SUGGEST/s0/Commit")
+            let form = "$SUGGEST/form"
+            assert b.says("one.rs line 1") && b.d.a.suggest.seen.len() == 1 && b.d.a.suggest.seen[0].was == ["let count = 2"] && b.d.a.suggest.seen[0].lines == ["let count = 3"]
+            let (all, code, end) = (b.box("$form/changes"), b.box("$form/changes/code0"), b.box("$form/end/Confirm"))
+            assert code.h == 40.0 && code.y + code.h <= all.y + all.h && all.y + all.h < end.y
+            b.act(.Suggest { act: .Close })
+            b.click("$SUGGEST/s0/Batch")
+            b.click("$TWO/talk1/w/talk/b0/suggest/s0/Batch")
+            b.click("diffs/batch/h/Commit")
+            assert b.says("one.rs line 1") && b.says("two.rs line 9") && b.has("diffs/batch/form/changes/code1")
+        }
+        // A long one doesn't push the buttons away, and one that hides something says so.
+        let long = ideas()
+        long[0].comments[0].suggested = [["let x = \u{202E}1" for _ in 0..200]]
+        let b = open(Want { own: may(), talks: .Some(long) })
+        b.click("$SUGGEST/s0/Commit")
+        assert b.box("$SUGGEST/form/changes").h < 330.0 && b.says("one.rs line 1 · Has invisible characters")
+        let (talk_, card) = (b.box("$ONE/talk0"), b.box(TALK))
+        assert unless(std.f32.abs(talk_.h - 16.0 - card.h - 3.5) < 4.5, "${talk_.h} ${card.h}") == ""
+    }
+}
+
+test "a suggestion that changed has to be looked at again" {
+    provide { ui.WindowHost } {
+        let changed = ideas()
+        changed[0].comments[0].suggested = [["let count = 4"]]
+        let moved = ideas()
+        moved[0].line = 2
+        for now in [changed, moved] {
+            let b = open(Want { own: may(), talks: .Some(ideas()) })
+            b.click("$SUGGEST/s0/Commit")
+            b.retalk(now)
+            b.click("$SUGGEST/form/end/Confirm")
+            assert b.d.a.errands.len() == 0 && b.says(patch_gui.OTHER_SUGGESTIONS)
+            b.click("$SUGGEST/form/end/Confirm")
+            assert b.d.a.errands.len() == 1
+        }
+        // In a batch nothing is left out without a word, either.
+        let gone = ideas()
+        gone[0].is_resolved = true
+        let old = ideas()
+        old[1].is_outdated = true
+        let fewer = ideas()
+        fewer[0].comments[0].suggested = []
+        for (now, left) in [(changed_ideas(), 1u64), (gone, 1), (old, 1), (fewer, 1)] {
+            let b = open(Want { own: may(), talks: .Some(ideas()) })
+            b.click("$SUGGEST/s0/Batch")
+            b.click("$TWO/talk1/w/talk/b0/suggest/s0/Batch")
+            b.click("diffs/batch/h/Commit")
+            b.act(.Type { field: .SuggestTitle, text: "Both" })
+            b.retalk(now)
+            b.click("diffs/batch/form/end/Confirm")
+            assert b.d.a.errands.len() == 0 && b.says(patch_gui.OTHER_SUGGESTIONS) && b.d.a.suggest.seen.len() == left && b.d.a.suggest.title == "Both"
+            b.click("diffs/batch/form/end/Confirm")
+            assert b.d.a.errands.len() == 1
+        }
+        // None of them is left.
+        let b = open(Want { own: may(), talks: .Some(ideas()) })
+        b.click("$SUGGEST/s0/Batch")
+        b.click("diffs/batch/h/Commit")
+        b.retalk(gone_ideas())
+        b.click("diffs/batch/form/end/Confirm")
+        b.click("diffs/batch/form/end/Confirm")
+        assert b.d.a.errands.len() == 0 && b.says(patch_gui.OTHER_SUGGESTIONS)
+        b.click("diffs/batch/form/end/Cancel")
+        assert !b.has("diffs/batch")
+        // The person's own change to the batch is no surprise to them.
+        let b = open(Want { own: may(), talks: .Some(ideas()) })
+        b.click("$SUGGEST/s0/Batch")
+        b.click("diffs/batch/h/Commit")
+        b.click("$TWO/talk1/w/talk/b0/suggest/s0/Batch")
+        assert b.says("Commit 2 suggestions") && b.has("diffs/batch/form/changes/code1")
+        b.click("diffs/batch/form/end/Confirm")
+        assert b.d.a.errands.len() == 1
+    }
+}
+fn changed_ideas() -> Vec<patch.ReviewThread> { let all = ideas(); all[0].comments[0].suggested = [["let count = 4"]]; all }
+fn gone_ideas() -> Vec<patch.ReviewThread> { let all = ideas(); all[0].is_resolved = true; all }
 
 test "several suggestions are one commit" {
     provide { ui.WindowHost } {
@@ -420,6 +718,7 @@ test "only what can be committed is offered" {
         file_[0].line = 0
         let none = ideas()
         none[0].comments[0].raw = "a suggestion in words"
+        none[0].comments[0].suggested = []
         for x in [("outdated", outdated), ("old", old), ("resolved", done_), ("file", file_), ("words", none)] {
             let b = open(Want { own: may(), talks: .Some(x.1.clone()) })
             b.act(.Flip { key: "talk/0" })
@@ -511,6 +810,46 @@ test "the changes since the last review" {
     }
 }
 
+test "a branch that was rewritten doesn't say what changed since the last review" {
+    provide { ui.WindowHost } {
+        for how in ["diverged", "behind", "gone"] {
+            let b = open(Want { own: patch.OwnReview { last_oid: SHAS[0] } })
+            b.apart = if how == "behind" { .Behind } else { .Diverged }
+            if how == "gone" { b.deaf = "compare" }
+            b.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Files, commit: "${SHAS[0]}..$HEAD" } })
+            b.load()
+            if how == "gone" { b.d.a.land(patch.Landed { key: patch.Query.Compare { repo: repo(), base: SHAS[0], head: HEAD }.key(), result: .Err(.NotFound), gen: b.d.a.store.account_gen }); b.draw() }
+            assert unless(b.says("This branch was rewritten since your last review") && !b.says("Changes since your last review") && !b.says("Showing changes since your last review ·"), how) == ""
+            assert !b.has(TWO) && !b.has("diffs/scope") && !b.has("diffs/changed")
+            b.click("diffs/apart/acts/all")
+            b.load()
+            assert b.d.a.page == .Thread { repo: repo(), number: 7, tab: .Files } && b.has(ONE)
+        }
+        // Another range says so, too, but nothing of a review.
+        let b = open()
+        b.apart = .Diverged
+        b.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Files, commit: "${SHAS[1]}..$HEAD" } })
+        b.load()
+        assert b.says("These commits don't follow one another") && !b.has(TWO)
+    }
+}
+
+test "the list of commits says who made each, and when it isn't all of them" {
+    provide { ui.WindowHost } {
+        for cut in [false, true] {
+            let b = open()
+            b.is_cut = cut
+            b.click("$BAR/commits/pick")
+            b.load()
+            let menu = "$BAR/commits/menu"
+            assert b.says("Step 2") && b.says("mona · 9 minutes ago") && b.says("Showing the first 3 commits") == cut && b.has("$menu/cut/all") == cut
+            let (row, tick) = (b.box("$menu/list/c1/${SHAS[1]}"), b.box("$menu/list/c1/pick-${SHAS[1]}"))
+            let (title, about) = (b.box("$menu/list/c1/${SHAS[1]}/t/n"), b.box("$menu/list/c1/${SHAS[1]}/t/a"))
+            assert title.y >= row.y && about.y >= title.y + title.h - 0.5 && about.y + about.h <= row.y + row.h && tick.h == row.h
+        }
+    }
+}
+
 // Which files.
 
 test "the filter leaves only the files that it matches" {
@@ -556,6 +895,47 @@ test "one file at a time" {
     }
 }
 
+test "the brackets go from file to file where one is shown at a time" {
+    provide { ui.WindowHost } {
+        let b = open()
+        b.d.key(.Char { ch: ']' })
+        b.draw()
+        assert b.has(ONE) && b.has(TWO)
+        b.act(.SingleFile { on: true })
+        b.d.key(.Char { ch: '[' })
+        b.draw()
+        assert b.has(ONE)
+        b.d.key(.Char { ch: ']' })
+        b.draw()
+        assert !b.has(ONE) && b.has(TWO)
+        b.d.key(.Char { ch: '[' })
+        b.draw()
+        assert b.has(ONE) && !b.has(TWO)
+        // Not out of something that is being written.
+        b.add("one.rs", 2)
+        assert b.d.a.focused_pad() == .Some(.LineNote)
+        b.d.key(.Char { ch: ']' })
+        b.d.type_in("]")
+        b.draw()
+        assert b.has(ONE) && b.words(.LineNote) == "]"
+        b.act(.CancelNote { target: .LineNote })
+        b.act(.FieldFocus { field: .DiffFilter, on: true })
+        b.d.key(.Char { ch: ']' })
+        b.draw()
+        assert b.has(ONE)
+        b.act(.FieldFocus { field: .DiffFilter, on: false })
+        // Nor behind a menu.
+        b.act(.Pop { menu: .DiffSettings })
+        b.d.key(.Char { ch: ']' })
+        b.draw()
+        assert b.has(ONE)
+        b.act(.Shut)
+        b.d.key(.Char { ch: ']' })
+        b.draw()
+        assert b.has(TWO)
+    }
+}
+
 test "the bar and the tree stay in sight" {
     provide { ui.WindowHost } {
         let b = open()
@@ -574,9 +954,9 @@ test "the bar and the tree stay in sight" {
         let panel = b.pin("files/review/panel")
         assert b.d.a.menu == .Review && panel is .Some(_) && !b.has(PANEL)
         if panel is .Some(r) { assert r.y + r.h <= 900.0 && r.x >= 0.0 && r.x + r.w <= 1400.0 }
-        b.press_pin("files/review/panel/events/Approve")
+        b.press_pin("files/review/panel/body/events/Approve")
         assert b.d.a.notes.event == .Approve
-        b.press_pin("files/review/panel/events/Comment")
+        b.press_pin("files/review/panel/body/events/Comment")
         b.write(.Review, "I looked")
         b.press_pin("files/review/panel/end/Submit")
         assert sent(b.serve()[0], "event") == "COMMENT"
@@ -595,10 +975,33 @@ test "the bar and the tree stay in sight" {
         assert b.d.a.view.single
         b.press_pin("files/Next file")
         assert b.d.a.view.path == "two.rs"
-        // Where the window is too short for the review, the page has it.
-        b.scroll(1_000.0, 420.0)
-        b.press_pin("files/review/Review changes")
-        assert b.pin("files/review/panel") is .None && b.d.a.chores.any { c => c is .Top { offset } && offset == 0.0 }
+    }
+}
+
+test "the review's buttons stay in the window, whatever is over them" {
+    provide { ui.WindowHost } {
+        for (w, h) in [(360.0f32, 400.0f32), (640.0, 400.0), (1400.0, 420.0), (1400.0, 620.0), (1400.0, 900.0)] {
+            let b = open(Want { w: w, own: begun(2, SHAS[0]) })
+            b.scroll(1_000.0, 900.0)
+            b.press_pin("files/review/Review changes")
+            // It was made smaller while that was open.
+            b.scroll(1_000.0, h)
+            let panel = "files/review/panel"
+            for step_ in 0..5 {
+                if step_ == 1 { b.act(.ReviewLatest); b.write(.Review, "a\n".repeat(60)) }
+                if step_ == 2 { b.press_pin("$panel/end/Submit"); let _ = b.serve("submitPullRequestReview"); assert unless(b.pin("$panel/body/trouble") is .Some(_) && b.d.a.chores.any { c => c is .Reveal { .. } }, "$w x $h") == "" }
+                if step_ == 3 { b.act(.Preview { target: .Review, on: true }) }
+                if step_ == 4 { b.press_pin("$panel/end/Discard") }
+                for name in (if step_ == 4 { ["discard/acts/Keep", "discard/acts/Confirm"] } else { ["end/Cancel", "end/Submit"] }) {
+                    let r = b.pin("$panel/$name")
+                    assert unless(r is .Some(x) && x.h > 20.0 && x.y + x.h <= h && x.x >= 0.0 && x.x + x.w <= w, "$w x $h, $step_: $name") == ""
+                }
+                assert b.pin(panel) is .Some(p) && unless(p.y + p.h <= h, "$w x $h, $step_: ${p.y + p.h}") == ""
+                assert b.d.w.rect_of(b.d.a.write_id(.Review)) is .Some(_)
+            }
+            b.press_pin("$panel/discard/acts/Confirm")
+            assert b.serve()[0].contains("deletePullRequestReview(")
+        }
     }
 }
 
@@ -651,7 +1054,7 @@ test "one that is merged or closed is only commented on" {
             b.write(.LineNote, "Late")
             b.click("$NOTE/end/Send")
             let all = b.serve()
-            assert all.len() == 1 && sent(all[0], "event") == "COMMENT" && all[0].contains("Late")
+            assert all.len() == 2 && sent(all[1], "event") == "COMMENT" && all[1].contains("Late")
             b.click("$BAR/review/Review changes")
             assert b.says("This pull request is $how, so it can't be approved") && b.says("This pull request is $how, so changes can't be requested")
             for name in ["Approve", "Request changes"] { b.click("$PANEL/events/$name"); assert b.d.a.notes.event == .Comment }
@@ -754,5 +1157,33 @@ test "a file without lines says how large it is" {
         assert b.says("Binary file not shown. 2.0 KB") && b.asked.any { k => k.starts_with("file-sizes") }
         let b = open(Want { talks: .Some([]) })
         assert !b.asked.any { k => k.starts_with("file-sizes") }
+    }
+}
+
+test "the files that are shown say how large they are, however many there are" {
+    provide { ui.WindowHost } {
+        let all: Vec<patch.FileDiff> = []
+        for i in 0..230 { all.push(patch.FileDiff { path: "img/${1000 + i}.png", rows: [], note: "Binary file not shown.", is_binary: true, ..files()[0].clone() }) }
+        let b = open(Want { files: .Some(all.clone()), talks: .Some([]) })
+        let n: u64 = 0
+        for k in b.asked { if k.starts_with("file-sizes") { n += 1 } }
+        assert unless(n == 4, "$n") == ""
+        // That is as many as are asked about at once.
+        let known: u64 = 0
+        b.d.a.each_shown_file { f => if b.d.a.file_note(f) == "Binary file not shown. 2.0 KB" { known += 1 } }
+        assert unless(known == 200, "$known") == ""
+        // The one that is looked at comes first, and what is known already isn't asked for again.
+        b.asked.clear()
+        b.act(.Type { field: .DiffFilter, text: "1229" })
+        b.load()
+        assert b.says("Binary file not shown. 2.0 KB")
+        let n: u64 = 0
+        for k in b.asked { if k.starts_with("file-sizes") { n += 1; assert k.contains("img/1229.png") } }
+        assert n == 1
+        let b = open(Want { files: .Some(all), talks: .Some([]) })
+        b.act(.SingleFile { on: true })
+        b.act(.Jump { path: "img/1229.png" })
+        b.load()
+        assert b.says("Binary file not shown. 2.0 KB")
     }
 }
