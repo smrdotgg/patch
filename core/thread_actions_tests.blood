@@ -53,7 +53,7 @@ test "ReactionKind helpers cover all 8 GitHub reactions in order" {
     assert patch.ReactionKind.Rocket.emoji() == "🚀" && patch.ReactionKind.Rocket.api() == "ROCKET" && patch.ReactionKind.Rocket.label() == "Rocket"
     assert patch.ReactionKind.Eyes.emoji() == "👀" && patch.ReactionKind.Eyes.api() == "EYES" && patch.ReactionKind.Eyes.label() == "Eyes"
     assert patch.ReactionKind.parse("UNKNOWN") is .None
-    assert patch.CACHE_VERSION == 19
+    assert patch.CACHE_VERSION == 20
 }
 
 test "Thread, Events, and ReviewThreads parse ids, raw bodies, viewer permissions, lock state, and reactionGroups" {
@@ -1501,4 +1501,111 @@ test "a new issue about a comment starts with its words, and says whose they are
     ] { assert about(x.0).0 == x.1 }
     let long = about("é".repeat(200)).0
     assert long.len() <= 124 && long.ends_with("…") && long.starts_with("éé")
+}
+
+test "issues relate to each other from either side alike" {
+    let cases: Vec<(bool, str)> = [(true, "addRelatesTo"), (false, "removeRelatesTo")]
+    for (on, name) in cases {
+        let (sent, ok) = relate(.RelatesTo, on, "{\"data\":{\"$name\":{\"issue\":{\"id\":\"I_1\"},\"relatedIssue\":{\"id\":\"I_2\"}}}}")
+        assert ok && patch.text(sent_json(sent), "query").contains("$name(input:{issueId:$$a,relatedIssueId:$$b}){issue{id} relatedIssue{id}}") && sent.contains("\"variables\":{\"a\":\"I_1\",\"b\":\"I_2\"}")
+        assert !relate(.RelatesTo, on, "{\"data\":{\"$name\":{\"issue\":{\"id\":\"I_1\"},\"relatedIssue\":null}}}").1 && !relate(.RelatesTo, on, DENIED).1
+    }
+    let sent = std.sync.Channel.new<str>(4)
+    provide { RecordingSend(sent, .Ok("{}")) } { assert (try patch.set_relation("I_1", .RelatesTo, "I_1", true)) is .Err(.Refused { why }) && why == "An issue can't have itself as a related issue." }
+    assert std.sync.Channel.into_vec(move sent).is_empty()
+}
+
+test "a comment is pinned and unpinned, and GitHub has to say so" {
+    for on in [true, false] {
+        let name = if on { "pinIssueComment" } else { "unpinIssueComment" }
+        let sent = std.sync.Channel.new<str>(4)
+        let got: Result<patch.PinState, patch.ApiError> = provide { RecordingSend(sent, .Ok("{\"data\":{\"$name\":{\"issueComment\":{\"id\":\"IC_1\",\"isPinned\":$on,\"viewerCanPin\":true,\"viewerCanUnpin\":true}}}}")) } { try patch.set_comment_pinned("IC_1", on) }
+        assert got == .Ok(patch.PinState { is_pinned: on, can_pin: true, can_unpin: true })
+        let v = sent_json(std.sync.Channel.into_vec(move sent)[0])
+        assert patch.text(v, "query").contains("{$name(input:{issueCommentId:$$id}){issueComment{id isPinned viewerCanPin viewerCanUnpin}}}") && patch.text(v, "variables.id") == "IC_1"
+        // One that stays as it was, another one, and a refusal.
+        for answer in ["{\"data\":{\"$name\":{\"issueComment\":{\"id\":\"IC_1\",\"isPinned\":${!on}}}}}", "{\"data\":{\"$name\":{\"issueComment\":{\"id\":\"IC_2\",\"isPinned\":$on}}}}", "{\"data\":{\"$name\":{\"issueComment\":{\"id\":\"IC_1\"}}}}", DENIED] {
+            let sent = std.sync.Channel.new<str>(4)
+            let got: Result<patch.PinState, patch.ApiError> = provide { RecordingSend(sent, .Ok(answer.clone())) } { try patch.set_comment_pinned("IC_1", on) }
+            std.sync.Channel.release(move sent)
+            assert got is .Err(_)
+        }
+    }
+    let sent = std.sync.Channel.new<str>(4)
+    provide { RecordingSend(sent, .Ok("{}")) } { assert (try patch.set_comment_pinned(" ", true)) is .Err(.Refused { .. }) }
+    assert std.sync.Channel.into_vec(move sent).is_empty()
+}
+
+fn branched(name: str, base: str, answer: str) -> (Vec<str>, Result<patch.LinkedBranch, patch.ApiError>) {
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<patch.LinkedBranch, patch.ApiError> = provide { RecordingSend(sent, .Ok(answer.clone())) } { try patch.create_linked_branch(repo(), "I_1", name, base) }
+    (std.sync.Channel.into_vec(move sent), move got)
+}
+
+test "a branch for an issue starts where another one is now" {
+    // The same answer says both where that is and what was made.
+    let made = "{\"data\":{\"repository\":{\"base\":{\"target\":{\"oid\":\"abc123\"}}},\"createLinkedBranch\":{\"linkedBranch\":{\"id\":\"LB_1\",\"ref\":{\"name\":\"7-fix/it\",\"repository\":{\"nameWithOwner\":\"a/b\"}}}}}}"
+    for (base, asks) in [("", "base:defaultBranchRef{target{oid}}"), ("release/1", "base:ref(qualifiedName:\"refs/heads/release/1\"){target{oid}}")] {
+        let (sent, got) = branched(" 7-fix/it ", base, made)
+        assert sent.len() == 2 && sent[0].contains(asks)
+        let v = sent_json(sent[1])
+        assert patch.text(v, "query").contains("createLinkedBranch(input:{issueId:$$issueId,oid:$$oid,name:$$name})")
+        assert patch.text(v, "variables.issueId") == "I_1" && patch.text(v, "variables.oid") == "abc123" && patch.text(v, "variables.name") == "7-fix/it"
+        assert got == .Ok(patch.LinkedBranch { id: "LB_1", name: "7-fix/it", repo: "a/b" })
+    }
+    // GitHub answers with nothing and no error when the name is taken.
+    let (_, got) = branched("taken", "", "{\"data\":{\"repository\":{\"base\":{\"target\":{\"oid\":\"abc123\"}}},\"createLinkedBranch\":{\"linkedBranch\":null}}}")
+    assert got is .Err(.Refused { why }) && why.contains("already be one called “taken”")
+    // Without a place to start from nothing is made, nor with a name that Git wouldn't take.
+    let (sent, got) = branched("x", "gone", "{\"data\":{\"repository\":{\"base\":null}}}")
+    assert sent.len() == 1 && got is .Err(.Refused { why }) && why == "There is no branch “gone” in a/b anymore."
+    let (sent, got) = branched("x", "", "{\"data\":{\"repository\":{\"base\":null}}}")
+    assert sent.len() == 1 && got is .Err(.Refused { why }) && why == "a/b has no branch to start from yet."
+    for bad in ["", "  ", "a b", "-x", "/x", "x/", "x.", "a..b", "a//b", "a~b", "a^b", "a:b", "a?b", "a*b", "a[b", "a\\b", "@", "a@{b", ".x", "a/.b", "x.lock", "x.lock/y", "a\tb"] {
+        let (sent, got) = branched(bad, "", made)
+        assert sent.is_empty() && got is .Err(.Refused { .. }) && !patch.branch_name_trouble(bad).is_empty()
+    }
+    for good in ["7-it-breaks", "feat/a.b_c", "é", "a@b", "#7"] { assert patch.branch_name_trouble(good) == "" }
+}
+
+test "a branch for an issue is called after it" {
+    assert patch.branch_name_for(7, "It breaks: on *start*!") == "7-it-breaks-on-start"
+    assert patch.branch_name_for(7, "") == "7" && patch.branch_name_for(7, "…") == "7" && patch.branch_name_for(12, "Ünïcode ok") == "12-n-code-ok"
+    let long = patch.branch_name_for(7, std.text.join(["word" for _ in 0..40], " "))
+    assert long.len() < 60 && long.ends_with("-word") && patch.branch_name_trouble(long) == ""
+}
+
+test "a branch and a pull request are taken off an issue, and a pull request is put on it" {
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<(), patch.ApiError> = provide { RecordingSend(sent, .Ok("{\"data\":{\"deleteLinkedBranch\":{\"issue\":{\"id\":\"I_1\"}}}}")) } { try patch.unlink_branch("I_1", "LB_1") }
+    let v = sent_json(std.sync.Channel.into_vec(move sent)[0])
+    assert got.is_ok() && patch.text(v, "query").contains("deleteLinkedBranch(input:{linkedBranchId:$$id})") && patch.text(v, "variables.id") == "LB_1"
+    for on in [true, false] {
+        let name = if on { "addCloseIssueReferences" } else { "removeCloseIssueReferences" }
+        let sent = std.sync.Channel.new<str>(4)
+        let got: Result<(), patch.ApiError> = provide { RecordingSend(sent, .Ok("{\"data\":{\"$name\":{\"issue\":{\"id\":\"I_1\"}}}}")) } { try patch.set_closing_pull("I_1", "PR_2", on) }
+        let all = std.sync.Channel.into_vec(move sent)
+        assert got.is_ok() && patch.text(sent_json(all[0]), "query").contains("$name(input:{issueId:$$issueId,pullRequestIds:$$pulls})") && all[0].contains("\"variables\":{\"issueId\":\"I_1\",\"pulls\":[\"PR_2\"]}")
+        for answer in ["{\"data\":{\"$name\":{\"issue\":null}}}", DENIED] {
+            let sent = std.sync.Channel.new<str>(4)
+            let got: Result<(), patch.ApiError> = provide { RecordingSend(sent, .Ok(answer.clone())) } { try patch.set_closing_pull("I_1", "PR_2", on) }
+            std.sync.Channel.release(move sent)
+            assert got is .Err(_)
+        }
+    }
+    let sent = std.sync.Channel.new<str>(4)
+    provide { RecordingSend(sent, .Ok("{}")) } {
+        assert (try patch.unlink_branch("", "LB_1")) is .Err(.Refused { .. }) && (try patch.unlink_branch("I_1", "")) is .Err(.Refused { .. })
+        assert (try patch.set_closing_pull("", "PR_2", true)) is .Err(.Refused { .. }) && (try patch.set_closing_pull("I_1", "", true)) is .Err(.Refused { .. }) && (try patch.pull_node_id(repo(), 0)) is .Err(.Refused { .. })
+    }
+    assert std.sync.Channel.into_vec(move sent).is_empty()
+}
+
+test "a pull request is found by its number, and an issue isn't one" {
+    for (answer, want) in [("{\"data\":{\"repository\":{\"pullRequest\":{\"id\":\"PR_2\"}}}}", "PR_2"), ("{\"data\":{\"repository\":{\"pullRequest\":null}},\"errors\":[{\"type\":\"NOT_FOUND\",\"message\":\"x\"}]}", "")] {
+        let sent = std.sync.Channel.new<str>(4)
+        let got: Result<str, patch.ApiError> = provide { RecordingSend(sent, .Ok(answer.clone())) } { try patch.pull_node_id(repo(), 2) }
+        assert std.sync.Channel.into_vec(move sent)[0].contains("pullRequest(number:2){id}")
+        if want.is_empty() { assert got is .Err(.Refused { why }) && why == "There is no pull request #2 in a/b." } else { assert got == .Ok(want.clone()) }
+    }
 }

@@ -21,6 +21,8 @@ pub enum IssueAct {
     /// Put the issue in a milestone, or give it a type. The one that it has is taken away.
     Milestone { milestone: patch.MilestoneRef }
     Type { kind: patch.IssueType }
+    /// Have it start in a step of the workflow, or where GitHub has it start.
+    Status { status: patch.IssueStatus }
     /// Choose an option of a part of the form, or none.
     Choose { part: u64, option: Option<u64> }
     /// Check or uncheck one of a part's boxes.
@@ -36,17 +38,16 @@ pub struct FormDoc { pub key: str, pub doc: patch.Doc, pub inset: f32, pub size:
 priv const CHECK_INSET: f32 = 28.0
 
 pub fn App.issue_view(a: App) -> IssueView {
-    let .NewIssue { repo, choose, template, fill } = a.page else { return .Loading }
+    let .NewIssue { repo, choose, template, .. } = a.page else { return .Loading }
     let .Some(setup) = a.store.issue_setup(repo) else { return if a.store.error(.IssueSetup { repo: repo.clone() }) is .Some(_) { .Failed } else { .Loading } }
-    if choose { return .Chooser {} }
+    // Without anything to choose from, GitHub goes on to a blank one too.
+    if choose { return if setup.has_choices() || !setup.security_url.is_empty() || !setup.is_blank_enabled { .Chooser {} } else { .Blank } }
     if !template.is_empty() && template != patch.BLANK_TEMPLATE {
         let .Some(t) = setup.template(template) else { return .Chooser { missing: template.clone() } }
         return if t.body is .Broken { why } { .Broken { why: why.clone() } } else { .Template }
     }
-    if !setup.is_blank_enabled { return .Chooser {} }
-    // An address that already says what the issue is doesn't ask what to start from, as on GitHub.
-    let is_said = !fill.get("title").is_empty() || !fill.get("body").is_empty()
-    if template.is_empty() && setup.has_choices() && !is_said { .Chooser {} } else { .Blank }
+    // The plain address is that of a blank issue, as on GitHub. What asks first is `/choose`, where Patch's own buttons go.
+    if setup.is_blank_enabled { .Blank } else { .Chooser {} }
 }
 
 /// The template that the page's form is from.
@@ -68,6 +69,7 @@ pub fn App.can_tag(a: App, repo: patch.RepoId) -> bool {
 /// was written in another one is kept. `arrives` is whether the page was just opened.
 pub fn App.begin_draft(mut a: App, arrives: bool = false) {
     a.settle_early()
+    a.settle_choice()
     let .NewIssue { repo, template, fill, .. } = a.page else { return }
     let is_form = match a.issue_view() { .Blank => false, .Template => true, _ => return }
     let (repo, file, fill) = (repo.clone(), if is_form { template.clone() } else { "" }, fill.clone())
@@ -147,7 +149,7 @@ pub fn App.tag_draft(mut a: App, repo: patch.RepoId) {
         if name == given { a.draft.given_type = x.id.clone() }
     }
     let milestone: Option<patch.MilestoneRef> = .None
-    for m in meta.milestones { if m.title == place { milestone = .Some(m.clone()) } }
+    for list in [meta.closed_milestones.clone(), meta.milestones.clone()] { for m in list { if m.title == place { milestone = .Some(m.clone()) } } }
     a.draft.was_labels = labels.clone()
     a.draft.was_people = people.clone()
     a.draft.labels = labels
@@ -225,12 +227,21 @@ pub fn Draft.issue_body(d: Draft) -> str { if d.parts.len() == 0 { d.text.body.t
 pub fn Draft.is_written(d: Draft) -> bool {
     if d.title != d.was_title || d.text.body.text != d.was_body || !d.text.body.composing.is_empty() { return true }
     if d.labels != d.was_labels || d.assignees != d.was_people { return true }
-    if d.issue_id() != d.was_type || d.milestone_id() != d.was_milestone { return true }
+    if d.status is .Some(_) || d.issue_id() != d.was_type || d.milestone_id() != d.was_milestone { return true }
     d.with_areas(d.answers) != d.was_answers || d.areas.any({ w => !w.body.composing.is_empty() })
 }
 
 priv fn Draft.issue_id(d: Draft) -> str { if d.issue_type is .Some(x) { x.id.clone() } else { "" } }
 priv fn Draft.milestone_id(d: Draft) -> str { if d.milestone is .Some(m) { m.id.clone() } else { "" } }
+
+/// The status that was chosen, as the repository has it now. None once it is gone there, or closes issues: a draft is kept
+/// for longer than either takes.
+pub fn App.draft_status(a: App, repo: patch.RepoId) -> Option<patch.IssueStatus> {
+    let .Some(s) = a.draft.status else { return .None }
+    let .Some(meta) = a.store.issue_meta(repo) else { return .None }
+    for x in open_statuses(meta) { if x.id == s.id { return .Some(x.clone()) } }
+    .None
+}
 
 /// What is sent to GitHub. What the person may not say, or no longer, isn't: GitHub could refuse the issue for it.
 pub fn App.issue_draft(a: App, repo: patch.RepoId) -> patch.IssueDraft {
@@ -242,6 +253,7 @@ pub fn App.issue_draft(a: App, repo: patch.RepoId) -> patch.IssueDraft {
     out.assignees = d.assignees.clone()
     out.milestone = d.milestone_id()
     out.issue_type = d.issue_id()
+    if a.draft_status(repo) is .Some(s) { out.status = s.id }
     // Without the template when the person took something of it away. GitHub would add it back.
     let is_whole = !d.given_labels.any({ x => !d.labels.contains(x) }) && !d.given_people.any({ x => !d.assignees.contains(x) }) && (d.given_type.is_empty() || d.given_type == out.issue_type)
     if is_whole { out.template = name }
@@ -253,6 +265,7 @@ pub fn App.issue_act(mut a: App, move act: IssueAct) {
     match move act {
         .Milestone { milestone: m } => { a.draft.milestone = if a.draft.milestone_id() == m.id { .None } else { .Some(m) }; a.set_menu(.None) }
         .Type { kind } => { a.draft.issue_type = if a.draft.issue_id() == kind.id { .None } else { .Some(kind) }; a.set_menu(.None) }
+        .Status { status } => { a.draft.status = if a.draft.status is .Some(s) && s.id == status.id { .None } else { .Some(status) }; a.set_menu(.None) }
         .Choose { part: i, option } => {
             if i >= a.draft.answers.len() { return }
             if option is .Some(n) && a.draft.parts[i].is_many { turn(mut a.draft.answers[i].picks, n); return }
@@ -288,6 +301,7 @@ pub fn App.issue_menu_visible(a: App) -> bool {
     if a.is_signed_out() || a.draft.sending || !a.is_form_drawn(repo) { return false }
     match a.menu {
         .Assignees | .Labels | .Milestone | .Type => a.can_tag(repo)
+        .Status => a.can_tag(repo) && a.store.issue_meta(repo) is .Some(m) && open_statuses(m).len() > 0
         .Choice { part } => part < a.draft.parts.len()
         _ => false
     }
@@ -323,10 +337,15 @@ pub fn issue_starts(a: App, l: Look, repo: patch.RepoId, missing: str, mut v: ui
             }
         }
     }
+    if !s.security_url.is_empty() {
+        v.col("security", ui.Box { style: frame(mut v, l) }) { mut v =>
+            start_row(mut v, l, "report", "Report a security vulnerability", "Please review the security policy first.", w, "View policy", .Some(.LinkExternal), .Small, .Web { url: s.security_url.clone() })
+        }
+    }
     if s.is_blank_enabled {
         let page = patch.Page.NewIssue { repo: repo.clone(), template: patch.BLANK_TEMPLATE, fill: fill.clone() }
         v.row("blank", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-            if some || s.links.len() > 0 { say(mut v, "None of these?", regular(14.0), l.muted) }
+            if some || s.links.len() > 0 || !s.security_url.is_empty() { say(mut v, "None of these?", regular(14.0), l.muted) }
             link(mut v, "open", "Open a blank issue", regular(14.0), l.accent, l.accent, .Hug, .Page { page })
         }
     } else if !some && s.links.len() == 0 {
@@ -376,6 +395,16 @@ pub fn issue_heading(a: App, l: Look, repo: patch.RepoId, view_: IssueView, mut 
         say(mut v, "Create new issue", bold(24.0), l.fg)
         v.space()
         if can_change { link(mut v, "change", "Change template", regular(14.0), l.accent, l.accent, .Hug, .Page { page: .NewIssue { repo: repo.clone(), choose: true } }) }
+    }
+    if view_ is .Chooser { .. } | .Blank | .Template && a.store.issue_setup(repo) is .Some(s) {
+        // Among what there is to start from, the policy has a row of its own.
+        let has_policy = !s.security_url.is_empty() && !(view_ is .Chooser { .. })
+        if has_policy || !s.contributing_url.is_empty() {
+            v.row("guides", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                if !s.contributing_url.is_empty() { link(mut v, "contributing", "Contributing guidelines", regular(12.0), l.muted, l.accent, .Hug, .Web { url: s.contributing_url.clone() }) }
+                if has_policy { link(mut v, "security", "Security policy", regular(12.0), l.muted, l.accent, .Hug, .Web { url: s.security_url.clone() }) }
+            }
+        }
     }
     if view_ is .Template && a.issue_template() is .Some(t) && t.is_listed {
         v.col("from", ui.Box { gap: 2.0 }) { mut v =>

@@ -8,7 +8,9 @@ priv const REACTION_GROUPS_FIELDS: str = "reactionGroups{content viewerHasReacte
 /// of the 5000 points that GitHub gives an hour instead of 1.
 priv const REACTION_COUNTS_FIELDS: str = "reactionGroups{content viewerHasReacted reactors{totalCount}}"
 priv const THREAD_COMMENT_FIELDS: str = "id author{...A} authorAssociation createdAt lastEditedAt editor{...A} body bodyHTML viewerCanUpdate viewerCanReact viewerDidAuthor $REACTION_GROUPS_FIELDS"
-priv const DELETABLE_COMMENT_FIELDS: str = "id databaseId author{...A} authorAssociation createdAt lastEditedAt editor{...A} body bodyHTML isMinimized minimizedReason viewerCanMinimize viewerCanUnminimize viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor $REACTION_GROUPS_FIELDS"
+priv const DELETABLE_COMMENT_FIELDS: str = "$PIN_FIELDS id databaseId author{...A} authorAssociation createdAt lastEditedAt editor{...A} body bodyHTML isMinimized minimizedReason viewerCanMinimize viewerCanUnminimize viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor $REACTION_GROUPS_FIELDS"
+/// Of an issue's comment alone.
+priv const PIN_FIELDS: str = "isPinned viewerCanPin viewerCanUnpin"
 priv const REVIEW_COMMENT_FIELDS: str = "id databaseId author{...A} authorAssociation state createdAt submittedAt lastEditedAt editor{...A} body bodyHTML isMinimized minimizedReason viewerCanMinimize viewerCanUnminimize viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor $REACTION_GROUPS_FIELDS"
 priv const PULL_REVIEW_COMMENT_FIELDS: str = "id state author{...A} databaseId authorAssociation createdAt lastEditedAt editor{...A} body bodyHTML isMinimized minimizedReason viewerCanMinimize viewerCanUnminimize viewerCanUpdate viewerCanDelete viewerCanReact viewerDidAuthor $REACTION_GROUPS_FIELDS pullRequestReview{state}"
 
@@ -544,11 +546,13 @@ pub fn set_issue_status(id: str, to: IssueStatus, duplicate_id: str = "") -> Sta
 /// Makes `other` what `kind` says to the issue `id`, or takes that back. Both are node IDs.
 pub fn set_relation(id: str, kind: RelationKind, other: str, on: bool) needs { GitHub } fails { ApiError } {
     if id.trim().is_empty() || other.trim().is_empty() { fail .Refused { why: "Missing issue ID." } }
-    if id == other { fail .Refused { why: "An issue can't have itself as ${match kind { .SubIssue => "a sub-issue", .Parent => "its parent", .BlockedBy | .Blocking => "a blocker" }}." } }
+    if id == other { fail .Refused { why: "An issue can't have itself as ${match kind { .SubIssue => "a sub-issue", .Parent => "its parent", .BlockedBy | .Blocking => "a blocker", .RelatesTo => "a related issue" }}." } }
     // A parent is the same relation seen from below, and so is what an issue blocks.
     let (name, first, second, node): (str, str, str, str) = match kind {
         .SubIssue | .Parent => (if on { "addSubIssue" } else { "removeSubIssue" }, "issueId", "subIssueId", "subIssue")
         .BlockedBy | .Blocking => (if on { "addBlockedBy" } else { "removeBlockedBy" }, "issueId", "blockingIssueId", "blockingIssue")
+        // This one is the same from both sides.
+        .RelatesTo => (if on { "addRelatesTo" } else { "removeRelatesTo" }, "issueId", "relatedIssueId", "relatedIssue")
     }
     let (above, below): (str, str) = if kind is .Parent | .Blocking { (other.clone(), id.clone()) } else { (id.clone(), other.clone()) }
     let v = mutate_raw(
@@ -598,6 +602,77 @@ pub fn set_comment_hidden(id: str, reason: Option<HideReason>) -> HiddenState ne
         return HiddenState { is_minimized: on, reason: if on { text(node, "minimizedReason") } else { "" }, can_minimize: flag(node, "viewerCanMinimize"), can_unminimize: flag(node, "viewerCanUnminimize") }
     }
     fail fail_mutation(v, if reason is .Some(_) { "GitHub didn't confirm hiding this comment." } else { "GitHub didn't confirm showing this comment." })
+}
+
+/// Pins a comment to the top of its issue, in place of one that is there, or takes it from there. Only an issue's can be.
+pub fn set_comment_pinned(id: str, pinned: bool) -> PinState needs { GitHub } fails { ApiError } {
+    if id.trim().is_empty() { fail .Refused { why: "Missing comment ID." } }
+    let name = if pinned { "pinIssueComment" } else { "unpinIssueComment" }
+    let v = mutate_raw("mutation($$id:ID!){$name(input:{issueCommentId:$$id}){issueComment{id $PIN_FIELDS}}}", "{\"id\":${quoted(id)}}")?
+    if at(v, "data.$name.issueComment") is .Some(node) && text(node, "id") == id && has(node, "isPinned") && flag(node, "isPinned") == pinned {
+        return PinState { is_pinned: pinned, can_pin: flag(node, "viewerCanPin"), can_unpin: flag(node, "viewerCanUnpin") }
+    }
+    fail fail_mutation(v, if pinned { "GitHub didn't confirm pinning this comment." } else { "GitHub didn't confirm unpinning this comment." })
+}
+
+/// Makes a branch for the issue `issue`, a node ID, where `base` is now. Without a `base` that is the repository's default
+/// branch.
+pub fn create_linked_branch(repo: RepoId, issue: str, name: str, base: str) -> LinkedBranch needs { GitHub } fails { ApiError } {
+    if issue.trim().is_empty() { fail .Refused { why: "Missing issue ID." } }
+    let wanted = name.trim()
+    let why = branch_name_trouble(wanted)
+    if !why.is_empty() { fail .Refused { why } }
+    let from = if base.is_empty() { "defaultBranchRef{target{oid}}" } else { "ref(qualifiedName:${quoted("refs/heads/$base")}){target{oid}}" }
+    let found = ask(graph(repo, "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){base:$from}}"))?
+    let oid = text(found, "data.repository.base.target.oid")
+    if oid.is_empty() { fail .Refused { why: if base.is_empty() { "${repo.slug()} has no branch to start from yet." } else { "There is no branch “$base” in ${repo.slug()} anymore." } } }
+    let v = mutate_raw(
+        "mutation($$issueId:ID!,$$oid:GitObjectID!,$$name:String){createLinkedBranch(input:{issueId:$$issueId,oid:$$oid,name:$$name}){linkedBranch{id ref{name repository{nameWithOwner}}}}}",
+        "{\"issueId\":${quoted(issue)},\"oid\":${quoted(oid)},\"name\":${quoted(wanted)}}",
+    )?
+    if at(v, "data.createLinkedBranch.linkedBranch") is .Some(node) {
+        let b = read_linked_branch(node)
+        if !b.id.is_empty() && !b.name.is_empty() { return b }
+    }
+    // For a name that is taken, GitHub answers with no branch and no error.
+    fail fail_mutation(v, "GitHub didn't create the branch. There may already be one called “$wanted”.")
+}
+
+/// Takes a branch off an issue. `link` is the `LinkedBranch.id`. The branch itself stays.
+pub fn unlink_branch(issue: str, link: str) needs { GitHub } fails { ApiError } {
+    if issue.trim().is_empty() || link.trim().is_empty() { fail .Refused { why: "Missing branch ID." } }
+    let v = mutate_raw("mutation($$id:ID!){deleteLinkedBranch(input:{linkedBranchId:$$id}){issue{id}}}", "{\"id\":${quoted(link)}}")?
+    if text(v, "data.deleteLinkedBranch.issue.id") == issue { return }
+    fail fail_mutation(v, "GitHub didn't confirm unlinking the branch.")
+}
+
+/// The node ID of the pull request `number`. An issue or a number that nobody has is refused.
+pub fn pull_node_id(repo: RepoId, number: u64) -> str needs { GitHub } fails { ApiError } {
+    if number == 0 { fail .Refused { why: "Choose a pull request." } }
+    let v = ask(graph(repo, "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){pullRequest(number:$number){id}}}")) catch {
+        ApiError.NotFound => fail .Refused { why: "There is no pull request #$number in ${repo.slug()}." }
+        _ => ?
+    }
+    let id = text(v, "data.repository.pullRequest.id").trim()
+    if id.is_empty() {
+        if at(v, "errors") is .Some(errs) && errs.is_array() && errs.len() > 0 {
+            let e = graphql_error(errs)
+            if !(e is .NotFound) { fail e }
+        }
+        fail .Refused { why: "There is no pull request #$number in ${repo.slug()}." }
+    }
+    id
+}
+
+/// Has a pull request close the issue `issue` once it is merged, or not anymore. Both are node IDs. Only a link that someone
+/// made by hand can be taken back (`Thread.by_hand`); GitHub leaves one that the pull request's text makes, without saying so.
+pub fn set_closing_pull(issue: str, pull: str, on: bool) needs { GitHub } fails { ApiError } {
+    if issue.trim().is_empty() { fail .Refused { why: "Missing issue ID." } }
+    if pull.trim().is_empty() { fail .Refused { why: "Missing pull request ID." } }
+    let name = if on { "addCloseIssueReferences" } else { "removeCloseIssueReferences" }
+    let v = mutate_raw("mutation($$issueId:ID!,$$pulls:[ID!]!){$name(input:{issueId:$$issueId,pullRequestIds:$$pulls}){issue{id}}}", "{\"issueId\":${quoted(issue)},\"pulls\":[${quoted(pull)}]}")?
+    if text(v, "data.$name.issue.id") == issue { return }
+    fail fail_mutation(v, if on { "GitHub didn't confirm linking the pull request." } else { "GitHub didn't confirm unlinking the pull request." })
 }
 
 /// Runs a workflow run again: all of it, or only what failed.
