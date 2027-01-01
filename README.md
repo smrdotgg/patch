@@ -50,6 +50,9 @@ unless others are chosen:
 | Zoom out | `⌘ -` or `⌃ -` | `Ctrl -` |
 | Back to 100% | `⌘ 0` or `⌃ 0` | `Ctrl 0` |
 
+The network debugger, on the top bar and in the account's menu, disables every cache and slows requests down to 3G, Slow 4G
+or Fast 4G, as Chrome's DevTools do. Patch always starts with the cache on and no throttling.
+
 Patch opens ready to type. On the start page every key press filters your repositories, `↓` and `↑` choose one, and `Enter`
 opens it. With none chosen, `Enter` searches GitHub, or opens what is typed as `owner/name`. The list comes from the disk
 cache at once, and is refreshed in the background.

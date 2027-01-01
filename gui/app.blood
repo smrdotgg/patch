@@ -27,6 +27,12 @@ pub enum Do {
     SetTheme { mode: ThemeMode }
     /// Choose what is loaded ahead of time, and remember it.
     SetPrefetch { mode: PrefetchMode }
+    /// Bypass and suppress every cache, or use them again, until Patch is closed.
+    SetCacheDisabled { disabled: bool }
+    /// Make requests as slow as over such a connection, until Patch is closed.
+    SetThrottle { mode: patch.ThrottleMode }
+    ToggleThrottleMenu
+    ResetNetworkDebug
     /// Draw everything a step larger or smaller, or at its own size, and remember it.
     ZoomIn
     ZoomOut
@@ -263,13 +269,13 @@ pub enum Do {
 }
 
 @derive(Copy, Eq)
-pub enum Menu { None, Refs, Clone, State, App, Theme, Shortcuts, Assignees, Labels, Reviewers, Milestone, Type, Lock, MergeMethod, CloseReason, Duplicate, Comment, Hide, React, Review, PullCommits, CommitChecks, NotifRepos, NotifReason, RepoType, RepoLanguage, RepoSort }
+pub enum Menu { None, Refs, Clone, State, App, Theme, Network, Shortcuts, Assignees, Labels, Reviewers, Milestone, Type, Lock, MergeMethod, CloseReason, Duplicate, Comment, Hide, React, Review, PullCommits, CommitChecks, NotifRepos, NotifReason, RepoType, RepoLanguage, RepoSort }
 
 @derive(Copy, Eq)
 pub enum Field { GoTo, Ref, File, Search, Title, Pick, DiffFilter, ThreadTitle, MergeTitle }
 
 /// Something only the main loop can do.
-pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, RestoreScroll { offset: f32 }, Reveal { id: ui.Id }, RevealSpan { id: ui.Id, end: ui.Id }, Hold { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, KeepShortcuts { shortcuts: Keymap }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth, AskAgain { url: str } }
+pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, RestoreScroll { offset: f32 }, Reveal { id: ui.Id }, RevealSpan { id: ui.Id, end: ui.Id }, Hold { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, SyncNetworkDebug { cache_disabled: bool, throttle: patch.ThrottleMode }, DropPictures, KeepScale { scale: Scale }, KeepShortcuts { shortcuts: Keymap }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth, AskAgain { url: str } }
 
 /// Where each line of a long text starts, in rows, when lines wrap at `cols` columns. One more
 /// entry than there are lines: the last is the total.
@@ -317,6 +323,11 @@ pub struct App {
     pub scale: Scale
     pub prefetch_mode: PrefetchMode
     pub prefetcher: Prefetcher
+    /// What the network debugger is set to. Nothing remembers it: the next start has the cache and full speed.
+    pub cache_disabled: bool = false
+    pub throttle: patch.ThrottleMode = patch.ThrottleMode.None
+    /// Whether the debugger lists the speeds to choose from.
+    pub throttle_open: bool = false
     pub now: i64
     /// Monotonic milliseconds for cache freshness, GC, retry backoff, and focus cooldown.
     pub now_ms: u64
@@ -357,6 +368,8 @@ pub struct App {
     pub laid: Map<str, Laid>
     pub rows: Map<str, Rows>
     pub pictures: Map<str, Picture>
+    /// How often all of them were dropped. What painters make of an order from before that comes too late.
+    pub pic_gen: u64 = 0
     pub update: patch.UpdateStatus
     /// When the last look for a new version ended, in seconds since 1970. 0 before that.
     pub update_checked: i64
@@ -587,7 +600,7 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.auth_scope_refused = false
     a.prefetcher = Prefetcher.new()
     // These are about the app.
-    if !(a.menu is .App | .Theme | .Shortcuts) { a.menu = .None }
+    if !(a.menu is .App | .Theme | .Network | .Shortcuts) { a.menu = .None }
     a.menu_on = ""
     a.confirm = false
     a.laid.clear()
@@ -658,7 +671,8 @@ pub fn App.page_wants(a: App) -> Vec<patch.Query> {
         qs.push(.Paths { repo: repo.clone(), rev: rev.clone() })
     }
     a.push_review_wants(mut qs)
-    if a.page is .Thread { repo, .. } && a.menu.part() is .Some(_) { qs.push(.IssueMeta { repo: repo.clone() }) }
+    // Without a cache the colors of labels are only there for as long as they are wanted, and saving them needs those.
+    if a.page is .Thread { repo, number, .. } && (a.menu.part() is .Some(_) || a.cache_disabled && a.is_recasting(repo, number)) { qs.push(.IssueMeta { repo: repo.clone() }) }
     if a.page is .Thread { repo, .. } && a.menu == .Duplicate { qs.push(.TicketRefs { repo: repo.clone() }) }
     // The bell on the top bar is on every page.
     if !a.is_signed_out() { qs.push(.Notifications { all: false, participating: false, repo: "", pages: a.notif_page_limit() }) }
@@ -695,7 +709,7 @@ pub fn App.is_finding(a: App) -> bool {
 pub fn App.menu_visible(a: App) -> bool {
     match a.menu {
         .None | .State => false
-        .App | .Theme | .Shortcuts => true
+        .App | .Theme | .Network | .Shortcuts => true
         .Clone => !a.is_signed_out() && a.page is .Code { repo, path: "", .. } && a.store.repo(repo) is .Some(_)
         .Refs => {
             if a.is_signed_out() { return false }
@@ -976,6 +990,7 @@ pub fn App.set_menu(mut a: App, menu: Menu) {
     if a.menu == .Shortcuts && menu != .Shortcuts { a.stop_recording(); a.pad_behind = .None }
     if a.picks.menu != .None && a.picks.menu != menu { a.send_picks() }
     a.menu = menu
+    a.throttle_open = false
     // A text behind it that is no longer drawn can't let go of the selection itself.
     if menu != .None { a.unselect(); a.bar.grab = .None; a.stop_roll(); if a.repo_held { a.leave_repos() } }
 }
@@ -1248,6 +1263,10 @@ pub fn App.act(mut a: App, move act: Do) {
             a.store.clear_prefetch_queue()
             a.chores.push(.KeepPrefetch { mode })
         }
+        .SetCacheDisabled { disabled } => { let mode = a.throttle; a.debug_network(disabled, mode) }
+        .SetThrottle { mode } => { let disabled = a.cache_disabled; a.debug_network(disabled, mode) }
+        .ToggleThrottleMenu => a.throttle_open = a.menu == .Network && !a.throttle_open
+        .ResetNetworkDebug => a.debug_network(false, .None)
         .ZoomIn => a.zoom(a.scale.step(1) ?? a.scale)
         .ZoomOut => a.zoom(a.scale.step(-1) ?? a.scale)
         .ZoomReset => a.zoom(Scale.default())
@@ -1256,6 +1275,16 @@ pub fn App.act(mut a: App, move act: Do) {
         .Refresh => {
             a.visit_epoch += 1
             a.store.refresh(a.page_wants(), a.visit_epoch, a.now_ms)
+            if a.cache_disabled {
+                // Enter would open a repository that isn't listed any more.
+                a.list_repos()
+                // The answers are gone, and so is what was laid out of them.
+                a.unselect()
+                a.laid.clear()
+                a.rows.clear()
+                a.mark_layout_dirty()
+                a.chores.push(.DropPictures)
+            }
             // The token GitHub refused would only be refused again.
             if !a.auth_pinned.is_empty() && a.auth_token_refused { a.chores.push(.RefreshAuth) }
         }

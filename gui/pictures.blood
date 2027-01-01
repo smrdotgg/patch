@@ -8,6 +8,8 @@ pub struct Art {
     pub url: str = ""
     /// The `account_gen` of the store it was asked for in.
     pub gen: u64 = 0
+    /// The `App.pic_gen` it was asked for at.
+    pub pic_gen: u64 = 0
     pub w: u32 = 0
     pub h: u32 = 0
     pub pw: u32 = 0
@@ -21,44 +23,56 @@ pub struct Art {
     pub gif: Option<Gif> = .None
 }
 
-/// A picture for a painter to make: the one at `url`, or with `svg` a drawing of that text. `gen` is as in `Art`.
-pub struct Order { pub url: str, pub gen: u64, pub svg: Option<str> = .None }
+/// A picture for a painter to make: the one at `url`, or with `svg` a drawing of that text. `gen` and `pic_gen` are as in `Art`.
+pub struct Order { pub url: str, pub gen: u64, pub pic_gen: u64 = 0, pub svg: Option<str> = .None }
 
 /// The largest side kept, in pixels.
 priv const MOST: u32 = 1400
 
 /// One worker; `dir` is where it keeps avatars. Unless `animate`, everything stands still. An address that can't be shown comes back empty, so it isn't asked for again.
 pub fn paint_worker(dir: str, animate: bool, jobs: std.sync.Channel<Order>, out: std.sync.Channel<Art>) needs { patch.GitHub, std.sys.Fs, std.sys.Clock } {
-    while (try jobs.recv()).ok() is .Some(job) {
-        let Order { url, gen, svg } = move job
-        let art = Art { url: url.clone(), gen }
-        if svg is .Some(text) {
-            if still(std.bytes.of_str(text)) is .Some(got) { art = Art { url, gen, ..got } }
-            let _ = out.send(move art)
-            continue
-        }
-        if url.starts_with(EMOJI) {
-            if emoji_art(url[EMOJI.len()..url.len()].clone()) is .Some(got) { art = Art { url, gen, ..got } }
-            let _ = out.send(move art)
-            continue
-        }
-        // Avatars are on every page and rarely change, so they are kept for a week.
-        let kept = if url.starts_with(AVATARS) { std.path.join(dir, file_name(url[AVATARS.len()..url.len()].clone())) } else { "" }
-        if !kept.is_empty() && fresh(kept) && (try std.sys.Fs.read(kept)) is .Ok(bytes) && still(bytes) is .Some(got) {
-            let _ = out.send(Art { url, gen, ..got })
-            continue
-        }
-        let q = patch.Query.Picture { url: sized(url) }
-        let result: Result<patch.Answer, patch.ApiError> = try q.run()
-        if result is .Ok(.Picture { bytes }) {
-            // GitHub's own pages don't animate avatars.
-            if decode(bytes, animate && kept.is_empty()) is .Some(got) {
-                if !kept.is_empty() { let _ = try std.sys.Fs.write(kept, bytes) }
-                art = Art { url, gen, ..got }
-            }
-        }
-        let _ = out.send(move art)
-    }
+    let net = patch.NetworkDebug.new()
+    defer patch.NetworkDebug.release(move net)
+    while (try jobs.recv()).ok() is .Some(job) { let _ = out.send(Art { url: job.url.clone(), gen: job.gen, pic_gen: job.pic_gen, ..paint_order(dir, animate, net, job) }) }
+}
+
+/// The same over the connection that `net` pretends to have, neither reading nor keeping avatars while that
+/// has the cache disabled. Requests go out as the account that they are for or not at all: see `patch.GitHub.Pinned`.
+pub fn paint_worker_debug(dir: str, animate: bool, net: patch.NetworkDebug, auth: patch.AuthOverride, own: patch.AuthOverride, jobs: std.sync.Channel<Order>, out: std.sync.Channel<Art>) needs { patch.GitHub, std.sys.Fs, std.sys.Clock } {
+    while (try jobs.recv()).ok() is .Some(job) { let _ = out.send(Art { url: job.url.clone(), gen: job.gen, pic_gen: job.pic_gen, ..paint_pinned(dir, animate, net, auth, own, job) }) }
+}
+
+// The account is looked at after the wait, so it is the layer underneath.
+priv fn paint_pinned(dir: str, animate: bool, net: patch.NetworkDebug, auth: patch.AuthOverride, own: patch.AuthOverride, job: Order) -> Art needs { patch.GitHub, std.sys.Fs, std.sys.Clock } {
+    provide { patch.GitHub.Pinned(auth, own, job.gen) } { paint_throttled(dir, animate, net, job) }
+}
+
+priv fn paint_throttled(dir: str, animate: bool, net: patch.NetworkDebug, job: Order) -> Art needs { patch.GitHub, std.sys.Fs, std.sys.Clock } {
+    provide { patch.GitHub.Throttled(net) } { paint_order(dir, animate, net, job) }
+}
+
+/// The picture itself, or an empty one. What it was ordered as is for the worker to say.
+priv fn paint_order(dir: str, animate: bool, net: patch.NetworkDebug, job: Order) -> Art needs { patch.GitHub, std.sys.Fs, std.sys.Clock } {
+    let url = job.url
+    if job.svg is .Some(text) { return still(std.bytes.of_str(text)) ?? Art {} }
+    if url.starts_with(EMOJI) { return emoji_art(url[EMOJI.len()..url.len()].clone()) ?? Art {} }
+    // Avatars are on every page and rarely change, so they are kept for a week.
+    let kept = if url.starts_with(AVATARS) { std.path.join(dir, file_name(url[AVATARS.len()..url.len()].clone())) } else { "" }
+    if !kept.is_empty() && !net.cache_disabled() && fresh(kept) && (try std.sys.Fs.read(kept)) is .Ok(bytes) && still(bytes) is .Some(got) { return got }
+    let q = patch.Query.Picture { url: sized(url) }
+    let result: Result<patch.Answer, patch.ApiError> = try q.run()
+    let .Ok(.Picture { bytes }) = result else { return Art {} }
+    // GitHub's own pages don't animate avatars.
+    let .Some(got) = decode(bytes, animate && kept.is_empty()) else { return Art {} }
+    if !kept.is_empty() && !net.cache_disabled() { let _ = try std.sys.Fs.write(kept, bytes) }
+    got
+}
+
+/// Whether a picture that a painter made can show. Not one for another account, which may see more pictures
+/// than this one or fewer. Nor one from before the pictures were dropped: what has been asked for since
+/// under the same address may have changed, or be on its way. Nor one that is here already.
+pub fn App.takes(a: App, asked: Set<str>, x: Art) -> bool {
+    x.gen == a.store.account_gen && x.pic_gen == a.pic_gen && asked.contains(x.url) && !a.pictures.contains(x.url)
 }
 
 priv const AVATARS: str = "https://avatars.githubusercontent.com/"
