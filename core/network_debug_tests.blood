@@ -1,0 +1,339 @@
+/// The network debugger's settings, its throttling, and a store and workers whose cache is disabled.
+namespace patch.network_debug_tests
+
+const MODES: [patch.ThrottleMode; 4] = [patch.ThrottleMode.None, .Slow3G, .Slow4G, .Fast4G]
+
+fn nanos(ms: u64) -> u64 { ms * 1_000_000 }
+
+/// A clock that only moves when somebody sleeps or says so. Once it is at `at_ms`, it chooses `to` in the debugger.
+struct Time { ns: u64 = 0, sleeps: u64 = 0, longest: u64 = 0 }
+
+layer Hands(time: std.sync.Shared<std.sync.Mutex<Time>>, net: patch.NetworkDebug, at_ms: u64, to: patch.ThrottleMode): std.sys.Clock {
+    fn now() -> u64 { time.with_mutex { mut t => t.ns } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        let now = time.with_mutex { mut t => t.ns += d.ns.to_u64(); t.sleeps += 1; t.longest = std.num.max(t.longest, d.ns.to_u64()); t.ns }
+        if now >= nanos(at_ms) { net.set_throttle(to) }
+    }
+}
+
+/// GitHub that takes `took_ms` to answer with `size` bytes, or to fail when that is 0.
+layer Hub(time: std.sync.Shared<std.sync.Mutex<Time>>, took_ms: u64, size: u64): patch.GitHub {
+    fn send(_r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        time.with_mutex { mut t => t.ns += nanos(took_ms) }
+        if size == 0 { fail .Offline }
+        [0u8 for _ in 0..size]
+    }
+}
+
+struct Trip { mode: patch.ThrottleMode, took_ms: u64 = 0, size: u64 = 1, body: u64 = 0, at_ms: u64 = 1_000_000_000, to: patch.ThrottleMode = patch.ThrottleMode.None }
+
+fn post(net: patch.NetworkDebug, body: str) -> Result<Vec<u8>, patch.ApiError> needs { patch.GitHub, std.sys.Clock } {
+    provide { patch.GitHub.Throttled(net) } { try patch.GitHub.send(.Post { path: "", body: body.clone(), accept: "" }) }
+}
+
+/// Sends one request, and says how long it took, how often it slept, its longest sleep, and whether it was answered whole.
+fn Trip.run(x: Trip) -> (u64, u64, u64, bool) {
+    let net = patch.NetworkDebug.new()
+    net.set_throttle(x.mode)
+    let time = std.sync.Shared.new_mutex<Time>(Time {})
+    let body = ""
+    for _ in 0..x.body { body.push("x") }
+    let got: Result<Vec<u8>, patch.ApiError> = provide { Hub(time, x.took_ms, x.size), Hands(time, net, x.at_ms, x.to) } {
+        post(net, body)
+    }
+    let is_whole = got is .Ok(b) && b.len() == x.size
+    let out = time.with_mutex { mut t => (t.ns / 1_000_000, t.sleeps, t.longest / 1_000_000, is_whole) }
+    std.sync.Shared.release_mutex<Time>(move time)
+    patch.NetworkDebug.release(move net)
+    out
+}
+
+test "the debugger starts with the cache on at full speed, and every handle sees what one sets" {
+    let net = patch.NetworkDebug.new()
+    defer patch.NetworkDebug.release(move net)
+    assert !net.cache_disabled() && net.throttle() == .None && !net.is_active()
+    let other = net.share()
+    defer patch.NetworkDebug.release(move other)
+    other.set_cache_disabled(true)
+    assert net.cache_disabled() && net.is_active()
+    other.set_cache_disabled(false)
+    assert !net.is_active()
+    for mode in MODES {
+        net.set_throttle(mode)
+        assert other.throttle() == mode && other.is_active() == (mode != .None) && !other.cache_disabled()
+    }
+    net.set_cache_disabled(true)
+    other.reset()
+    assert !net.cache_disabled() && net.throttle() == .None && !net.is_active()
+    // From another thread.
+    provide { std.tasks.PoolTasks } {
+        scope { let t = fork { other.set_throttle(.Slow4G); other.set_cache_disabled(true) }; let _ = t.join() }
+    }
+    assert net.throttle() == .Slow4G && net.cache_disabled()
+}
+
+test "the speeds are those of Chrome's DevTools" {
+    assert patch.ThrottleMode.all() == [patch.ThrottleMode.None, .Slow3G, .Slow4G, .Fast4G]
+    assert [m.label() for m in MODES] == ["No throttling", "3G", "Slow 4G", "Fast 4G"]
+    assert [m.spec_label() for m in MODES] == ["", "400 Kbps · 2s", "1.6 Mbps · 560ms", "9 Mbps · 150ms"]
+    assert [m.latency_ms() for m in MODES] == [0u64, 2_000, 560, 150]
+    assert [m.download_bps() for m in MODES] == [0u64, 50_000, 200_000, 1_125_000]
+    assert [m.upload_bps() for m in MODES] == [0u64, 50_000, 93_750, 187_500]
+}
+
+test "bytes take as long as the connection needs for them, rounded up" {
+    assert patch.transfer_ms(1_000_000, 0) == 0 && patch.transfer_ms(0, 50_000) == 0
+    assert patch.transfer_ms(50_000, 50_000) == 1_000 && patch.transfer_ms(1, 50_000) == 1 && patch.transfer_ms(51, 50_000) == 2
+    assert patch.transfer_ms(2_200_000, patch.ThrottleMode.Slow3G.download_bps()) == 44_000
+}
+
+test "a request is as large as what it says" {
+    assert patch.request_bytes(.Graph { query: "abc", vars: [("k", "value"), ("n", "1")] }) == 11
+    assert patch.request_bytes(.Rest { path: "user", accept: "x", head: true }) == 4
+    assert patch.request_bytes(.Post { path: "ab", body: "cde", accept: "" }) == 5 && patch.request_bytes(.Patch { path: "ab", body: "cde", accept: "" }) == 5
+    assert patch.request_bytes(.Put { path: "ab", body: "cde", accept: "" }) == 5 && patch.request_bytes(.Delete { path: "ab", accept: "" }) == 2
+    assert patch.request_bytes(.Upload { url: "ab", content_type: "image/png", bytes: [1u8, 2, 3, 4] }) == 6
+}
+
+test "without throttling a request goes straight through" {
+    assert Trip { mode: .None, took_ms: 30, size: 500_000, body: 1_000 }.run() == (30, 0, 0, true)
+    assert Trip { mode: .None, took_ms: 30, size: 0 }.run() == (30, 0, 0, false)
+}
+
+test "a throttled request waits for the latency, its upload and its download, in short pieces" {
+    // 2 s, 20 ms for 1,000 bytes up, and 1 s for 50,000 down.
+    let (ms, _, longest, whole) = Trip { mode: .Slow3G, size: 50_000, body: 1_000 }.run()
+    assert ms == 3_020 && longest == patch.THROTTLE_SLICE_MS && whole
+    let (ms, _, _, _) = Trip { mode: .Slow4G, size: 200_000 }.run()
+    assert ms == 1_560
+    let (ms, _, _, _) = Trip { mode: .Fast4G, size: 1_125_000 }.run()
+    assert ms == 1_150
+    // How long GitHub took counts towards the download, and can be more than all of it.
+    let (ms, _, _, _) = Trip { mode: .Slow3G, took_ms: 400, size: 50_000 }.run()
+    assert ms == 3_000
+    let (ms, _, _, _) = Trip { mode: .Slow3G, took_ms: 5_000, size: 50_000 }.run()
+    assert ms == 7_000
+    // There is nothing to download from a failure.
+    let (ms, _, _, whole) = Trip { mode: .Slow3G, took_ms: 10, size: 0 }.run()
+    assert ms == 2_010 && !whole
+}
+
+test "a request that waits hears of another speed at once" {
+    // In the latency, and in what would be a 44 s download.
+    let (ms, _, _, whole) = Trip { mode: .Slow3G, size: 2_200_000, at_ms: 500, to: .None }.run()
+    assert ms == 500 && whole
+    let (ms, _, _, whole) = Trip { mode: .Slow3G, size: 2_200_000, at_ms: 5_000, to: .None }.run()
+    assert ms == 5_000 && whole
+    // What has passed counts towards the faster one: 2.2 MB take it 1,956 ms, and 1 s of that is over.
+    let (ms, _, _, whole) = Trip { mode: .Slow3G, size: 2_200_000, at_ms: 3_000, to: .Fast4G }.run()
+    assert ms == 2_000 + 1_956 && whole
+    // More than it takes has passed already.
+    let (ms, _, _, _) = Trip { mode: .Slow3G, size: 2_200_000, at_ms: 30_000, to: .Fast4G }.run()
+    assert ms == 30_000
+}
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+fn me() -> patch.Answer { .Me { me: patch.Actor { login: "mona", avatar: "" } } }
+fn dir(path: str) -> patch.Query { .Dir { repo: repo(), rev: "", path: path.clone() } }
+fn entries(name: str) -> patch.Answer { .Dir { entries: [patch.TreeEntry { name: name.clone(), path: name.clone(), kind: .File, size: 1 }], newest: .None, all: 0 } }
+fn answer(q: patch.Query) -> patch.Answer { if q is .Me { me() } else if q is .Dir { path, .. } { entries(path) } else { .Repos { repos: [] } } }
+
+fn keys(qs: Vec<patch.Query>) -> Vec<str> { [q.key() for q in qs] }
+
+fn saved(file: str) -> Option<patch.DiskSaved> { .Some(patch.DiskSaved { file: file.clone(), size: 1, wall_ms: 1 }) }
+
+/// Answers all that was asked, and says what that was.
+fn serve(mut s: patch.Store, now_ms: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for q in move s.take_jobs() {
+        out.push(q.key())
+        s.land(patch.Landed { key: q.key(), result: .Ok(answer(q)) }, now_ms)
+    }
+    out
+}
+
+test "with the cache disabled every visit asks for everything again" {
+    let s = patch.Store.new()
+    assert !s.cache_disabled
+    s.sync([.Me, dir("x")], 1, 1_000)
+    assert serve(mut s, 1_000).len() == 2
+    s.set_cache_disabled(true)
+    // What is on screen stays, and isn't asked for again by itself.
+    assert s.cache_disabled && s.look(.Me) is .Some(_) && s.look(dir("x")) is .Some(_)
+    s.sync([.Me, dir("x")], 1, 1_010)
+    assert s.take_jobs().len() == 0
+    // `.Me` would be fresh for a minute.
+    s.sync([.Me, dir("y")], 2, 1_020)
+    assert s.look(.Me) is .Some(_) && s.look(dir("x")) is .None && s.look(dir("y")) is .None
+    assert serve(mut s, 1_030) == [patch.Query.Me.key(), dir("y").key()]
+    // Back again, there is nothing to show until GitHub answers.
+    s.sync([.Me, dir("x")], 3, 1_040)
+    assert s.look(dir("x")) is .None && s.look(dir("y")) is .None && s.is_loading(dir("x"))
+    assert serve(mut s, 1_050) == [patch.Query.Me.key(), dir("x").key()] && s.flying == 0
+    assert s.next_gc_ms() is .None
+}
+
+test "disabling the cache lets go at once of what isn't on screen" {
+    let s = patch.Store.new()
+    s.sync([.Me, dir("x"), dir("y")], 1, 1_000)
+    let _ = serve(mut s, 1_000)
+    s.sync([.Me, dir("y"), dir("z")], 2, 2_000)
+    assert s.look(dir("x")) is .Some(_)
+    s.set_cache_disabled(true)
+    assert s.look(dir("x")) is .None && !s.has_cached(dir("x").key(), 2_000) && s.look(dir("y")) is .Some(_)
+    // What is on its way still lands, for the page that waits for it.
+    assert s.flying == 2 && serve(mut s, 2_010).len() == 2 && s.flying == 0 && s.look(dir("z")) is .Some(_)
+}
+
+test "what comes for a page that was left is thrown away with its file" {
+    let s = patch.Store.new()
+    s.set_cache_disabled(true)
+    s.sync([.Me, dir("x")], 1, 1_000)
+    let _ = s.take_jobs()
+    s.sync([.Me], 2, 1_010)
+    assert s.flying == 2
+    s.land(patch.Landed { key: dir("x").key(), result: .Ok(entries("x")), disk: saved("x.bin") }, 1_020)
+    assert s.look(dir("x")) is .None && s.flying == 1 && s.next_gc_ms() is .None
+    assert s.take_disk_saves().len() == 0 && s.take_disk_delete_files() == ["x.bin"]
+    // Left and wanted again while it is on its way, it is asked for once.
+    s.sync([.Me, dir("y")], 3, 1_030)
+    s.sync([.Me], 4, 1_040)
+    s.sync([.Me, dir("y")], 5, 1_050)
+    assert keys(s.take_jobs()) == [dir("y").key()]
+    s.land(patch.Landed { key: dir("y").key(), result: .Ok(entries("y")) }, 1_060)
+    assert s.look(dir("y")) is .Some(_)
+}
+
+test "within one visit an answer stays although nothing uses it for a while" {
+    // A longer list that loads in the place of a shorter one shows that until then, and a page that is
+    // refreshed wants the second half of its questions only once the first is answered.
+    let s = patch.Store.new()
+    s.set_cache_disabled(true)
+    s.sync([.Me, dir("x")], 1, 1_000)
+    let _ = s.take_jobs()
+    s.sync([.Me], 1, 1_010)
+    s.land(patch.Landed { key: dir("x").key(), result: .Ok(entries("x")) }, 1_020)
+    s.sync([.Me, dir("x")], 1, 1_030)
+    assert s.look(dir("x")) is .Some(_) && s.take_jobs().len() == 0
+    s.sync([.Me], 1, 1_040)
+    assert s.look(dir("x")) is .Some(_)
+    // And no longer, also when the next visit wants just that.
+    s.sync([.Me, dir("x")], 2, 1_050)
+    assert s.look(dir("x")) is .None && keys(s.take_jobs()) == [dir("x").key()]
+}
+
+test "a disabled cache neither reads the disk nor writes there" {
+    let s = patch.Store.new()
+    s.seed_disk([("me", 100_000), (dir("x").key(), 100_000)], 1_000, 100_000)
+    s.sync([.Me], 1, 1_000)
+    assert keys(s.take_disk_loads()) == ["me"]
+    s.sync([.Me, dir("x")], 2, 1_000)
+    s.set_cache_disabled(true)
+    assert s.take_disk_loads().len() == 0 && !s.hydrate(dir("x"), entries("x"), 2, 1_000) && s.look(dir("x")) is .None
+    s.sync([.Me, dir("x")], 3, 1_010)
+    assert s.take_disk_loads().len() == 0 && s.take_jobs().len() == 2
+    s.land(patch.Landed { key: dir("x").key(), result: .Ok(entries("new")), disk: saved("new.bin") }, 1_020)
+    // The file from before is out of date by now.
+    assert s.look(dir("x")) is .Some(_) && s.take_disk_saves().len() == 0
+    assert s.take_disk_delete_files() == ["new.bin"] && s.take_disk_deletes() == [dir("x").key()] && !s.has_disk(dir("x").key(), 1_020)
+}
+
+test "disabling the cache takes back what was about to be written" {
+    let s = patch.Store.new()
+    s.sync([dir("x")], 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: dir("x").key(), result: .Ok(entries("x")), disk: saved("x.bin") }, 1_000)
+    s.set_cache_disabled(true)
+    assert s.take_disk_saves().len() == 0 && s.take_disk_delete_files() == ["x.bin"] && s.take_disk_deletes() == [dir("x").key()]
+}
+
+test "a refresh without a cache clears the page and keeps who is signed in" {
+    let s = patch.Store.new()
+    let qs: Vec<patch.Query> = [.Me, dir("x")]
+    s.sync(qs.clone(), 1, 1_000)
+    let _ = serve(mut s, 1_000)
+    // With the cache on, all of it stays meanwhile.
+    s.refresh(qs.clone(), 2, 1_010)
+    assert s.look(.Me) is .Some(_) && s.look(dir("x")) is .Some(_) && serve(mut s, 1_020).len() == 2
+    s.set_cache_disabled(true)
+    s.refresh(qs.clone(), 3, 1_030)
+    assert s.look(.Me) is .Some(.Me { me }) && me.login == "mona" && s.is_loading(.Me)
+    assert s.look(dir("x")) is .None && s.is_loading(dir("x")) && s.error(dir("x")) is .None
+    assert serve(mut s, 1_040) == [patch.Query.Me.key(), dir("x").key()] && s.look(dir("x")) is .Some(_) && s.flying == 0
+    // A failure shows, as there is nothing else to.
+    s.refresh(qs, 4, 1_050)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: dir("x").key(), result: .Err(.NotFound) }, 1_060)
+    assert s.error(dir("x")) is .Some(.NotFound)
+}
+
+test "nothing is prefetched without a cache to keep it in" {
+    let s = patch.Store.new()
+    s.sync([.Me], 1, 1_000)
+    let _ = serve(mut s, 1_000)
+    s.prefetch([dir("x")], 1_000)
+    let out = s.take_prefetch_jobs(1_000)
+    assert keys(out) == [dir("x").key()]
+    s.prefetch([dir("y")], 1_000)
+    s.set_cache_disabled(true)
+    assert s.take_prefetch_jobs(1_000).len() == 0
+    s.prefetch([dir("z")], 1_000)
+    assert s.prefetch_eligible([dir("z")], 1_000).len() == 0 && s.prefetch_cost([dir("z")], 1_000) == 0 && s.prefetch_room() == patch.MAX_PREFETCH_QUEUE
+    // The one that was out already comes to nothing.
+    s.land(patch.Landed { key: dir("x").key(), result: .Ok(entries("x")), disk: saved("x.bin") }, 1_010)
+    assert s.look(dir("x")) is .None && s.prefetch_flying == 0 && s.take_disk_delete_files() == ["x.bin"]
+    s.set_cache_disabled(false)
+    assert s.take_prefetch_jobs(1_020).len() == 0
+    s.prefetch([dir("z")], 1_020)
+    assert keys(s.take_prefetch_jobs(1_020)) == [dir("z").key()]
+}
+
+test "the cache works as before once it is enabled again" {
+    let s = patch.Store.new()
+    s.set_cache_disabled(true)
+    s.sync([.Me, dir("x")], 1, 1_000)
+    let _ = serve(mut s, 1_000)
+    s.set_cache_disabled(false)
+    // `.Me` is fresh again, and what the view leaves stays.
+    s.sync([.Me, dir("y")], 2, 1_010)
+    assert keys(s.take_jobs()) == [dir("y").key()] && s.look(dir("x")) is .Some(_)
+    s.land(patch.Landed { key: dir("y").key(), result: .Ok(entries("y")), disk: saved("y.bin") }, 1_020)
+    assert s.take_disk_saves().len() == 1
+    // What is on disk was only passed over.
+    s.sync([.Me], 3, 1_030)
+    s.set_cache_disabled(true)
+    assert s.look(dir("y")) is .None && s.take_disk_deletes().len() == 0
+    s.set_cache_disabled(false)
+    s.sync([.Me, dir("y")], 4, 1_040)
+    assert keys(s.take_disk_loads()) == [dir("y").key()] && s.hydrate(dir("y"), entries("y"), 4, 1_040) && s.look(dir("y")) is .Some(_)
+    // Another account doesn't turn it on or off.
+    s.set_cache_disabled(true)
+    s.reset_for_account_switch(.None, 1_050)
+    assert s.cache_disabled
+}
+
+layer Mona(): patch.GitHub { fn send(_r: patch.Request) -> Vec<u8> fails { patch.ApiError } { std.bytes.of_str("{\"login\":\"mona\",\"avatar_url\":\"\"}") } }
+
+test "a worker writes no file while the cache is disabled" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, Mona() } {
+        let folder = "/cache/worker"
+        let _ = patch.DiskCache.open(folder, patch.wall_now_ms())
+        let net = patch.NetworkDebug.new()
+        defer patch.NetworkDebug.release(move net)
+        for disabled in [true, false] {
+            net.set_cache_disabled(disabled)
+            let jobs = std.sync.Channel.new<(patch.Query, u64)>(1)
+            let out = std.sync.Channel.new<patch.Landed>(1)
+            let _ = jobs.try_send((.Me, 7))
+            jobs.close()
+            patch.work_cached_debug(folder, net, jobs, out) { => {} }
+            std.sync.Channel.release(move jobs)
+            let landed = std.sync.Channel.into_vec(move out)
+            assert landed.len() == 1 && landed[0].gen == 7 && landed[0].result is .Ok(.Me { .. }) && (landed[0].disk is .None) == disabled
+            let files = (try std.sys.Fs.list(folder)).ok() ?? []
+            assert files.any({ f => f.name.ends_with(".bin") }) == !disabled
+        }
+    }
+}

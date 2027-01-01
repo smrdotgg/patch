@@ -1,0 +1,158 @@
+/// What the network debugger changes about requests: whether anything cached counts, and how slow the
+/// connection pretends to be.
+///
+/// The window sets both, and every worker reads them as it goes. They are only ever in memory, so that
+/// Patch always starts with its cache on and at full speed.
+namespace patch
+
+/// A connection to pretend to have, as in Chrome's DevTools.
+@derive(Copy, Eq, Show)
+pub enum ThrottleMode { None, Slow3G, Slow4G, Fast4G }
+
+/// All of them, in the order of the menu.
+pub fn ThrottleMode.all() -> Vec<ThrottleMode> { [.None, .Slow3G, .Slow4G, .Fast4G] }
+
+pub fn ThrottleMode.label(m: ThrottleMode) -> str {
+    match m {
+        .None => "No throttling"
+        .Slow3G => "3G"
+        .Slow4G => "Slow 4G"
+        .Fast4G => "Fast 4G"
+    }
+}
+
+/// How fast it is, for beside its name. Empty for no throttling.
+pub fn ThrottleMode.spec_label(m: ThrottleMode) -> str {
+    match m {
+        .None => ""
+        .Slow3G => "400 Kbps · 2s"
+        .Slow4G => "1.6 Mbps · 560ms"
+        .Fast4G => "9 Mbps · 150ms"
+    }
+}
+
+/// How long a request waits before anything of it moves.
+pub fn ThrottleMode.latency_ms(m: ThrottleMode) -> u64 {
+    match m {
+        .None => 0
+        .Slow3G => 2_000
+        .Slow4G => 560
+        .Fast4G => 150
+    }
+}
+
+/// Bytes a second from GitHub, or 0 for as many as there are.
+pub fn ThrottleMode.download_bps(m: ThrottleMode) -> u64 {
+    match m {
+        .None => 0
+        .Slow3G => 50_000
+        .Slow4G => 200_000
+        .Fast4G => 1_125_000
+    }
+}
+
+/// Bytes a second to GitHub, or 0 for as many as there are.
+pub fn ThrottleMode.upload_bps(m: ThrottleMode) -> u64 {
+    match m {
+        .None => 0
+        .Slow3G => 50_000
+        .Slow4G => 93_750
+        .Fast4G => 187_500
+    }
+}
+
+/// How long `bytes` take at `bps` bytes a second, rounded up. No time at all without a limit.
+pub fn transfer_ms(bytes: u64, bps: u64) -> u64 {
+    if bps == 0 { 0 } else { (bytes * 1_000 + bps - 1) / bps }
+}
+
+/// About how much of a request goes over the network: what it says, without headers.
+pub fn request_bytes(r: Request) -> u64 {
+    match r {
+        .Graph { query, vars } => {
+            let n = query.len()
+            for v in vars { n += v.0.len() + v.1.len() }
+            n
+        }
+        .Rest { path, .. } => path.len()
+        .Post { path, body, .. } | .Patch { path, body, .. } | .Put { path, body, .. } | .Delete { path, body, .. } => path.len() + body.len()
+        .Upload { url, bytes, .. } => url.len() + bytes.len()
+    }
+}
+
+priv struct NetworkDebugState {
+    cache_disabled: bool = false
+    throttle: ThrottleMode = ThrottleMode.None
+}
+
+/// The debugger's settings, shared between the window and its workers.
+pub struct NetworkDebug {
+    priv state: std.sync.Shared<std.sync.Mutex<NetworkDebugState>>
+}
+
+/// With the cache on and no throttling.
+pub fn NetworkDebug.new() -> NetworkDebug {
+    NetworkDebug { state: std.sync.Shared.new_mutex<NetworkDebugState>(NetworkDebugState {}) }
+}
+
+/// Returns another handle on the same settings.
+pub fn NetworkDebug.share(d: NetworkDebug) -> NetworkDebug { NetworkDebug { state: d.state.share() } }
+
+/// Releases this handle; frees the underlying lock when the last handle is released.
+pub fn NetworkDebug.release(move d: NetworkDebug) {
+    let NetworkDebug { state } = move d
+    std.sync.Shared.release_mutex<NetworkDebugState>(move state)
+}
+
+pub fn NetworkDebug.set_cache_disabled(d: NetworkDebug, disabled: bool) { d.state.with_mutex { mut s => s.cache_disabled = disabled } }
+
+pub fn NetworkDebug.cache_disabled(d: NetworkDebug) -> bool { d.state.with_mutex { mut s => s.cache_disabled } }
+
+pub fn NetworkDebug.set_throttle(d: NetworkDebug, mode: ThrottleMode) { d.state.with_mutex { mut s => s.throttle = mode } }
+
+pub fn NetworkDebug.throttle(d: NetworkDebug) -> ThrottleMode { d.state.with_mutex { mut s => s.throttle } }
+
+/// Back to how Patch starts.
+pub fn NetworkDebug.reset(d: NetworkDebug) {
+    d.state.with_mutex { mut s =>
+        s.cache_disabled = false
+        s.throttle = .None
+    }
+}
+
+/// Whether anything is as it isn't at the start.
+pub fn NetworkDebug.is_active(d: NetworkDebug) -> bool { d.state.with_mutex { mut s => s.cache_disabled || s.throttle != .None } }
+
+/// A wait is cut into pieces this long, to hear of another choice in the meantime.
+pub const THROTTLE_SLICE_MS: u64 = 50
+
+/// Waits as long as `wait_ms` says for the mode that is chosen. What has passed counts when that
+/// changes, so a faster one ends the wait sooner and `.None` ends it at once.
+priv fn hold_back(debug: NetworkDebug, wait_ms: ThrottleMode -> u64 from { wait_ms }) needs { std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    loop {
+        let mode = debug.throttle()
+        if mode == .None { return }
+        let passed = std.u64.saturating_sub(std.sys.Clock.now(), from)
+        let left = std.u64.saturating_sub(wait_ms(mode) * 1_000_000, passed)
+        if left == 0 { return }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(left, THROTTLE_SLICE_MS * 1_000_000)))
+    }
+}
+
+/// Makes the `GitHub` underneath as slow as `debug` says. Each request is slowed by itself: several at a
+/// time don't share the bandwidth.
+pub layer GitHub.Throttled(debug: NetworkDebug): GitHub needs { GitHub, std.sys.Clock } {
+    fn send(r: Request) -> Vec<u8> fails { ApiError } {
+        if debug.throttle() == .None { return GitHub.send(r)? }
+        let up = request_bytes(r)
+        hold_back(debug) { mode => mode.latency_ms() + transfer_ms(up, mode.upload_bps()) }
+        let from = std.sys.Clock.now()
+        let bytes = GitHub.send(r)?
+        // The real download was part of this.
+        let actual_ms = std.u64.saturating_sub(std.sys.Clock.now(), from) / 1_000_000
+        let down = bytes.len()
+        hold_back(debug) { mode => std.u64.saturating_sub(transfer_ms(down, mode.download_bps()), actual_ms) }
+        bytes
+    }
+}
