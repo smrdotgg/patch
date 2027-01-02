@@ -312,16 +312,18 @@ pub enum Do {
     Bulk { act: BulkAct }
     /// Change something in a repository's settings.
     Settings { act: SettingsAct }
+    /// Something about a project, or a list of them.
+    Project { act: ProjectAct }
 }
 
 @derive(Copy, Eq)
-pub enum Menu { None, Refs, Clone, PullCode, State, App, Theme, Network, Shortcuts, Assignees, Labels, Reviewers, Milestone, Type, Status, StatusDuplicate, Relate { kind: patch.RelationKind }, LinkPull, BranchBase, Lock, MergeMethod, CloseReason, Duplicate, Comment, Hide, React, Review, PullCommits, CommitChecks, DiffSettings, FileTree, CheckCommits, EditBase, PullBaseRepo, PullBase, PullHeadRepo, PullHead, PullKind, NotifRepos, NotifReason, RepoType, RepoLanguage, RepoSort, Year, List { part: ListMenu }, Choice { part: u64 }, Setting { field: SettingField } }
+pub enum Menu { None, Refs, Clone, PullCode, State, App, Theme, Network, Shortcuts, Assignees, Labels, Reviewers, Milestone, Type, Status, StatusDuplicate, Relate { kind: patch.RelationKind }, LinkPull, BranchBase, Lock, MergeMethod, CloseReason, Duplicate, Comment, Hide, React, Review, PullCommits, CommitChecks, DiffSettings, FileTree, CheckCommits, EditBase, PullBaseRepo, PullBase, PullHeadRepo, PullHead, PullKind, NotifRepos, NotifReason, RepoType, RepoLanguage, RepoSort, Year, List { part: ListMenu }, Choice { part: u64 }, Setting { field: SettingField }, Project { part: ProjectMenu } }
 
 /// Whether a menu is a list of the repository's issues to pick one from, or of its pull requests.
 pub fn Menu.picks_issue(m: Menu) -> bool { m is .Duplicate | .StatusDuplicate | .Relate { .. } | .LinkPull }
 
 @derive(Copy, Eq)
-pub enum Field { GoTo, Ref, File, Search, Title, Pick, DiffFilter, ThreadTitle, MergeTitle, PullTitle, LogFind, SubIssueTitle, BranchName, SuggestTitle, SuggestAbout, Answer { i: u64 }, Setting { field: SettingField } }
+pub enum Field { GoTo, Ref, File, Search, Title, Pick, DiffFilter, ThreadTitle, MergeTitle, PullTitle, LogFind, SubIssueTitle, BranchName, SuggestTitle, SuggestAbout, Answer { i: u64 }, Setting { field: SettingField }, Project { part: ProjectInput } }
 
 /// Something only the main loop can do.
 pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, RestoreScroll { offset: f32 }, Reveal { id: ui.Id }, RevealSpan { id: ui.Id, end: ui.Id }, Hold { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, SyncNetworkDebug { cache_disabled: bool, throttle: patch.ThrottleMode }, DropPictures, KeepScale { scale: Scale }, KeepShortcuts { shortcuts: Keymap }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth, AskAgain { url: str } }
@@ -585,6 +587,8 @@ pub struct App {
     /// What is selected in a list of issues or pull requests.
     pub bulk: Bulk = Bulk {}
     pub settings: SettingsForm = SettingsForm {}
+    /// What is open and on its way of GitHub Projects.
+    pub projects: Projects = Projects {}
     /// The errand that has the system's file dialog open, or 0.
     pub picking: u64 = 0
 }
@@ -673,6 +677,7 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.follow_trouble = FollowTrouble {}
     a.bulk = Bulk {}
     a.settings = SettingsForm {}
+    a.projects = Projects {}
     a.leave_days()
     a.resolve_origin = .None
     a.unselect()
@@ -778,6 +783,7 @@ pub fn App.page_wants(a: App) -> Vec<patch.Query> {
     if a.page is .Thread { repo, .. } && a.menu.picks_issue() { qs.push(.TicketRefs { repo: repo.clone() }) }
     a.push_list_wants(mut qs)
     a.push_milestone_wants(mut qs)
+    a.push_project_wants(mut qs)
     // The bell on the top bar is on every page.
     if !a.is_signed_out() { qs.push(.Notifications { all: false, participating: false, repo: "", pages: a.notif_page_limit() }) }
     // On the Notifications view, also request batched subject enrichment for the visible page
@@ -847,6 +853,7 @@ pub fn App.menu_visible(a: App) -> bool {
         .Year => !a.is_signed_out() && a.has_year_menu()
         .List { part } => !a.is_signed_out() && a.list_menu_visible(part)
         .Setting { field } => a.setting_menu_visible(field)
+        .Project { part } => !a.is_signed_out() && a.project_menu_visible(part)
     }
 }
 
@@ -921,6 +928,7 @@ pub fn App.ref_find(a: App) -> str {
 priv fn words_of(p: patch.Page) -> str {
     match p {
         .Tickets { pulls, mixed, search, .. } => patch.whole_search(pulls, mixed, search)
+        .Projects { search, .. } | .Profile { tab: .Projects, search, .. } => patch.ProjectSearch.parse(search).text()
         .Home { search } | .Notifications { search, .. } | .Profile { search, .. } => search.clone()
         _ => ""
     }
@@ -1220,6 +1228,7 @@ pub fn App.arrive(mut a: App, keep_notif: bool = false, clear_target: bool = fal
         a.inbox.confirm_mark_all = false
     }
     a.follow_trouble = FollowTrouble {}
+    a.arrive_at_projects()
     a.drop_picked()
     a.leave_days()
     a.tip = ""
@@ -1338,7 +1347,7 @@ pub fn App.act(mut a: App, move act: Do) {
             if a.roll.is_on() { a.stop_roll(); return }
             if a.recording is .Some(_) { a.stop_recording(); return }
             if a.menu == .Shortcuts { a.close_shortcuts(); return }
-            if a.dismiss_mention() { return }
+            if a.dismiss_mention() || a.keep_drawer() { return }
             if a.inbox.confirm_mark_all { a.inbox.confirm_mark_all = false; return }
             if a.form.renaming is .Some(_) && a.page is .Thread { .. } && !a.is_floating() { a.stop_renaming(); return }
             if a.selection.is_on() && !a.is_floating() { a.unselect(); return }
@@ -1356,7 +1365,7 @@ pub fn App.act(mut a: App, move act: Do) {
         }
         .Dismiss => {
             if a.menu == .Shortcuts { a.close_shortcuts(); return }
-            if a.dismiss_mention() { return }
+            if a.dismiss_mention() || a.keep_drawer() { return }
             // What is typed under "Go to file" is all that keeps its results open.
             if !a.menu_visible() { a.file_words = "" }
             a.set_menu(.None)
@@ -1429,7 +1438,7 @@ pub fn App.act(mut a: App, move act: Do) {
             .Pick => {
                 a.draft.find = text
                 if a.menu.picks_issue() { a.look_for_duplicate() }
-                if a.page is .NewPull { .. } | .Thread { .. } | .NewIssue { .. } { a.ask() }
+                if a.page is .NewPull { .. } | .Thread { .. } | .NewIssue { .. } | .Projects { .. } { a.ask() }
             }
             .PullTitle => a.type_pull_title(text)
             .DiffFilter => a.type_diff_filter(text)
@@ -1447,6 +1456,7 @@ pub fn App.act(mut a: App, move act: Do) {
             .BranchName => a.type_branch(text)
             .Setting { field } => a.type_setting(field, text)
             .Answer { i } => if !a.draft.sending && i < a.draft.answers.len() { a.draft.answers[i].text = text }
+            .Project { part } => a.type_project(part, move text)
         } }
         .Submit { field } => a.submit(field)
         .Tags { on } => { a.tags = on; a.ref_words = ""; a.ask() }
@@ -1710,6 +1720,7 @@ pub fn App.act(mut a: App, move act: Do) {
         .UnpinReveal => a.clear_reveal_pin()
         .Bulk { act } => a.bulk_act(move act)
         .Settings { act } => a.settings_act(move act)
+        .Project { act } => a.project_act(move act)
     }
 }
 
@@ -1761,6 +1772,7 @@ priv fn App.submit(mut a: App, field: Field) {
         .Search => {
             let words = a.search_words.trim()
             if a.page is .Tickets { repo, pulls, .. } { a.go(patch.tickets_page(repo, pulls, words, 1)) }
+            else if a.projects_query() is .Some(_) { a.go(a.projects_page(patch.ProjectSearch.parse(words))) }
             else if a.page is .Notifications { .. } { a.submit_notification_search() }
             else if a.page is .Home { .. } {
                 if patch.Page.typed(words) is .Some(page) { a.go(page) } else { a.go(.Home { search: words }) }
@@ -1788,6 +1800,7 @@ priv fn App.submit(mut a: App, field: Field) {
         .BranchName => a.develop(.CreateBranch)
         .Pick => a.take_choice()
         .Setting { field } => a.submit_setting(field)
+        .Project { part } => a.submit_project(part)
         .Ref | .Title | .PullTitle | .LogFind | .Answer { .. } => {}
     }
 }
@@ -1840,6 +1853,8 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
             if cooled {
                 a.last_focus_refetch_ms = .Some(a.now_ms)
                 a.visit_epoch += 1
+                // The token may have got the scope in a terminal meanwhile.
+                a.projects.no_scope = false
                 a.ask()
             }
         }
@@ -1851,6 +1866,7 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
     if l.gen != a.store.account_gen { a.store.land(move l, a.now_ms); return }
     if l.key == "me" { a.note_me(l.result) }
     if l.result is .Err(e) { a.note_scope(e) }
+    a.note_project_scope(l.key, l.result)
     if l.result is .Ok(.Notifications { items, .. }) { a.inbox.ledger.reconcile_live(items) }
     // Nothing on screen waits for a prefetch.
     if a.store.is_prefetching(l.key) { a.store.land(move l, a.now_ms); return }

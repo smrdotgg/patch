@@ -1,0 +1,1378 @@
+/// GitHub Projects: the lists of them, one with its fields, views and items, and what can be changed about those.
+///
+/// Everything here needs the `read:project` scope, which `gh` doesn't ask for by itself, and changing needs `project`. So
+/// no other question may ask for any of it: GitHub answers nothing at all to one that has a field the token can't read.
+namespace patch
+
+/// What `gh` has to be given to read projects, and to change them too.
+pub const PROJECT_READ_SCOPE: str = "read:project"
+pub const PROJECT_SCOPE: str = "project"
+
+/// How many projects are asked for at once, and how many items of one.
+pub const PROJECTS_PER_PAGE: u64 = 30
+pub const PROJECT_ITEMS_PER_PAGE: u64 = 100
+
+/// What to run in a terminal to give `gh` a scope.
+pub fn scope_command(scope: str) -> str { "gh auth refresh -s $scope" }
+
+/// Reads GitHub's complaint that the token may not do something, and which scope would be enough. `.None` for any other.
+pub fn scope_error(words: str) -> Option<ApiError> {
+    let low = std.text.ascii_lower_str(words)
+    if !low.contains("insufficient_scopes") && !low.contains("not been granted the required scopes") && !low.contains("requires one of the following scopes") { return .None }
+    let scope = ""
+    // The scopes that it has come after those that it needs, in brackets too.
+    if (try low.find("following scopes:")).ok() is .Some(at_) {
+        let tail = low[at_..low.len()].clone()
+        let from = tail.find("[") catch { _ => tail.len() }
+        let to = tail.find("]") catch { _ => tail.len() }
+        if from < to {
+            let list = tail[(from + 1)..to].clone()
+            for one in list.split(",") {
+                let name = one.replace("'", "").replace("\"", "").trim()
+                if scope.is_empty() && !name.is_empty() { scope = name.clone() }
+            }
+        }
+    }
+    let line = first_line(words.trim())
+    let message = if line.starts_with("gh: ") { line[4..line.len()].clone() } else { line }
+    .Some(.MissingScope { scope, message })
+}
+
+/// Whether it is a scope for projects that the token is without. GitHub doesn't always say which one.
+pub fn ApiError.lacks_project_scope(e: ApiError) -> bool { e is .MissingScope { scope, .. } && (scope.is_empty() || scope.ends_with("project")) }
+
+// ---- What there is ----
+
+/// The colours an option of a field can have.
+@derive(Copy, Eq, Show)
+pub enum OptionColor { Gray, Blue, Green, Yellow, Orange, Red, Pink, Purple }
+
+pub fn OptionColor.parse(s: str) -> OptionColor {
+    match s { "BLUE" => .Blue, "GREEN" => .Green, "YELLOW" => .Yellow, "ORANGE" => .Orange, "RED" => .Red, "PINK" => .Pink, "PURPLE" => .Purple, _ => .Gray }
+}
+
+/// A project as a list has it. `owner` may be a person or an organization.
+@derive(Eq, Show)
+pub struct ProjectCard {
+    pub id: str
+    pub owner: str
+    pub is_org: bool
+    pub number: u64
+    pub title: str
+    pub about: str = ""
+    pub is_public: bool = false
+    pub is_closed: bool = false
+    pub is_template: bool = false
+    pub updated: i64 = 0
+    pub can_update: bool = false
+    pub can_close: bool = false
+    pub can_reopen: bool = false
+}
+
+pub fn ProjectCard.page(p: ProjectCard) -> Page { .Project { owner: p.owner.clone(), is_org: p.is_org, number: p.number } }
+
+/// A page of a list of projects. `after` is where the next one starts, or empty when this is the last.
+pub struct ProjectList {
+    pub items: Vec<ProjectCard> = []
+    pub open: u64 = 0
+    pub closed: u64 = 0
+    pub after: str = ""
+    /// The repository or the account whose list it is.
+    pub id: str = ""
+    /// Who a new project here would belong to.
+    pub owner_id: str = ""
+    pub is_org: bool = false
+    /// Of a repository: whether the person may link projects to it.
+    pub can_link: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProjectSort { Updated, LeastUpdated, Newest, Oldest, Title }
+
+pub fn ProjectSort.all() -> [ProjectSort; 5] { [.Updated, .LeastUpdated, .Newest, .Oldest, .Title] }
+
+pub fn ProjectSort.label(s: ProjectSort) -> str {
+    match s { .Updated => "Recently updated", .LeastUpdated => "Least recently updated", .Newest => "Newest", .Oldest => "Oldest", .Title => "Title" }
+}
+
+/// What it is in an address, after `sort:`.
+pub fn ProjectSort.param(s: ProjectSort) -> str {
+    match s { .Updated => "updated-desc", .LeastUpdated => "updated-asc", .Newest => "created-desc", .Oldest => "created-asc", .Title => "title-asc" }
+}
+
+priv fn ProjectSort.order(s: ProjectSort) -> str {
+    match s {
+        .Updated => "{field:UPDATED_AT,direction:DESC}"
+        .LeastUpdated => "{field:UPDATED_AT,direction:ASC}"
+        .Newest => "{field:CREATED_AT,direction:DESC}"
+        .Oldest => "{field:CREATED_AT,direction:ASC}"
+        .Title => "{field:TITLE,direction:ASC}"
+    }
+}
+
+/// What a list of projects is asked for, as its search field says it: `is:closed roadmap sort:title-asc`.
+@derive(Eq, Show)
+pub struct ProjectSearch { pub words: str = "", pub is_closed: bool = false, pub sort: ProjectSort = .Updated }
+
+pub fn ProjectSearch.parse(s: str) -> ProjectSearch {
+    let out = ProjectSearch {}
+    let words: Vec<str> = []
+    for tok in move search_tokens(s) {
+        let low = std.text.ascii_lower_str(tok)
+        match low {
+            "is:open" | "state:open" => out.is_closed = false
+            "is:closed" | "state:closed" => out.is_closed = true
+            _ => {
+                if low.starts_with("sort:") {
+                    for x in ProjectSort.all() { if low == "sort:${x.param()}" { out.sort = x } }
+                } else { words.push(tok) }
+            }
+        }
+    }
+    out.words = std.text.join(words, " ")
+    out
+}
+
+/// The same as text, with what goes without saying left out, except for `is:open`, which GitHub writes too.
+pub fn ProjectSearch.text(s: ProjectSearch) -> str {
+    let out: Vec<str> = [if s.is_closed { "is:closed" } else { "is:open" }]
+    if !s.words.is_empty() { out.push(s.words.clone()) }
+    if s.sort != .Updated { out.push("sort:${s.sort.param()}") }
+    std.text.join(out, " ")
+}
+
+priv fn ProjectSearch.sent(s: ProjectSearch, closed: bool) -> str { "${if closed { "is:closed" } else { "is:open" }} ${s.words}".trim().clone() }
+
+/// What a field of a project holds. Those from `Title` to `Parent` are about the issue or pull request itself, and the
+/// project only shows them.
+@derive(Copy, Eq, Show)
+pub enum FieldKind { Title, Assignees, Labels, Milestone, Repository, Reviewers, LinkedPulls, Type, Parent, SubIssues, Created, Updated, Closed, Text, Number, Date, SingleSelect, MultiSelect, Iteration, Other }
+
+pub fn FieldKind.parse(s: str) -> FieldKind {
+    match s {
+        "TITLE" => .Title
+        "ASSIGNEES" => .Assignees
+        "LABELS" => .Labels
+        "MILESTONE" => .Milestone
+        "REPOSITORY" => .Repository
+        "REVIEWERS" => .Reviewers
+        "LINKED_PULL_REQUESTS" => .LinkedPulls
+        "ISSUE_TYPE" => .Type
+        "PARENT_ISSUE" => .Parent
+        "SUB_ISSUES_PROGRESS" => .SubIssues
+        "CREATED" => .Created
+        "UPDATED" => .Updated
+        "CLOSED" => .Closed
+        "TEXT" => .Text
+        "NUMBER" => .Number
+        "DATE" => .Date
+        "SINGLE_SELECT" => .SingleSelect
+        "MULTI_SELECT" => .MultiSelect
+        "ITERATION" => .Iteration
+        _ => .Other
+    }
+}
+
+@derive(Eq, Show)
+pub struct FieldOption { pub id: str, pub name: str, pub color: OptionColor = .Gray, pub about: str = "" }
+
+/// A stretch of days. `start` is like `2026-12-31`.
+@derive(Eq, Show)
+pub struct Iteration { pub id: str, pub title: str, pub start: str, pub days: u64, pub is_over: bool = false }
+
+@derive(Eq, Show)
+pub struct ProjectField {
+    pub id: str
+    pub name: str
+    pub kind: FieldKind
+    pub options: Vec<FieldOption> = []
+    pub iterations: Vec<Iteration> = []
+    /// Whether it is a field of the issues in an organization, which is changed on the issue and not in a project.
+    pub is_of_issue: bool = false
+}
+
+/// Whether its value can be changed in the project.
+pub fn ProjectField.is_writable(f: ProjectField) -> bool {
+    !f.is_of_issue && f.kind is .Text | .Number | .Date | .SingleSelect | .MultiSelect | .Iteration
+}
+
+/// Whether items can be put in columns by it.
+pub fn ProjectField.has_columns(f: ProjectField) -> bool { f.kind is .SingleSelect | .Iteration }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ViewLayout { Table, Board, Roadmap }
+
+pub fn ViewLayout.all() -> [ViewLayout; 3] { [.Table, .Board, .Roadmap] }
+pub fn ViewLayout.label(x: ViewLayout) -> str { match x { .Table => "Table", .Board => "Board", .Roadmap => "Roadmap" } }
+pub fn ViewLayout.parse(s: str) -> ViewLayout { match s { "BOARD_LAYOUT" => .Board, "ROADMAP_LAYOUT" => .Roadmap, _ => .Table } }
+
+/// What a list goes by, by the field's id.
+@derive(Eq, Show)
+pub struct SortBy { pub field: str, pub desc: bool = false }
+
+@derive(Eq, Show)
+pub struct ProjectView {
+    pub id: str
+    pub number: u64
+    pub name: str
+    pub layout: ViewLayout = .Table
+    pub filter: str = ""
+    /// The fields that show, in order, and those that it groups, makes columns and sorts by. All by their ids.
+    pub fields: Vec<str> = []
+    pub group_by: str = ""
+    pub column_by: str = ""
+    pub sort: Vec<SortBy> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProjectStatus { Inactive, OnTrack, AtRisk, OffTrack, Complete }
+
+pub fn ProjectStatus.all() -> [ProjectStatus; 5] { [.OnTrack, .AtRisk, .OffTrack, .Complete, .Inactive] }
+pub fn ProjectStatus.label(s: ProjectStatus) -> str { match s { .Inactive => "Inactive", .OnTrack => "On track", .AtRisk => "At risk", .OffTrack => "Off track", .Complete => "Complete" } }
+pub fn ProjectStatus.api(s: ProjectStatus) -> str { match s { .Inactive => "INACTIVE", .OnTrack => "ON_TRACK", .AtRisk => "AT_RISK", .OffTrack => "OFF_TRACK", .Complete => "COMPLETE" } }
+pub fn ProjectStatus.parse(s: str) -> Option<ProjectStatus> {
+    for x in ProjectStatus.all() { if x.api() == s { return .Some(x) } }
+    .None
+}
+
+pub struct ProjectUpdate {
+    pub id: str
+    pub by: Actor
+    pub at: i64
+    pub status: Option<ProjectStatus> = .None
+    pub start: str = ""
+    pub target: str = ""
+    pub body: Doc = Doc { blocks: [] }
+}
+
+/// A repository that a project is linked to.
+@derive(Eq, Show)
+pub struct ProjectRepo { pub id: str, pub slug: str, pub can_write: bool = false }
+
+pub struct Project {
+    pub card: ProjectCard
+    /// Markdown, as GitHub's API has no other way to read it.
+    pub readme: str = ""
+    pub by: Actor = Actor.nobody()
+    pub created: i64 = 0
+    pub fields: Vec<ProjectField> = []
+    pub views: Vec<ProjectView> = []
+    /// The latest first.
+    pub updates: Vec<ProjectUpdate> = []
+    pub repos: Vec<ProjectRepo> = []
+}
+
+pub fn Project.field(p: Project, id: str) -> Option<view ProjectField> {
+    for f in p.fields { if f.id == id { return .Some(f) } }
+    .None
+}
+
+/// The field with that name, whatever case it is in and with `-` for any space.
+pub fn Project.field_named(p: Project, name: str) -> Option<view ProjectField> {
+    let want = qualifier_name(name)
+    for f in p.fields { if qualifier_name(f.name) == want { return .Some(f) } }
+    .None
+}
+
+/// The field that says how far an item is: the one called Status, or else the first that has options.
+pub fn Project.status_field(p: Project) -> Option<view ProjectField> {
+    for f in p.fields { if f.kind == .SingleSelect && qualifier_name(f.name) == "status" { return .Some(f) } }
+    for f in p.fields { if f.kind == .SingleSelect { return .Some(f) } }
+    .None
+}
+
+/// The view with that number, or the first one.
+pub fn Project.view(p: Project, number: u64) -> Option<view ProjectView> {
+    for x in p.views { if x.number == number { return .Some(x) } }
+    if p.views.len() > 0 { .Some(p.views[0]) } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ItemKind { Issue, Pull, Draft, Redacted }
+
+@derive(Eq, Show)
+pub enum FieldValue {
+    Text { text: str }
+    Number { n: f64 }
+    Date { date: str }
+    Choice { option: FieldOption }
+    Choices { options: Vec<FieldOption> }
+    Iteration { iteration: Iteration }
+}
+
+/// Something in a project. Of a redacted one GitHub only says that it is there.
+pub struct ProjectItem {
+    pub id: str
+    pub kind: ItemKind
+    pub is_archived: bool = false
+    /// What the issue, the pull request or the draft is called in GraphQL.
+    pub content_id: str = ""
+    pub title: str = ""
+    pub repo: str = ""
+    pub number: u64 = 0
+    pub state: TicketState = .Open
+    /// What is written in a draft.
+    pub body: str = ""
+    pub created: i64 = 0
+    pub updated: i64 = 0
+    pub closed: i64 = 0
+    pub assignees: Vec<Actor> = []
+    pub labels: Vec<Label> = []
+    pub milestone: str = ""
+    pub issue_type: str = ""
+    /// Like `owner/name#12`.
+    pub parent: str = ""
+    pub subs_done: u64 = 0
+    pub subs: u64 = 0
+    pub reviewers: Vec<str> = []
+    pub linked: Vec<str> = []
+    /// By the field's id.
+    pub values: Vec<(str, FieldValue)> = []
+}
+
+pub fn ProjectItem.value(x: ProjectItem, field: str) -> Option<view FieldValue> {
+    for v in x.values { if v.0 == field { return .Some(v.1) } }
+    .None
+}
+
+/// Puts a value in the place of the one that is there, or takes that away.
+pub fn ProjectItem.set(mut x: ProjectItem, field: str, move value: Option<FieldValue>) {
+    x.values.retain { v => v.0 != field }
+    if move value is .Some(v) { x.values.push((field.clone(), move v)) }
+}
+
+/// The page of the issue or pull request that it is.
+pub fn ProjectItem.page(x: ProjectItem) -> Option<Page> {
+    if x.number == 0 { return .None }
+    let .Some(repo) = RepoId.parse(x.repo) else { return .None }
+    .Some(.Thread { repo, number: x.number, tab: .Talk })
+}
+
+/// `name#12`, and with its owner where that isn't the project's.
+pub fn ProjectItem.ref_from(x: ProjectItem, owner: str) -> str {
+    if x.number == 0 { return "" }
+    let .Some(repo) = RepoId.parse(x.repo) else { return "#${x.number}" }
+    if std.text.ascii_lower_str(repo.owner) == std.text.ascii_lower_str(owner) { "${repo.name}#${x.number}" } else { "${repo.slug()}#${x.number}" }
+}
+
+/// A project that an issue or pull request is in, and where it is there.
+pub struct ThreadProject {
+    pub item: str
+    pub card: ProjectCard
+    pub status_field: Option<ProjectField> = .None
+    pub status: Option<FieldOption> = .None
+    pub is_archived: bool = false
+}
+
+// ---- Reading ----
+
+priv const PROJECT_CARD: str = "fragment K on ProjectV2{id number title shortDescription public closed template updatedAt viewerCanUpdate viewerCanClose viewerCanReopen owner{__typename ...on User{login} ...on Organization{login}}}"
+priv const FIELD_ID: str = "field{...on ProjectV2FieldCommon{id}}"
+priv const ITEM_PEOPLE: str = "assignees(first:10){nodes{login avatarUrl(size:80)}}"
+priv const PROJECT_FIELD: str = "fragment F on ProjectV2FieldConfiguration{__typename ...on ProjectV2FieldCommon{id name dataType isIssueField} ...on ProjectV2SingleSelectField{options{id name color description}} ...on ProjectV2MultiSelectField{multiSelectOptions{id name color description}} ...on ProjectV2IterationField{configuration{iterations{id title startDate duration} completedIterations{id title startDate duration}}}}"
+
+priv fn item_fragment() -> str {
+    let values = "...on ProjectV2ItemFieldTextValue{text $FIELD_ID} ...on ProjectV2ItemFieldNumberValue{number $FIELD_ID} ...on ProjectV2ItemFieldDateValue{date $FIELD_ID} ...on ProjectV2ItemFieldSingleSelectValue{name optionId color description $FIELD_ID} ...on ProjectV2ItemFieldMultiSelectValue{options{id name color description} $FIELD_ID} ...on ProjectV2ItemFieldIterationValue{iterationId title startDate duration $FIELD_ID} ...on ProjectV2ItemIssueFieldValue{$FIELD_ID issueFieldValue{__typename ...on IssueFieldTextValue{textValue:value} ...on IssueFieldDateValue{dateValue:value} ...on IssueFieldNumberValue{numberValue:value} ...on IssueFieldSingleSelectValue{name optionId color description} ...on IssueFieldMultiSelectValue{options{id name color description}}}}"
+    let both = "id number title createdAt updatedAt closedAt repository{nameWithOwner} $ITEM_PEOPLE labels(first:20){nodes{name color}} milestone{title}"
+    "fragment I on ProjectV2Item{id type isArchived createdAt updatedAt fieldValues(first:50){nodes{__typename $values}} content{__typename ...on DraftIssue{id title body createdAt updatedAt $ITEM_PEOPLE} ...on Issue{$both issueState:state stateReason issueType{name} parent{number repository{nameWithOwner}} subIssuesSummary{total completed} closedByPullRequestsReferences(first:5,includeClosedPrs:true){nodes{number repository{nameWithOwner}}}} ...on PullRequest{$both pullState:state isDraft reviewRequests(first:10){nodes{requestedReviewer{__typename ...on User{login} ...on Bot{login} ...on Mannequin{login} ...on Team{teamName:name}}}}}}}"
+}
+
+priv fn read_project_card(v: std.json.Value) -> ProjectCard {
+    ProjectCard {
+        id: text(v, "id"), owner: text(v, "owner.login"), is_org: text(v, "owner.__typename") == "Organization",
+        number: count(v, "number"), title: text(v, "title"), about: text(v, "shortDescription"),
+        is_public: flag(v, "public"), is_closed: flag(v, "closed"), is_template: flag(v, "template"), updated: epoch(text(v, "updatedAt")),
+        can_update: flag(v, "viewerCanUpdate"), can_close: flag(v, "viewerCanClose"), can_reopen: flag(v, "viewerCanReopen"),
+    }
+}
+
+/// Of a project that the token can't see the list only has an empty place.
+priv fn read_project_cards(v: std.json.Value, path: str) -> Vec<ProjectCard> { [move p for p in move each(v, path, { x => read_project_card(x) }) if !p.id.is_empty() && p.number > 0] }
+
+priv fn read_option(v: std.json.Value) -> FieldOption {
+    FieldOption { id: either(text(v, "id"), text(v, "optionId")), name: text(v, "name"), color: OptionColor.parse(text(v, "color")), about: text(v, "description") }
+}
+
+priv fn read_iteration(v: std.json.Value, is_over: bool) -> Iteration {
+    Iteration { id: either(text(v, "id"), text(v, "iterationId")), title: text(v, "title"), start: text(v, "startDate"), days: count(v, "duration"), is_over }
+}
+
+priv fn read_project_field(v: std.json.Value) -> ProjectField {
+    let options = each(v, "options") { o => read_option(o) }
+    if options.len() == 0 { options = each(v, "multiSelectOptions") { o => read_option(o) } }
+    let iterations = each(v, "configuration.completedIterations") { x => read_iteration(x, true) }
+    for x in move each(v, "configuration.iterations", { x => read_iteration(x, false) }) { iterations.push(move x) }
+    // Those that are over come latest first.
+    iterations.sort_by { a, b => a.start.cmp(b.start) }
+    ProjectField { id: text(v, "id"), name: text(v, "name"), kind: FieldKind.parse(text(v, "dataType")), options, iterations, is_of_issue: flag(v, "isIssueField") }
+}
+
+priv fn first_id(v: std.json.Value, path: str) -> str {
+    let all = each(v, path) { f => text(f, "id") }
+    if all.len() > 0 { all[0].clone() } else { "" }
+}
+
+priv fn read_project_view(v: std.json.Value) -> ProjectView {
+    ProjectView {
+        id: text(v, "id"), number: count(v, "number"), name: text(v, "name"), layout: ViewLayout.parse(text(v, "layout")), filter: text(v, "filter"),
+        fields: [x.clone() for x in each(v, "fields.nodes", { f => text(f, "id") }) if !x.is_empty()],
+        group_by: first_id(v, "groupByFields.nodes"), column_by: first_id(v, "verticalGroupByFields.nodes"),
+        sort: each(v, "sortByFields.nodes") { s => SortBy { field: text(s, "field.id"), desc: text(s, "direction") == "DESC" } },
+    }
+}
+
+priv fn read_status_update(v: std.json.Value) -> ProjectUpdate {
+    ProjectUpdate { id: text(v, "id"), by: read_actor(v, "creator"), at: epoch(text(v, "createdAt")), status: ProjectStatus.parse(text(v, "status")), start: text(v, "startDate"), target: text(v, "targetDate"), body: Doc.from_html(text(v, "bodyHTML")) }
+}
+
+priv fn read_project(v: std.json.Value) -> Project {
+    Project {
+        card: read_project_card(v), readme: text(v, "readme"), by: read_actor(v, "creator"), created: epoch(text(v, "createdAt")),
+        fields: [move f for f in move each(v, "fields.nodes", { x => read_project_field(x) }) if !f.id.is_empty()],
+        views: [move x for x in move each(v, "views.nodes", { x => read_project_view(x) }) if x.number > 0],
+        updates: each(v, "statusUpdates.nodes") { x => read_status_update(x) },
+        repos: each(v, "repositories.nodes") { r => ProjectRepo { id: text(r, "id"), slug: text(r, "nameWithOwner"), can_write: flag(r, "hasIssuesEnabled") && !flag(r, "isArchived") && can_write(text(r, "viewerPermission")) } },
+    }
+}
+
+priv fn read_field_value(v: std.json.Value) -> Option<FieldValue> {
+    match text(v, "__typename") {
+        "ProjectV2ItemFieldTextValue" => .Some(.Text { text: text(v, "text") })
+        "ProjectV2ItemFieldNumberValue" => if at(v, "number") is .Some(n) && n.as_f64() is .Some(x) { Option.Some(FieldValue.Number { n: x }) } else { .None }
+        "ProjectV2ItemFieldDateValue" => .Some(.Date { date: first_day(text(v, "date")) })
+        "ProjectV2ItemFieldSingleSelectValue" | "IssueFieldSingleSelectValue" => .Some(.Choice { option: read_option(v) })
+        "ProjectV2ItemFieldMultiSelectValue" | "IssueFieldMultiSelectValue" => .Some(.Choices { options: each(v, "options") { o => read_option(o) } })
+        "ProjectV2ItemFieldIterationValue" => .Some(.Iteration { iteration: read_iteration(v, false) })
+        "ProjectV2ItemIssueFieldValue" => if at(v, "issueFieldValue") is .Some(x) { read_field_value(x) } else { .None }
+        "IssueFieldTextValue" => .Some(.Text { text: text(v, "textValue") })
+        "IssueFieldDateValue" => .Some(.Date { date: first_day(text(v, "dateValue")) })
+        "IssueFieldNumberValue" => if at(v, "numberValue") is .Some(n) && n.as_f64() is .Some(x) { Option.Some(FieldValue.Number { n: x }) } else { .None }
+        _ => .None
+    }
+}
+
+/// The day of a time, which a date may come with.
+priv fn first_day(s: str) -> str { if s.len() > 10 && s.byte(10) == 'T' { s[0..10].clone() } else { s.clone() } }
+
+priv fn read_project_item(v: std.json.Value) -> ProjectItem {
+    let kind: ItemKind = match text(v, "type") { "ISSUE" => .Issue, "PULL_REQUEST" => .Pull, "DRAFT_ISSUE" => .Draft, _ => .Redacted }
+    let out = ProjectItem { id: text(v, "id"), kind, is_archived: flag(v, "isArchived"), created: epoch(text(v, "createdAt")), updated: epoch(text(v, "updatedAt")) }
+    for x in move each(v, "fieldValues.nodes", { x => (text(x, "field.id"), read_field_value(x)) }) {
+        let (id, value) = move x
+        if !id.is_empty() && move value is .Some(y) { out.values.push((id, move y)) }
+    }
+    // What the person can't see is missing also when GitHub says what it would be.
+    let .Some(c) = at(v, "content") else { out.kind = .Redacted; return out }
+    out.content_id = text(c, "id")
+    out.title = text(c, "title")
+    out.body = text(c, "body")
+    out.repo = text(c, "repository.nameWithOwner")
+    out.number = count(c, "number")
+    out.closed = epoch(text(c, "closedAt"))
+    if !text(c, "updatedAt").is_empty() { out.updated = std.num.max(out.updated, epoch(text(c, "updatedAt"))) }
+    out.state = match either(text(c, "issueState"), text(c, "pullState")) {
+        "MERGED" => .Merged
+        "CLOSED" => match text(c, "stateReason") { "NOT_PLANNED" => .NotPlanned, "DUPLICATE" => .Duplicate, _ => .Closed }
+        _ => if flag(c, "isDraft") { .Draft } else { .Open }
+    }
+    out.assignees = each(c, "assignees.nodes") { a => read_actor(a, "") }
+    out.labels = each(c, "labels.nodes") { x => read_label(x) }
+    out.milestone = text(c, "milestone.title")
+    out.issue_type = text(c, "issueType.name")
+    if count(c, "parent.number") > 0 { out.parent = "${text(c, "parent.repository.nameWithOwner")}#${count(c, "parent.number")}" }
+    out.subs = count(c, "subIssuesSummary.total")
+    out.subs_done = count(c, "subIssuesSummary.completed")
+    out.reviewers = [x.clone() for x in each(c, "reviewRequests.nodes", { r => either(text(r, "requestedReviewer.login"), text(r, "requestedReviewer.teamName")) }) if !x.is_empty()]
+    out.linked = each(c, "closedByPullRequestsReferences.nodes") { p => "${text(p, "repository.nameWithOwner")}#${count(p, "number")}" }
+    out
+}
+
+/// Where the next page of `path` starts, or empty.
+priv fn next_page(v: std.json.Value, info: str) -> str { if flag(v, "$info.hasNextPage") { text(v, "$info.endCursor") } else { "" } }
+
+priv fn projects_part(sort: ProjectSort) -> str {
+    "open:projectsV2(first:1,query:$$open){totalCount} closed:projectsV2(first:1,query:$$closed){totalCount} list:projectsV2(first:$PROJECTS_PER_PAGE,after:$$after,query:$$q,orderBy:${sort.order()}){pageInfo{hasNextPage endCursor} nodes{...K}}"
+}
+
+/// Why an answer hasn't what was asked for. One that came in part says what is wrong with the rest.
+priv fn query_trouble(v: std.json.Value) -> ApiError {
+    if scope_trouble(v) is .Some(e) { return e }
+    if at(v, "errors") is .Some(errs) && errs.is_array() && errs.len() > 0 { graphql_error(errs) } else { .NotFound }
+}
+
+/// Whether an answer says that the token may not read projects, whatever else is in it. What it may not read is null then,
+/// which looks as if there was nothing. Others that it lacks are only about details, like the names of teams.
+priv fn scope_trouble(v: std.json.Value) -> Option<ApiError> {
+    for e in each(v, "errors", { x => graphql_error_item(x) }) {
+        if e is .MissingScope { scope, .. } && scope.ends_with("project") { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// The list at `path` of `o`, which is a part of the answer `v`. There is one even where nothing is in it, so without one
+/// GitHub kept it back.
+priv fn need_list(v: std.json.Value, o: std.json.Value, path: str) fails { ApiError } {
+    if scope_trouble(v) is .Some(e) { fail e }
+    if at(o, path) is .Some(x) && x.is_array() { return }
+    let why = query_trouble(v)
+    if why is .NotFound { fail .Refused { why: "GitHub left the projects out of its answer." } }
+    fail why
+}
+
+priv fn read_project_list(v: std.json.Value) -> ProjectList {
+    ProjectList { items: read_project_cards(v, "list.nodes"), open: count(v, "open.totalCount"), closed: count(v, "closed.totalCount"), after: next_page(v, "list.pageInfo"), id: text(v, "id") }
+}
+
+/// What a list is asked with. An empty cursor has to be null.
+priv fn list_vars(search: ProjectSearch, after: str) -> Vec<(str, str)> {
+    let vars: Vec<(str, str)> = [("open", search.sent(false)), ("closed", search.sent(true)), ("q", search.sent(search.is_closed))]
+    if !after.is_empty() { vars.push(("after", after.clone())) }
+    vars
+}
+
+/// The documents that are sent, in one place so that all of them can be checked against GitHub's schema.
+pub fn repo_projects_query(sort: ProjectSort) -> str {
+    "query($$o:String!,$$n:String!,$$open:String,$$closed:String,$$q:String,$$after:String){repository(owner:$$o,name:$$n){id viewerPermission isArchived owner{__typename id} ${projects_part(sort)}}} $PROJECT_CARD"
+}
+pub fn owner_projects_query(sort: ProjectSort) -> str {
+    "query($$login:String!,$$open:String,$$closed:String,$$q:String,$$after:String){repositoryOwner(login:$$login){__typename id ...on ProjectV2Owner{${projects_part(sort)}}}} $PROJECT_CARD"
+}
+pub fn project_query(number: u64) -> str {
+    let ids = "nodes{...on ProjectV2FieldCommon{id}}"
+    "query($$login:String!){repositoryOwner(login:$$login){...on ProjectV2Owner{projectV2(number:$number){...K readme createdAt creator{...A} fields(first:50){nodes{...F}} views(first:30,orderBy:{field:POSITION,direction:ASC}){nodes{id number name layout filter fields(first:50){$ids} groupByFields(first:1){$ids} verticalGroupByFields(first:1){$ids} sortByFields(first:5){nodes{direction $FIELD_ID}}}} statusUpdates(first:10,orderBy:{field:CREATED_AT,direction:DESC}){nodes{...U}} repositories(first:50){nodes{id nameWithOwner hasIssuesEnabled isArchived viewerPermission}}}}}} $PROJECT_CARD $PROJECT_FIELD $STATUS_UPDATE $ACTOR"
+}
+pub fn project_items_query(number: u64, archived: bool) -> str {
+    let states = if archived { "[ARCHIVED,NOT_ARCHIVED]" } else { "[NOT_ARCHIVED]" }
+    "query($$login:String!,$$after:String){repositoryOwner(login:$$login){...on ProjectV2Owner{projectV2(number:$number){items(first:$PROJECT_ITEMS_PER_PAGE,after:$$after,archivedStates:$states,orderBy:{field:POSITION,direction:ASC}){totalCount pageInfo{hasNextPage endCursor} nodes{...I}}}}}} ${item_fragment()}"
+}
+pub fn thread_projects_query(number: u64) -> str {
+    let in_it = "projectItems(first:20,includeArchived:true){nodes{id isArchived fieldValueByName(name:\"Status\"){...on ProjectV2ItemFieldSingleSelectValue{name optionId color description}} project{...K field(name:\"Status\"){...F}}}}"
+    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){issueOrPullRequest(number:$number){...on Issue{$in_it} ...on PullRequest{$in_it}}}} $PROJECT_CARD $PROJECT_FIELD"
+}
+pub fn projects_enabled_query() -> str { "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){hasProjectsEnabled}}" }
+
+priv const STATUS_UPDATE: str = "fragment U on ProjectV2StatusUpdate{id status startDate targetDate createdAt bodyHTML creator{...A}}"
+
+priv fn run_repo_projects(repo: RepoId, search: str, after: str) -> Answer needs { GitHub } fails { ApiError } {
+    let s = ProjectSearch.parse(search)
+    let vars: Vec<(str, str)> = [("o", repo.owner.clone()), ("n", repo.name.clone())]
+    for x in move list_vars(s, after) { vars.push(move x) }
+    let v = ask(.Graph { query: repo_projects_query(s.sort), vars })?
+    let .Some(r) = at(v, "data.repository") else { fail query_trouble(v) }
+    need_list(v, r, "list.nodes")?
+    let list = read_project_list(r)
+    list.owner_id = text(r, "owner.id")
+    list.is_org = text(r, "owner.__typename") == "Organization"
+    list.can_link = can_write(text(r, "viewerPermission")) && !flag(r, "isArchived")
+    .Projects { list }
+}
+
+priv fn run_owner_projects(owner: str, search: str, after: str) -> Answer needs { GitHub } fails { ApiError } {
+    let s = ProjectSearch.parse(search)
+    let vars: Vec<(str, str)> = [("login", owner.clone())]
+    for x in move list_vars(s, after) { vars.push(move x) }
+    let v = ask(.Graph { query: owner_projects_query(s.sort), vars })?
+    let .Some(o) = at(v, "data.repositoryOwner") else { fail query_trouble(v) }
+    need_list(v, o, "list.nodes")?
+    let list = read_project_list(o)
+    list.owner_id = list.id.clone()
+    list.is_org = text(o, "__typename") == "Organization"
+    .Projects { list }
+}
+
+priv fn run_project(owner: str, number: u64) -> Answer needs { GitHub } fails { ApiError } {
+    let v = ask(.Graph { query: project_query(number), vars: [("login", owner.clone())] })?
+    let .Some(p) = at(v, "data.repositoryOwner.projectV2") else { fail query_trouble(v) }
+    need_list(v, p, "fields.nodes")?
+    .Project { project: read_project(p) }
+}
+
+priv fn run_project_items(owner: str, number: u64, archived: bool, after: str) -> Answer needs { GitHub } fails { ApiError } {
+    let vars: Vec<(str, str)> = [("login", owner.clone())]
+    if !after.is_empty() { vars.push(("after", after.clone())) }
+    let v = ask(.Graph { query: project_items_query(number, archived), vars })?
+    let .Some(p) = at(v, "data.repositoryOwner.projectV2") else { fail query_trouble(v) }
+    need_list(v, p, "items.nodes")?
+    let all = at(p, "items") ?? p
+    .ProjectItems { items: [move x for x in move each(all, "nodes", { x => read_project_item(x) }) if !x.id.is_empty()], total: count(all, "totalCount"), after: next_page(all, "pageInfo") }
+}
+
+priv fn run_thread_projects(repo: RepoId, number: u64) -> Answer needs { GitHub } fails { ApiError } {
+    let v = ask(graph(repo, thread_projects_query(number)))?
+    let .Some(t) = at(v, "data.repository.issueOrPullRequest") else { fail query_trouble(v) }
+    need_list(v, t, "projectItems.nodes")?
+    let all = each(t, "projectItems.nodes") { x =>
+        ThreadProject {
+            item: text(x, "id"), is_archived: flag(x, "isArchived"),
+            card: if at(x, "project") is .Some(p) { read_project_card(p) } else { ProjectCard { id: "", owner: "", is_org: false, number: 0, title: "" } },
+            status_field: if at(x, "project.field") is .Some(f) && text(f, "dataType") == "SINGLE_SELECT" { Option.Some(read_project_field(f)) } else { .None },
+            status: if at(x, "fieldValueByName") is .Some(s) && !text(s, "optionId").is_empty() { Option.Some(read_option(s)) } else { .None },
+        }
+    }
+    .ThreadProjects { projects: [move x for x in move all if !x.item.is_empty() && x.card.number > 0] }
+}
+
+priv fn run_projects_enabled(repo: RepoId) -> Answer needs { GitHub } fails { ApiError } {
+    let v = ask(graph(repo, projects_enabled_query()))?
+    if at(v, "data.repository") is .None { fail .NotFound }
+    // Only where GitHub says so are there none.
+    .ProjectsEnabled { on: !(at(v, "data.repository.hasProjectsEnabled") is .Some(x) && x.as_bool() == .Some(false)) }
+}
+
+// ---- Changing ----
+
+/// Sends one of `PROJECT_MUTATIONS`, and gives what it answers with at `path`. `missing` is what to say when that isn't there.
+priv fn change_project(name: str, input: str, path: str, missing: str) -> std.json.Value needs { GitHub } fails { ApiError } {
+    let v = mutate_raw(project_mutation(name), "{\"input\":{$input}}")?
+    let .Some(x) = at(v, "data.$name.$path") else { fail fail_mutation(v, missing) }
+    x.to_owned()
+}
+
+priv fn need_id(what: str, id: str) fails { ApiError } { if id.trim().is_empty() { fail .Refused { why: "Missing $what ID." } } }
+
+/// The mutations by name, with the type of their input and what they answer with. Those with a fragment need it after them.
+pub const PROJECT_MUTATIONS: [(str, str, str); 14] = [
+    ("createProjectV2", "CreateProjectV2Input", "projectV2{...K}"),
+    ("updateProjectV2", "UpdateProjectV2Input", "projectV2{...K}"),
+    ("linkProjectV2ToRepository", "LinkProjectV2ToRepositoryInput", "repository{id}"),
+    ("unlinkProjectV2FromRepository", "UnlinkProjectV2FromRepositoryInput", "repository{id}"),
+    ("addProjectV2DraftIssue", "AddProjectV2DraftIssueInput", "projectItem{...I}"),
+    ("addProjectV2ItemById", "AddProjectV2ItemByIdInput", "item{id project{...K field(name:\"Status\"){...F}}}"),
+    ("updateProjectV2ItemFieldValue", "UpdateProjectV2ItemFieldValueInput", "projectV2Item{id}"),
+    ("clearProjectV2ItemFieldValue", "ClearProjectV2ItemFieldValueInput", "projectV2Item{id}"),
+    ("updateProjectV2DraftIssue", "UpdateProjectV2DraftIssueInput", "draftIssue{id title body}"),
+    ("convertProjectV2DraftIssueItemToIssue", "ConvertProjectV2DraftIssueItemToIssueInput", "item{...I}"),
+    ("archiveProjectV2Item", "ArchiveProjectV2ItemInput", "item{id}"),
+    ("unarchiveProjectV2Item", "UnarchiveProjectV2ItemInput", "item{id}"),
+    ("deleteProjectV2Item", "DeleteProjectV2ItemInput", "deletedItemId"),
+    ("createProjectV2StatusUpdate", "CreateProjectV2StatusUpdateInput", "statusUpdate{...U}"),
+]
+
+/// The whole document of one of them.
+pub fn project_mutation(name: str) -> str {
+    for m in PROJECT_MUTATIONS {
+        if m.0 != name { continue }
+        let doc = "mutation($$input:${m.1}!){${m.0}(input:$$input){${m.2}}}"
+        if m.2.contains("...K") { doc.push(" $PROJECT_CARD") }
+        if m.2.contains("...F") { doc.push(" $PROJECT_FIELD") }
+        if m.2.contains("...I") { doc.push(" ${item_fragment()}") }
+        if m.2.contains("...U") { doc.push(" $STATUS_UPDATE $ACTOR") }
+        return doc
+    }
+    ""
+}
+
+/// Makes an empty project, which a repository can have from the start.
+pub fn create_project(owner_id: str, title: str, repo_id: str = "") -> ProjectCard needs { GitHub } fails { ApiError } {
+    need_id("owner", owner_id)?
+    if title.trim().is_empty() { fail .Refused { why: "A project needs a title." } }
+    let repo = if repo_id.is_empty() { "" } else { ",\"repositoryId\":${quoted(repo_id)}" }
+    read_project_card(change_project("createProjectV2", "\"ownerId\":${quoted(owner_id)},\"title\":${quoted(title.trim())}$repo", "projectV2", "GitHub didn't return the new project.")?)
+}
+
+pub fn set_project_closed(project: str, closed: bool) -> ProjectCard needs { GitHub } fails { ApiError } {
+    need_id("project", project)?
+    read_project_card(change_project("updateProjectV2", "\"projectId\":${quoted(project)},\"closed\":$closed", "projectV2", "GitHub didn't confirm the change.")?)
+}
+
+/// Links a project to a repository, or takes that back. Nothing in the project changes.
+pub fn set_project_linked(project: str, repo_id: str, on: bool) needs { GitHub } fails { ApiError } {
+    need_id("project", project)?
+    need_id("repository", repo_id)?
+    let _ = change_project(if on { "linkProjectV2ToRepository" } else { "unlinkProjectV2FromRepository" }, "\"projectId\":${quoted(project)},\"repositoryId\":${quoted(repo_id)}", "repository", "GitHub didn't confirm the change.")?
+}
+
+/// A value as `updateProjectV2ItemFieldValue` takes it.
+pub fn FieldValue.input(v: FieldValue) -> str {
+    match v {
+        .Text { text } => "{\"text\":${quoted(text)}}"
+        .Number { n } => "{\"number\":${number_words(n)}}"
+        .Date { date } => "{\"date\":${quoted(date)}}"
+        .Choice { option } => "{\"singleSelectOptionId\":${quoted(option.id)}}"
+        .Choices { options } => "{\"multiSelectOptionIds\":[${std.text.join([quoted(o.id) for o in options], ",")}]}"
+        .Iteration { iteration } => "{\"iterationId\":${quoted(iteration.id)}}"
+    }
+}
+
+/// Gives an item another value in a field, or none.
+pub fn set_item_field(project: str, item: str, field: str, value: Option<FieldValue>) needs { GitHub } fails { ApiError } {
+    need_id("project", project)?
+    need_id("item", item)?
+    need_id("field", field)?
+    let ids = "\"projectId\":${quoted(project)},\"itemId\":${quoted(item)},\"fieldId\":${quoted(field)}"
+    let _ = match value {
+        .Some(v) => change_project("updateProjectV2ItemFieldValue", "$ids,\"value\":${v.input()}", "projectV2Item.id", "GitHub didn't confirm the change.")?
+        .None => change_project("clearProjectV2ItemFieldValue", ids, "projectV2Item.id", "GitHub didn't confirm the change.")?
+    }
+}
+
+/// Writes a draft into a project. With `field` it also gets that value, as one that is written at the end of a column has to
+/// be in it. Where only that fails the draft is there without it, and `.1` says why.
+pub fn add_project_draft(project: str, title: str, body: str, field: Option<(str, FieldValue)>) -> (ProjectItem, Option<ApiError>) needs { GitHub } fails { ApiError } {
+    need_id("project", project)?
+    if title.trim().is_empty() { fail .Refused { why: "A draft needs a title." } }
+    let text = if body.trim().is_empty() { "" } else { ",\"body\":${quoted(body)}" }
+    let item = read_project_item(change_project("addProjectV2DraftIssue", "\"projectId\":${quoted(project)},\"title\":${quoted(title.trim())}$text", "projectItem", "GitHub didn't return the new draft.")?)
+    let .Some((id, value)) = field else { return (item, .None) }
+    match try set_item_field(project, item.id, id, .Some(value.clone())) {
+        .Ok(_) => { item.set(id, .Some(value.clone())); (item, .None) }
+        .Err(e) => (item, .Some(e.clone()))
+    }
+}
+
+/// Puts an issue or pull request in a project.
+pub fn add_project_item(project: str, content: str) -> ThreadProject needs { GitHub } fails { ApiError } {
+    need_id("project", project)?
+    need_id("issue", content)?
+    let x = change_project("addProjectV2ItemById", "\"projectId\":${quoted(project)},\"contentId\":${quoted(content)}", "item", "GitHub didn't return the new item.")?
+    let .Some(p) = at(x, "project") else { fail .Refused { why: "GitHub didn't return the new item." } }
+    ThreadProject { item: text(x, "id"), card: read_project_card(p), status_field: if at(p, "field") is .Some(f) && text(f, "dataType") == "SINGLE_SELECT" { Option.Some(read_project_field(f)) } else { .None } }
+}
+
+/// Rewrites a draft, by its own id and not its item's. Gives its title and text as GitHub has them now.
+pub fn edit_project_draft(draft: str, title: str, body: str) -> (str, str) needs { GitHub } fails { ApiError } {
+    need_id("draft", draft)?
+    if title.trim().is_empty() { fail .Refused { why: "A draft needs a title." } }
+    let x = change_project("updateProjectV2DraftIssue", "\"draftIssueId\":${quoted(draft)},\"title\":${quoted(title.trim())},\"body\":${quoted(body)}", "draftIssue", "GitHub didn't return the draft.")?
+    (text(x, "title"), text(x, "body"))
+}
+
+/// Makes an issue of a draft. It stays the same item.
+pub fn convert_project_draft(item: str, repo_id: str) -> ProjectItem needs { GitHub } fails { ApiError } {
+    need_id("item", item)?
+    need_id("repository", repo_id)?
+    read_project_item(change_project("convertProjectV2DraftIssueItemToIssue", "\"itemId\":${quoted(item)},\"repositoryId\":${quoted(repo_id)}", "item", "GitHub didn't return the new issue.")?)
+}
+
+pub fn set_item_archived(project: str, item: str, on: bool) needs { GitHub } fails { ApiError } {
+    need_id("project", project)?
+    need_id("item", item)?
+    let _ = change_project(if on { "archiveProjectV2Item" } else { "unarchiveProjectV2Item" }, "\"projectId\":${quoted(project)},\"itemId\":${quoted(item)}", "item.id", "GitHub didn't confirm the change.")?
+}
+
+/// Takes an item out of a project. A draft is gone then, and an issue or pull request stays where it is.
+pub fn delete_project_item(project: str, item: str) needs { GitHub } fails { ApiError } {
+    need_id("project", project)?
+    need_id("item", item)?
+    let _ = change_project("deleteProjectV2Item", "\"projectId\":${quoted(project)},\"itemId\":${quoted(item)}", "deletedItemId", "GitHub didn't confirm the change.")?
+}
+
+/// What a person says about how a project goes. The days may be empty.
+@derive(Eq, Show)
+pub struct StatusDraft { pub status: ProjectStatus = .OnTrack, pub start: str = "", pub target: str = "", pub body: str = "" }
+
+/// Why it can't be sent, or empty.
+pub fn StatusDraft.problem(d: StatusDraft) -> str {
+    for x in [d.start.clone(), d.target.clone()] { if !x.trim().is_empty() && day_number(x.trim()) is .None { return "“${x.trim()}” isn't a day like 2026-12-31." } }
+    if day_number(d.start.trim()) is .Some(a) && day_number(d.target.trim()) is .Some(b) && b < a { return "The target date is before the start date." }
+    ""
+}
+
+pub fn post_project_status(project: str, d: StatusDraft) -> ProjectUpdate needs { GitHub } fails { ApiError } {
+    need_id("project", project)?
+    let why = d.problem()
+    if !why.is_empty() { fail .Refused { why } }
+    let input = "\"projectId\":${quoted(project)},\"status\":${quoted(d.status.api())}"
+    if !d.start.trim().is_empty() { input.push(",\"startDate\":${quoted(d.start.trim())}") }
+    if !d.target.trim().is_empty() { input.push(",\"targetDate\":${quoted(d.target.trim())}") }
+    if !d.body.trim().is_empty() { input.push(",\"body\":${quoted(d.body)}") }
+    read_status_update(change_project("createProjectV2StatusUpdate", input, "statusUpdate", "GitHub didn't return the update.")?)
+}
+
+// ---- Days and numbers ----
+
+/// Days since 1970 of a day like `2026-12-31`.
+pub fn day_number(s: str) -> Option<i64> {
+    if !is_date(s) { return .None }
+    let year = std.num.parse_i32(s[0..4].clone()) catch { _ => return .None }
+    let month = std.num.parse_u8(s[5..7].clone()) catch { _ => return .None }
+    let day = std.num.parse_u8(s[8..10].clone()) catch { _ => return .None }
+    let d = std.time.date(year, std.time.Month.check(month)?, std.time.Day.check(day)?) catch { _ => return .None }
+    .Some(std.time.days_from_civil(d))
+}
+
+/// The day that many days after the start of 1970, like `2026-12-31`.
+pub fn day_words(n: i64) -> str {
+    let d = std.time.civil_from_days(n)
+    let month: u8 = d.month
+    let day: u8 = d.day
+    "${d.year}-${if month < 10 { "0" } else { "" }}$month-${if day < 10 { "0" } else { "" }}$day"
+}
+
+/// A day as people read it: `Dec 31`, with its year when that is another one than today's.
+pub fn short_day(date: str, today: i64) -> str { if day_number(date) is .Some(n) { day_of(n * DAY, today * DAY) } else { date.clone() } }
+
+/// The days of an iteration, its last one too: `Dec 31 – Jan 13`.
+pub fn Iteration.span(x: Iteration) -> Option<(i64, i64)> {
+    let .Some(from) = day_number(x.start) else { return .None }
+    .Some((from, from + std.num.max(x.days, 1).to_i64() - 1))
+}
+
+pub fn Iteration.days_words(x: Iteration, today: i64) -> str {
+    let .Some((from, to)) = x.span() else { return "" }
+    "${day_of(from * DAY, today * DAY)} – ${day_of(to * DAY, today * DAY)}"
+}
+
+/// A number without a tail of zeros: `3`, `2.5`.
+pub fn number_words(n: f64) -> str {
+    if !std.f64.is_finite(n) { return "0" }
+    if std.f64.abs(n) < 1.0e15 && std.f64.floor(n) == n { return "${n.to_i64()}" }
+    "$n"
+}
+
+/// Reads a number as people write it: `2.5`, `-3`, `1,000`. Commas only count between thousands, so that `1,2` isn't 12.
+pub fn read_number(s: str) -> Option<f64> {
+    let digits = if s.starts_with("-") || s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    // No `inf` and the like.
+    if digits.is_empty() || !is_digit(digits.byte(0)) && digits.byte(0) != '.' { return .None }
+    for i in 0..digits.len() { let b = digits.byte(i); if !is_digit(b) && !(b is '.' | ',' | 'e' | 'E' | '+' | '-') { return .None } }
+    if digits.contains(",") {
+        let whole = digits[0..(digits.find(".") ?? digits.len())].clone()
+        let parts = whole.split(",")
+        for i in 0..parts.len() {
+            if if i == 0 { parts[i].len() == 0 || parts[i].len() > 3 } else { parts[i].len() != 3 } { return .None }
+        }
+        let rest = digits.replace(",", "")
+        for i in 0..rest.len() { if !is_digit(rest.byte(i)) && rest.byte(i) != '.' { return .None } }
+        // None after the point: `1,000.5,0`.
+        if whole.len() + 1 == digits.len() || digits[whole.len()..digits.len()].contains(",") { return .None }
+    }
+    let n = std.num.parse_f64(s.replace(",", "")) catch { _ => return .None }
+    if std.f64.is_finite(n) { .Some(n) } else { .None }
+}
+
+/// What someone typed in a field of a project as its value, or why it can't be. Nothing typed is no value.
+pub fn ProjectField.typed(f: ProjectField, words: str) -> Result<Option<FieldValue>, str> {
+    let s = words.trim()
+    if s.is_empty() { return .Ok(.None) }
+    match f.kind {
+        .Number => {
+            let .Some(n) = read_number(s) else { return .Err("“$s” isn't a number.") }
+            .Ok(.Some(.Number { n }))
+        }
+        .Date => if day_number(s) is .Some(_) { .Ok(.Some(.Date { date: s.clone() })) } else { .Err("“$s” isn't a day like 2026-12-31.") }
+        .Text => .Ok(.Some(.Text { text: s.clone() }))
+        _ => .Err("${f.name} is chosen from a list.")
+    }
+}
+
+/// The same the other way: what to edit a value as.
+pub fn FieldValue.words(v: FieldValue) -> str {
+    match v {
+        .Text { text } => text.clone()
+        .Number { n } => number_words(n)
+        .Date { date } => date.clone()
+        .Choice { option } => option.name.clone()
+        .Choices { options } => std.text.join([o.name.clone() for o in options], ", ")
+        .Iteration { iteration } => iteration.title.clone()
+    }
+}
+
+// ---- Searching, sorting and grouping ----
+
+/// A field's name as a filter writes it: `start-date` for `Start date`.
+pub fn qualifier_name(name: str) -> str { std.text.ascii_lower_str(name.trim()).replace(" ", "-") }
+
+/// What an item shows in a field, as text.
+pub fn ProjectItem.words(x: ProjectItem, f: ProjectField) -> str {
+    match f.kind {
+        .Title => x.title.clone()
+        .Assignees => std.text.join([a.login.clone() for a in x.assignees], ", ")
+        .Labels => std.text.join([l.name.clone() for l in x.labels], ", ")
+        .Milestone => x.milestone.clone()
+        .Repository => x.repo.clone()
+        .Reviewers => std.text.join(x.reviewers, ", ")
+        .LinkedPulls => std.text.join(x.linked, ", ")
+        .Type => x.issue_type.clone()
+        .Parent => x.parent.clone()
+        .SubIssues => if x.subs == 0 { "" } else { "${x.subs_done} / ${x.subs}" }
+        .Created => if x.created == 0 { "" } else { day_words(x.created / DAY) }
+        .Updated => if x.updated == 0 { "" } else { day_words(x.updated / DAY) }
+        .Closed => if x.closed == 0 { "" } else { day_words(x.closed / DAY) }
+        _ => if x.value(f.id) is .Some(v) { v.words() } else { "" }
+    }
+}
+
+/// One word of a filter: `-status:"In Progress",Done` is not one of two values. A plain word has no `key`.
+@derive(Eq, Show)
+pub struct FilterTerm { pub key: str = "", pub values: Vec<str> = [], pub is_not: bool = false }
+
+/// A filter as it was read. What it has that isn't a field of the project, or that Patch doesn't know, is in `unknown`, and
+/// doesn't count.
+@derive(Eq, Show)
+pub struct ItemFilter { pub terms: Vec<FilterTerm> = [], pub unknown: Vec<str> = [] }
+
+priv fn is_known_key(p: Project, key: str) -> bool {
+    match key {
+        "is" | "no" | "has" | "assignee" | "assignees" | "label" | "labels" | "repo" | "repository" | "milestone" | "type" | "reviewer" | "reviewers" | "parent-issue" | "title" | "updated" | "created" | "closed" => true
+        _ => p.field_named(key) is .Some(_)
+    }
+}
+
+pub fn ItemFilter.parse(s: str, p: Project) -> ItemFilter {
+    let out = ItemFilter {}
+    for tok in move search_tokens(s) {
+        let is_not = tok.starts_with("-") && tok.len() > 1
+        let bare = if is_not { tok[1..tok.len()].clone() } else { tok.clone() }
+        let colon = bare.find(":") catch { _ => 0 }
+        if colon == 0 || bare.starts_with("\"") { out.terms.push(FilterTerm { values: [unquoted(bare)], is_not }); continue }
+        let key = qualifier_name(bare[0..colon].clone().replace("\"", ""))
+        let values = [v.clone() for v in values_of(bare[(colon + 1)..bare.len()].clone()) if !v.is_empty()]
+        // One that is being typed asks for nothing yet.
+        if values.len() == 0 { continue }
+        if !is_known_key(p, key) || (key == "is" || key == "no" || key == "has") && !(values.any { v => knows_word(p, key, v) }) { out.unknown.push(tok); continue }
+        out.terms.push(FilterTerm { key, values, is_not })
+    }
+    out
+}
+
+priv fn knows_word(p: Project, key: str, word: str) -> bool {
+    let low = qualifier_name(word)
+    if key == "is" { low is "open" | "closed" | "merged" | "draft" | "issue" | "pr" | "pull-request" | "archived" } else { !(low is "is" | "no" | "has") && is_known_key(p, low) }
+}
+
+priv fn unquoted(s: str) -> str { if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") { s[1..(s.len() - 1)].clone() } else { s.clone() } }
+
+/// What is between commas, where those in quotes don't count.
+priv fn values_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let quoted_ = false
+    for i in 0..s.len() {
+        if s.byte(i) == '"' { quoted_ = !quoted_ }
+        if s.byte(i) == ',' && !quoted_ { out.push(unquoted(s[from..i].trim())); from = i + 1 }
+    }
+    out.push(unquoted(s[from..s.len()].trim()))
+    out
+}
+
+/// Whether `s` is `pattern`, in which `*` stands for anything. Whatever case they are in.
+pub fn is_like(s: str, pattern: str) -> bool {
+    let (text, want) = (std.text.ascii_lower_str(s), std.text.ascii_lower_str(pattern))
+    if !want.contains("*") { return text == want }
+    let parts = want.split("*")
+    let at_: u64 = 0
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if part.is_empty() { continue }
+        if i == 0 { if !text.starts_with(part) { return false }; at_ = part.len(); continue }
+        if i + 1 == parts.len() { return text.len() >= at_ + part.len() && text.ends_with(part) }
+        let found = text.find_from(part, at_) catch { _ => return false }
+        at_ = found + part.len()
+    }
+    true
+}
+
+/// A value on a line, so that one can be before another: a number, a day, or the day that an iteration starts.
+priv fn ProjectItem.place(x: ProjectItem, f: ProjectField) -> Option<f64> {
+    match f.kind {
+        .Number => if x.value(f.id) is .Some(.Number { n }) { .Some(n) } else { .None }
+        .Date | .Created | .Updated | .Closed => if day_number(x.words(f)) is .Some(n) { .Some(n.to_f64()) } else { .None }
+        .Iteration => if x.value(f.id) is .Some(.Iteration { iteration }) && day_number(iteration.start) is .Some(n) { .Some(n.to_f64()) } else { .None }
+        .SubIssues => if x.subs > 0 { .Some(x.subs_done.to_f64() / x.subs.to_f64()) } else { .None }
+        _ => .None
+    }
+}
+
+/// The iteration that `today` is in, and where it is among all of them.
+pub fn ProjectField.iteration_at(f: ProjectField, today: i64) -> Option<u64> {
+    for i in 0..f.iterations.len() { if f.iterations[i].span() is .Some((from, to)) && today >= from && today <= to { return .Some(i) } }
+    .None
+}
+
+/// Where what a filter says is on that line: `5`, `2026-12-31`, `@today-7d`, `@current`, `@next`, or an iteration by its name.
+priv fn ProjectField.place_of(f: ProjectField, word: str, today: i64) -> Option<f64> {
+    let low = std.text.ascii_lower_str(word.trim())
+    match f.kind {
+        .Number => (try std.num.parse_f64(low)).ok()
+        .Date | .Created | .Updated | .Closed => {
+            if low.starts_with("@today") { return if offset_days(low[6..low.len()].clone()) is .Some(n) { .Some((today + n).to_f64()) } else { .None } }
+            if day_number(low) is .Some(n) { .Some(n.to_f64()) } else { .None }
+        }
+        .Iteration => {
+            let ix: Option<u64> = .None
+            if low.starts_with("@") {
+                // Between two iterations the one before is the last that began.
+                let next: u64 = 0
+                for i in 0..f.iterations.len() { if day_number(f.iterations[i].start) is .Some(n) && n <= today { next = i + 1 } }
+                match low {
+                    "@current" => ix = f.iteration_at(today)
+                    "@next" => if next < f.iterations.len() { ix = .Some(next) }
+                    "@previous" => { let back: u64 = if f.iteration_at(today) is .Some(_) { 2 } else { 1 }; if next >= back { ix = .Some(next - back) } }
+                    _ => {}
+                }
+            } else { for i in 0..f.iterations.len() { if is_like(f.iterations[i].title, low) { ix = .Some(i) } } }
+            if ix is .Some(i) && day_number(f.iterations[i].start) is .Some(n) { .Some(n.to_f64()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// The days in `-7d`, `+2w` or nothing.
+priv fn offset_days(s: str) -> Option<i64> {
+    if s.is_empty() { return .Some(0) }
+    if s.len() < 2 || !(s.byte(0) == '+' || s.byte(0) == '-') { return .None }
+    let unit: i64 = if s.ends_with("w") { 7 } else if s.ends_with("m") { 30 } else { 1 }
+    let digits = s[1..s.len()].clone().replace("d", "").replace("w", "").replace("m", "")
+    let n = std.num.parse_i64(digits) catch { _ => return .None }
+    if n > 100_000 { return .None }
+    .Some(if s.byte(0) == '-' { -(n * unit) } else { n * unit })
+}
+
+/// Who looks, for `@me`, and the day it is, for `@today` and `@current`.
+@derive(Eq, Show)
+pub struct Seer { pub me: str = "", pub today: i64 = 0 }
+
+priv fn ProjectItem.has_value(x: ProjectItem, f: ProjectField, want: str, seer: Seer) -> bool {
+    for op in [">=", "<=", ">", "<"] {
+        if !want.starts_with(op) { continue }
+        let (.Some(a), .Some(b)) = (x.place(f), f.place_of(want[op.len()..want.len()].clone(), seer.today)) else { return false }
+        return match op { ">=" => a >= b, "<=" => a <= b, ">" => a > b, _ => a < b }
+    }
+    if (try want.find("..")).ok() is .Some(i) && x.place(f) is .Some(a) {
+        let (lo, hi) = (want[0..i].clone(), want[(i + 2)..want.len()].clone())
+        let from = f.place_of(lo, seer.today)
+        let to = f.place_of(hi, seer.today)
+        if (from is .Some(_) || lo == "*") && (to is .Some(_) || hi == "*") { return !(from is .Some(y) && a < y) && !(to is .Some(y) && a > y) }
+    }
+    if f.place_of(want, seer.today) is .Some(b) { return x.place(f) is .Some(a) && a == b }
+    let who = if std.text.ascii_lower_str(want) == "@me" { seer.me.clone() } else { want.clone() }
+    match f.kind {
+        .Assignees => x.assignees.any { a => is_like(a.login, who) }
+        .Labels => x.labels.any { l => is_like(l.name, want) }
+        .Reviewers => x.reviewers.any { r => is_like(r, who) }
+        .LinkedPulls => x.linked.any { r => is_like(r, want) }
+        .Repository => is_like(x.repo, want) || is_like(base_name(x.repo), want)
+        .MultiSelect => x.value(f.id) is .Some(.Choices { options }) && options.any { o => is_like(o.name, want) }
+        _ => is_like(x.words(f), want)
+    }
+}
+
+/// A field that every item has something for, also where the project has none by that name.
+priv fn built_in(key: str) -> Option<FieldKind> {
+    match key {
+        "assignee" | "assignees" => .Some(.Assignees)
+        "label" | "labels" => .Some(.Labels)
+        "repo" | "repository" => .Some(.Repository)
+        "milestone" => .Some(.Milestone)
+        "type" => .Some(.Type)
+        "reviewer" | "reviewers" => .Some(.Reviewers)
+        "parent-issue" => .Some(.Parent)
+        "title" => .Some(.Title)
+        "updated" => .Some(.Updated)
+        "created" => .Some(.Created)
+        "closed" => .Some(.Closed)
+        _ => .None
+    }
+}
+
+priv fn Project.filter_field(p: Project, key: str) -> Option<ProjectField> {
+    if built_in(key) is .Some(kind) { return .Some(ProjectField { id: "", name: key.clone(), kind }) }
+    if p.field_named(key) is .Some(f) { .Some(f.to_owned()) } else { .None }
+}
+
+priv fn ProjectItem.is_word(x: ProjectItem, word: str) -> bool {
+    match qualifier_name(word) {
+        "open" => x.kind != .Redacted && x.state is .Open | .Draft
+        "closed" => x.kind != .Draft && x.state is .Closed | .NotPlanned | .Duplicate | .Merged
+        "merged" => x.kind == .Pull && x.state == .Merged
+        "draft" => x.kind == .Draft || x.kind == .Pull && x.state == .Draft
+        "issue" => x.kind == .Issue
+        "pr" | "pull-request" => x.kind == .Pull
+        "archived" => x.is_archived
+        _ => false
+    }
+}
+
+priv fn ProjectItem.fits_term(x: ProjectItem, p: Project, t: FilterTerm, seer: Seer) -> bool {
+    match t.key {
+        "" => {
+            let low = std.text.ascii_lower_str(t.values[0])
+            if low.is_empty() { return true }
+            if std.text.ascii_lower_str(x.title).contains(low) || x.number > 0 && std.text.ascii_lower_str("${x.repo}#${x.number}").contains(low) { return true }
+            for v in x.values { if v.1 is .Text { text } && std.text.ascii_lower_str(text).contains(low) { return true } }
+            false
+        }
+        "is" => t.values.any { v => x.is_word(v) }
+        "no" => t.values.any { v => p.filter_field(qualifier_name(v)) is .Some(f) && x.words(f).is_empty() }
+        "has" => t.values.any { v => p.filter_field(qualifier_name(v)) is .Some(f) && !x.words(f).is_empty() }
+        _ => {
+            let .Some(f) = p.filter_field(t.key) else { return true }
+            t.values.any { v => x.has_value(f, v, seer) }
+        }
+    }
+}
+
+/// Whether an item is among what a filter asks for. All of its words have to be right.
+pub fn ItemFilter.fits(f: ItemFilter, x: ProjectItem, p: Project, seer: Seer) -> bool {
+    for t in f.terms { if x.fits_term(p, t, seer) == t.is_not { return false } }
+    true
+}
+
+@derive(Eq, Show)
+priv enum SortKey { Nothing, At { n: f64 }, Words { text: str } }
+
+priv fn ProjectItem.sort_key(x: ProjectItem, f: ProjectField) -> SortKey {
+    // Options go in the order that the project has them.
+    if f.kind == .SingleSelect && x.value(f.id) is .Some(.Choice { option }) { for i in 0..f.options.len() { if f.options[i].id == option.id { return .At { n: i.to_f64() } } } }
+    if x.place(f) is .Some(n) { return .At { n } }
+    let words = std.text.ascii_lower_str(x.words(f))
+    if words.is_empty() { .Nothing } else { .Words { text: words } }
+}
+
+/// What has nothing in a field comes last, whichever way it goes.
+priv fn compare_keys(a: SortKey, b: SortKey, desc: bool) -> Ordering {
+    let order: Ordering = match (a, b) {
+        (.Nothing, .Nothing) => return .Equal
+        (.Nothing, _) => return .Greater
+        (_, .Nothing) => return .Less
+        (.At { n }, .At { n: m }) => if n < m { .Less } else if n > m { .Greater } else { .Equal }
+        (.Words { text }, .Words { text: other }) => text.cmp(other)
+        (.At { .. }, .Words { .. }) => .Less
+        (.Words { .. }, .At { .. }) => .Greater
+    }
+    if !desc { return order }
+    match order { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+}
+
+/// The items by their places in `items` that a filter asks for, in order. Those that are equal stay as the project has them.
+pub fn arrange_items(p: Project, items: Vec<ProjectItem>, filter: ItemFilter, sort: Vec<SortBy>, seer: Seer) -> Vec<u64> {
+    let by: Vec<(ProjectField, bool)> = []
+    for s in sort { if p.field(s.field) is .Some(f) { by.push((f.to_owned(), s.desc)) } }
+    let found: Vec<(Vec<SortKey>, u64)> = []
+    for i in 0..items.len() { if filter.fits(items[i], p, seer) { found.push(([items[i].sort_key(f.0) for f in by], i)) } }
+    found.sort_by { a, b =>
+        let order: Ordering = a.1.cmp(b.1)
+        for i in 0..by.len() {
+            let here = compare_keys(a.0[i], b.0[i], by[i].1)
+            if !(here is .Equal) { order = here; break }
+        }
+        order
+    }
+    [x.1 for x in found]
+}
+
+/// Items that have the same in a field. `key` is the id of the option or iteration, or the text that they have, and empty
+/// for those that have nothing. `value` is what an item gets that is put there, where that can be done.
+pub struct ItemGroup {
+    pub key: str = ""
+    pub title: str = ""
+    pub about: str = ""
+    pub color: Option<OptionColor> = .None
+    pub value: Option<FieldValue> = .None
+    /// Places in the list that was given.
+    pub items: Vec<u64> = []
+}
+
+/// Puts items in groups by a field. With `all` the options that no item has are there too, as the columns of a board are,
+/// and so are the iterations that aren't over.
+pub fn group_items(items: Vec<ProjectItem>, order: Vec<u64>, f: ProjectField, all: bool) -> Vec<ItemGroup> {
+    let out: Vec<ItemGroup> = []
+    for o in f.options { if f.kind == .SingleSelect { out.push(ItemGroup { key: o.id.clone(), title: o.name.clone(), about: o.about.clone(), color: .Some(o.color), value: .Some(.Choice { option: o.clone() }) }) } }
+    for x in f.iterations { out.push(ItemGroup { key: x.id.clone(), title: x.title.clone(), value: .Some(.Iteration { iteration: x.clone() }) }) }
+    let fixed = out.len()
+    let none = ItemGroup { title: "No ${f.name}" }
+    for i in order {
+        let x = items[i]
+        let (key, title): (str, str) = match x.value(f.id) {
+            .Some(.Choice { option }) => (option.id.clone(), option.name.clone())
+            .Some(.Iteration { iteration }) => (iteration.id.clone(), iteration.title.clone())
+            _ => { let words = x.words(f); (words.clone(), words) }
+        }
+        if key.is_empty() { none.items.push(i); continue }
+        let hit = false
+        for g in mut out { if g.key == key { g.items.push(i); hit = true; break } }
+        if !hit { out.push(ItemGroup { key, title, items: [i] }) }
+    }
+    let shown: Vec<ItemGroup> = []
+    for i in 0..out.len() {
+        let is_wanted = all && i < fixed && !(f.kind == .Iteration && f.iterations.any { x => x.id == out[i].key && x.is_over })
+        if is_wanted || out[i].items.len() > 0 { shown.push(out[i].clone()) }
+    }
+    // Those that have nothing are first on a board, as on GitHub, and last in a table.
+    if all {
+        let first: Vec<ItemGroup> = [none]
+        for g in shown { first.push(g.clone()) }
+        return first
+    }
+    if none.items.len() > 0 { shown.push(none) }
+    shown
+}
+
+/// The fields that a roadmap goes by: where a bar starts and ends, and the iterations for what has no dates.
+pub struct RoadmapFields { pub start: Option<ProjectField> = .None, pub target: Option<ProjectField> = .None, pub iteration: Option<ProjectField> = .None }
+
+/// GitHub's API doesn't say what a saved roadmap goes by, so this is by the names of the fields.
+pub fn Project.roadmap_fields(p: Project) -> RoadmapFields {
+    let out = RoadmapFields {}
+    for f in p.fields {
+        let low = qualifier_name(f.name)
+        if f.kind == .Iteration && out.iteration is .None { out.iteration = .Some(f.clone()) }
+        if f.kind != .Date { continue }
+        if out.start is .None && (low.contains("start") || low.contains("begin")) { out.start = .Some(f.clone()) }
+        else if out.target is .None && (low.contains("target") || low.contains("end") || low.contains("due") || low.contains("finish") || low.contains("ship")) { out.target = .Some(f.clone()) }
+    }
+    for f in p.fields {
+        if f.kind != .Date || out.start is .Some(x) && x.id == f.id || out.target is .Some(x) && x.id == f.id { continue }
+        if out.target is .None { out.target = .Some(f.clone()) } else if out.start is .None { out.start = .Some(f.clone()) }
+    }
+    out
+}
+
+priv fn ProjectItem.day_in(x: ProjectItem, field: Option<ProjectField>) -> Option<i64> { if field is .Some(f) { day_number(x.words(f)) } else { .None } }
+
+/// The first and last day of an item on a roadmap, or nothing when it isn't planned.
+pub fn ProjectItem.span(x: ProjectItem, f: RoadmapFields) -> Option<(i64, i64)> {
+    match (x.day_in(f.start), x.day_in(f.target)) {
+        (.Some(a), .Some(b)) => .Some((std.num.min(a, b), std.num.max(a, b)))
+        (.Some(a), .None) | (.None, .Some(a)) => .Some((a, a))
+        (.None, .None) => {
+            let .Some(y) = f.iteration else { return .None }
+            if x.value(y.id) is .Some(.Iteration { iteration }) { iteration.span() } else { .None }
+        }
+    }
+}
+
+/// The fields that a view shows apart from the title. One that doesn't say has those that most projects start with.
+pub fn Project.shown_fields(p: Project, v: Option<ProjectView>) -> Vec<ProjectField> {
+    let out: Vec<ProjectField> = []
+    if v is .Some(x) { for id in x.fields { if p.field(id) is .Some(f) && f.kind != .Title { out.push(f.to_owned()) } } }
+    if out.len() == 0 && !(v is .Some(x) && x.fields.len() > 0) { for f in p.fields { if f.kind is .Assignees | .Labels | .SingleSelect | .Milestone | .Text | .Number | .Date | .Iteration | .MultiSelect { out.push(f.clone()) } } }
+    out
+}
+
+// ---- What the store has ----
+
+/// The same question for the page of a list after this one.
+pub fn Query.page_after(q: Query, after: str) -> Query {
+    match q {
+        .RepoProjects { repo, search, .. } => .RepoProjects { repo: repo.clone(), search: search.clone(), after: after.clone() }
+        .OwnerProjects { owner, search, .. } => .OwnerProjects { owner: owner.clone(), search: search.clone(), after: after.clone() }
+        .ProjectItems { owner, number, archived, .. } => .ProjectItems { owner: owner.clone(), number, archived, after: after.clone() }
+        _ => q.clone()
+    }
+}
+
+/// The first `pages` pages of a list that starts with `first`, as far as it is known where they start.
+pub fn Store.project_pages(s: Store, first: Query, pages: u64) -> Vec<Query> {
+    let out: Vec<Query> = [first.clone()]
+    while out.len() < pages {
+        let after = match s.look(out[out.len() - 1]) {
+            .Some(.Projects { list }) => list.after.clone()
+            .Some(.ProjectItems { after, .. }) => after.clone()
+            _ => ""
+        }
+        if after.is_empty() { break }
+        out.push(first.page_after(after))
+    }
+    out
+}
+
+/// What is loaded of a list of projects. `after` is from its last page here.
+pub fn Store.project_list(s: Store, first: Query, pages: u64) -> Option<ProjectList> {
+    let .Some(.Projects { list: head }) = s.look(first) else { return .None }
+    let out = head.clone()
+    for q in s.project_pages(first, pages) {
+        let .Some(.Projects { list }) = s.look(q) else { break }
+        // One that moved meanwhile may be on two pages.
+        for x in list.items { if !(out.items.any { y => y.id == x.id }) { out.items.push(x.clone()) } }
+        out.after = list.after.clone()
+    }
+    .Some(out)
+}
+
+pub fn Store.project(s: Store, owner: str, number: u64) -> Option<view Project> {
+    let .Some(a) = s.look(.Project { owner: owner.clone(), number }) else { return .None }
+    if a is .Project { project } { .Some(project) } else { .None }
+}
+
+/// What is loaded of a project's items.
+pub struct LoadedItems { pub items: Vec<ProjectItem> = [], pub total: u64 = 0, pub after: str = "" }
+
+pub fn Store.project_items(s: Store, owner: str, number: u64, archived: bool, pages: u64) -> Option<LoadedItems> {
+    let out = LoadedItems {}
+    let seen: Set<str> = Set.new()
+    let is_here = false
+    for q in s.project_pages(.ProjectItems { owner: owner.clone(), number, archived }, pages) {
+        let .Some(.ProjectItems { items, total, after }) = s.look(q) else { break }
+        is_here = true
+        for x in items { if seen.insert(x.id.clone()) { out.items.push(x.clone()) } }
+        out.total = total
+        out.after = after.clone()
+    }
+    if is_here { .Some(out) } else { .None }
+}
+
+pub fn Store.thread_projects(s: Store, repo: RepoId, number: u64) -> Option<view Vec<ThreadProject>> {
+    let .Some(a) = s.look(.ThreadProjects { repo: repo.clone(), number }) else { return .None }
+    if a is .ThreadProjects { projects } { .Some(projects) } else { .None }
+}
+
+/// Whether a repository has a Projects tab: unless GitHub said that it doesn't.
+pub fn Store.has_projects(s: Store, repo: RepoId) -> bool { !(s.look(.ProjectsEnabled { repo: repo.clone() }) is .Some(.ProjectsEnabled { on: false })) }
+
+/// Changes what is loaded of a project's items, and has GitHub asked again for them.
+priv fn Store.change_items(mut s: Store, owner: str, number: u64, f: (mut Vec<ProjectItem>, mut u64) -> ()) {
+    let head = project_items_head(owner, number)
+    let keys: Vec<str> = []
+    s.answers.for_each { key, _ => if key.starts_with(head) { keys.push(key.clone()) } }
+    for key in keys { s.change_page(key, f) }
+    s.outdate_all(head)
+}
+
+priv fn Store.change_page(mut s: Store, key: str, f: (mut Vec<ProjectItem>, mut u64) -> ()) {
+    let .Some(was) = s.answers.remove(key) else { return }
+    let next: Answer = match move was {
+        .ProjectItems { items, total, after } => { f(mut items, mut total); .ProjectItems { items: move items, total, after } }
+        other => move other
+    }
+    s.answers.insert(key.clone(), move next)
+}
+
+pub fn Store.change_project(mut s: Store, owner: str, number: u64, f: (mut Project) -> ()) {
+    let key = Query.Project { owner: owner.clone(), number }.key()
+    let .Some(was) = s.answers.remove(key) else { return }
+    let next: Answer = match move was { .Project { project } => { f(mut project); .Project { project: move project } }, other => move other }
+    s.answers.insert(key.clone(), move next)
+    s.outdate_key(key)
+}
+
+/// Changes an item in every list that has it.
+pub fn Store.change_project_item(mut s: Store, owner: str, number: u64, id: str, f: (mut ProjectItem) -> ()) {
+    s.change_items(owner, number) { mut items, mut _total => for i in 0..items.len() { if items[i].id == id { f(mut items[i]) } } }
+}
+
+/// Takes an item out of them.
+pub fn Store.drop_project_item(mut s: Store, owner: str, number: u64, id: str) {
+    s.change_items(owner, number) { mut items, mut total =>
+        let was = items.len()
+        items.retain { x => x.id != id }
+        if items.len() < was && total > 0 { total -= 1 }
+    }
+}
+
+/// Puts a new item at the end, which is on the last page that is loaded.
+pub fn Store.add_project_item(mut s: Store, owner: str, number: u64, item: ProjectItem) {
+    for archived in [false, true] {
+        let pages = s.project_pages(.ProjectItems { owner: owner.clone(), number, archived }, 1000)
+        let last = pages.len()
+        while last > 0 && s.look(pages[last - 1]) is .None { last -= 1 }
+        if last == 0 { continue }
+        s.change_page(pages[last - 1].key()) { mut items, mut total => items.push(item.clone()); total += 1 }
+    }
+    s.outdate_all(project_items_head(owner, number))
+}
+
+pub fn Store.change_thread_projects(mut s: Store, repo: RepoId, number: u64, f: (mut Vec<ThreadProject>) -> ()) {
+    let key = Query.ThreadProjects { repo: repo.clone(), number }.key()
+    let .Some(was) = s.answers.remove(key) else { return }
+    let next: Answer = match move was { .ThreadProjects { projects } => { f(mut projects); .ThreadProjects { projects: move projects } }, other => move other }
+    s.answers.insert(key.clone(), move next)
+    s.outdate_key(key)
+}
+
+/// A project was made, closed, or linked to a repository, so that lists of projects aren't what they were.
+pub fn Store.outdate_projects(mut s: Store, owner: str) {
+    s.outdate_all(owner_projects_head(owner))
+    s.outdate_all("repo-projects ")
+}

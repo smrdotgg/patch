@@ -9,7 +9,7 @@ pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures, Targets } {
     roll_first(a, mut v)
     let l = a.look()
     let root = v.style(ui.Style { bg: .Some(l.canvas), color: .Some(l.fg) })
-    if a.menu != .Shortcuts { window_keys(a, std.os.macos(), mut v) }
+    if a.menu != .Shortcuts && !a.has_drawer() { window_keys(a, std.os.macos(), mut v) }
     if a.has_text_keys() {
         if a.selection.is_on() { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Select { pick: .Copy }) }
         v.key(.Char { ch: 'a' }, ui.Mods { cmd: true }, .Select { pick: .All })
@@ -44,7 +44,7 @@ pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures, Targets } {
         let hangs = a.is_floating() && a.is_menu_pinned()
         if hangs { backdrop(mut v) }
         sticky_bar(a, l, std.os.macos(), mut v)
-        if a.menu == .Shortcuts { shortcuts_dialog(a, l, std.os.macos(), mut v) } else if a.is_floating() && !hangs { backdrop(mut v) }
+        if a.menu == .Shortcuts { shortcuts_dialog(a, l, std.os.macos(), mut v) } else if a.has_drawer() { project_drawer(a, l, std.os.macos(), mut v) } else if a.is_floating() && !hangs { backdrop(mut v) }
         top_bar(a, l, std.os.macos(), mut v)
         if a.page.repo() is .Some(repo) { tabs(a, l, repo, mut v) } else if a.page is .Profile { login, .. } { profile_tabs(a, l, login, mut v) } else { rule(mut v, "edge", l.border) }
         v.scroll("page${a.visit}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -90,6 +90,8 @@ priv fn page(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
         .Actions { repo, workflow, page } => actions(a, l, repo, workflow, page, mut v)
         .Run { repo, id, job } => run_page(a, l, repo, id, job, mut v)
         .Settings { repo, tab, sub } => settings(a, l, repo, tab, sub, mut v)
+        .Projects { repo, .. } => projects(a, l, .Some(repo.clone()), mut v)
+        .Project { owner, number, .. } => project(a, l, owner, number, mut v)
         .Broken { url, .. } => broken(a, l, url, mut v)
     }
 }
@@ -139,6 +141,7 @@ pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Picture
             say(mut v, "/", regular(14.0), l.muted)
             link(mut v, "name", repo.name, bold(14.0), l.fg, l.accent, .Hug, .Page { page: .Code { repo: repo.clone(), rev: "", path: "" } })
         } else if a.page is .Profile { login, .. } { profile_name(a, l, login, mut v) }
+        else if a.page is .Project { owner, is_org, .. } { project_name(mut v, l, owner, is_org) }
         else if !(a.page is .Broken { .. }) { say(mut v, if a.page is .Notifications { .. } { a.page.title() } else { "Dashboard" }, bold(14.0), l.fg) }
         v.space()
         // Narrower than this, they would squeeze out the page's name.
@@ -385,7 +388,7 @@ priv fn update_line(mut v: ui.View<Do>, l: Look, sign: Icon, sign_ink: ui.Color,
     }
 }
 
-priv fn page_url(a: App) -> str {
+pub fn page_url(a: App) -> str {
     match a.page {
         .Actions { repo, workflow, page } => {
             let path = ""
@@ -448,10 +451,27 @@ pub fn search_field(mut v: ui.View<Do>, l: Look, key: str, hint: str, words: str
 /// How tall they are.
 pub const TABS_H: f32 = 48.0
 
-/// With Settings there is one tab more, so the icons need more room than `TAB_ICONS_ROOM`.
-pub const ADMIN_TAB_ICONS_ROOM: f32 = 660.0
+/// How much of themselves the tabs of a repository show, from all to as little as it takes for the whole row to fit.
+@derive(Copy, Eq, Show)
+pub enum TabLook { Full, NoIcons, NoNumbers, Tight }
 
-/// Code, Issues, Pull requests, Actions and, for an admin, Settings: the repository's tabs.
+/// The most that fits in `room`, for tabs with these names and numbers. They all look the same, and no different when
+/// another one is chosen, whose name is bold.
+priv fn tab_look(mut v: ui.View<Do>, names: Vec<(str, u64)>, room: f32) -> TabLook needs { Pictures } {
+    let bare: f32 = 0.0
+    let counts: f32 = 0.0
+    for x in names {
+        bare += std.f32.ceil(wide(mut v, x.0, bold(14.0))) + 16.0
+        if x.1 > 0 { counts += 8.0 + std.num.max(std.f32.ceil(wide(mut v, tab_count(x.1), medium(12.0))) + 12.0, 20.0) }
+    }
+    let n = names.len().to_f32()
+    let all = bare + 8.0 * (n - 1.0) + 32.0
+    if all + counts + 24.0 * n <= room { .Full } else if all + counts <= room { .NoIcons } else if all <= room { .NoNumbers } else { .Tight }
+}
+
+priv fn tab_count(n: u64) -> str { if n >= 5000 { "5k+" } else { patch.short_count(n) } }
+
+/// Code, Issues, Pull requests, Actions, Projects and, for an admin, Settings: the repository's tabs.
 priv fn tabs(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let info = a.store.repo(repo)
     let issues: u64 = if info is .Some(i) { i.issues } else { 0 }
@@ -463,20 +483,28 @@ priv fn tabs(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pi
         .NewPull { .. } => 2
         .Thread { number, .. } => if a.store.thread(repo, number) is .Some(t) && t.pull is .Some(_) { 2 } else { 1 }
         .Actions { .. } | .Run { .. } => 3
-        .Settings { .. } => 4
+        .Projects { .. } => 4
+        .Settings { .. } => 5
         // In none of them.
-        .Broken { .. } => 5
+        .Broken { .. } => 6
         _ => 0
     }
     let bg = v.style(ui.Style { bg: .Some(l.inset) })
-    v.row("tabs", ui.Box { h: .Fixed(TABS_H), gap: 8.0, align: .Start, pad: ui.Insets.xy(16.0, 0.0), style: bg }) { mut v =>
-        let is_admin = a.store.is_live_admin(repo)
-        let icons = !is_admin || v.width() >= ADMIN_TAB_ICONS_ROOM
-        tab(mut v, l, "Code", .Code, 0, at == 0, .Page { page: .Code { repo: repo.clone(), rev: "", path: "" } }, false, icons)
-        tab(mut v, l, "Issues", .IssueOpened, issues, at == 1, .Page { page: .Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 } }, false, icons)
-        tab(mut v, l, "Pull requests", .GitPullRequest, pulls, at == 2, .Page { page: .Tickets { repo: repo.clone(), pulls: true, search: patch.OPEN, page: 1 } }, false, icons)
-        tab(mut v, l, "Actions", .Play, 0, at == 3, .Page { page: .Actions { repo: repo.clone(), workflow: 0, page: 1 } }, false, icons)
-        if is_admin { tab(mut v, l, "Settings", .Gear, 0, at == 4, .Page { page: .Settings { repo: repo.clone() } }, false, icons) }
+    let is_admin = a.store.is_live_admin(repo)
+    // Where somebody is on it, it stays.
+    let has_projects = at == 4 || a.store.has_projects(repo)
+    let names: Vec<(str, u64)> = [("Code", 0), ("Issues", issues), ("Pull requests", pulls), ("Actions", 0)]
+    if has_projects { names.push(("Projects", 0)) }
+    if is_admin { names.push(("Settings", 0)) }
+    let look = tab_look(mut v, names, v.width())
+    let tight = look == .Tight
+    v.row("tabs", ui.Box { h: .Fixed(TABS_H), gap: if tight { 0.0 } else { 8.0 }, align: .Start, pad: ui.Insets.xy(if tight { 8.0 } else { 16.0 }, 0.0), style: bg }) { mut v =>
+        tab(mut v, l, "Code", .Code, 0, at == 0, .Page { page: .Code { repo: repo.clone(), rev: "", path: "" } }, false, true, .Some(look))
+        tab(mut v, l, "Issues", .IssueOpened, issues, at == 1, .Page { page: .Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 } }, false, true, .Some(look))
+        tab(mut v, l, "Pull requests", .GitPullRequest, pulls, at == 2, .Page { page: .Tickets { repo: repo.clone(), pulls: true, search: patch.OPEN, page: 1 } }, false, true, .Some(look))
+        tab(mut v, l, "Actions", .Play, 0, at == 3, .Page { page: .Actions { repo: repo.clone(), workflow: 0, page: 1 } }, false, true, .Some(look))
+        if has_projects { tab(mut v, l, "Projects", .Table, 0, at == 4, .Page { page: .Projects { repo: repo.clone() } }, false, true, .Some(look)) }
+        if is_admin { tab(mut v, l, "Settings", .Gear, 0, at == 5, .Page { page: .Settings { repo: repo.clone() } }, false, true, .Some(look)) }
     }
     rule(mut v, "edge", l.border)
 }
@@ -485,15 +513,15 @@ priv fn tabs(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pi
 pub const TAB_ICONS_ROOM: f32 = 600.0
 pub const TAB_NUMBERS_ROOM: f32 = 520.0
 
-/// One tab, which is a link. The chosen one has GitHub's orange line under it.
-pub fn tab(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, n: u64, chosen: bool, move to: Link, show_zero: bool = false, show_icon: bool = true) needs { Pictures, Targets } {
+/// One tab, which is a link. The chosen one has GitHub's orange line under it. Without a `look` it goes by the window's width.
+pub fn tab(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, n: u64, chosen: bool, move to: Link, show_zero: bool = false, show_icon: bool = true, look: Option<TabLook> = .None) needs { Pictures, Targets } {
     let line_ = v.style(ui.Style { bg: .Some(if chosen { l.tab_line } else { ui.Color.clear() }), radius: 1.0 })
     let hover = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
     v.col(name, ui.Box { w: .Hug, h: .Fill, justify: .End }) { mut v =>
-        v.row("b", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: hover }) { mut v =>
-            if show_icon && v.width() >= TAB_ICONS_ROOM { icon(mut v, sign, 16.0, if chosen { l.fg } else { l.muted }) }
+        v.row("b", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(if look == .Some(.Tight) { 5.0 } else { 8.0 }, 0.0), style: hover }) { mut v =>
+            if if look is .Some(x) { x == .Full } else { show_icon && v.width() >= TAB_ICONS_ROOM } { icon(mut v, sign, 16.0, if chosen { l.fg } else { l.muted }) }
             say(mut v, name, if chosen { bold(14.0) } else { regular(14.0) }, l.fg)
-            if (n > 0 || show_zero) && v.width() >= TAB_NUMBERS_ROOM { counter(mut v, l, "n", if n >= 5000 { "5k+" } else { patch.short_count(n) }) }
+            if (n > 0 || show_zero) && if look is .Some(x) { x is .Full | .NoIcons } else { v.width() >= TAB_NUMBERS_ROOM } { counter(mut v, l, "n", tab_count(n)) }
         }
         on_link(mut v, move to)
         v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
