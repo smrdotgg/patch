@@ -203,29 +203,40 @@ pub fn App.hang_of(a: App, id: ui.Id, size: (f32, f32), w: f32, most: f32, from_
     Hang { x: if from_end { size.0 - wide_ } else { 0.0 }, y: size.1 + HANG_GAP, w: wide_, h: most }
 }
 
+/// Whether a menu is open that `hung` draws.
+pub fn App.has_hung(a: App) -> bool { a.menu is .Project { part: .Card | .Cell } }
+
 /// Learns where the menu that is open hangs. True when it has to be drawn again for that.
+///
+/// The window shows a frame first and takes the input after that. So what a click opened is only in the draft of the next
+/// frame by now, and what somebody filtered away still is in the window. Whether there is a menu is up to the draft, and
+/// where it is up to the window, once that shows it.
 pub fn App.see_hang(mut a: App, w: ui.Scene<Do>) -> bool {
     let was = a.projects.spot
+    if !a.has_hung() { a.projects.spot = .None; return false }
     let id = a.projects.hook.get()
-    let now: Option<HangSpot> = .None
-    if a.menu is .Project { part: .Card | .Cell } {
-        if !id.is_none() && w.rect_of(id) is .Some(box) && w.rect_of(ui.key("root").child("page${a.visit}")) is .Some(port) && w.rect_of(hung_id(id).child("rows").child("in")) is .Some(in_) {
-            if box.y + box.h <= port.y || box.y >= port.y + port.h || box.x + box.w <= port.x || box.x >= port.x + port.w {
-                a.set_menu(.None)
-                return true
-            }
-            now = .Some(HangSpot { id, box, port, h: in_.h + 2.0 })
-        } else {
+    let inner = hung_id(id).child("rows").child("in")
+    let is_drawn = !id.is_none() && (if w.staged { w.draft.decl.find(inner) } else { w.slab.v.decl.find(inner) }) is .Some(_)
+    if !is_drawn {
+        // With a frame still to be drawn it may be in that. Without one, what it hung from is gone.
+        if w.staged || !(w.pending is .Rebuild { .. }) { a.set_menu(.None) }
+        return true
+    }
+    if w.rect_of(id) is .Some(box) && w.rect_of(pane(a.visit)) is .Some(port) {
+        if box.y + box.h <= port.y || box.y >= port.y + port.h || box.x + box.w <= port.x || box.x >= port.x + port.w {
             a.set_menu(.None)
             return true
         }
+        if w.rect_of(inner) is .Some(in_) {
+            let now = HangSpot { id, box, port, h: in_.h + 2.0 }
+            a.projects.spot = .Some(now)
+            let .Some(x) = was else { return true }
+            return x.id != id || x.h != now.h || hang_at(x.box, x.port, a.w, 1.0, x.h, false).y != hang_at(box, port, a.w, 1.0, now.h, false).y || x.box.x != box.x
+        }
     }
-    a.projects.spot = now
-    match (was, now) {
-        (.Some(x), .Some(y)) => x.id != y.id || x.h != y.h || hang_at(x.box, x.port, a.w, 1.0, x.h, false).y != hang_at(y.box, y.port, a.w, 1.0, y.h, false).y || x.box.x != y.box.x
-        (.None, .Some(_)) => true
-        _ => false
-    }
+    // Drawn, and not in the window yet. That is a matter of one frame, and without one to come it never will be.
+    if w.staged || w.pending is .Rebuild { .. } { a.projects.spot = .None } else { a.set_menu(.None) }
+    true
 }
 
 /// The menu that `hung` draws from `id`.
@@ -389,6 +400,15 @@ pub fn App.project_refusal(a: App, q: patch.Query) -> Option<patch.ApiError> {
 /// Whether the repository is known to have no projects.
 pub fn App.lacks_projects(a: App, repo: patch.RepoId) -> bool { !a.store.has_projects(repo) }
 
+/// Whether this is the list of projects of a repository that has them turned off.
+pub fn App.is_without_projects(a: App) -> bool { a.page is .Projects { repo, .. } && a.lacks_projects(repo) }
+
+/// Whether GitHub has said if the repository has projects, or won't.
+priv fn App.knows_of_projects(a: App, repo: patch.RepoId) -> bool {
+    let on = patch.Query.ProjectsEnabled { repo: repo.clone() }
+    a.store.look(on) is .Some(_) || a.store.refresh_error(on) is .Some(_) || a.store.refresh_error(.Repo { repo: repo.clone() }) is .Some(_)
+}
+
 /// The questions behind a list of projects to choose from. Where there are more than one page, GitHub looks among all of them
 /// for what is typed.
 pub fn App.choice_queries(a: App, owner: str) -> Vec<patch.Query> {
@@ -417,8 +437,8 @@ pub fn App.can_start_project(a: App, list: patch.ProjectList) -> bool {
 
 pub fn App.project_menu_visible(a: App, m: ProjectMenu) -> bool {
     match m {
-        .Sort => a.projects_query() is .Some(q) && a.project_refusal(q) is .None
-        .Link => a.projects_query() is .Some(q) && a.project_refusal(q) is .None && a.store.project_list(q, 1) is .Some(list) && list.can_link
+        .Sort => !a.is_without_projects() && a.projects_query() is .Some(q) && a.project_refusal(q) is .None
+        .Link => !a.is_without_projects() && a.projects_query() is .Some(q) && a.project_refusal(q) is .None && a.store.project_list(q, 1) is .Some(list) && list.can_link
         .Cell | .Card => a.open_project() is .Some(_)
         .Item => a.open_item() is .Some(_)
         .Details => a.open_project() is .Some(_)
@@ -430,7 +450,9 @@ pub fn App.project_menu_visible(a: App, m: ProjectMenu) -> bool {
 /// issue once that itself is there. Those questions are apart from all others, as a token may not be allowed to ask them.
 pub fn App.push_project_wants(a: App, mut qs: Vec<patch.Query>) {
     if a.is_signed_out() { return }
-    if a.page.repo() is .Some(repo) && a.store.repo(repo) is .Some(_) { qs.push(.ProjectsEnabled { repo }) }
+    if a.page.repo() is .Some(repo) && (a.page is .Projects { .. } || a.store.repo(repo) is .Some(_)) { qs.push(.ProjectsEnabled { repo }) }
+    // A list waits until it is known whether there can be one. A token without the scope would be refused for nothing.
+    if a.page is .Projects { repo, .. } && (a.lacks_projects(repo) || !a.knows_of_projects(repo)) { qs.retain { q => !(q is .RepoProjects { .. }) }; return }
     let (first, pages): (Option<patch.Query>, u64) = match a.page {
         .Project { owner, number, .. } => (.Some(.ProjectItems { owner: owner.clone(), number, archived: a.projects.archived }), a.projects.pages)
         _ => (a.projects_query(), a.projects.pages)
@@ -442,8 +464,7 @@ pub fn App.push_project_wants(a: App, mut qs: Vec<patch.Query>) {
     let .Thread { repo, number, tab: .Talk, .. } = a.page else { return }
     if a.projects.no_scope || a.store.thread(repo, number) is .None || a.lacks_projects(repo) { return }
     // Until it is known whether there can be any, this waits.
-    let on = patch.Query.ProjectsEnabled { repo: repo.clone() }
-    if a.store.look(on) is .None && a.store.refresh_error(on) is .None && a.store.refresh_error(.Repo { repo: repo.clone() }) is .None { return }
+    if !a.knows_of_projects(repo) { return }
     qs.push(.ThreadProjects { repo: repo.clone(), number })
     if a.has_menu(.AddTo) { for q in move a.choice_queries(repo.owner) { qs.push(move q) } }
 }

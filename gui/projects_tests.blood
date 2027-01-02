@@ -95,6 +95,8 @@ struct Desk {
     list: patch.ProjectList, in_: Vec<patch.ThreadProject> = [], asked: Vec<str> = [], enabled: bool = true
     /// The projects of `mona`, whether there are more, and what GitHub has against all questions about projects.
     owned: Vec<patch.ProjectCard> = [card(4, "Roadmap"), card(8, "Elsewhere")], more: bool = false, deny: Option<patch.ApiError> = .None, admin: bool = false, issues: u64 = 4
+    /// GitHub fails to say whether there are projects.
+    mute: bool = false
 }
 
 fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
@@ -123,6 +125,7 @@ fn of_issue() -> patch.Page { .Thread { repo: repo(), number: 7, tab: .Talk } }
 fn Desk.answer(d: Desk, q: patch.Query) -> Option<Result<patch.Answer, patch.ApiError>> {
     if !d.scope && q is .RepoProjects { .. } | .OwnerProjects { .. } | .Project { .. } | .ProjectItems { .. } | .ThreadProjects { .. } { return .Some(.Err(.MissingScope { scope: "read:project", message: NO_SCOPE })) }
     if d.deny is .Some(e) && q is .RepoProjects { .. } | .OwnerProjects { .. } | .Project { .. } | .ProjectItems { .. } | .ThreadProjects { .. } { return .Some(.Err(e.clone())) }
+    if d.mute && q is .ProjectsEnabled { .. } { return .Some(.Err(.Refused { why: "Not today." })) }
     .Some(.Ok(match q {
         .Me => .Me { me: who("mona") }
         .Repo { .. } => .Repo { info: patch.RepoInfo { id: repo(), permission: if d.admin { "ADMIN" } else { "" }, issues: d.issues, ..patch_gui.press_tests.about() } }
@@ -172,6 +175,8 @@ fn Desk.put(mut d: Desk, ev: ui.Input) {
             }
         }
     }
+    // The window's loop looks at it before it draws that, when the next frame is only a draft.
+    if d.a.see_hang(d.w) { d.w.invalidate() }
     d.show()
 }
 
@@ -279,14 +284,45 @@ test "a repository has a Projects tab after Actions, and it fits a narrow window
     }
 }
 
-test "a repository without projects has no such tab, until somebody is there" {
-    let d = desk(.Code { repo: repo(), rev: "", path: "" }, 1280.0)
+test "a repository without projects has no such tab, and its address says so instead of asking for a scope" {
+    for w in [1280.0f32, 680.0, 640.0] {
+        for scope in [true, false] {
+            let d = desk(patch.Page.parse("https://github.com/mona/x/projects") ?? of_repo(), w, scope)
+            assert d.a.page is .Projects { .. }
+            d.enabled = false
+            d.load()
+            assert !d.has("tabs/Projects") && d.has("tabs/Actions") && d.fits()
+            assert d.says("Projects are disabled for this repository") && d.says("Open on GitHub")
+            assert !d.says("Project scope required") && !d.says("Retry") && !d.has("page/projects/list") && !d.has("page/projects/find")
+            assert !d.asked.any { x => x.starts_with("repo-projects") }
+            // No menu of the list is left open behind it.
+            for m in [patch_gui.ProjectMenu.Sort, .Link] { assert !d.a.project_menu_visible(m) }
+            d.click("page/projects/off/acts/code")
+            assert d.a.page is .Code { .. } && !d.has("tabs/Projects")
+        }
+    }
+}
+
+test "whether a repository has projects is known before they are asked for" {
+    let d = desk(of_repo(), 1280.0, false)
+    let first = [q.key() for q in d.a.store.take_jobs()]
+    assert first.contains("projects-enabled mona/x") && !first.any { x => x.starts_with("repo-projects") }
+    // With projects, or when GitHub doesn't say, it goes on as always.
+    for known in [true, false] {
+        let d = desk(of_repo(), 680.0, false)
+        if !known { d.mute = true }
+        d.load()
+        assert d.asked.any { x => x.starts_with("repo-projects") } && d.says("Project scope required") && d.has("tabs/Projects")
+    }
+    // Turned on again meanwhile.
+    let d = desk(of_repo(), 1280.0)
     d.enabled = false
     d.load()
-    assert !d.has("tabs/Projects") && d.has("tabs/Actions")
-    d.a.act(.Go { page: of_repo() })
+    assert !d.says("Roadmap")
+    d.enabled = true
+    d.a.act(.Refresh)
     d.load()
-    assert d.has("tabs/Projects")
+    assert d.says("Roadmap") && d.has("tabs/Projects")
 }
 
 test "a profile has a Projects tab with the same list" {
@@ -1353,4 +1389,280 @@ test "scrolling or hiding an open project cell menu's trigger closes the menu" {
     d.a.act(.Type { field: .Project { part: .Filter }, text: "Number 30" })
     d.show()
     assert d.a.menu is .None && d.a.projects.spot is .None
+}
+
+// Menus in the window's own loop.
+
+/// One press without drawing in between what the window wouldn't: the frame first, then the input, then a look at what
+/// became of it. True when it was still only a draft by then.
+fn Desk.turn_press(mut d: Desk, x: f32, y: f32) -> bool {
+    d.w.invalidate()
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
+    let _ = d.a.see_hang(d.w)
+    let was = d.w.staged
+    for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] {
+        d.t += 1_000_000
+        let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut d.w, ev, 0, ui.engine.InputMeta { button: .Left, time_ns: d.t })
+        let pump = first
+        loop {
+            match move pump {
+                .Done => break
+                .Draw => { draw(d.a, mut d.w.draft); pump = drv.after_draw(mut d.w) }
+                .On { msg } => {
+                    let sink = ui.dispatch_prepare(mut d.w)
+                    ui.dispatch_enqueue(mut d.w, step(mut d.a, move msg, move sink))
+                    pump = drv.after_on(mut d.w)
+                }
+            }
+        }
+    }
+    !was && d.w.staged
+}
+
+fn many(n: u64) -> Vec<patch.ProjectItem> {
+    let all: Vec<patch.ProjectItem> = []
+    for i in 1u64..=n {
+        let dates: Vec<(str, patch.FieldValue)> = if i % 3 == 0 { [] } else { [("F_d", .Date { date: "2026-01-05" }), ("F_e", .Date { date: "2026-01-20" })] }
+        dates.push(("F_s", .Choice { option: todo() }))
+        all.push(item(i, .Issue, "Number $i", dates))
+    }
+    all
+}
+
+/// What a menu of a table's row, its cell, a board's card and a roadmap's row hang from, and the last one in the window of each.
+fn Desk.triggers(d: Desk, view_n: u64) -> Vec<(str, str)> {
+    let forms: Vec<(str, str)> = match view_n {
+        1 => [("$TABLE/i-I_", "/title/menu"), ("$TABLE/i-I_", "/c-F_s")]
+        2 => [("$BOARD/col-o1/i-I_", "/top/menu")]
+        _ => [("page/project/roadmap/rows/i-I_", "/title/menu"), ("page/project/roadmap/rest/i-I_", "/menu")]
+    }
+    let out: Vec<(str, str)> = []
+    for f in forms {
+        let (first, last) = ("", "")
+        for i in 1u64..=30 {
+            let at = "${f.0}$i${f.1}"
+            if d.find(at) is .Some(r) && r.y > 60.0 && r.y + r.h < 990.0 { if first.is_empty() { first = at.clone() }; last = at }
+        }
+        if !first.is_empty() { out.push((first, last)) }
+    }
+    out
+}
+
+test "a menu that a click opens stays, also before the window has shown it" {
+    for w in [1280.0f32, 680.0] {
+        for n in 1u64..=3 {
+            let d = desk(of_view(n), w)
+            d.items = many(30)
+            // So that the cell is there in a narrow window as well.
+            d.p.views[0].fields = ["F_t", "F_s", "F_n"]
+            d.w.prefer(.Instant)
+            d.load()
+            let all = d.triggers(n)
+            assert all.len() >= 1
+            for (top, low) in all {
+                for from in [top.clone(), low.clone()] {
+                    let at = d.box(from)
+                    assert d.turn_press(at.x + at.w / 2.0, at.y + at.h / 2.0)
+                    assert d.a.has_hung() && !d.has("$from/hang")
+                    // It looks once more, and keeps it.
+                    assert d.a.see_hang(d.w) && d.a.has_hung()
+                    d.show()
+                    assert d.a.has_hung() && d.is_menu_in(from) && !d.a.see_hang(d.w)
+                    if from == low && n == 2 { assert d.box("$from/hang/x/y/menu/rows").y < at.y }
+                    d.key(.Escape)
+                    assert d.a.menu is .None && !d.has("$from/hang")
+                }
+            }
+        }
+    }
+}
+
+test "a menu whose thing is gone from the draft closes before the window shows that" {
+    let d = desk(of_view(1), 1280.0)
+    d.items = many(30)
+    d.w.prefer(.Instant)
+    d.load()
+    d.click("$TABLE/i-I_1/title/menu")
+    assert d.a.has_hung() && d.a.projects.spot is .Some(_)
+    d.a.act(.Type { field: .Project { part: .Filter }, text: "Number 30" })
+    d.show()
+    assert d.a.menu is .None && !d.has("$TABLE/i-I_1")
+    // And one that was never drawn at all.
+    d.a.act(.PopOn { menu: .Project { part: .Card }, mark: "I_1" })
+    d.show()
+    assert d.a.menu is .None
+}
+
+/// The app in a window of the toolkit's own, which goes through its turns as the main loop does.
+struct Loop { r: ui.app.Runner<ui.app.Main, patch_gui.Do>, a: patch_gui.App }
+
+/// How long a turn waits for something to happen. No test is to get there.
+const IDLE_MS: u64 = 4000
+
+fn Loop.turn(mut d: Loop) needs { ui.WindowHost } {
+    let _ = d.r.next(mut d.a,
+        { s, mut sh => sh.window_with(ui.app.MAIN, "Patch", patch_gui.window_spec(false, s.w, s.h, true, s.scale)) },
+        { _, s, mut v => draw(s, mut v) },
+        { mut s, move act, mut c => s.step(move act, mut c) })
+    if patch_gui.measure(mut d.r, mut d.a) { d.r.invalidate(ui.app.MAIN) }
+}
+
+fn Loop.find(mut d: Loop, id: ui.Id) -> Option<ui.Rect> {
+    let .Some(ix) = d.r.find_slot(ui.app.MAIN) else { return .None }
+    let at: Option<ui.Rect> = .None
+    if move (d.r.take_slot(ix)) is .Some(lw) { at = lw.session.scene.rect_of(id); d.r.restore_slot(ix, move lw) }
+    at
+}
+
+fn Loop.press(mut d: Loop, at: ui.Rect) needs { ui.WindowHost, std.r#test.Asserts } {
+    let (x, y) = (((at.x + at.w / 2.0) * 16.0).to_i64(), ((at.y + at.h / 2.0) * 16.0).to_i64())
+    for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] { assert ui.WindowHost.post_event(d.r.window_handle(ui.app.MAIN), kind.to_u64(), 0, x, y) == 1 }
+}
+
+test "the menus of a project open in a real window, and go when what they hang from does" {
+    provide { std.sys.Host, ui.WindowHost } {
+        for w in [1280.0f32, 680.0] {
+            for n in 1u64..=3 {
+                let d = desk(of_view(n), w)
+                d.items = many(30)
+                d.p.views[0].fields = ["F_t", "F_s", "F_n"]
+                d.w.prefer(.Instant)
+                d.load()
+                let places = d.triggers(n)
+                let ids: Vec<(ui.Id, str)> = []
+                for p in places { ids.push((d.id(p.0), p.0.clone())); ids.push((d.id(p.1), p.1.clone())) }
+                let Desk { a, .. } = move d
+                let l = Loop { r: ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x), a: move a }
+                defer l.r.close()
+                l.r.set_idle_wait_ms(0)
+                for _ in 0..4 { l.turn() }
+                // No window can open here at all, as without a graphics driver.
+                if !l.r.is_open(ui.app.MAIN) { assert l.r.has_open_error(ui.app.MAIN); return }
+                for (id, name) in ids {
+                    let .Some(at) = l.find(id) else { assert "$name isn't there" == ""; return }
+                    let port = l.find(patch_gui.pane(l.a.visit)) ?? ui.Rect.zero()
+                    if at.y + at.h > port.y + port.h { continue }
+                    l.r.set_idle_wait_ms(IDLE_MS)
+                    l.press(at)
+                    let from = std.sys.Clock.now()
+                    for _ in 0..4 { l.turn(); assert l.a.has_hung(); if l.a.projects.spot is .Some(_) { break } }
+                    l.turn()
+                    // It is where it belongs at once, and not with the next move of the mouse.
+                    assert l.a.has_hung() && l.a.projects.spot is .Some(_) && std.sys.Clock.now() - from < IDLE_MS * 1_000_000 / 2
+                    l.r.set_idle_wait_ms(0)
+                    for _ in 0..3 { l.turn() }
+                    let .Some(m) = l.find(patch_gui.hung_id(id).child("rows")) else { assert "$name has no menu" == ""; return }
+                    assert l.a.has_hung() && m.h > 60.0 && m.y >= port.y && m.y + m.h <= port.y + port.h && m.x >= 0.0 && m.x + m.w <= w
+                    l.a.act(.Dismiss)
+                    l.r.invalidate(ui.app.MAIN)
+                    for _ in 0..2 { l.turn() }
+                    assert l.a.menu is .None
+                }
+                // Scrolled away by the wheel, and filtered away.
+                for by_wheel in [true, false] {
+                    let .Some(at) = l.find(ids[0].0) else { assert false; return }
+                    l.press(at)
+                    for _ in 0..4 { l.turn() }
+                    assert l.a.has_hung() && l.a.projects.spot is .Some(_)
+                    if by_wheel {
+                        let .Some(ix) = l.r.find_slot(ui.app.MAIN) else { return }
+                        if move (l.r.take_slot(ix)) is .Some(lw) { let _ = lw.session.scene.eph.scroll_by(patch_gui.pane(l.a.visit), 600.0, 600.0, 0); l.r.restore_slot(ix, move lw) }
+                    } else { l.a.act(.Type { field: .Project { part: .Filter }, text: "Nothing like it" }) }
+                    l.r.invalidate(ui.app.MAIN)
+                    for _ in 0..4 { l.turn() }
+                    assert l.a.menu is .None && l.a.projects.spot is .None
+                    if by_wheel {
+                        let .Some(ix) = l.r.find_slot(ui.app.MAIN) else { return }
+                        if move (l.r.take_slot(ix)) is .Some(lw) { let _ = lw.session.scene.eph.scroll_by(patch_gui.pane(l.a.visit), -600.0, 600.0, 0); l.r.restore_slot(ix, move lw) }
+                        l.r.invalidate(ui.app.MAIN)
+                        for _ in 0..3 { l.turn() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Titles in a narrow table.
+
+/// Issues whose titles start alike, all of one repository or not.
+fn alike(mixed: bool) -> Vec<patch.ProjectItem> {
+    let all: Vec<patch.ProjectItem> = []
+    for x in [(37u64, "[Feature]: Customizable Front Content"), (65, "[Feature]: add multi user contribution generation"), (35, "[Feature]: Inset text"), (44, "[Bug]: -u is ignored"), (82, "[Bug]: model unprintable")] {
+        all.push(patch.ProjectItem { number: x.0, repo: if mixed && x.0 == 44 { "mona/another" } else { "mona/gh-skyline" }, assignees: [who("mona")], ..item(x.0, .Issue, x.1, [("F_s", .Choice { option: todo() })]) })
+    }
+    all
+}
+
+test "titles that start alike can be told apart in a narrow table" {
+    for w in [680.0f32, 640.0] {
+        for mixed in [false, true] {
+            // All fields, and the few that would all fit beside a short title.
+            for few in [false, true] {
+                let d = desk(of_view(1), w)
+                if few { d.p.views[0].fields = ["F_t", "F_a", "F_s"] }
+                d.items = alike(mixed)
+                d.load()
+                assert d.fits() && d.has("$TABLE/head/h-F_t")
+                for x in [(37u64, "[Feature]: Customizable"), (65, "[Feature]: add multi user"), (35, "[Feature]: Inset text"), (44, "[Bug]: -u is ignored"), (82, "[Bug]: model unprintable")] {
+                    let t = d.box("$TABLE/i-I_${x.0}/title/t")
+                    let need = d.w.slab.v.measure_text(x.1, patch_gui.regular(14.0))
+                    if t.w < need + 12.0 { assert "“${x.1}” needs $need of ${t.w} at $w" == "" }
+                    if !mixed { assert d.says("#${x.0}") && !d.hints("gh-skyline#${x.0}") }
+                    assert d.has("$TABLE/i-I_${x.0}/title/menu")
+                }
+                // Something else still shows beside it, whole, and the rest scrolls.
+                let head = d.box("$TABLE/head")
+                let shown: u64 = 0
+                for f in d.p.fields { if d.find("$TABLE/head/h-${f.id}") is .Some(r) { assert r.x + r.w <= head.x + head.w + 0.05; shown += 1 } }
+                assert shown >= 2 && (shown == 3 && few || d.has("$TABLE/side/bar"))
+            }
+        }
+    }
+    // With room for it, it says of which repository each is.
+    let d = desk(of_view(1), 1280.0)
+    d.items = alike(false)
+    d.load()
+    assert d.says("gh-skyline#37") && d.fits()
+}
+
+// Items without a status on a board.
+
+test "an empty column for no status is last, and isn't there for who can't add to it" {
+    for w in [1280.0f32, 680.0] {
+        for can in [true, false] {
+            let d = desk(of_view(2), w)
+            d.p.card.can_update = can
+            d.items = [x.clone() for x in items() if x.values.len() > 0]
+            d.load()
+            assert d.fits()
+            // The first of them that has a status leads.
+            assert d.box("$BOARD/col-o1").x < d.box("$BOARD/col-o2").x && d.box("$BOARD/col-o1").x < 40.0
+            if w < 1000.0 { assert !d.has("$BOARD/col-") && d.hints("of ${if can { 4u64 } else { 3u64 }}") }
+            d.a.act(.Project { act: .Scroll { x: 5_000.0 } })
+            d.show()
+            assert d.has("$BOARD/col-o3") && d.has("$BOARD/col-") == can && d.says("No Status") == can
+            if !can { continue }
+            assert d.box("$BOARD/col-").x > d.box("$BOARD/col-o3").x
+            d.click("$BOARD/col-/add-/start")
+            d.type_in("Buy milk")
+            d.key(.Enter)
+            // With something in it, it is the first again.
+            d.a.act(.Project { act: .Scroll { x: 0.0 } })
+            d.show()
+            assert d.has("$BOARD/col-") && d.says("Buy milk") && d.box("$BOARD/col-").x < d.box("$BOARD/col-o1").x
+        }
+    }
+}
+
+test "items without a status have their column, whoever looks" {
+    for can in [true, false] {
+        let d = desk(of_view(2), 1280.0)
+        d.p.card.can_update = can
+        d.load()
+        assert d.says("No Status") && d.says("Nobody sorted this") && d.box("$BOARD/col-").x < d.box("$BOARD/col-o1").x && d.has("$BOARD/col-/i-I_5")
+    }
+    // A board by iterations that are all over has no other column.
+    let over = patch.ProjectField { iterations: [patch.Iteration { is_over: true, ..sprint(1) }], ..field("F_i", "Sprint", .Iteration) }
+    for can in [true, false] { assert patch_gui.board_columns([], [], over, can).len() == 1 }
 }
