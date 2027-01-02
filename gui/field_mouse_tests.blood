@@ -1,0 +1,550 @@
+/// Selecting with the mouse in the fields that take one line of text (#136).
+namespace patch_gui.field_mouse_tests
+
+/// The fields: two with a magnifier, of which the start page's also has keys for the list below it, the title of a
+/// new issue, and one of those to change something in.
+@derive(Eq, Copy, Show)
+enum Place { Home, Issues, NewTitle, ThreadTitle }
+
+const PLACES: [Place; 4] = [.Home, .Issues, .NewTitle, .ThreadTitle]
+
+const TEXT: str = "Willow fills WWWW iiii milk"
+/// Where its words are.
+const WILLOW: (u32, u32) = (0, 6)
+const FILLS: (u32, u32) = (7, 12)
+const WIDE: (u32, u32) = (13, 17)
+const MILK: (u32, u32) = (23, 27)
+const END: u32 = 27
+
+/// A font with wide and narrow letters, as real ones have.
+struct Uneven {}
+
+fn letter_w(c: u8, size: f32) -> f32 { size * (if c == 'W' { 1.0 } else if c == 'i' || c == 'l' || c == ' ' { 0.25 } else { 0.5 }) }
+
+fn words_w(s: str, size: f32) -> f32 {
+    let n: f32 = 0.0
+    for c in std.bytes.of_str(s) { n += letter_w(c, size) }
+    n
+}
+
+impl ui.engine.TextSystem for Uneven {
+    fn line(t: Uneven, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        // Without a copy of the text: this may not allocate.
+        let w: f32 = 0.0
+        for i in at..at + len { w += letter_w(bytes[i.to_u64()], font.size_pt) }
+        ui.engine.GlyphMetrics { w, ..ui.OutlineText {}.line(font, bytes, at, len) }
+    }
+    fn wrap(t: Uneven, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics { ui.OutlineText {}.wrap(font, bytes, at, len, width) }
+    fn empty(t: Uneven, font: ui.Font) -> ui.engine.GlyphMetrics { ui.OutlineText {}.empty(font) }
+}
+
+struct Desk { d: patch_gui.home_tests.Desk, at: Place, id: ui.Id }
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+
+fn field_of(at: Place) -> patch_gui.Field { match at { .Home | .Issues => .Search, .NewTitle => .Title, .ThreadTitle => .ThreadTitle } }
+
+/// With `text` in the field, and the keyboard nowhere.
+fn open(at: Place, text: str = TEXT) -> Desk needs { std.r#test.Asserts } {
+    let d = match at {
+        .Home => patch_gui.home_tests.at_home()
+        .Issues => patch_gui.home_tests.open_at(.Tickets { repo: repo(), pulls: false, search: "is:open", page: 1 })
+        .NewTitle => patch_gui.home_tests.open_at(.NewIssue { repo: repo() })
+        .ThreadTitle => patch_gui.home_tests.open_at(.Thread { repo: repo(), number: 7, tab: .Talk })
+    }
+    if at != .Home { d.gets(.Repo { repo: repo() }, .Repo { info: patch.RepoInfo { id: repo(), ..patch_gui.press_tests.about() } }) }
+    let id = match at {
+        .Home => d.a.search_id()
+        .Issues => d.id("page/tickets/find/q/f")
+        .NewTitle => {
+            d.gets(.IssueMeta { repo: repo() }, .IssueMeta { meta: patch.IssueMeta { has_issues: true, can_triage: false, labels: [], assignees: [] } })
+            d.gets(.IssueSetup { repo: repo() }, .IssueSetup { setup: patch.IssueSetup {} })
+            d.a.in_form("Title")
+        }
+        .ThreadTitle => {
+            d.gets(.Me, .Me { me: patch.Actor { login: "mona", avatar: "" } })
+            d.gets(.Thread { repo: repo(), number: 7 }, .Thread { thread: patch_gui.thread_actions_tests.issue() })
+            d.does(.EditTitle)
+            d.w.focused()
+        }
+    }
+    let k = Desk { d, at, id }
+    k.d.does(.Type { field: field_of(at), text: text.clone() })
+    k.d.put(.Focus { id: ui.Id.none() })
+    k.show()
+    assert k.text() == text && k.d.w.rect_of(id) is .Some(_) && k.d.w.focused() != id
+    k
+}
+
+fn Desk.text(k: Desk) -> str { match k.at { .Home | .Issues => k.d.a.search_words.clone(), .NewTitle => k.d.a.draft.title.clone(), .ThreadTitle => k.d.a.form.renaming.clone() ?? "" } }
+
+fn Desk.show(mut k: Desk) {
+    k.d.w.invalidate()
+    let _ = k.d.w.step_with(k.d.a, mut k.d.sh, Uneven {}, patch_gui.home_tests.draw)
+}
+
+/// As the main loop does.
+fn Desk.put(mut k: Desk, ev: ui.Input, mods: ui.Mods = ui.Mods {}, button: ui.Button = .Left) {
+    k.feed(ev, mods, button)
+    k.turn()
+}
+
+/// An event, before the main loop has its turn.
+fn Desk.feed(mut k: Desk, ev: ui.Input, mods: ui.Mods = ui.Mods {}, button: ui.Button = .Left) {
+    k.d.t += 1_000_000
+    let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut k.d.w, ev, 0, ui.engine.InputMeta { button, time_ns: k.d.t, mods })
+    k.pump(move drv, move first)
+}
+
+/// Presses or lets go of keys that are held with others.
+fn Desk.hold(mut k: Desk, mods: ui.Mods) {
+    k.d.t += 1_000_000
+    let (drv, first) = ui.engine.InputDriver.begin_mods(mut k.d.w, mods, k.d.t)
+    k.pump(move drv, move first)
+    k.turn()
+}
+
+fn Desk.pump(mut k: Desk, move drv: ui.engine.InputDriver, move first: ui.engine.Pump<patch_gui.Do>) {
+    let pump = move first
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { patch_gui.home_tests.draw(k.d.a, mut k.d.w.draft); pump = drv.after_draw(mut k.d.w) }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut k.d.w)
+                ui.dispatch_enqueue(mut k.d.w, patch_gui.home_tests.step(mut k.d.a, move msg, move sink))
+                pump = drv.after_on(mut k.d.w)
+            }
+        }
+    }
+}
+
+fn Desk.turn(mut k: Desk) { let _ = patch_gui.select_in_line(mut k.d.w, mut k.d.a); k.show() }
+
+fn Desk.box(k: Desk) -> ui.Rect { k.d.w.rect_of(k.id) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+fn Desk.y(k: Desk) -> f32 { k.box().y + k.box().h / 2.0 }
+fn Desk.size(k: Desk) -> f32 { if k.at == .ThreadTitle { 16.0 } else { 14.0 } }
+/// How far the text is moved to the left, to show its caret.
+fn Desk.scroll(k: Desk) -> f32 {
+    for f in k.d.w.routing.displayed.fields { if f.target.owner.key == k.id.bits { return 0.0 - f.slide_dx } }
+    0.0
+}
+
+/// Where the gap before a character is in the window.
+fn Desk.x(k: Desk, at: u32) -> f32 {
+    k.box().x + (match k.at { .Home | .Issues => 8.0, _ => 12.0 }) + words_w(k.text()[0..at.to_u64()], k.size()) - k.scroll()
+}
+/// On a character, near its left side.
+fn Desk.on(k: Desk, at: u32) -> f32 { k.x(at) + (k.x(at + 1) - k.x(at)) * 0.3 }
+
+fn Desk.down(mut k: Desk, x: f32, mods: ui.Mods = ui.Mods {}) { let y = k.y(); k.put(.Move { x, y }); k.put(.Down { x, y }, mods) }
+fn Desk.drag(mut k: Desk, x: f32, mods: ui.Mods = ui.Mods {}) { let y = k.y(); k.put(.Move { x, y }, mods) }
+fn Desk.up(mut k: Desk, x: f32) { let y = k.y(); k.put(.Up { x, y }) }
+/// `n` clicks, long after any other.
+fn Desk.click(mut k: Desk, x: f32, n: u64 = 1, mods: ui.Mods = ui.Mods {}) { k.d.t += 1_000_000_000; for _ in 0..n { k.down(x, mods); k.up(x) } }
+fn Desk.key(mut k: Desk, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { k.put(.Key { key, mods }, mods) }
+fn Desk.write(mut k: Desk, words: str) { k.put(.Commit { text: words.clone() }) }
+
+/// The end of the selection that stays, and the one with the caret.
+fn Desk.sel(k: Desk) -> (u32, u32) {
+    if k.d.w.focused() != k.id { return (999, 999) }
+    if k.d.w.eph.selection is .Some(s) && s.field == k.id { return (s.anchor, s.head) }
+    if k.d.w.eph.caret is .Some(c) && c.field == k.id { return (c.at, c.at) }
+    (998, 998)
+}
+fn Desk.is(k: Desk, anchor: u32, head: u32) needs { std.r#test.Asserts } {
+    let (a, h) = k.sel()
+    if a != anchor || h != head { std.r#test.fail_msg("${k.at} has $a..$h selected, not $anchor..$head") }
+}
+
+const SHIFT: ui.Mods = ui.Mods { shift: true }
+const CMD: ui.Mods = ui.Mods { cmd: true }
+fn cmd(c: u8) -> ui.KeyIn { .Char { ch: c.to_u32() } }
+
+test "a click puts the caret between the two characters that are nearest" {
+    for at in PLACES {
+        let k = open(at)
+        for i in [0u32, 1, 5, 8, 13, 14, 16, 20, 26, END] { k.click(k.x(i)); k.is(i, i) }
+        // On either half of a wide letter.
+        let (a, b) = (k.x(14), k.x(15))
+        k.click(a + (b - a) * 0.4)
+        k.is(14, 14)
+        k.click(a + (b - a) * 0.6)
+        k.is(15, 15)
+        k.click(k.x(END) + 60.0)
+        k.is(END, END)
+        k.click(k.box().x + 1.0)
+        k.is(0, 0)
+        k.write("X")
+        assert k.text() == "X$TEXT"
+    }
+}
+
+test "dragging selects either way, and past the ends of the field" {
+    for at in PLACES {
+        let k = open(at)
+        k.down(k.x(7))
+        k.is(7, 7)
+        for i in [8u32, 12, 17, 9] { k.drag(k.x(i)); k.is(7, i) }
+        // Back over where it started, and on to the left.
+        for i in [7u32, 3, 1] { k.drag(k.x(i)); k.is(7, i) }
+        let b = k.box()
+        k.drag(b.x - 300.0)
+        k.is(7, 0)
+        k.drag(b.x + b.w + 300.0)
+        k.is(7, END)
+        // Also far above or below it.
+        k.put(.Move { x: k.x(10), y: 2.0 })
+        k.is(7, 10)
+        k.up(k.x(12))
+        k.is(7, 12)
+        // It is over.
+        k.drag(k.x(20))
+        k.is(7, 12)
+        k.down(k.x(17))
+        k.drag(k.x(13))
+        k.up(k.x(13))
+        k.is(17, 13)
+    }
+}
+
+test "a whole drag within one turn of the main loop is not lost" {
+    for at in PLACES {
+        let k = open(at)
+        let (from, to, y) = (k.x(7), k.x(12), k.y())
+        for ev in [ui.Input.Move { x: from, y }, .Down { x: from, y }, .Move { x: to - 9.0, y }, .Up { x: to, y }, .Move { x: to + 50.0, y }] { k.feed(ev) }
+        k.turn()
+        k.is(7, 12)
+        // What was typed before a click is there when the click is looked at.
+        k.feed(.Commit { text: "W" })
+        k.feed(.Down { x: k.x(1), y })
+        k.feed(.Up { x: k.x(1), y })
+        for _ in 0..3 { k.turn() }
+        k.is(1, 1)
+        assert k.text() == "Willow W WWWW iiii milk"
+    }
+}
+
+test "Shift and a click select from where the selection started" {
+    for at in PLACES {
+        let k = open(at)
+        k.click(k.x(7))
+        k.click(k.x(12), 1, SHIFT)
+        k.is(7, 12)
+        k.click(k.x(2), 1, SHIFT)
+        k.is(7, 2)
+        // And a drag from there.
+        k.d.t += 1_000_000_000
+        k.down(k.x(13), SHIFT)
+        k.is(7, 13)
+        k.drag(k.x(17), SHIFT)
+        k.is(7, 17)
+        k.drag(k.x(4), SHIFT)
+        k.up(k.x(4))
+        k.is(7, 4)
+        // From where the keys went, too.
+        k.click(k.x(3))
+        k.key(.Right)
+        k.key(.Right, SHIFT)
+        k.is(4, 5)
+        k.click(k.x(9), 1, SHIFT)
+        k.is(4, 9)
+        k.key(cmd('a'), CMD)
+        k.is(0, END)
+        k.click(k.x(6), 1, SHIFT)
+        k.is(0, 6)
+    }
+}
+
+test "two clicks select a word, and dragging on selects more of them" {
+    for at in PLACES {
+        let k = open(at)
+        for w in [WILLOW, FILLS, WIDE, MILK] {
+            for i in w.0..w.1 { k.click(k.on(i), 2); k.is(w.0, w.1) }
+            // The right half of its last letter is still the word, although the gap after it is nearer.
+            k.click(k.x(w.1) - 1.0, 2)
+            k.is(w.0, w.1)
+        }
+        k.click(k.on(12), 2)
+        k.is(12, 13)
+        k.click(k.x(END) + 40.0, 2)
+        k.is(MILK.0, MILK.1)
+        // To the right, back, and to the left.
+        k.click(k.on(9))
+        k.down(k.on(9))
+        k.is(7, 12)
+        k.drag(k.on(10))
+        k.is(7, 12)
+        k.drag(k.on(14))
+        k.is(7, 17)
+        k.drag(k.on(24))
+        k.is(7, 27)
+        k.drag(k.on(3))
+        k.is(12, 0)
+        k.drag(k.on(8))
+        k.is(7, 12)
+        k.up(k.on(8))
+        k.write("X")
+        assert k.text() == "Willow X WWWW iiii milk"
+    }
+}
+
+test "three clicks select the line, and it stays selected" {
+    for at in PLACES {
+        let k = open(at)
+        k.click(k.on(9), 2)
+        k.down(k.on(9))
+        k.is(0, END)
+        for x in [k.x(2), k.x(20), k.box().x - 50.0] { k.drag(x); k.is(0, END) }
+        k.up(k.x(2))
+        k.is(0, END)
+        k.write("New")
+        assert k.text() == "New"
+        k.is(3, 3)
+    }
+}
+
+test "the other buttons select nothing" {
+    for at in PLACES {
+        for button in [ui.Button.Right, .Middle] {
+            let k = open(at)
+            k.click(k.x(4))
+            let y = k.y()
+            k.put(.Down { x: k.x(9), y }, ui.Mods {}, button)
+            k.put(.Move { x: k.x(20), y })
+            k.put(.Up { x: k.x(20), y }, ui.Mods {}, button)
+            k.is(4, 4)
+            assert k.d.a.line.drag is .None && k.text() == TEXT
+        }
+    }
+}
+
+test "the keys, the clipboard and undo go on from what the mouse selected" {
+    for at in PLACES {
+        let k = open(at)
+        k.click(k.on(9), 2)
+        k.key(cmd('c'), CMD)
+        assert k.d.w.clipboard == "fills" && k.text() == TEXT
+        k.click(k.on(14), 2)
+        k.key(cmd('v'), CMD)
+        assert k.text() == "Willow fills fills iiii milk"
+        k.is(18, 18)
+        k.key(cmd('z'), CMD)
+        assert k.text() == TEXT
+        k.key(cmd('z'), ui.Mods { cmd: true, shift: true })
+        assert k.text() == "Willow fills fills iiii milk"
+        k.key(cmd('z'), CMD)
+        k.click(k.on(9), 2)
+        k.key(.Backspace)
+        assert k.text() == "Willow  WWWW iiii milk"
+        k.is(7, 7)
+        k.down(k.x(8))
+        k.drag(k.x(13))
+        k.up(k.x(13))
+        k.key(cmd('x'), CMD)
+        assert k.text() == "Willow iiii milk".replace("Willow ", "Willow  ") && k.d.w.clipboard == "WWWW "
+        k.click(k.x(2))
+        k.click(k.x(4), 1, SHIFT)
+        k.key(.Delete)
+        assert k.text() == "Wiow  iiii milk"
+        // A plain arrow goes to an end of the selection, and one with Shift on from its caret.
+        k.click(k.on(1), 2)
+        k.is(0, 4)
+        k.key(.Right, SHIFT)
+        k.is(0, 5)
+        k.key(.Left)
+        k.is(0, 0)
+    }
+}
+
+test "what an input method is at is gone after a press, and its text takes the place of a selection" {
+    for at in PLACES {
+        let k = open(at)
+        k.click(k.on(9), 2)
+        k.put(.Preedit { text: "か", cursor_start: 3, cursor_end: 3 })
+        assert k.d.w.eph.preedit is .Some(_) && k.text() == TEXT
+        k.put(.Commit { text: "か", composed: true })
+        assert k.text() == "Willow か WWWW iiii milk"
+        k.put(.Preedit { text: "き", cursor_start: 3, cursor_end: 3 })
+        assert k.d.w.eph.preedit is .Some(_)
+        k.click(k.box().x + 1.0)
+        assert k.d.w.eph.preedit is .None && k.text() == "Willow か WWWW iiii milk"
+        k.is(0, 0)
+    }
+}
+
+test "a character of several parts is never cut" {
+    for at in PLACES {
+        let k = open(at, "ae\u{301}o 👩‍💻")
+        for i in 0..80 {
+            k.click(k.box().x + i.to_f32())
+            let (a, h) = k.sel()
+            assert a == h
+            // Only between those.
+            assert h < 2 || h > 3 && h < 7 || h.to_u64() == k.text().len()
+        }
+    }
+}
+
+fn long_text() -> str {
+    let s = ""
+    for i in 0..60 { s.push("Will${i}W iiii ") }
+    s.push("end")
+    s
+}
+
+test "in a text that is wider than the field, the mouse selects what is shown" {
+    for at in PLACES {
+        let k = open(at, long_text())
+        let n = k.text().len().to_u32()
+        k.click(k.x(5))
+        k.key(.End)
+        k.is(n, n)
+        assert k.scroll() > 500.0
+        let b = k.box()
+        // Everywhere in the field, at its edges too.
+        for part in [0.1f32, 0.35, 0.6, 0.9] {
+            k.key(.End)
+            let want: u32 = 0
+            for i in 0..n { if std.f32.abs(k.x(i) - (b.x + b.w * part)) < std.f32.abs(k.x(want) - (b.x + b.w * part)) { want = i } }
+            let was = k.scroll()
+            k.click(k.x(want))
+            k.is(want, want)
+            assert k.scroll() == was
+            let (lo, hi) = ui.edit_run(std.bytes.of_str(k.text()), 0, n.to_u64(), want.to_u64())
+            k.click(k.on(want), 2)
+            k.is(lo.to_u32(), hi.to_u32())
+            k.click(k.x(want))
+            k.down(k.x(want))
+            k.up(k.x(want))
+            k.d.t += 1_000_000_000
+            k.down(k.x(want))
+            k.drag(k.x(want - 4))
+            k.is(want, want - 4)
+            k.up(k.x(want - 4))
+        }
+    }
+}
+
+test "a pointer held beside the field moves the text along to its end, and one in the field doesn't" {
+    for at in PLACES {
+        let k = open(at, long_text())
+        let n = k.text().len().to_u32()
+        let b = k.box()
+        k.click(k.x(5))
+        k.d.t += 1_000_000_000
+        k.down(k.x(3))
+        k.drag(b.x + b.w + 5.0)
+        let (_, first) = k.sel()
+        assert first < n && k.d.a.line.rolls
+        // Nothing but the time goes on.
+        k.turn()
+        k.turn()
+        assert k.sel().0 == 3 && k.sel().1 > first && k.scroll() > 0.0
+        for _ in 0..2000 { if !k.d.a.line.rolls { break }; k.turn() }
+        k.is(3, n)
+        assert !k.d.a.line.rolls
+        k.drag(b.x - 5.0)
+        assert k.d.a.line.rolls
+        for _ in 0..2000 { if !k.d.a.line.rolls { break }; k.turn() }
+        k.is(3, 0)
+        assert k.scroll() == 0.0
+        k.drag(b.x + b.w * 0.5)
+        let now = k.sel()
+        for _ in 0..5 { k.turn() }
+        assert k.sel() == now && !k.d.a.line.rolls
+        k.drag(b.x + b.w + 5.0)
+        k.up(b.x + b.w + 5.0)
+        let now = k.sel()
+        for _ in 0..5 { k.turn() }
+        assert k.sel() == now && !k.d.a.line.rolls
+        // Pressing at the very edge may move the text, but selects nothing.
+        k.click(b.x + b.w - 1.0)
+        let now = k.sel()
+        for _ in 0..5 { k.turn() }
+        assert now.0 == now.1 && k.sel() == now
+    }
+}
+
+test "the field looks pressed while the button is held, and only then" {
+    for at in PLACES {
+        let k = open(at)
+        k.down(k.x(4))
+        assert k.d.w.pressed() == k.id
+        k.drag(k.x(9))
+        assert k.d.w.pressed() == k.id
+        k.up(k.x(9))
+        assert k.d.w.pressed().is_none()
+        k.down(k.x(4))
+        k.put(.Cancel)
+        assert k.d.w.pressed().is_none() && k.d.a.line.drag is .None
+    }
+}
+
+test "a text that changes ends the drag" {
+    for at in PLACES {
+        let k = open(at)
+        k.down(k.x(7))
+        k.drag(k.x(12))
+        k.write("X")
+        assert k.text() == "Willow X WWWW iiii milk"
+        k.drag(k.x(20))
+        k.is(8, 8)
+        k.up(k.x(20))
+        k.is(8, 8)
+    }
+}
+
+test "an empty field takes the keyboard, however often it is clicked" {
+    for at in PLACES { for n in 1..4 {
+        let k = open(at, "")
+        k.click(k.box().x + 30.0, n)
+        k.is(0, 0)
+        k.down(k.box().x + 30.0)
+        k.drag(k.box().x + 90.0)
+        k.up(k.box().x + 90.0)
+        k.is(0, 0)
+        k.write("a")
+        assert k.text() == "a"
+    } }
+}
+
+test "a field says when it gets and loses the keyboard, and which keys are held in it" {
+    for at in [Place.Issues, .NewTitle, .ThreadTitle] {
+        let k = open(at)
+        assert k.d.a.focused_field == .None
+        k.click(k.on(9), 2)
+        assert k.d.a.focused_field == .Some(field_of(at))
+        k.hold(CMD)
+        assert k.d.a.held_mods == CMD
+        k.hold(ui.Mods {})
+        assert k.d.a.held_mods == (ui.Mods {})
+        k.put(.Focus { id: ui.Id.none() })
+        assert k.d.a.focused_field == .None
+    }
+}
+
+test "the keys for the list below the search field on the start page work on after the mouse" {
+    let k = open(.Home, "patch")
+    k.click(k.x(2), 2)
+    k.is(0, 5)
+    assert k.d.a.repos.len() == 2 && k.d.a.repo_at == .None
+    k.key(.Down)
+    assert k.d.a.repo_at == .Some(0)
+    k.key(.Down)
+    assert k.d.a.repo_at == .Some(1)
+    k.key(.Up)
+    assert k.d.a.repo_at == .Some(0)
+    // A click lets go of it.
+    k.click(k.x(2))
+    assert k.d.a.repo_at == .None
+    k.is(2, 2)
+    k.key(.Tab)
+    assert k.d.a.repo_at == .Some(0) && k.d.a.repo_held
+    k.click(k.x(3))
+    assert k.d.a.repo_at == .None && !k.d.a.repo_held
+    k.is(3, 3)
+    k.key(.Down)
+    k.key(.Enter)
+    assert k.d.a.page == .Code { repo: patch.RepoId { owner: "mona", name: "patch" }, rev: "", path: "" }
+}

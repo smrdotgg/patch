@@ -1,0 +1,167 @@
+/// Selecting with the mouse in the fields that take one line of text. The toolkit draws them, and sees to the keys and
+/// to what is selected, but of the mouse it only knows a click that puts the caret somewhere.
+namespace patch_gui
+
+/// What the left button did in such a field. `x` is where in the window.
+@derive(Copy, Eq)
+pub enum LinePick {
+    Press { x: f32, clicks: u32, extend: bool }
+    Release { x: f32 }
+    Stop
+}
+
+/// The button that is held: what it selected where it was pressed, for as long as the text is the one of then.
+@derive(Copy)
+pub struct LineDrag { pub on: ui.Id, pub rev: u64, pub from: u64, pub to: u64, pub clicks: u32, pub x: f32 }
+
+pub struct LineMouse {
+    /// What happened since the window was last asked where that is in the text.
+    picks: Vec<(ui.Id, LinePick)> = []
+    pub drag: Option<LineDrag> = .None
+    /// The field with the keyboard, and the end of its selection that stays where it is. A press takes the
+    /// selection away before anybody can ask for it.
+    at: ui.Id = ui.Id.none()
+    anchor: u64 = 0
+    /// Whether the text goes on moving under a pointer that is held beside the field.
+    pub rolls: bool = false
+}
+
+/// A place in a line: the nearest gap between two characters, and where the character under it starts.
+@derive(Copy)
+priv struct LinePlace { near: u64, under: u64, left: bool, right: bool }
+
+/// What such a field listens for. The release comes here wherever the pointer is by then. Its moves aren't asked for,
+/// as each would have the window draw again: `select_in_line` knows where it is.
+pub fn line_mask() -> ui.InputMask { ui.InputMask.of(.Focus).with(.Blur).with(.Down).with(.Up).with(.Cancel) }
+
+/// What the mouse does in the field `id`. Other buttons than the left one do nothing, here or on the page.
+pub fn line_answer(id: ui.Id, e: ui.InputEvent) -> ui.Reply<Do> {
+    let x = e.rect.x + e.x
+    match e.kind {
+        .Down { button: .Left, clicks } => .Send(.Line { id, pick: .Press { x, clicks, extend: e.mods.shift } })
+        .Up { button: .Left } => .Send(.Line { id, pick: .Release { x } })
+        .Cancel => .Send(.Line { id, pick: .Stop })
+        _ => .Pass
+    }
+}
+
+/// Keeps what the mouse did until `select_in_line`.
+pub fn App.pick_line(mut a: App, id: ui.Id, pick: LinePick) { a.line.picks.push((id, pick)) }
+
+/// Selects what the mouse did in the field with the keyboard, after the window had its turn and before it is drawn
+/// again. True when that changed something.
+pub fn select_in_line(mut w: ui.Scene<Do>, mut a: App) -> bool {
+    let id = w.eph.focus
+    let changed = false
+    a.line.rolls = false
+    let was = a.line.drag
+    let later = false
+    for p in std.mem.take(mut a.line.picks) {
+        let (on, pick) = p
+        if later && on == id { a.line.picks.push(p); continue }
+        match pick {
+            .Press { x, clicks, extend } => {
+                a.line.drag = .None
+                if on != id { continue }
+                // As with any other press in it, what an input method was still at is gone.
+                if w.eph.preedit is .Some(_) && w.eph.cancel_preedit() { changed = true }
+                let .Some(f) = ui.engine.current_field(w, id) else { continue }
+                let .Some(s) = place_in_line(w, id, f.text_rev, x) else {
+                    // The window doesn't show yet what was just typed. Where that was pressed is known once it does.
+                    if w.field_route(id) is .Some(r) && r.text_rev != f.text_rev { later = true; a.line.picks.push(p) }
+                    continue
+                }
+                let text = field_words(w, id)
+                let (from, to): (u64, u64) = if extend { let at = if a.line.at == id { std.num.min(a.line.anchor, text.len()) } else { s.near }; (at, at) }
+                    else if clicks > 2 { (0, text.len()) }
+                    else if clicks == 2 { ui.edit_run(std.bytes.of_str(text), 0, text.len(), s.under) }
+                    else { (s.near, s.near) }
+                let d = LineDrag { on: id, rev: f.text_rev, from, to, clicks: if extend { 1 } else { clicks }, x }
+                if stretch(mut w, d, s) { changed = true }
+                a.line.drag = .Some(d)
+            }
+            .Release { x } => { if drag_line(mut w, mut a, x) { changed = true }; a.line.drag = .None }
+            .Stop => a.line.drag = .None
+        }
+    }
+    if later { a.line.rolls = true; changed = true }
+    let is_held = w.eph.input_grip is .Some(g) && g.owner.key == id.bits
+    if a.line.drag is .Some(_) {
+        let x = w.eph.pointer_x
+        if is_held { if drag_line(mut w, mut a, x) { changed = true } } else { a.line.drag = .None }
+    }
+    // The toolkit takes a press that is listened for from the field, which would no longer look pressed.
+    if is_held && a.line.drag is .Some(_) { if w.eph.press_to(id) { changed = true } }
+    // Only a field that was made to look so here: what else has the keyboard may be a button that is being clicked.
+    else if was is .Some(d) && w.eph.press == d.on && w.eph.press_to(ui.Id.none()) { changed = true }
+    a.line.at = ui.Id.none()
+    if w.eph.caret is .Some(c) && c.field == id {
+        a.line.at = id
+        a.line.anchor = if w.eph.selection is .Some(s) && s.field == id { s.anchor.to_u64() } else { c.at.to_u64() }
+    }
+    changed
+}
+
+/// The pointer is at `x` with the button held. One that rests in the field changes nothing, also when the text moved
+/// under it to show the caret. Beside the field it goes on until the end of the text.
+priv fn drag_line(mut w: ui.Scene<Do>, mut a: App, x: f32) -> bool {
+    let .Some(d) = a.line.drag else { return false }
+    let .Some(s) = place_in_line(w, d.on, d.rev, x) else { return false }
+    if x == d.x && !s.left && !s.right { return false }
+    if x == d.x && d.clicks > 2 { return false }
+    a.line.drag = .Some(LineDrag { x, ..d })
+    let changed = stretch(mut w, d, s)
+    let head: u64 = if w.eph.caret is .Some(c) { c.at.to_u64() } else { 0 }
+    a.line.rolls = d.clicks < 3 && (s.left && head > 0 || s.right && head < field_words(w, d.on).len())
+    changed
+}
+
+/// Selects from where the button was pressed to `s`: by character, by word after two clicks, and after three there is no more.
+priv fn stretch(mut w: ui.Scene<Do>, d: LineDrag, s: LinePlace) -> bool {
+    let (anchor, head): (u64, u64) = if d.clicks > 2 { (d.from, d.to) } else if d.clicks == 2 {
+        let text = field_words(w, d.on)
+        let (lo, hi) = ui.edit_run(std.bytes.of_str(text), 0, text.len(), s.under)
+        if lo < d.from { (d.to, lo) } else { (d.from, std.num.max(hi, d.to)) }
+    } else { (d.from, s.near) }
+    if anchor == head { w.eph.caret_to(d.on, head.to_u32()) } else { w.eph.select(d.on, anchor.to_u32(), head.to_u32()) }
+}
+
+/// The place under `x` in a field as the window shows it, moved along as its text is. None when that is another text by now.
+priv fn place_in_line(w: ui.Scene<Do>, id: ui.Id, rev: u64, x: f32) -> Option<LinePlace> {
+    let f = ui.engine.current_field(w, id)?
+    let route = w.field_route(id)?
+    if f.text_rev != rev || route.text_rev != rev { return .None }
+    let first = route.first_stop.to_u64()
+    let end = first + route.stop_count.to_u64()
+    let stops = w.latch.routes().stops
+    for shown in w.routing.displayed.fields {
+        if shown.target != route.target { continue }
+        let box = shown.text_rect
+        // The room around the text is the field's too: a click there isn't beside it.
+        let whole = w.rect_of(id) ?? box
+        let out = LinePlace { near: 0, under: 0, left: x < whole.x, right: x > whole.x + whole.w }
+        // Nothing is written in it.
+        if first == end { return .Some(out) }
+        // Where a text goes from right to left, its first character isn't the leftmost.
+        let left = stops[first].x
+        for i in first..end { left = std.num.min(left, stops[i].x) }
+        let to = x - box.x - shown.slide_dx + left
+        let best = first
+        for i in first..end { if std.f32.abs(to - stops[i].x) < std.f32.abs(to - stops[best].x) { best = i } }
+        out.near = stops[best].byte
+        out.under = out.near
+        for i in first + 1..end {
+            let (a, b) = (stops[i - 1].x, stops[i].x)
+            if std.num.min(a, b) <= to && to < std.num.max(a, b) { out.under = stops[i - 1].byte }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// What is written in a field.
+priv fn field_words(w: ui.Scene<Do>, id: ui.Id) -> str {
+    let .Some((at, n)) = ui.engine.current_span(w, id) else { return "" }
+    let from = at.to_u64()
+    std.text.from_utf8_lossy(if w.staged { w.draft.decl.bytes.slice(from, from + n.to_u64()) } else { w.slab.v.decl.bytes.slice(from, from + n.to_u64()) })
+}
