@@ -1,0 +1,1356 @@
+/// Projects in a window that isn't there: their lists, one of them as a table, a board and a roadmap, what is changed in
+/// them, what shows without the scope, and what an issue says of its own.
+namespace patch_gui.projects_tests
+
+/// The third of January 2026.
+const NOW: i64 = 1_767_441_600
+const NO_SCOPE: str = "Your token has not been granted the required scopes to execute this query. The 'projectsV2' field requires one of the following scopes: ['read:project']."
+const FIX: str = "gh auth refresh -s project"
+const FIX_READ: str = "gh auth refresh -s read:project"
+
+layer NoPictures: patch_gui.Pictures {
+    fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+    fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
+}
+
+/// GitHub: confirms what it is asked and writes that down, and refuses whatever has `not` in it.
+layer Hub(sent: std.sync.Channel<str>, not: str, scope: bool): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let .Post { body, .. } = r else { fail .NotFound }
+        let _ = sent.try_send(body.clone())
+        if !not.is_empty() && body.contains(not) { fail if scope { patch.ApiError.MissingScope { scope: "project", message: NO_SCOPE } } else { patch.ApiError.Refused { why: "Not today." } } }
+        std.bytes.of_str(said(body))
+    }
+}
+
+const CARD: str = "\"id\":\"P_9\",\"number\":9,\"title\":\"Fresh\",\"public\":false,\"closed\":false,\"updatedAt\":\"2026-01-03T00:00:00Z\",\"viewerCanUpdate\":true,\"viewerCanClose\":true,\"viewerCanReopen\":true,\"owner\":{\"__typename\":\"User\",\"login\":\"mona\"}"
+
+fn said(body: str) -> str {
+    for x in [
+        ("createProjectV2StatusUpdate(", "{\"createProjectV2StatusUpdate\":{\"statusUpdate\":{\"id\":\"U_2\",\"status\":\"OFF_TRACK\",\"createdAt\":\"2026-01-03T00:00:00Z\",\"bodyHTML\":\"<p>Oh no</p>\",\"creator\":{\"__typename\":\"User\",\"login\":\"mona\"}}}}"),
+        ("createProjectV2(", "{\"createProjectV2\":{\"projectV2\":{$CARD}}}"), ("updateProjectV2(", "{\"updateProjectV2\":{\"projectV2\":{$CARD}}}".replace("\"closed\":false", "\"closed\":true")),
+        ("unlinkProjectV2FromRepository(", "{\"unlinkProjectV2FromRepository\":{\"repository\":{\"id\":\"R\"}}}"), ("linkProjectV2ToRepository(", "{\"linkProjectV2ToRepository\":{\"repository\":{\"id\":\"R\"}}}"),
+        ("addProjectV2DraftIssue(", "{\"addProjectV2DraftIssue\":{\"projectItem\":{\"id\":\"I_new\",\"type\":\"DRAFT_ISSUE\",\"fieldValues\":{\"nodes\":[]},\"content\":{\"__typename\":\"DraftIssue\",\"id\":\"D_new\",\"title\":\"Buy milk\",\"body\":\"\"}}}}"),
+        ("addProjectV2ItemById(", "{\"addProjectV2ItemById\":{\"item\":{\"id\":\"I_in\",\"project\":{$CARD}}}}"),
+        ("clearProjectV2ItemFieldValue(", "{\"clearProjectV2ItemFieldValue\":{\"projectV2Item\":{\"id\":\"I\"}}}"), ("updateProjectV2ItemFieldValue(", "{\"updateProjectV2ItemFieldValue\":{\"projectV2Item\":{\"id\":\"I\"}}}"),
+        ("updateProjectV2DraftIssue(", "{\"updateProjectV2DraftIssue\":{\"draftIssue\":{\"id\":\"D_3\",\"title\":\"Think harder\",\"body\":\"About it\"}}}"),
+        ("convertProjectV2DraftIssueItemToIssue(", "{\"convertProjectV2DraftIssueItemToIssue\":{\"item\":{\"id\":\"I_3\",\"type\":\"ISSUE\",\"fieldValues\":{\"nodes\":[]},\"content\":{\"__typename\":\"Issue\",\"id\":\"ISS_40\",\"number\":40,\"title\":\"Think\",\"repository\":{\"nameWithOwner\":\"mona/x\"},\"issueState\":\"OPEN\"}}}}"),
+        ("unarchiveProjectV2Item(", "{\"unarchiveProjectV2Item\":{\"item\":{\"id\":\"I\"}}}"), ("archiveProjectV2Item(", "{\"archiveProjectV2Item\":{\"item\":{\"id\":\"I\"}}}"), ("deleteProjectV2Item(", "{\"deleteProjectV2Item\":{\"deletedItemId\":\"I\"}}"),
+    ] { if body.contains(x.0) { return "{\"data\":${x.1}}" } }
+    "{\"data\":{}}"
+}
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "mona", name: "x" } }
+fn who(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
+
+fn card(number: u64, title: str) -> patch.ProjectCard {
+    patch.ProjectCard { id: "P_$number", owner: "mona", is_org: false, number, title: title.clone(), about: "What we do next", updated: NOW - 86_400, can_update: true, can_close: true, can_reopen: true }
+}
+
+fn option(id: str, name: str, color: patch.OptionColor, about: str = "") -> patch.FieldOption { patch.FieldOption { id: id.clone(), name: name.clone(), color, about: about.clone() } }
+fn field(id: str, name: str, kind: patch.FieldKind) -> patch.ProjectField { patch.ProjectField { id: id.clone(), name: name.clone(), kind } }
+fn todo() -> patch.FieldOption { option("o1", "Todo", .Green, "Not started") }
+fn doing() -> patch.FieldOption { option("o2", "In Progress", .Yellow) }
+fn done() -> patch.FieldOption { option("o3", "Done", .Purple) }
+fn sprint(n: u64) -> patch.Iteration { if n == 1 { patch.Iteration { id: "s1", title: "Sprint 1", start: "2025-12-29", days: 14 } } else { patch.Iteration { id: "s2", title: "Sprint 2", start: "2026-01-12", days: 14 } } }
+
+fn project() -> patch.Project {
+    patch.Project {
+        card: card(4, "Roadmap"), readme: "# Hello there", by: who("mona"), created: NOW - 86_400 * 40,
+        fields: [
+            field("F_t", "Title", .Title), field("F_a", "Assignees", .Assignees), patch.ProjectField { options: [todo(), doing(), done()], ..field("F_s", "Status", .SingleSelect) },
+            field("F_l", "Labels", .Labels), field("F_n", "Points", .Number), field("F_d", "Start date", .Date), field("F_e", "Target date", .Date), field("F_x", "Notes", .Text),
+            patch.ProjectField { iterations: [sprint(1), sprint(2)], ..field("F_i", "Sprint", .Iteration) },
+            patch.ProjectField { options: [option("m1", "UI", .Red), option("m2", "API", .Blue)], ..field("F_m", "Areas", .MultiSelect) }, field("F_ms", "Milestone", .Milestone),
+        ],
+        views: [
+            patch.ProjectView { id: "V1", number: 1, name: "All work" },
+            patch.ProjectView { id: "V2", number: 2, name: "The board", layout: .Board, column_by: "F_s", fields: ["F_t", "F_s", "F_n", "F_i"] },
+            patch.ProjectView { id: "V3", number: 3, name: "When", layout: .Roadmap },
+            patch.ProjectView { id: "V4", number: 4, name: "By status", group_by: "F_s", filter: "is:open", sort: [patch.SortBy { field: "F_n", desc: true }] },
+        ],
+        updates: [patch.ProjectUpdate { id: "U_1", by: who("hubot"), at: NOW - 86_400, status: .Some(.AtRisk), target: "2026-03-01" }],
+        repos: [patch.ProjectRepo { id: "R_x", slug: "mona/x", can_write: true }, patch.ProjectRepo { id: "R_y", slug: "mona/y" }],
+    }
+}
+
+fn item(n: u64, kind: patch.ItemKind, title: str, values: Vec<(str, patch.FieldValue)>) -> patch.ProjectItem {
+    patch.ProjectItem { id: "I_$n", kind, content_id: if kind == .Draft { "D_$n" } else { "ISS_$n" }, title: title.clone(), repo: if kind == .Draft { "" } else { "mona/x" }, number: if kind == .Draft { 0 } else { n + 10 }, values: values.clone() }
+}
+
+fn items() -> Vec<patch.ProjectItem> {
+    [
+        patch.ProjectItem { assignees: [who("mona")], labels: [patch.Label { name: "bug", color: 0xd73a4a, about: "" }], ..item(1, .Issue, "Fix the login", [("F_s", .Choice { option: todo() }), ("F_n", .Number { n: 3.0 }), ("F_d", .Date { date: "2026-01-05" }), ("F_e", .Date { date: "2026-01-20" }), ("F_i", .Iteration { iteration: sprint(1) })]) },
+        item(2, .Pull, "Rewrite the parser", [("F_s", .Choice { option: doing() }), ("F_n", .Number { n: 8.0 })]),
+        patch.ProjectItem { body: "Hard", ..item(3, .Draft, "Think", [("F_s", .Choice { option: todo() })]) },
+        patch.ProjectItem { state: .Closed, ..item(4, .Issue, "An old one", [("F_s", .Choice { option: done() }), ("F_n", .Number { n: 1.0 })]) },
+        item(5, .Issue, "Nobody sorted this", []),
+        patch.ProjectItem { is_archived: true, ..item(6, .Issue, "Long gone", []) },
+    ]
+}
+
+/// The whole app in a window that isn't there. `scope` is whether the token may read projects.
+struct Desk {
+    a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, t: u64, scope: bool = true, p: patch.Project, items: Vec<patch.ProjectItem>, after: str = ""
+    list: patch.ProjectList, in_: Vec<patch.ThreadProject> = [], asked: Vec<str> = [], enabled: bool = true
+    /// The projects of `mona`, whether there are more, and what GitHub has against all questions about projects.
+    owned: Vec<patch.ProjectCard> = [card(4, "Roadmap"), card(8, "Elsewhere")], more: bool = false, deny: Option<patch.ApiError> = .None, admin: bool = false, issues: u64 = 4
+}
+
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
+fn step(mut a: patch_gui.App, move act: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.step(move act, mut c); c }
+
+fn a_list() -> patch.ProjectList { patch.ProjectList { items: [card(4, "Roadmap"), patch.ProjectCard { is_public: true, about: "", ..card(5, "Chores") }], open: 2, closed: 7, id: "R_x", owner_id: "U_mona", can_link: true } }
+
+fn desk(page: patch.Page, w: f32, scope: bool = true) -> Desk {
+    let a = patch_gui.App.new(page, true, NOW)
+    a.w = w
+    a.h = 1000.0
+    Desk { a, w: ui.Scene.open<patch_gui.Do>(8192, w, 1000.0), sh: ui.FakeShell {}, t: 1, scope, p: project(), items: items(), list: a_list() }
+}
+
+fn open(page: patch.Page, w: f32 = 1280.0, scope: bool = true) -> Desk {
+    let d = desk(page, w, scope)
+    d.w.prefer(.Instant)
+    d.load()
+    d
+}
+
+fn of_view(n: u64) -> patch.Page { .Project { owner: "mona", is_org: false, number: 4, view: n } }
+fn of_repo() -> patch.Page { .Projects { repo: repo() } }
+fn of_issue() -> patch.Page { .Thread { repo: repo(), number: 7, tab: .Talk } }
+
+fn Desk.answer(d: Desk, q: patch.Query) -> Option<Result<patch.Answer, patch.ApiError>> {
+    if !d.scope && q is .RepoProjects { .. } | .OwnerProjects { .. } | .Project { .. } | .ProjectItems { .. } | .ThreadProjects { .. } { return .Some(.Err(.MissingScope { scope: "read:project", message: NO_SCOPE })) }
+    if d.deny is .Some(e) && q is .RepoProjects { .. } | .OwnerProjects { .. } | .Project { .. } | .ProjectItems { .. } | .ThreadProjects { .. } { return .Some(.Err(e.clone())) }
+    .Some(.Ok(match q {
+        .Me => .Me { me: who("mona") }
+        .Repo { .. } => .Repo { info: patch.RepoInfo { id: repo(), permission: if d.admin { "ADMIN" } else { "" }, issues: d.issues, ..patch_gui.press_tests.about() } }
+        .Profile { login } => .Profile { profile: patch.Profile { login: login.clone(), ..patch_gui.profile_tests.person() } }
+        .Thread { number, .. } => .Thread { thread: patch.Thread { number, can_label: true, ..patch_gui.thread_actions_tests.issue() } }
+        .RepoProjects { after, .. } => .Projects { list: if after.is_empty() { d.list.clone() } else { patch.ProjectList { items: [card(6, "From page two")], after: "", ..d.list.clone() } } }
+        .OwnerProjects { search, .. } => .Projects { list: patch.ProjectList { items: if search.contains("zebra") { [card(40, "Zebra crossing")] } else { d.owned.clone() }, after: if d.more && !search.contains("zebra") { "C" } else { "" }, id: "", can_link: false, ..d.list.clone() } }
+        .Project { number, .. } => .Project { project: if number == 4 { d.p.clone() } else { patch.Project { card: card(number, "Another"), ..d.p.clone() } } }
+        .ProjectItems { archived, after, .. } => .ProjectItems { items: if after.is_empty() { [x.clone() for x in d.items if archived || !x.is_archived] } else { [item(30, .Issue, "On the next page", [])] }, total: d.items.len() + 1, after: if after.is_empty() { d.after.clone() } else { "" } }
+        .ThreadProjects { .. } => .ThreadProjects { projects: d.in_.clone() }
+        .ProjectsEnabled { .. } => .ProjectsEnabled { on: d.enabled }
+        _ => return .None
+    }))
+}
+
+fn Desk.load(mut d: Desk) {
+    for _ in 0..5 { for q in d.a.store.take_jobs() {
+        d.asked.push(q.key())
+        if d.answer(q) is .Some(x) { d.a.land(patch.Landed { key: q.key(), result: x.clone() }) }
+    } }
+    // As the window's loop does.
+    if d.a.focus is .At { .. } { ui.dispatch_with(mut d.w, mut d.a, .Tick, draw, step) }
+    d.show()
+}
+
+fn Desk.show(mut d: Desk) {
+    for _ in 0..4 {
+        d.w.invalidate()
+        let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
+        // As the window's loop does, before anybody sees it.
+        if !d.a.see_hang(d.w) { break }
+    }
+}
+
+fn Desk.put(mut d: Desk, ev: ui.Input) {
+    d.t += 1_000_000
+    let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut d.w, ev, 0, ui.engine.InputMeta { button: .Left, time_ns: d.t })
+    let pump = first
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { draw(d.a, mut d.w.draft); pump = drv.after_draw(mut d.w) }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut d.w)
+                ui.dispatch_enqueue(mut d.w, step(mut d.a, move msg, move sink))
+                pump = drv.after_on(mut d.w)
+            }
+        }
+    }
+    d.show()
+}
+
+fn Desk.press(mut d: Desk, x: f32, y: f32) {
+    d.t += 1_000_000_000
+    d.put(.Move { x, y })
+    d.put(.Down { x, y })
+    d.put(.Up { x, y })
+    d.load()
+}
+
+fn Desk.key(mut d: Desk, key: ui.KeyIn) { d.put(.Key { key, mods: ui.Mods {} }); d.load() }
+fn Desk.type_in(mut d: Desk, words: str) { d.put(.Commit { text: words.clone() }) }
+
+/// `page` is what is in the page, `#2` the third of some rows, and `|` a slash in a name.
+fn Desk.id(d: Desk, path: str) -> ui.Id {
+    let id = ui.key("root")
+    for n in path.split("/") {
+        let row: Option<u64> = if n.starts_with("#") { (try std.num.parse_u64(n[1..n.len()])).ok() } else { .None }
+        id = if n == "page" { id.child("page${d.a.visit}").child("in") } else if row is .Some(i) { id.index(i) } else { id.child(n.replace("|", "/")) }
+    }
+    id
+}
+fn Desk.find(d: Desk, path: str) -> Option<ui.Rect> { d.w.rect_of(d.id(path)) }
+fn Desk.has(d: Desk, path: str) -> bool { d.find(path) is .Some(_) }
+
+/// Where something is. It has to be there.
+fn Desk.box(d: Desk, path: str) -> ui.Rect needs { std.r#test.Asserts } {
+    let at = d.find(path)
+    if at is .None { assert "nothing at $path" == "" }
+    assert at is .Some(_)
+    at ?? ui.Rect.zero()
+}
+
+/// Presses it, having scrolled to it where it is further down.
+fn Desk.click(mut d: Desk, path: str) needs { std.r#test.Asserts } {
+    let r = d.box(path)
+    for _ in 0..8 {
+        if r.y + r.h < 990.0 { break }
+        let x = if path.starts_with("drawer") { d.a.w - 60.0 } else { d.a.w / 2.0 }
+        d.put(.Wheel { x, y: 600.0, dx: 0.0, dy: r.y + r.h - 900.0, phase: .None, momentum_phase: .None, precise: true })
+        r = d.box(path)
+    }
+    d.press(r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+fn Desk.texts(d: Desk) -> Vec<(str, ui.Rect)> {
+    let t = d.w.slab.v.decl
+    let out: Vec<(str, ui.Rect)> = []
+    for i in 0..t.len() {
+        if t.text_len[i] == 0 { continue }
+        let at = t.text_at[i].to_u64()
+        out.push((std.text.from_utf8_lossy(t.bytes.slice(at, at + t.text_len[i].to_u64())), d.w.slab.laid.target[i]))
+    }
+    out
+}
+fn Desk.says(d: Desk, words: str) -> bool { d.texts().any { x => x.0 == words } }
+fn Desk.hints(d: Desk, words: str) -> bool { d.texts().any { x => x.0.contains(words) } }
+
+/// Everything that is written is inside the window.
+fn Desk.fits(d: Desk) -> bool needs { std.r#test.Asserts } {
+    for x in d.texts() { if x.1.w > 0.0 && (x.1.x < -0.05 || x.1.x + x.1.w > d.a.w + 0.05) { assert "“${x.0}” is at ${x.1.x}..${x.1.x + x.1.w} of ${d.a.w}" == ""; return false } }
+    true
+}
+
+/// Presses the last thing with these words on it, which is the one on top.
+fn Desk.tap(mut d: Desk, words: str) needs { std.r#test.Asserts } {
+    let at: Option<ui.Rect> = .None
+    for x in d.texts() { if x.0 == words { at = .Some(x.1) } }
+    if at is .None { assert "nobody says “$words”" == "" }
+    assert at is .Some(_)
+    if at is .Some(r) { d.press(r.x + std.num.min(r.w / 2.0, 20.0), r.y + r.h / 2.0) }
+}
+
+/// GitHub has the items from now on as they are here, for whoever asks again.
+fn Desk.keep(mut d: Desk) {
+    let .Some(now) = d.a.store.project_items("mona", 4, d.a.projects.archived, 1) else { return }
+    let gone = [x.clone() for x in d.items if x.is_archived && !now.items.any({ y => y.id == x.id })]
+    d.items = now.items.clone()
+    for x in gone { d.items.push(x.clone()) }
+}
+
+/// Has GitHub do what was asked, and gives back what it was sent.
+fn Desk.hub(mut d: Desk, not: str = "", scope: bool = false) -> str {
+    let sent = std.sync.Channel.new<str>(16)
+    let done: Vec<patch_gui.Report> = []
+    for e in std.mem.take(mut d.a.errands) { provide { Hub(sent, not, scope), patch_gui.upload_tests.Holding(.Empty) } { done.push(e.run()) } }
+    for r in move done { d.a.report(move r) }
+    d.keep()
+    d.show()
+    std.text.join(std.sync.Channel.into_vec(move sent), "\n")
+}
+
+// The tabs.
+
+test "a repository has a Projects tab after Actions, and it fits a narrow window" {
+    for w in [1280.0f32, 680.0, 640.0] {
+        let d = open(of_repo(), w)
+        let (x, y) = (d.box("tabs/Actions"), d.box("tabs/Projects"))
+        assert y.x >= x.x + x.w && y.x + y.w <= w && d.fits()
+        d.click("tabs/Code")
+        assert d.a.page is .Code { .. } && d.has("tabs/Projects")
+        d.click("tabs/Projects")
+        assert d.a.page == of_repo()
+    }
+}
+
+test "a repository without projects has no such tab, until somebody is there" {
+    let d = desk(.Code { repo: repo(), rev: "", path: "" }, 1280.0)
+    d.enabled = false
+    d.load()
+    assert !d.has("tabs/Projects") && d.has("tabs/Actions")
+    d.a.act(.Go { page: of_repo() })
+    d.load()
+    assert d.has("tabs/Projects")
+}
+
+test "a profile has a Projects tab with the same list" {
+    for w in [1280.0f32, 680.0] {
+        let d = open(.Profile { login: "mona", tab: .Projects, search: "is:open" }, w)
+        assert d.says("Roadmap") && d.says("Elsewhere") && d.fits()
+        // Nothing here is linked to anything.
+        assert !d.hints("Link a project") && d.says("New project")
+        assert d.a.page.url() == "https://github.com/mona?tab=projects&query=is%3Aopen" || d.a.page.url().starts_with("https://github.com/mona?tab=projects")
+    }
+}
+
+// The lists.
+
+const LIST: str = "page/projects/list"
+
+test "a list tells of each project, and leads to it" {
+    for w in [1280.0f32, 680.0] {
+        let d = open(of_repo(), w)
+        assert d.says("Roadmap") && d.says("Chores") && d.says("Private") && d.says("Public") && d.says("What we do next") && d.fits()
+        assert d.hints("#4 · mona · Updated") && d.says("2") && d.says("7")
+        d.click("$LIST/p-P_4/row/t/title/n")
+        assert d.a.page == .Project { owner: "mona", is_org: false, number: 4 }
+        assert d.says("Roadmap #4")
+    }
+}
+
+test "a list is searched, sorted, and turned to the closed ones" {
+    let d = open(of_repo())
+    d.click("$LIST/head/Closed")
+    assert d.a.page == .Projects { repo: repo(), search: "is:closed" }
+    d.click("$LIST/head/sort/b")
+    d.click("$LIST/head/sort/menu/title-asc")
+    assert d.a.page == .Projects { repo: repo(), search: "is:closed sort:title-asc" } && d.a.menu == .None
+    d.click("page/projects/find/q")
+    d.type_in(" plan")
+    d.key(.Enter)
+    assert d.a.page is .Projects { search, .. } && search.contains("plan") && search.contains("is:closed")
+}
+
+test "the next page of a list follows the first" {
+    let d = desk(of_repo(), 1280.0)
+    d.list.after = "CUR"
+    d.load()
+    assert !d.says("From page two")
+    d.click("page/projects/more/go")
+    assert d.says("From page two") && d.says("Roadmap") && !d.has("page/projects/more")
+}
+
+test "a project is made, and its page opens" {
+    let d = open(of_repo())
+    d.click("page/projects/find/start")
+    d.type_in("Fresh")
+    d.key(.Enter)
+    assert d.says("Creating…")
+    let sent = d.hub()
+    assert sent.contains("createProjectV2(") && sent.contains("\"ownerId\":\"U_mona\"") && sent.contains("\"title\":\"Fresh\"") && sent.contains("\"repositoryId\":\"R_x\"")
+    assert d.a.page == .Project { owner: "mona", is_org: false, number: 9 }
+    // And with Escape none is.
+    let d = open(of_repo())
+    d.click("page/projects/find/start")
+    d.key(.Escape)
+    assert !d.a.projects.naming && d.a.errands.len() == 0
+}
+
+test "a project is linked, and only unlinked once that is confirmed" {
+    for w in [1280.0f32, 680.0] {
+        let d = open(of_repo(), w)
+        d.click("page/projects/${if w > 1000.0 { "find" } else { "acts" }}/link/b")
+        assert d.says("Elsewhere") && d.fits()
+        // The one that is linked already isn't offered.
+        let n: u64 = 0
+        for x in d.texts() { if x.0 == "Roadmap" { n += 1 } }
+        assert n == 1
+        d.tap("Elsewhere")
+        let sent = d.hub()
+        assert sent.contains("linkProjectV2ToRepository(") && !sent.contains("unlink") && sent.contains("\"projectId\":\"P_8\"") && sent.contains("\"repositoryId\":\"R_x\"")
+        d.load()
+        d.click("$LIST/p-P_5/row/Unlink Chores")
+        assert d.a.errands.len() == 0 && d.hints("Unlink this project from mona/x?")
+        d.click("$LIST/p-P_5/ask/acts/no")
+        assert d.a.errands.len() == 0 && !d.hints("Unlink this project")
+        d.click("$LIST/p-P_5/row/Unlink Chores")
+        d.click("$LIST/p-P_5/ask/acts/yes")
+        assert d.hub().contains("unlinkProjectV2FromRepository(")
+    }
+}
+
+test "who can't change the repository is offered nothing" {
+    let d = desk(of_repo(), 1280.0)
+    d.list = patch.ProjectList { can_link: false, owner_id: "", ..a_list() }
+    d.load()
+    assert d.says("Roadmap") && !d.says("New project") && !d.says("Link a project") && !d.has("$LIST/p-P_5/row/Unlink Chores")
+}
+
+// Without the scope.
+
+test "without the scope a card says what to do, and nothing else of the page breaks" {
+    for w in [1280.0f32, 680.0] {
+        for page in [of_repo(), patch.Page.Profile { login: "mona", tab: .Projects, search: "is:open" }, of_view(1)] {
+            let d = open(page, w, false)
+            assert d.says("Project scope required") && d.says(FIX) && d.says(FIX_READ) && d.says("Retry") && d.says("Open on GitHub") && d.fits()
+            assert !d.hints("Couldn't load")
+            if d.a.page.repo() is .Some(_) { assert d.has("tabs/Code") }
+        }
+    }
+}
+
+test "its commands are copied, and it loads once the token has the scope" {
+    let d = open(of_view(2), 1280.0, false)
+    d.click("page/project/scope/words/full/box/copy")
+    assert d.a.copied == FIX && d.says("Copied")
+    d.click("page/project/scope/words/read/box/copy")
+    assert d.a.copied == FIX_READ
+    d.scope = true
+    d.click("page/project/scope/acts/Retry")
+    assert !d.says("Project scope required") && d.says("Fix the login")
+}
+
+// One project.
+
+const TABLE: str = "page/project/table"
+/// Where the rows of a menu are, below what it hangs from.
+const HUNG: str = "hang/x/y/menu/rows/in"
+const BOARD: str = "page/project/board/cols"
+
+test "a project shows its name, how it stands, its views and its items" {
+    for w in [1280.0f32, 680.0] {
+        let d = open(of_view(1), w)
+        for words in ["Roadmap #4", "Open", "Private", "At risk", "What we do next", "All work", "The board", "When", "By status", "Fix the login", "Rewrite the parser", "Think", "An old one"] { assert d.says(words) }
+        assert !d.says("Long gone") && d.hints("5 of 7 items loaded") && d.fits()
+        d.click("page/project/head/facts/status")
+        assert d.a.has_drawer()
+    }
+}
+
+test "going through the views changes the address and what is shown" {
+    for w in [1280.0f32, 680.0] {
+        let d = open(of_view(0), w)
+        d.click("page/project/views/#0/v2/b")
+        assert d.a.page == of_view(2) && d.has(BOARD) && !d.has(TABLE) && d.a.page.url() == "https://github.com/users/mona/projects/4/views/2"
+        d.click("page/project/views/#0/v3/b")
+        assert d.a.page == of_view(3) && d.has("page/project/roadmap") && d.fits()
+        d.click("page/project/views/#0/v4/b")
+        // This one leaves out what is closed, and has groups.
+        assert d.has("$TABLE/g-o1") && !d.says("An old one") && d.hints("4 match the filter")
+        // Another look at it leaves the view as it is.
+        d.click("page/project/${if w > 1000.0 { "find" } else { "show" }}/layouts/Board")
+        assert d.has(BOARD) && d.a.page == of_view(4)
+        d.click("page/project/${if w > 1000.0 { "find" } else { "show" }}/layouts/Table")
+        assert d.has(TABLE) && d.a.projects.layout is .None
+    }
+}
+
+test "the items are filtered as the view says, and by what is typed in its place" {
+    let d = open(of_view(1))
+    d.click("page/project/find/q")
+    d.type_in("status:Todo")
+    assert d.says("Fix the login") && d.says("Think") && !d.says("Rewrite the parser") && !d.says("An old one") && d.hints("2 match the filter")
+    for x in [("is:draft", "Think"), ("is:pr", "Rewrite the parser"), ("is:closed", "An old one"), ("assignee:mona", "Fix the login"), ("label:bug", "Fix the login"), ("no:status", "Nobody sorted this"), ("parser", "Rewrite the parser")] {
+        d.a.act(.Type { field: .Project { part: .Filter }, text: x.0.clone() })
+        d.show()
+        assert d.says(x.1) && d.hints("1 match the filter")
+    }
+    d.a.act(.Type { field: .Project { part: .Filter }, text: "is:draft wat:ever" })
+    d.show()
+    assert d.hints("Patch doesn't know wat:ever") && d.says("Think")
+    d.a.act(.Type { field: .Project { part: .Filter }, text: "nothing like it" })
+    d.show()
+    assert d.says("No items match the filter")
+    d.click("page/project/find/reset")
+    assert d.says("An old one") && !d.hints("match the filter")
+}
+
+test "archived items show when they are asked for, and the next page follows" {
+    let d = desk(of_view(1), 1280.0)
+    d.after = "CUR"
+    d.load()
+    assert !d.says("Long gone") && !d.says("On the next page")
+    d.click("page/project/end/more/go")
+    assert d.says("On the next page") && !d.has("page/project/end/more")
+    d.click("page/project/find/archived")
+    assert d.says("Long gone") && d.says("Hide archived")
+}
+
+// The table.
+
+test "a table shows whole columns, and the others when it is scrolled" {
+    let d = open(of_view(1), 680.0)
+    let head = "$TABLE/head"
+    assert d.has("$head/h-F_t") && d.has("$head/h-F_a") && !d.has("$head/h-F_ms") && d.fits()
+    let at = d.box("$TABLE/side/bar")
+    assert at.w > 200.0 && d.box(TABLE).w <= 632.0
+    // By the wheel, by the bar, and back.
+    d.put(.Wheel { x: 300.0, y: d.box(head).y + 60.0, dx: 400.0, dy: 0.0, phase: .None, momentum_phase: .None, precise: true })
+    assert !d.has("$head/h-F_a") && d.has("$head/h-F_t") && d.fits()
+    d.put(.Move { x: at.x + at.w - 4.0, y: at.y + 6.0 })
+    d.put(.Down { x: at.x + at.w - 4.0, y: at.y + 6.0 })
+    assert d.a.projects.grip is .Some(_)
+    d.put(.Move { x: at.x + at.w + 50.0, y: at.y + 6.0 })
+    d.put(.Up { x: at.x + at.w + 50.0, y: at.y + 6.0 })
+    assert d.a.projects.grip is .None && d.has("$head/h-F_ms") && d.fits()
+}
+
+fn Desk.is_above(d: Desk, a: u64, b: u64) -> bool needs { std.r#test.Asserts } { d.box("$TABLE/i-I_$a").y < d.box("$TABLE/i-I_$b").y }
+
+test "a click on a column sorts by it, the other way, and then as before" {
+    let d = open(of_view(1))
+    assert d.is_above(1, 2) && d.is_above(2, 4)
+    d.click("$TABLE/head/h-F_n")
+    assert d.is_above(4, 1) && d.is_above(1, 2)
+    d.click("$TABLE/head/h-F_n")
+    assert d.is_above(2, 1) && d.is_above(1, 4)
+    d.click("$TABLE/head/h-F_n")
+    assert d.is_above(1, 2) && d.is_above(2, 4) && d.a.projects.sort is .None
+}
+
+test "groups of a table have a count, and fold" {
+    let d = open(of_view(4))
+    assert d.says("Todo") && d.says("No Status") && d.is_above(2, 5)
+    d.click("$TABLE/g-o1")
+    assert !d.says("Fix the login") && d.says("Rewrite the parser")
+    d.click("$TABLE/g-o1")
+    assert d.says("Fix the login")
+}
+
+test "the status is changed in the table, shows at once, and goes back when it fails" {
+    for w in [1280.0f32, 680.0] {
+        let d = open(of_view(1), w)
+        let cell = "$TABLE/i-I_2/c-F_s"
+        // Narrow, its column isn't there at first.
+        if w < 1000.0 { d.a.act(.Project { act: .Scroll { x: 156.0 } }); d.show() }
+        d.click("$cell/b")
+        assert d.a.has_menu(.Cell) && d.says("Not started") && d.fits()
+        d.click("$cell/$HUNG/#2")
+        assert d.a.menu == .None && d.a.is_setting("I_2", "F_s")
+        let sent = d.hub()
+        assert sent.contains("updateProjectV2ItemFieldValue(") && sent.contains("\"projectId\":\"P_4\"") && sent.contains("\"itemId\":\"I_2\"") && sent.contains("\"fieldId\":\"F_s\"") && sent.contains("{\"singleSelectOptionId\":\"o3\"}")
+        assert status(d, "I_2") == "Done" && d.a.projects.out.len() == 0
+        // Nothing at all is another request.
+        d.click("$cell/b")
+        d.click("$cell/$HUNG/clear")
+        assert status(d, "I_2").is_empty()
+        assert d.hub("clearProjectV2ItemFieldValue(").contains("clearProjectV2ItemFieldValue(")
+        assert status(d, "I_2") == "Done" && d.says("Couldn't save the field") && d.says("Not today.") && d.fits()
+        d.click("page/project/trouble/banner/Dismiss")
+        assert !d.says("Couldn't save the field")
+    }
+}
+
+fn status(d: Desk, id: str) -> str {
+    let .Some(all) = d.a.project_items() else { return "?" }
+    for x in all.items { if x.id == id { return if x.value("F_s") is .Some(v) { v.words() } else { "" } } }
+    "gone"
+}
+
+test "a field with several options takes one after the other" {
+    let d = open(of_view(1))
+    d.a.act(.Project { act: .Scroll { x: 2000.0 } })
+    d.show()
+    let cell = "$TABLE/i-I_1/c-F_m"
+    d.click("$cell/b")
+    d.click("$cell/$HUNG/#0")
+    assert d.a.has_menu(.Cell) && d.hub().contains("{\"multiSelectOptionIds\":[\"m1\"]}")
+    d.click("$cell/$HUNG/#1")
+    assert d.hub().contains("{\"multiSelectOptionIds\":[\"m1\",\"m2\"]}")
+    d.click("$cell/$HUNG/#0")
+    assert d.hub().contains("{\"multiSelectOptionIds\":[\"m2\"]}")
+}
+
+test "what a write lacks the scope for says how to get it" {
+    let d = open(of_view(1))
+    d.click("$TABLE/i-I_2/c-F_s/b")
+    d.click("$TABLE/i-I_2/c-F_s/$HUNG/#2")
+    let _ = d.hub("updateProjectV2ItemFieldValue(", true)
+    assert d.says("Couldn't save the field") && d.hints("GitHub needs the project scope") && d.says(FIX) && d.says("Fix the login")
+}
+
+test "a draft is added at the end of the table, and of a group with its status" {
+    let d = open(of_view(1))
+    d.click("$TABLE/add-/start")
+    d.type_in("Buy milk")
+    d.key(.Enter)
+    // It is there before GitHub has it, and the next one can be written.
+    assert d.says("Buy milk") && d.a.projects.words.is_empty() && d.a.projects.adding is .Some(_)
+    let sent = d.hub()
+    assert sent.contains("addProjectV2DraftIssue(") && sent.contains("\"title\":\"Buy milk\"") && !sent.contains("FieldValue(")
+    assert d.a.store.project_items("mona", 4, false, 1) is .Some(all) && all.items.any { x => x.id == "I_new" }
+    d.key(.Escape)
+    assert d.a.projects.adding is .None
+    let d = open(of_view(4))
+    d.click("$TABLE/add-o2/start")
+    d.type_in("Buy milk")
+    d.click("$TABLE/add-o2/acts/add")
+    let sent = d.hub()
+    assert sent.contains("addProjectV2DraftIssue(") && sent.contains("updateProjectV2ItemFieldValue(") && sent.contains("\"itemId\":\"I_new\"") && sent.contains("{\"singleSelectOptionId\":\"o2\"}")
+}
+
+test "a draft that couldn't be added is still in its field" {
+    let d = open(of_view(1))
+    d.click("$TABLE/add-/start")
+    d.type_in("Buy milk")
+    d.key(.Enter)
+    let _ = d.hub("addProjectV2DraftIssue(")
+    assert d.says("Couldn't add “Buy milk”") && d.a.projects.words == "Buy milk" && d.a.projects.adding == .Some("")
+}
+
+test "an issue in the table leads to its page" {
+    let d = open(of_view(1))
+    d.click("$TABLE/i-I_1/title/t")
+    assert d.a.page == .Thread { repo: repo(), number: 11, tab: .Talk }
+}
+
+// The board.
+
+test "a board has a column for every status and one for none, with their counts" {
+    let d = open(of_view(2))
+    for x in [("o1", "Todo", "2"), ("o2", "In Progress", "1"), ("o3", "Done", "1")] { assert d.has("$BOARD/col-${x.0}") && d.says(x.1) && d.says(x.2) }
+    assert d.has("$BOARD/col-") && d.says("No Status") && d.says("Not started") && d.says("Nobody sorted this") && d.says("bug") && d.says("Points: 3") && d.fits()
+    let (a, b) = (d.box("$BOARD/col-o1/i-I_1"), d.box("$BOARD/col-o2/i-I_2"))
+    assert a.x + a.w < b.x && d.box("$BOARD/col-o1/i-I_3").y > a.y
+}
+
+test "a narrow window shows as many columns as fit, and goes through the others" {
+    let d = open(of_view(2), 680.0)
+    assert d.has("$BOARD/col-") != d.has("$BOARD/col-o3") && d.hints("columns 1–2 of 4") && d.fits()
+    d.click("page/project/board/where/Next column")
+    d.click("page/project/board/where/Next column")
+    assert d.hints("columns 3–4 of 4") && d.fits()
+    // There are no more.
+    d.click("page/project/board/where/Next column")
+    assert d.hints("columns 3–4 of 4")
+    d.click("page/project/board/where/Previous column")
+    assert d.hints("columns 2–3 of 4")
+}
+
+test "a card is moved to another column by its menu" {
+    for w in [1280.0f32, 680.0] {
+        let d = open(of_view(2), w)
+        d.click("$BOARD/col-o1/i-I_1/top/menu/b")
+        assert d.says("Move to") && d.says("Edit fields") && d.says("Open issue") && d.says("Archive") && d.says("Remove from project") && d.fits()
+        d.click("$BOARD/col-o1/i-I_1/top/menu/$HUNG/to/to-o2")
+        // Narrow, that column is further along.
+        if w < 1000.0 { d.a.act(.Project { act: .Scroll { x: 322.0 } }); d.show() }
+        assert d.has("$BOARD/col-o2/i-I_1") && !d.has("$BOARD/col-o1/i-I_1")
+        assert d.hub().contains("{\"singleSelectOptionId\":\"o2\"}") && status(d, "I_1") == "In Progress"
+        // And to none.
+        d.click("$BOARD/col-o2/i-I_1/top/menu/b")
+        d.click("$BOARD/col-o2/i-I_1/top/menu/$HUNG/to/to-")
+        assert d.hub().contains("clearProjectV2ItemFieldValue(") && status(d, "I_1").is_empty()
+    }
+}
+
+test "a card is archived, and brought back" {
+    let d = open(of_view(2))
+    d.click("$BOARD/col-o1/i-I_1/top/menu/b")
+    d.click("$BOARD/col-o1/i-I_1/top/menu/$HUNG/archive")
+    assert !d.says("Fix the login") && d.hub().contains("archiveProjectV2Item(") && !d.says("Fix the login")
+    d.click("page/project/find/archived")
+    d.click("$BOARD/col-/i-I_6/top/menu/b")
+    d.click("$BOARD/col-/i-I_6/top/menu/$HUNG/archive")
+    assert d.hub().contains("unarchiveProjectV2Item(")
+}
+
+test "a card is removed only once that is confirmed" {
+    let d = open(of_view(2))
+    let menu = "$BOARD/col-o1/i-I_3/top/menu"
+    d.click("$menu/b")
+    d.click("$menu/$HUNG/remove")
+    assert d.a.errands.len() == 0 && d.hints("The draft is deleted.")
+    d.click("$menu/$HUNG/ask/acts/no")
+    assert d.a.errands.len() == 0 && d.says("Think") && d.says("Move to")
+    d.click("$menu/$HUNG/remove")
+    d.click("$menu/$HUNG/ask/acts/yes")
+    let sent = d.hub()
+    assert sent.contains("deleteProjectV2Item(") && sent.contains("\"itemId\":\"I_3\"") && !d.says("Think")
+}
+
+test "a draft at the end of a column gets its status" {
+    for w in [1280.0f32, 680.0] {
+        let d = open(of_view(2), w)
+        d.click("$BOARD/col-o1/add-o1/start")
+        assert d.fits()
+        d.type_in("Buy milk")
+        d.key(.Enter)
+        assert d.has("$BOARD/col-o1") && d.says("Buy milk") && d.hub().contains("{\"singleSelectOptionId\":\"o1\"}")
+        assert d.has("$BOARD/col-o1/i-I_new")
+    }
+}
+
+test "who can only look is offered no change" {
+    let d = desk(of_view(2), 1280.0)
+    d.p.card.can_update = false
+    d.p.card.can_close = false
+    d.load()
+    assert d.says("Fix the login") && !d.says("Add item")
+    d.click("$BOARD/col-o1/i-I_1/top/menu/b")
+    assert d.says("Show fields") && d.says("Open issue") && !d.says("Move to") && !d.says("Archive") && !d.says("Remove from project")
+    d.click("$BOARD/col-o1/i-I_1/top/menu/$HUNG/edit")
+    assert d.a.has_drawer() && !d.says("Archive") && !d.says("Save")
+}
+
+// The roadmap.
+
+test "a roadmap has a bar for what has dates, and lists the rest" {
+    for w in [1280.0f32, 680.0] {
+        let d = open(of_view(3), w)
+        let road = "page/project/roadmap"
+        assert d.has("$road/rows/i-I_1/road") && !d.has("$road/rows/i-I_2") && d.has("$road/rest/i-I_2") && d.says("Unscheduled items") && d.hints("By Start date") && d.fits()
+        for z in ["Quarter", "Year", "Month"] { d.click("$road/bar/zoom/$z"); assert d.has("$road/rows/i-I_1/road") }
+        let x = d.a.projects.x
+        d.put(.Wheel { x: w - 100.0, y: d.box("$road/rows/head").y + 50.0, dx: 200.0, dy: 0.0, phase: .None, momentum_phase: .None, precise: true })
+        assert d.a.projects.x != x
+        d.click("$road/rows/i-I_1/road")
+        assert d.a.has_drawer() && d.a.projects.item.id == "I_1"
+    }
+}
+
+test "the days of a roadmap are whole months around what is planned" {
+    let today = patch.day_number("2026-01-03") ?? 0
+    let (lo, hi) = patch_gui.roadmap_days([(patch.day_number("2026-06-10") ?? 0, patch.day_number("2026-07-10") ?? 0)], today)
+    assert patch.day_words(lo) == "2025-11-01" && patch.day_words(hi) == "2026-08-31"
+    for m in [-14i64, -1, 0, 11, 12, 671, 672] { assert patch_gui.month_of(patch_gui.month_start(m)) == m && patch_gui.month_of(patch_gui.month_start(m + 1) - 1) == m }
+}
+
+test "columns are shown whole, and scrolled by whole ones" {
+    let all: Vec<f32> = [100.0, 100.0, 100.0, 100.0]
+    assert patch_gui.columns_in(all, 0.0, 400.0, 50.0) == (0, 4, 0.0) && patch_gui.columns_in(all, 0.0, 250.0, 0.0) == (0, 2, 200.0)
+    assert patch_gui.columns_in(all, 0.0, 250.0, 51.0) == (1, 3, 200.0) && patch_gui.columns_in(all, 0.0, 250.0, 999.0) == (2, 4, 200.0)
+    // One always shows, be there as little room as there may.
+    assert patch_gui.columns_in(all, 10.0, 20.0, 0.0) == (0, 1, 330.0) && patch_gui.columns_in([], 0.0, 100.0, 5.0) == (0, 0, 0.0)
+    assert patch_gui.side_at(500.0, 0.0, 100.0, 300.0) == 300.0 && patch_gui.side_at(-5.0, 0.0, 100.0, 300.0) == 0.0
+}
+
+// What opens over it.
+
+const IN: str = "drawer/all/in/box/list/in"
+
+fn open_draft(w: f32) -> Desk needs { std.r#test.Asserts } {
+    let d = open(of_view(1), w)
+    d.click("$TABLE/i-I_3/title/t")
+    assert d.a.has_drawer() && d.says("Draft issue") && d.fits()
+    d
+}
+
+test "a draft is opened, rewritten and saved" {
+    for w in [1280.0f32, 680.0] {
+        let d = open_draft(w)
+        d.click("$IN/name/field")
+        d.a.act(.Type { field: .Project { part: .Title }, text: "Think harder" })
+        d.show()
+        d.click("$IN/edit/write")
+        d.click("$IN/save/go")
+        let sent = d.hub()
+        assert sent.contains("updateProjectV2DraftIssue(") && sent.contains("\"draftIssueId\":\"D_3\"") && sent.contains("\"title\":\"Think harder\"") && sent.contains("\"body\":\"Hard\"")
+        assert !d.a.is_item_unsaved() || d.a.projects.item.was_body == "About it"
+        assert d.a.store.project_items("mona", 4, false, 1) is .Some(all) && all.items.any { x => x.title == "Think harder" }
+    }
+}
+
+test "what isn't saved is asked about before the drawer closes" {
+    let d = open_draft(1280.0)
+    d.a.act(.Type { field: .Project { part: .Title }, text: "Else" })
+    d.show()
+    d.key(.Escape)
+    assert d.a.has_drawer()
+    assert d.hints("Close without saving")
+    d.click("$IN/leave/acts/no")
+    assert d.a.has_drawer() && !d.hints("Close without saving") && d.a.projects.item.title == "Else"
+    d.click("drawer/all/in/box/top/Close")
+    d.click("$IN/leave/acts/yes")
+    assert !d.a.has_drawer()
+    // With nothing typed it just closes.
+    let d = open_draft(1280.0)
+    d.key(.Escape)
+    assert !d.a.has_drawer()
+}
+
+test "every kind of field is edited there" {
+    let d = open_draft(1280.0)
+    for x in [("F_n", "4", "2.5", "{\"number\":2.5}"), ("F_d", "5", "2026-02-03", "{\"date\":\"2026-02-03\"}"), ("F_x", "7", "call them", "{\"text\":\"call them\"}")] {
+        let i = std.num.parse_u64(x.1) ?? 0
+        d.a.act(.Type { field: .Project { part: .Value { i } }, text: x.2.clone() })
+        d.show()
+        d.click("$IN/f-${x.0}/b/save")
+        assert d.hub().contains(x.3) && !d.has("$IN/f-${x.0}/b/save")
+    }
+    // What isn't a number or a day can't be saved.
+    d.a.act(.Type { field: .Project { part: .Value { i: 4 } }, text: "many" })
+    d.show()
+    assert d.hints("isn't a number")
+    d.click("$IN/f-F_n/b/save")
+    assert d.a.errands.len() == 0
+    d.a.act(.Type { field: .Project { part: .Value { i: 4 } }, text: "" })
+    d.show()
+    d.click("$IN/f-F_n/b/save")
+    assert d.hub().contains("clearProjectV2ItemFieldValue(")
+    d.click("$IN/f-F_s/b")
+    d.click("$IN/f-F_s/list/#1")
+    assert d.hub().contains("{\"singleSelectOptionId\":\"o2\"}") && !d.has("$IN/f-F_s/list")
+    d.click("$IN/f-F_i/b")
+    d.click("$IN/f-F_i/list/#1")
+    assert d.hub().contains("{\"iterationId\":\"s2\"}")
+}
+
+test "a draft becomes an issue of a repository that the person can write to" {
+    let d = open_draft(1280.0)
+    d.click("$IN/convert/b")
+    assert d.says("Open it in mona/x") && !d.says("Open it in mona/y")
+    d.click("$IN/convert/list/mona|x")
+    assert d.a.errands.len() == 0 && d.hints("can't become a draft again") && d.fits()
+    d.click("$IN/convert/ask/acts/yes")
+    let sent = d.hub()
+    assert sent.contains("convertProjectV2DraftIssueItemToIssue(") && sent.contains("\"itemId\":\"I_3\"") && sent.contains("\"repositoryId\":\"R_x\"")
+    assert d.says("x#40") && !d.says("Draft issue") && status(d, "I_3") == "Todo"
+}
+
+test "an item is archived or removed from there" {
+    let d = open_draft(680.0)
+    d.click("$IN/acts/remove")
+    assert d.a.errands.len() == 0 && d.hints("The draft is deleted.") && d.fits()
+    d.click("$IN/ask/acts/yes")
+    assert d.hub().contains("deleteProjectV2Item(") && !d.a.has_drawer() && !d.says("Think")
+    let d = open_draft(1280.0)
+    d.click("$IN/acts/archive")
+    assert d.hub().contains("archiveProjectV2Item(") && !d.a.has_drawer()
+}
+
+test "the details have the README, the updates, and a form for a new one" {
+    for w in [1280.0f32, 680.0] {
+        let d = open(of_view(1), w)
+        d.click("page/project/head/top/details")
+        assert d.says("README") && d.says("Status updates") && d.says("mona/y") && d.hints("hubot") && d.hints("Target: ") && d.fits()
+        d.click("$IN/status/h/add")
+        d.click("$IN/status/new/pick/Off track")
+        d.a.act(.Type { field: .Project { part: .Target }, text: "soon" })
+        d.show()
+        assert d.hints("isn't a day like")
+        d.click("$IN/status/new/acts/post")
+        assert d.a.errands.len() == 0
+        d.a.act(.Type { field: .Project { part: .Target }, text: "2026-04-01" })
+        d.show()
+        d.click("$IN/status/new/acts/post")
+        let sent = d.hub()
+        assert sent.contains("createProjectV2StatusUpdate(") && sent.contains("\"status\":\"OFF_TRACK\"") && sent.contains("\"targetDate\":\"2026-04-01\"") && !sent.contains("startDate\":\"")
+        assert !d.a.is_writing_status() && d.has("$IN/status/u-U_2") && d.box("$IN/status/u-U_2").y < d.box("$IN/status/u-U_1").y
+    }
+}
+
+test "a project is closed only once that is confirmed" {
+    let d = open(of_view(1))
+    d.click("page/project/head/top/details")
+    d.click("$IN/close")
+    assert d.a.errands.len() == 0 && d.hints("Close this project?")
+    d.click("$IN/ask/acts/yes")
+    let sent = d.hub()
+    assert sent.contains("updateProjectV2(") && sent.contains("\"closed\":true") && d.a.open_project() is .Some(p) && p.card.is_closed
+}
+
+// Beside an issue.
+
+const SIDE: str = "page/thread/cols/side/projects"
+
+fn in_project() -> patch.ThreadProject { patch.ThreadProject { item: "I_in", card: card(4, "Roadmap"), status_field: .Some(patch.ProjectField { options: [todo(), doing(), done()], ..field("F_s", "Status", .SingleSelect) }), status: .Some(todo()) } }
+
+test "an issue shows its projects, and how it stands in them" {
+    for w in [1280.0f32, 680.0] {
+        let d = desk(of_issue(), w)
+        d.in_ = [in_project()]
+        d.load()
+        assert d.says("Projects") && d.says("Roadmap") && d.says("Todo") && d.fits()
+        d.click("$SIDE/in-I_in/status")
+        d.click("$SIDE/in-I_in/list/#1")
+        let sent = d.hub()
+        assert sent.contains("updateProjectV2ItemFieldValue(") && sent.contains("\"itemId\":\"I_in\"") && sent.contains("{\"singleSelectOptionId\":\"o2\"}") && d.says("In Progress") && !d.says("Todo")
+        d.click("$SIDE/in-I_in/name/Remove from Roadmap")
+        assert d.a.errands.len() == 0 && d.hints("Remove this from Roadmap?")
+        d.click("$SIDE/in-I_in/ask/acts/yes")
+        assert d.hub().contains("deleteProjectV2Item(") && !d.says("Roadmap") && d.says("None yet")
+    }
+}
+
+test "an issue is put in a project" {
+    let d = open(of_issue())
+    assert d.says("None yet")
+    d.click("$SIDE/add")
+    d.tap("Elsewhere")
+    let sent = d.hub()
+    assert sent.contains("addProjectV2ItemById(") && sent.contains("\"projectId\":\"P_8\"") && sent.contains("\"contentId\":\"I_7\"") && d.says("Fresh")
+}
+
+test "without the scope an issue is as it was, with a note in the place of its projects" {
+    for w in [1280.0f32, 680.0] {
+        let d = open(of_issue(), w, false)
+        assert d.hints("Projects require the read:project scope") && d.says("Copy command") && d.fits()
+        // All else is there.
+        assert d.says("Labels") && d.says("Assignees") && d.says("Milestone") && d.has("page/thread/cols/main/compose") && !d.says("Project scope required")
+        assert d.a.store.thread(repo(), 7) is .Some(_)
+        d.click("$SIDE/scope/acts/copy")
+        assert d.a.copied == FIX_READ && d.says("Copied")
+        // The next issue doesn't ask in vain.
+        d.asked = []
+        d.a.act(.Go { page: .Thread { repo: repo(), number: 8, tab: .Talk } })
+        d.load()
+        assert !d.asked.any { x => x.starts_with("thread-projects") } && d.hints("Projects require the read:project scope")
+        d.scope = true
+        d.in_ = [in_project()]
+        d.click("$SIDE/scope/acts/retry")
+        assert d.says("Roadmap") && !d.hints("Projects require the")
+    }
+}
+
+test "an issue is asked for before its projects, and apart from them" {
+    let d = desk(of_issue(), 1280.0)
+    let first = [q.key() for q in d.a.store.take_jobs()]
+    assert !first.any { x => x.starts_with("thread-projects") }
+    assert first.any { x => x.starts_with("thread ") }
+}
+
+test "two projects one after the other keep nothing of each other, and the views of one do" {
+    let d = open(of_view(1))
+    d.a.act(.Type { field: .Project { part: .Filter }, text: "is:draft" })
+    d.a.act(.Project { act: .ShowArchived { on: true } })
+    d.a.act(.Go { page: of_view(2) })
+    d.load()
+    assert d.a.projects.filter is .None && d.a.projects.archived
+    d.a.act(.Go { page: .Project { owner: "mona", is_org: false, number: 5 } })
+    d.load()
+    assert !d.a.projects.archived
+}
+
+// What a review found.
+
+test "all six tabs of a repository fit, and all of them have an icon or none has" {
+    for issues in [4u64, 812, 12_000] {
+        for page in [of_repo(), patch.Page.Settings { repo: repo() }] {
+            let full: Vec<f32> = []
+            for w in [1280.0f32, 680.0, 640.0, 480.0, 420.0] {
+                let d = desk(page, w)
+                d.admin = true
+                d.issues = issues
+                d.w.prefer(.Instant)
+                d.load()
+                let at: f32 = 0.0
+                for name in ["Code", "Issues", "Pull requests", "Actions", "Projects", "Settings"] {
+                    let b = d.box("tabs/$name")
+                    assert b.x >= at - 0.05 && b.w > 0.0 && b.x + b.w <= w
+                    at = b.x + b.w
+                }
+                // All of them have an icon, as in a wide window, or none does.
+                let now = [d.box("tabs/$name/b").w for name in ["Code", "Actions", "Projects", "Settings"]]
+                if w == 1280.0 { full = now.clone() }
+                let less = full[0] - now[0]
+                if w == 1280.0 { assert now[0] > 60.0 } else if w <= 640.0 { assert less > 16.0 }
+                for i in 0..4 { assert std.f32.abs(full[i] - now[i] - less) < 0.05 }
+            }
+        }
+    }
+}
+
+test "a draft with something unsaved doesn't become an issue" {
+    let d = open_draft(1280.0)
+    d.click("$IN/convert/b")
+    assert d.has("$IN/convert/list")
+    let go: patch_gui.ProjectAct = .Convert { repo: patch.ProjectRepo { id: "R_x", slug: "mona/x", can_write: true } }
+    // Typing closes the list, for the title, the text and a field alike.
+    for part in [patch_gui.ProjectInput.Title, .Value { i: 4 }] {
+        d.a.act(.Type { field: .Project { part }, text: "77" })
+        d.show()
+        assert !d.has("$IN/convert/list") && d.a.projects.item.unfolded.is_empty() && d.says("Save your changes first")
+        d.a.projects.asks = patch_gui.convert_ask("I_3", "R_x")
+        d.a.act(.Project { act: go.clone() })
+        assert d.a.errands.len() == 0 && d.a.is_item_unsaved()
+        d.a.act(.Type { field: .Project { part }, text: if part == .Title { "Think" } else { "" } })
+        d.show()
+        d.click("$IN/convert/b")
+        d.click("$IN/convert/list/mona|x")
+        assert d.a.is_asking(patch_gui.convert_ask("I_3", "R_x"))
+        // Nor does it stay at the question.
+        d.a.act(.Type { field: .Project { part }, text: "77" })
+        assert d.a.projects.asks.is_empty() && d.a.projects.item.unfolded.is_empty()
+        d.a.act(.Type { field: .Project { part }, text: if part == .Title { "Think" } else { "" } })
+        d.show()
+    }
+}
+
+test "the text of a draft counts as unsaved too" {
+    let d = open_draft(1280.0)
+    d.click("$IN/convert/b")
+    d.click("$IN/convert/list/mona|x")
+    d.click("$IN/edit/write")
+    d.type_in("er")
+    assert d.a.is_item_unsaved() && !d.has("$IN/convert/list") && !d.has("$IN/convert/ask")
+    d.a.act(.Project { act: .Convert { repo: patch.ProjectRepo { id: "R_x", slug: "mona/x", can_write: true } } })
+    assert d.a.errands.len() == 0 && d.a.is_item_unsaved()
+}
+
+test "a token that lost its scope shows as that, whatever was there before" {
+    for page in [of_repo(), patch.Page.Profile { login: "mona", tab: .Projects, search: "is:open" }, of_view(1), of_view(2)] {
+        let d = open(page)
+        let was = if page is .Project { .. } { "Fix the login" } else { "Roadmap" }
+        assert d.says(was)
+        d.scope = false
+        d.a.act(.Refresh)
+        d.load()
+        assert d.says("Project scope required") && d.says(FIX) && !d.says(was)
+        d.scope = true
+        d.tap("Retry")
+        d.load()
+        assert d.says(was) && !d.says("Project scope required")
+        // Nor does it when GitHub refuses for another reason, while a lost connection leaves what there is.
+        d.deny = .Some(.Refused { why: "Resource protected by organization SAML enforcement." })
+        d.a.act(.Refresh)
+        d.load()
+        assert d.hints("SAML") && !d.says(was)
+        d.deny = .Some(.Offline)
+        let d = open(page)
+        d.deny = .Some(.Offline)
+        d.a.act(.Refresh)
+        d.load()
+        assert d.says(was)
+    }
+}
+
+test "an issue doesn't show projects from before the token lost its scope" {
+    let d = desk(of_issue(), 1280.0)
+    d.in_ = [in_project()]
+    d.load()
+    assert d.says("Roadmap")
+    d.scope = false
+    d.a.act(.Refresh)
+    d.load()
+    assert !d.says("Roadmap") && d.hints("Projects require the read:project scope") && d.says("Labels") && d.a.store.thread(repo(), 7) is .Some(_)
+}
+
+test "what was typed for a field stays when it can't be saved" {
+    let d = open_draft(1280.0)
+    let type_it = patch_gui.Do.Type { field: .Project { part: .Value { i: 4 } }, text: "2.50" }
+    d.a.act(type_it.clone())
+    d.show()
+    d.click("$IN/f-F_n/b/save")
+    assert !d.a.is_item_unsaved()
+    let _ = d.hub("updateProjectV2ItemFieldValue(")
+    let words = d.a.projects.item.values.clone()
+    assert words.len() == 1 && words[0].1 == "2.50" && d.says("Couldn't save the field") && d.has("$IN/f-F_n/b/save") && d.a.is_item_unsaved()
+    // Once more, closed while it is on its way, and it fails again.
+    d.click("$IN/f-F_n/b/save")
+    d.key(.Escape)
+    assert !d.a.has_drawer()
+    let _ = d.hub("updateProjectV2ItemFieldValue(")
+    d.click("$TABLE/i-I_3/title/t")
+    assert d.a.projects.item.values.len() == 1 && d.a.projects.item.values[0].1 == "2.50"
+    // It is only let go of when GitHub has it.
+    d.click("$IN/f-F_n/b/save")
+    assert d.hub().contains("{\"number\":2.5}") && d.a.projects.item.values.len() == 0 && !d.a.is_item_unsaved()
+}
+
+test "with another item open by then, it says what was typed" {
+    let d = open_draft(1280.0)
+    d.a.act(.Type { field: .Project { part: .Value { i: 7 } }, text: "call them" })
+    d.show()
+    d.click("$IN/f-F_x/b/save")
+    d.key(.Escape)
+    d.a.act(.Project { act: .OpenItem { id: "I_2" } })
+    d.show()
+    let _ = d.hub("updateProjectV2ItemFieldValue(")
+    assert d.a.projects.item.id == "I_2" && d.hints("What you typed: call them")
+}
+
+test "a project that is made late takes nobody along who went elsewhere" {
+    let d = open(of_repo())
+    d.a.act(.Project { act: .StartProject })
+    d.a.act(.Type { field: .Project { part: .NewProject }, text: "Fresh" })
+    d.a.act(.Project { act: .CreateProject })
+    assert d.a.errands.len() == 1
+    let there = patch.Page.Projects { repo: patch.RepoId { owner: "octo", name: "y" } }
+    d.a.act(.Go { page: there.clone() })
+    d.load()
+    d.a.act(.Project { act: .StartProject })
+    d.a.act(.Type { field: .Project { part: .NewProject }, text: "Mine" })
+    // That one is on its way for another list.
+    assert !(d.a.is_sending { w => w is .Create { .. } })
+    assert d.hub().contains("createProjectV2(") && d.a.page == there && d.a.projects.naming && d.a.projects.words == "Mine"
+    // Nor is its failure told there.
+    d.a.act(.Go { page: of_repo() })
+    d.load()
+    d.a.act(.Project { act: .StartProject })
+    d.a.act(.Type { field: .Project { part: .NewProject }, text: "Fresh" })
+    d.a.act(.Project { act: .CreateProject })
+    d.a.act(.Go { page: there.clone() })
+    d.load()
+    let _ = d.hub("createProjectV2(")
+    assert d.a.projects.trouble is .None && d.a.page == there
+}
+
+test "a status update that arrives late leaves the one that is written for another project" {
+    let d = open(of_view(1))
+    d.a.act(.Pop { menu: .Project { part: .Details } })
+    d.a.act(.Project { act: .StartStatus })
+    d.a.act(.Project { act: .PostStatus })
+    assert d.a.errands.len() == 1
+    d.a.act(.Go { page: .Project { owner: "mona", is_org: false, number: 5 } })
+    d.load()
+    d.a.act(.Pop { menu: .Project { part: .Details } })
+    d.a.act(.Project { act: .StartStatus })
+    d.a.act(.Type { field: .Project { part: .Target }, text: "2026-09-09" })
+    assert !(d.a.is_sending { w => w is .PostStatus { .. } })
+    assert d.hub().contains("createProjectV2StatusUpdate(")
+    assert d.a.projects.status.project == "P_5" && d.a.projects.status.draft.target == "2026-09-09" && d.a.is_writing_status() && d.a.projects.parked.len() == 0
+    // And what is written for one is still there after something was written for the other.
+    d.a.act(.Go { page: of_view(1) })
+    d.load()
+    d.a.act(.Project { act: .StartStatus })
+    assert d.a.projects.status.project == "P_4" && d.a.projects.status.draft.target.is_empty() && d.a.projects.parked.len() == 1
+    d.a.act(.Go { page: .Project { owner: "mona", is_org: false, number: 5 } })
+    d.load()
+    d.a.act(.Project { act: .StartStatus })
+    assert d.a.projects.status.draft.target == "2026-09-09"
+}
+
+test "a write without the scope offers to read the token again" {
+    for pinned in ["", "mona"] {
+        let d = open_draft(680.0)
+        d.a.auth_pinned = pinned.clone()
+        d.a.act(.Type { field: .Project { part: .Value { i: 4 } }, text: "9" })
+        d.show()
+        d.click("$IN/f-F_n/b/save")
+        let _ = d.hub("updateProjectV2ItemFieldValue(", true)
+        assert d.hints("GitHub needs the project scope") && d.says("Refresh token") && d.fits()
+        d.a.chores.clear()
+        d.click("$IN/trouble/again/token")
+        let again = d.a.chores.any { c => c is .RefreshAuth }
+        assert again == !pinned.is_empty() && d.a.auth_token_refused == again && d.a.projects.trouble is .None
+        // The same account goes on with what it was typing.
+        let p = std.mem.replace(mut d.a.projects, patch_gui.Projects {})
+        d.a.projects = (move p).kept()
+        d.show()
+        assert d.a.projects.item.values.len() == 1 && d.a.projects.item.values[0].1 == "9"
+    }
+    // Beside an issue, too.
+    let d = desk(of_issue(), 1280.0)
+    d.in_ = [in_project()]
+    d.load()
+    d.a.auth_pinned = "mona"
+    d.click("$SIDE/in-I_in/status")
+    d.click("$SIDE/in-I_in/list/#1")
+    let _ = d.hub("updateProjectV2ItemFieldValue(", true)
+    d.click("$SIDE/again/token")
+    assert d.a.chores.any { c => c is .RefreshAuth }
+}
+
+test "projects that can't be changed aren't offered, and GitHub finds those that aren't loaded" {
+    for w in [1280.0f32, 680.0] {
+        let d = desk(of_issue(), w)
+        let fixed = patch.ProjectCard { can_update: false, ..card(9, "Read me only") }
+        d.owned = [card(4, "Roadmap"), fixed.clone()]
+        d.more = true
+        d.list.open = 41
+        d.load()
+        d.click("$SIDE/add")
+        assert d.says("Roadmap") && !d.says("Read me only") && d.hints("These are 2 of 41") && d.hints("1 project isn't listed") && d.fits()
+        d.a.act(.Project { act: .AddTo { card: fixed.clone() } })
+        assert d.a.errands.len() == 0
+        if !d.a.has_menu(.AddTo) { d.a.act(.Pop { menu: .Project { part: .AddTo } }); d.load() }
+        d.a.act(.Type { field: .Pick, text: "zebra" })
+        d.load()
+        assert d.asked.any { x => x.starts_with("owner-projects mona is:open zebra") }
+        assert d.says("Zebra crossing") && !d.says("Roadmap")
+        d.click("$SIDE/list/rows/#0")
+        assert d.hub().contains("\"projectId\":\"P_40\"")
+    }
+    // The same where one is linked to a repository.
+    let d = desk(of_repo(), 1280.0)
+    let fixed = patch.ProjectCard { can_update: false, ..card(9, "Read me only") }
+    d.owned = [card(8, "Elsewhere"), fixed.clone()]
+    d.more = true
+    d.load()
+    d.a.act(.Pop { menu: .Project { part: .Link } })
+    d.load()
+    assert d.says("Elsewhere") && !d.says("Read me only")
+    d.a.act(.Type { field: .Pick, text: "zebra" })
+    d.load()
+    assert d.says("Zebra crossing")
+    d.a.act(.Project { act: .Link { card: fixed.clone(), on: true } })
+    assert d.a.errands.len() == 0
+}
+
+test "a menu hangs inside the window, over what it belongs to where there is no room under it" {
+    let port = ui.Rect { x: 0.0, y: 50.0, w: 640.0, h: 950.0 }
+    let at = patch_gui.hang_at(ui.Rect { x: 170.0, y: 300.0, w: 28.0, h: 28.0 }, port, 640.0, 260.0, 200.0, true)
+    assert at.x == -162.0 && at.y == 32.0 && at.w == 260.0 && at.h == 200.0
+    let at = patch_gui.hang_at(ui.Rect { x: 600.0, y: 950.0, w: 28.0, h: 28.0 }, port, 640.0, 260.0, 200.0, false)
+    assert at.x == 372.0 - 600.0 && at.y == -204.0 && at.h == 200.0
+    // Where it fits on neither side it is as tall as there is room on the better one.
+    let at = patch_gui.hang_at(ui.Rect { x: 20.0, y: 600.0, w: 28.0, h: 28.0 }, port, 200.0, 260.0, 900.0, false)
+    assert at.w == 184.0 && at.x == -12.0 && at.y < 0.0 && at.h == 538.0
+}
+
+/// The menu that is open is all in the window, and below the top bar.
+fn Desk.is_menu_in(d: Desk, from: str) -> bool needs { std.r#test.Asserts } {
+    let m = d.box("$from/hang/x/y/menu/rows")
+    let top = d.box("page").y
+    let ok = m.w > 100.0 && m.h > 60.0 && m.x >= 8.0 && m.x + m.w <= d.a.w - 8.0 && m.y >= 0.0 && m.y + m.h <= 992.05
+    if !ok { assert "$from at ${d.a.w}: ${m.x},${m.y} ${m.w}x${m.h}, page from $top" == "" }
+    ok
+}
+
+test "the menus of a project stay in the window at every width, in every row" {
+    for w in [640.0f32, 680.0, 1280.0] {
+        for n in 1u64..=3 {
+            let d = desk(of_view(n), w)
+            let all: Vec<patch.ProjectItem> = []
+            for i in 1u64..=30 { all.push(item(i, .Issue, "Number $i", [("F_s", .Choice { option: if i % 2 == 0 { todo() } else { doing() } }), ("F_d", .Date { date: "2026-01-05" }), ("F_e", .Date { date: "2026-01-20" })])) }
+            d.items = all
+            d.w.prefer(.Instant)
+            d.load()
+            let seen: u64 = 0
+            let flipped: u64 = 0
+            for i in 1u64..=30 {
+                let from = if n == 1 { "$TABLE/i-I_$i/title/menu" } else if n == 2 { "$BOARD/col-${if i % 2 == 0 { "o1" } else { "o2" }}/i-I_$i/top/menu" } else { "page/project/roadmap/rows/i-I_$i/title/menu" }
+                let at = d.find(from) ?? ui.Rect { x: 0.0, y: 5000.0, w: 0.0, h: 0.0 }
+                // Only what can be pressed without scrolling.
+                if at.y < 60.0 || at.y + at.h > 999.0 { continue }
+                seen += 1
+                d.press(at.x + at.w / 2.0, at.y + at.h / 2.0)
+                assert d.a.has_menu(.Card) && d.is_menu_in(from) && d.fits()
+                if d.box("$from/hang/x/y/menu/rows").y < at.y { flipped += 1 }
+                // Something in it can be pressed where it is, and what that asks fits too.
+                d.click("$from/$HUNG/remove")
+                assert d.a.is_asking("remove/I_$i") && d.is_menu_in(from)
+                d.a.act(.Dismiss)
+                d.a.projects.asks = ""
+                d.show()
+                if n != 1 || w < 1000.0 { continue }
+                let cell = "$TABLE/i-I_$i/c-F_s"
+                d.click("$cell/b")
+                assert d.a.has_menu(.Cell) && d.is_menu_in(cell)
+                d.a.act(.Dismiss)
+                d.show()
+            }
+            assert seen >= 4 && flipped > 0
+        }
+    }
+}
+
+test "the choices of the last column stay in the window" {
+    for w in [640.0f32, 680.0, 1280.0] {
+        let d = open(of_view(1), w)
+        for x in [0.0f32, 300.0, 600.0, 2000.0] {
+            d.a.act(.Project { act: .Scroll { x } })
+            d.show()
+            for f in ["F_s", "F_i", "F_m"] {
+                let cell = "$TABLE/i-I_2/c-$f"
+                if !d.has(cell) { continue }
+                d.click("$cell/b")
+                assert d.is_menu_in(cell)
+                d.a.act(.Dismiss)
+                d.show()
+            }
+        }
+    }
+}
+
+test "discarded words are gone for good" {
+    let d = open_draft(1280.0)
+    d.a.act(.Type { field: .Project { part: .Title }, text: "Else" })
+    d.a.act(.Type { field: .Project { part: .Value { i: 4 } }, text: "12" })
+    d.show()
+    d.key(.Escape)
+    // Escape again doesn't answer the question.
+    d.key(.Escape)
+    assert d.a.has_drawer() && d.hints("Close without saving")
+    d.click("$IN/leave/acts/yes")
+    assert !d.a.has_drawer()
+    d.click("$TABLE/i-I_3/title/t")
+    assert d.a.projects.item.title == "Think" && d.a.projects.item.values.len() == 0 && !d.a.is_item_unsaved() && !d.says("Else")
+}
+
+test "a repository without projects has none beside its issues, and isn't asked" {
+    let d = desk(of_issue(), 1280.0)
+    d.enabled = false
+    d.load()
+    assert d.a.store.thread(repo(), 7) is .Some(_) && !d.has("$SIDE") && !d.asked.any { x => x.starts_with("thread-projects") }
+    let d = open(of_issue())
+    assert d.has("$SIDE") && d.asked.any { x => x.starts_with("thread-projects") }
+}
+
+test "with the archived items shown the others aren't asked for as well" {
+    let d = open(of_view(1))
+    d.click("page/project/find/archived")
+    d.asked = []
+    d.a.act(.Refresh)
+    d.load()
+    assert d.asked.contains("project-items mona 4 true ") && !d.asked.contains("project-items mona 4 false ") && d.says("Long gone")
+}
+
+test "revoked project scope hides open Details and Item drawers instead of showing stale cached data" {
+    let d = open_draft(1280.0)
+    assert d.a.has_drawer() && d.a.open_item() is .Some(_)
+    d.scope = false
+    d.a.act(.Refresh)
+    d.load()
+    assert !d.a.has_drawer() && d.a.open_project() is .None && d.a.open_item() is .None && d.says("Project scope required")
+
+    let d = open(of_view(1))
+    d.a.set_menu(.Project { part: .Details })
+    d.show()
+    assert d.a.has_drawer() && d.a.open_project() is .Some(_)
+    d.scope = false
+    d.a.act(.Refresh)
+    d.load()
+    assert !d.a.has_drawer() && d.a.open_project() is .None && d.says("Project scope required")
+}
+
+test "reopening the same item while a field save is in flight keeps typed input if that save fails" {
+    let d = open_draft(1280.0)
+    d.a.act(.Type { field: .Project { part: .Value { i: 4 } }, text: "99" })
+    d.a.act(.Project { act: .SaveField { i: 4 } })
+    let errands = d.a.take_errands()
+    assert errands.len() == 1
+    // Reopen the same item before the save finishes.
+    d.a.act(.Dismiss)
+    d.a.act(.Project { act: .OpenItem { id: "I_3" } })
+    assert d.a.projects.item.values.any { v => v.1 == "99" }
+    // When the save fails, the typed text is still preserved in the form.
+    let e = errands[0]
+    if e.work is .Project { at, work } {
+        d.a.report_project(e.id, at, work, .Err(.Refused { why: "Not allowed" }))
+    } else { assert false }
+    d.show()
+    assert d.a.projects.item.values.any { v => v.1 == "99" } && d.says("Not allowed")
+}
+
+test "refreshing the token for the same account preserves unsent issue comments" {
+    let d = open(of_issue(), 1280.0, false)
+    d.a.compose.text.body.text = "Keep this unsent reply"
+    d.a.projects.no_scope = true
+    let prev_gen = d.a.store.account_gen
+    d.a.reset_for_token_refresh()
+    assert d.a.compose.text.body.text == "Keep this unsent reply"
+    assert d.a.store.account_gen == prev_gen + 1 && !d.a.projects.no_scope
+}
+
+test "scrolling or hiding an open project cell menu's trigger closes the menu" {
+    let d = desk(of_view(1), 1280.0)
+    let all: Vec<patch.ProjectItem> = []
+    for i in 1u64..=30 { all.push(item(i, .Issue, "Number $i", [("F_s", .Choice { option: todo() })])) }
+    d.items = all
+    d.w.prefer(.Instant)
+    d.load()
+    let cell = "$TABLE/i-I_1/c-F_s"
+    d.click("$cell/b")
+    assert d.a.has_menu(.Cell) && d.a.projects.spot is .Some(_)
+    // Scroll the page far enough down that the first row's trigger leaves the viewport.
+    let _ = d.w.eph.scroll_by(patch_gui.pane(d.a.visit), 2_000.0, 2_000.0, 0)
+    d.show()
+    assert d.a.menu is .None && d.a.projects.spot is .None
+
+    // Open again, then filter the row out so its trigger disappears entirely.
+    let _ = d.w.eph.scroll_by(patch_gui.pane(d.a.visit), -2_000.0, 2_000.0, 0)
+    d.show()
+    d.click("$cell/b")
+    assert d.a.has_menu(.Cell) && d.a.projects.spot is .Some(_)
+    d.a.act(.Type { field: .Project { part: .Filter }, text: "Number 30" })
+    d.show()
+    assert d.a.menu is .None && d.a.projects.spot is .None
+}
