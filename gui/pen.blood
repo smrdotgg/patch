@@ -22,6 +22,8 @@ pub enum Mark {
     Link { x: f32, y: f32, w: f32, h: f32, to: str }
     /// Where a click opens or closes a fold.
     Fold { x: f32, y: f32, w: f32, h: f32, key: str }
+    /// A button that copies the block of code it is in. `text` is that as it was written.
+    Copy { x: f32, y: f32, w: f32, h: f32, key: str, text: str }
     Chip { x: f32, y: f32, w: f32, name: str, color: u32 }
     /// A video, which plays in the browser. `poster` can be empty.
     Video { x: f32, y: f32, w: f32, h: f32, url: str, poster: str, title: str }
@@ -138,6 +140,8 @@ pub struct Facts {
 priv struct Pen {
     marks: Vec<Mark> = []
     folds: u64 = 0
+    /// The blocks of code so far.
+    codes: u64 = 0
     images: bool = false
     text: str = ""
     runs: Vec<Run> = []
@@ -315,7 +319,7 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
             }
             .Para { side, text } => y += flow(mut p, text, x, y, w, Way { side, ..way }, mut r, sh, facts)
             .Suggestion { lines } => y += suggestion(mut p, lines, x, y, w, way.lean, mut r, sh)
-            .Code { lines } => y += code_block(mut p, lines, x, y, w, way.size, way.lean, mut r, sh)
+            .Code { lines } => y += code_block(mut p, lines, x, y, w, way.size, way.lean, mut r, sh, facts)
             .List { ordered, start, items } => {
                 y += list_block(mut p, ordered, start, items, x, y, w, way, mut r, sh, facts)
             }
@@ -354,8 +358,8 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
                 p.marks.push(.Fold { x, y, w, h, key })
                 y += h
                 if is_open && inner.len() > 0 { y += 8.0; y += blocks(mut p, inner, x, y, w, way, mut r, sh, facts) }
-                // What is hidden counts too, so that the folds below keep their keys.
-                if !is_open { p.folds += folds_in(inner) }
+                // What is hidden counts too, so that the folds and the code below keep their keys.
+                if !is_open { p.skip(inner) }
             }
             .Video { url, poster, title, side, width, height } => {
                 if !poster.is_empty() { p.images = true }
@@ -375,18 +379,17 @@ priv fn blocks(mut p: Pen, list: Vec<patch.Block>, x: f32, y0: f32, w: f32, way:
 
 priv fn even(x: f32) -> f32 { std.f32.floor(x / 2.0) * 2.0 }
 
-/// How many folds there are in some blocks, at any depth.
-priv fn folds_in(list: Vec<patch.Block>) -> u64 {
-    let n: u64 = 0
+/// Counts the folds and the code in blocks that are hidden, at any depth.
+priv fn Pen.skip(mut p: Pen, list: Vec<patch.Block>) {
     for b in list {
         match b {
-            .Details { blocks: inner, .. } => n += 1 + folds_in(inner)
-            .Quote { blocks: inner } | .Alert { blocks: inner, .. } => n += folds_in(inner)
-            .List { items, .. } => { for i in items { n += folds_in(i.blocks) } }
+            .Details { blocks: inner, .. } => { p.folds += 1; p.skip(inner) }
+            .Quote { blocks: inner } | .Alert { blocks: inner, .. } => p.skip(inner)
+            .List { items, .. } => { for i in items { p.skip(i.blocks) } }
+            .Code { .. } => p.codes += 1
             _ => {}
         }
     }
-    n
 }
 
 /// A video's size on the page. `asked` is the width the document gives it, and `own` a size in its
@@ -467,21 +470,44 @@ priv fn list_block(mut p: Pen, ordered: bool, start: u64, items: Vec<patch.Item>
     y - y0
 }
 
+/// The button that copies a block of code, and the least room between it and the code.
+priv const COPY_BUTTON: f32 = 28.0
+priv const COPY_GAP: f32 = 8.0
+
 /// Code in a tinted box. A line too long for the box goes on below, as there is no scrolling sideways.
-priv fn code_block(mut p: Pen, lines: Vec<patch.CodeLine>, x: f32, y0: f32, w: f32, size: f32, lean: Lean, mut r: Ruler, sh: ui.Window) -> f32 needs { ui.WindowHost } {
+/// The button in its corner is level with the first line, and no line goes under it.
+priv fn code_block(mut p: Pen, lines: Vec<patch.CodeLine>, x: f32, y0: f32, w: f32, size: f32, lean: Lean, mut r: Ruler, sh: ui.Window, facts: Facts) -> f32 needs { ui.WindowHost } {
     let font = mono(std.f32.round(size * 0.85))
     let adv = r.width(sh, "0000000000", font) / 10.0
     let row = std.f32.round(font.size_pt * 1.45)
-    let cols = columns(w - 32.0, adv)
+    let least = adv * 8.0
+    // Keep the box within the supplied width whenever the button itself fits, so deeply nested blocks
+    // never push the copy button outside the visible document.
+    let box_w = std.num.max(w, COPY_BUTTON)
+    let pad: f32 = if box_w >= 32.0 + adv { 16.0 } else { std.num.max(0.0, (box_w - adv) / 2.0) }
+    p.codes += 1
+    let code = patch.source_of(lines)
+    let (top, room): (f32, f32) = (16.0, std.num.max(box_w - pad * 2.0, adv))
     let at = p.marks.len()
-    let y = y0 + 16.0
+    // There is nothing to copy from an empty one.
+    if !code.is_empty() {
+        // As far from the right as from the top when it fits, on whole points so that its icon is sharp.
+        let top_inset = std.f32.round(top + (row - COPY_BUTTON) / 2.0)
+        let right_inset = std.num.min(top_inset, std.num.max(0.0, (box_w - COPY_BUTTON) / 2.0))
+        p.marks.push(.Copy { x: x + box_w - right_inset - COPY_BUTTON, y: y0 + top_inset, w: COPY_BUTTON, h: COPY_BUTTON, key: "${facts.key}/code${p.codes}", text: code })
+        let beside = box_w - pad - COPY_GAP - COPY_BUTTON - right_inset
+        // Where that leaves no room for code, it goes below the button.
+        if beside >= least { room = beside } else { top = top_inset + COPY_BUTTON + COPY_GAP }
+    }
+    let cols: u64 = if !(adv > 0.5) { 8 } else if room >= least { (room / adv).to_u64() } else { std.num.max(1u64, (room / adv).to_u64()) }
+    let y = y0 + top
     for l in lines {
         let n = patch.rows_for(l.text, cols)
-        code_line(mut p, l.text, l.tones, x + 16.0, y, adv, row, cols, font, lean, mut r, sh)
+        code_line(mut p, l.text, l.tones, x + pad, y, adv, row, cols, font, lean, mut r, sh)
         y += row * n.to_f32()
     }
     let h = y + 16.0 - y0
-    let _ = try p.marks.insert(at, .Slab { x, y: y0, w, h, fill: .Subtle, edge: .Clear, radius: 6.0 })
+    let _ = try p.marks.insert(at, .Slab { x, y: y0, w: box_w, h, fill: .Subtle, edge: .Clear, radius: 6.0 })
     h
 }
 
