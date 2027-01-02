@@ -204,3 +204,238 @@ test "opening a fold leaves the ones below it as they are" {
         assert d.folds().len() == 2 && d.videos().len() == 1
     }
 }
+
+// Videos that GitHub signs for a few minutes.
+
+const FILMS: str = "https://private-user-images.githubusercontent.com/49459061"
+const ONE: str = "768569320-3333ff22-de39-4a29-b6ab-e1e5543f5cde.mp4"
+const TWO: str = "768569321-11112222-3333-4444-5555-666677778888.mp4"
+
+fn films(jwt: str) -> str { "<p>Demo</p><video src=\"$FILMS/$ONE?jwt=$jwt-1\"></video><video src=\"$FILMS/$TWO?jwt=$jwt-2\"></video>" }
+
+/// GitHub, when what it is asked for has `html` now. It says nothing when that is empty.
+layer Hub(move html: str, sent: std.sync.Channel<str>): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let _ = sent.try_send(match r { .Graph { vars, .. } => if vars.len() > 0 { vars[0].1.clone() } else { "?" }, .Rest { path, .. } => path.clone(), .Post { path, .. } => path.clone(), _ => "?" })
+        if html.is_empty() { fail .Offline }
+        std.bytes.of_str(match r {
+            .Graph { .. } => "{\"data\":{\"node\":{\"bodyHTML\":${patch.quoted(html)}}}}"
+            .Rest { path, .. } => if path.contains("/releases?") { "[{\"body_html\":${patch.quoted(html)}}]" } else { html.clone() }
+            _ => html.clone()
+        })
+    }
+}
+
+/// Does what was asked of GitHub, and answers what that was.
+fn serve(mut a: patch_gui.App, html: str) -> Vec<str> {
+    let sent = std.sync.Channel.new<str>(0)
+    for e in a.take_errands() {
+        let r = provide { Hub(html.clone(), sent), patch_gui.upload_tests.Holding(.Empty) } { e.run() }
+        a.report(move r)
+    }
+    std.sync.Channel.into_vec(move sent)
+}
+
+fn opened(mut a: patch_gui.App) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in move a.take_chores(false) {
+        if c is .Browse { url } { out.push(url.clone()) }
+        if c is .BrowseSigned { url, gen } && a.may_open(gen) { out.push(url.clone()) }
+    }
+    out
+}
+
+/// Does all chores of one turn as the main loop does, where `gh` has gone over to another account too.
+fn turn(mut a: patch_gui.App) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in move a.take_chores(false) {
+        match move c {
+            .Browse { url } => out.push(url)
+            .BrowseSigned { url, gen } => if a.may_open(gen) { out.push(url) }
+            .SwitchAccount { login } => if login.is_empty() { a.reset_for_account_switch(.None) }
+            .RefreshAuth => a.reset_for_account_switch(.None)
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The comment called `one`, which has the films when that is `id`.
+fn said_by(one: str, id: str) -> patch.Comment { patch.Comment { body: patch.Doc.from_html(if one == id { films("OLD") } else { "<video src=\"$FILMS/other.mp4?jwt=OLD\"></video>" }), ..patch_gui.thread_actions_tests.comment(one, "x") } }
+
+/// A pull request with the films in the comment called `id`, and something else in the others.
+fn on_thread(id: str, page: patch.Page = .Thread { repo: patch_gui.thread_actions_tests.repo(), number: 7, tab: .Talk }) -> patch_gui.App {
+    let a = patch_gui.App.new(page, true, 0)
+    for _ in 0..3 { for q in a.store.take_jobs() {
+        let x: patch.Answer = match q {
+            .Thread { .. } => .Thread { thread: patch.Thread { opening: said_by("PR_7", id), events: [.Review { id: 5, state: .Commented, comment: said_by("PRR_1", id) }, .Comment { comment: said_by("IC_1", id) }], more: "C", ..patch_gui.thread_actions_tests.pull(.Open) } }
+            .Events { .. } => .Events { events: [.Comment { comment: said_by("IC_9", id) }], more: "" }
+            .ReviewThreads { .. } => .ReviewThreads { threads: [patch.ReviewThread { comments: [said_by("RC_1", id), said_by("RC_2", id)], ..patch_gui.thread_actions_tests.talk() }] }
+            _ => continue
+        }
+        a.land(patch.Landed { key: q.key(), result: .Ok(x), gen: a.store.account_gen })
+    } }
+    a
+}
+
+test "a click on a signed video opens the address that GitHub signs then, of that video" {
+    provide { ui.WindowHost } {
+        for x in [(0u64, "$FILMS/$ONE?jwt=NEW-1"), (1, "$FILMS/$TWO?jwt=NEW-2")] {
+            let d = open(films("OLD"), 700.0)
+            d.a = on_thread("PR_7")
+            d.show()
+            let at = d.videos()[x.0]
+            d.click(at)
+            assert opened(mut d.a).len() == 0 && d.a.errands.len() == 1 && d.a.errands[0].work is .OpenVideo { .. } && d.a.openings.len() == 1
+            // Nothing more happens for whoever is impatient.
+            for _ in 0..3 { d.click(at) }
+            assert d.a.errands.len() == 1 && opened(mut d.a).len() == 0
+            assert serve(mut d.a, films("NEW")) == ["PR_7"]
+            assert opened(mut d.a) == [x.1.clone()] && d.a.openings.len() == 0 && d.a.running == 0
+            // The next one is signed anew, too.
+            d.click(at)
+            assert d.a.errands.len() == 1
+        }
+    }
+}
+
+test "two videos that are opened at once each come to their own address" {
+    let a = on_thread("PR_7")
+    a.act(.Browse { url: "$FILMS/$TWO?jwt=OLD-2" })
+    a.act(.Follow { href: "$FILMS/$ONE?jwt=OLD-1" })
+    assert a.errands.len() == 2 && serve(mut a, films("NEW")) == ["PR_7", "PR_7"]
+    assert opened(mut a) == ["$FILMS/$TWO?jwt=NEW-2", "$FILMS/$ONE?jwt=NEW-1"]
+}
+
+test "only the comment with the video is asked for" {
+    for id in ["PR_7", "PRR_1", "IC_1", "IC_9", "RC_1", "RC_2"] {
+        let a = on_thread(id)
+        a.act(.Browse { url: "$FILMS/$ONE?jwt=OLD-1" })
+        assert serve(mut a, films("NEW")) == [id.clone()] && opened(mut a) == ["$FILMS/$ONE?jwt=NEW-1"]
+    }
+    let files = on_thread("RC_2", .Thread { repo: patch_gui.thread_actions_tests.repo(), number: 7, tab: .Files })
+    files.act(.Browse { url: "$FILMS/$TWO?jwt=OLD-2" })
+    assert serve(mut files, films("NEW")) == ["RC_2"] && opened(mut files) == ["$FILMS/$TWO?jwt=NEW-2"]
+}
+
+test "a video of a file, a README, a release or a preview is signed anew as well" {
+    for x in [
+        (patch.Page.File { repo: patch_gui.thread_actions_tests.repo(), rev: "", path: "x.md" }, "repos/a/b/contents/x.md"),
+        (.Code { repo: patch_gui.thread_actions_tests.repo(), rev: "", path: "" }, "repos/a/b/readme"),
+        (.Releases { repo: patch_gui.thread_actions_tests.repo(), page: 1 }, "repos/a/b/releases?per_page=20&page=1"),
+    ] {
+        let a = patch_gui.App.new(x.0, true, 0)
+        for _ in 0..3 { for q in a.store.take_jobs() {
+            let doc = patch.Doc.from_html(films("OLD"))
+            let got: patch.Answer = match q {
+                .Page { .. } | .Readme { .. } => .Page { doc }
+                .Dir { .. } => .Dir { entries: [patch.TreeEntry { name: "README.md", path: "README.md", kind: .File, size: 1 }], newest: .None, all: 1 }
+                .Releases { .. } => .Releases { releases: [patch.Release { name: "v1", tag: "v1", at: 0, author: patch_gui.thread_actions_tests.person("mona"), body: doc, assets: [], is_pre: false, is_draft: false }], more: false }
+                _ => continue
+            }
+            a.land(patch.Landed { key: q.key(), result: .Ok(got), gen: a.store.account_gen })
+        } }
+        a.act(.Browse { url: "$FILMS/$TWO?jwt=OLD-2" })
+        assert serve(mut a, films("NEW")) == [x.1.clone()] && opened(mut a) == ["$FILMS/$TWO?jwt=NEW-2"]
+    }
+    let a = on_thread("")
+    a.write(.Reply, .Insert { text: "@mona" })
+    a.act(.Preview { target: .Reply, on: true })
+    for e in a.take_errands() { a.report(patch_gui.Report { id: e.id, gen: e.gen, outcome: .Drawn { target: .Reply, result: .Ok(patch.Doc.from_html(films("OLD"))) } }) }
+    a.act(.Browse { url: "$FILMS/$ONE?jwt=OLD-1" })
+    assert serve(mut a, films("NEW")) == ["markdown"] && opened(mut a) == ["$FILMS/$ONE?jwt=NEW-1"]
+}
+
+test "without a new address the lasting one opens, or else the page" {
+    let lasting = "https://github.com/user-attachments/assets/3333ff22-de39-4a29-b6ab-e1e5543f5cde"
+    // GitHub can't be reached, or the video is gone.
+    for html in ["", "<p>Nothing here any more</p>", "<video src=\"$FILMS/$TWO?jwt=NEW-2\"></video>"] {
+        let a = on_thread("PR_7")
+        a.act(.Browse { url: "$FILMS/$ONE?jwt=OLD-1" })
+        let _ = serve(mut a, html)
+        assert opened(mut a) == [lasting.clone()] && a.openings.len() == 0
+        a.act(.Browse { url: "$FILMS/other.mp4?jwt=OLD" })
+        let _ = serve(mut a, html)
+        assert opened(mut a) == [a.page.url()]
+    }
+    // Nothing on the page has it, so there is nobody to ask.
+    let a = patch_gui.App.new(.Home { search: "" }, true, 0)
+    a.act(.Browse { url: "$FILMS/$ONE?jwt=OLD-1" })
+    assert opened(mut a) == [lasting] && a.errands.len() == 0
+}
+
+test "a video opens from another page too, but not for another account" {
+    let a = on_thread("PR_7")
+    a.act(.Browse { url: "$FILMS/$ONE?jwt=OLD-1" })
+    a.act(.Go { page: .Home { search: "" } })
+    let _ = serve(mut a, films("NEW"))
+    assert opened(mut a) == ["$FILMS/$ONE?jwt=NEW-1"]
+    let b = on_thread("PR_7")
+    b.act(.Browse { url: "$FILMS/$ONE?jwt=OLD-1" })
+    let out = b.take_errands()
+    b.reset_for_account_switch(.None)
+    assert b.openings.len() == 0
+    for e in out { b.report(patch_gui.Report { id: e.id, gen: e.gen, outcome: .VideoSigned { result: .Ok(.Some("$FILMS/$ONE?jwt=NEW-1")) } }) }
+    assert opened(mut b).len() == 0
+}
+
+test "an address that was signed for one account never opens once there is another, in whatever order that happens" {
+    for html in [films("NEW"), "", "<p>gone</p>"] {
+        for chore in [patch_gui.Chore.SwitchAccount { login: "" }, .SwitchAccount { login: "hubot" }, .RefreshAuth] {
+            for is_first in [true, false] {
+                let a = on_thread("PR_7")
+                a.act(.Browse { url: "$FILMS/$ONE?jwt=OLD-1" })
+                if is_first { a.chores.push(chore.clone()) }
+                // The answer comes in the same turn.
+                let _ = serve(mut a, html)
+                if !is_first { a.chores.push(chore.clone()) }
+                assert a.chores.any({ c => c is .BrowseSigned { .. } })
+                a.chores.push(.Browse { url: URL })
+                assert turn(mut a) == [URL] && turn(mut a).len() == 0
+            }
+        }
+    }
+    // Nor what waits for its turn when the switch comes from elsewhere, or when nobody could be asked.
+    let b = on_thread("PR_7")
+    b.act(.Browse { url: "$FILMS/$ONE?jwt=OLD-1" })
+    let _ = serve(mut b, films("NEW"))
+    b.reset_for_account_switch(.None)
+    assert turn(mut b).len() == 0
+    let c = patch_gui.App.new(.Home { search: "" }, true, 0)
+    c.act(.Browse { url: "https://x.dev/a.mp4?jwt=OLD" })
+    c.chores.push(.RefreshAuth)
+    assert turn(mut c).len() == 0
+    // `gh` is looked at often, and mostly nothing has changed.
+    let d = on_thread("PR_7")
+    d.act(.Browse { url: "$FILMS/$ONE?jwt=OLD-1" })
+    let _ = serve(mut d, films("NEW"))
+    d.chores.push(.RefreshAuth)
+    assert opened(mut d) == ["$FILMS/$ONE?jwt=NEW-1"]
+}
+
+/// Two films that only a part of the query tells apart.
+fn plays(at: str, jwt: str) -> str { "<video src=\"$at?id=1&amp;jwt=$jwt-A\"></video><video src=\"$at?id=2&amp;jwt=$jwt-B\"></video>" }
+
+test "two videos at one path open as themselves, whichever is clicked first" {
+    for at in ["$FILMS/play", "https://media.example.com/play"] {
+        for order in [[("1", "A"), ("2", "B")], [("2", "B"), ("1", "A")]] {
+            let a = on_thread("PR_7")
+            let opening = patch.Comment { body: patch.Doc.from_html(plays(at, "OLD")), ..patch_gui.thread_actions_tests.comment("PR_7", "x") }
+            let q = patch.Query.Thread { repo: patch_gui.thread_actions_tests.repo(), number: 7 }
+            a.land(patch.Landed { key: q.key(), result: .Ok(.Thread { thread: patch.Thread { opening, events: [], ..patch_gui.thread_actions_tests.pull(.Open) } }), gen: a.store.account_gen })
+            for x in order { a.act(.Browse { url: "$at?id=${x.0}&jwt=OLD-${x.1}" }) }
+            // The second click isn't taken for another on the first.
+            assert a.openings.len() == 2 && a.errands.len() == 2
+            let _ = serve(mut a, plays(at, "NEW"))
+            assert opened(mut a) == ["$at?id=${x.0}&jwt=NEW-${x.1}" for x in order]
+        }
+    }
+}
+
+test "an address that lasts opens at once, without asking GitHub" {
+    for url in [URL, "https://example.com/a.mp4", "https://example.com/a.mp4?v=2", "https://github.com/user-attachments/assets/3333ff22-de39-4a29-b6ab-e1e5543f5cde"] {
+        let a = on_thread("PR_7")
+        a.act(.Browse { url: url.clone() })
+        assert opened(mut a) == [url.clone()] && a.errands.len() == 0 && a.openings.len() == 0
+    }
+}

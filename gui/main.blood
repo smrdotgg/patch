@@ -355,8 +355,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     let anims = Anims.new()
     let restoring = ScrollRestore {}
     let scrolling = false
-    let visit = a.visit
-    // The page of the last turn. `visit` can be further behind.
+    // The page of the last turn.
     let last_visit = a.visit
     let named = false
     let painting: u64 = 0
@@ -438,7 +437,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                     // Same account with another token (e.g. after `gh auth refresh -s project`): keep unsent comments, drafts, and project forms.
                     disk.clear_account()
                     let _ = disk.set_account(login)
-                    a.reset_for_token_refresh()
+                    a.reset_for_token_refresh(mut asked)
                     auth.set_for(.Some(tok), a.store.account_gen)
                 } else {
                     change_account(mut r, mut a, mut disk, mut asked, mut anims, mut account, notif_dir, auth, .Some(tok), login, .None)
@@ -486,25 +485,19 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         if hydrate_disk(mut a, disk) { changed = true }
         sync_disk(mut a, mut disk, account)
         disk.flush()
-        // With the cache disabled, no page keeps the pictures of the one before it, or waits for them.
+        // Another page lets go of the pictures of those before it once there are many (the window holds up to 1,024), or
+        // with the cache disabled always. Never later, as then they would be those that somebody is looking at.
         let moved = a.visit != last_visit
         last_visit = a.visit
-        if a.cache_disabled && moved {
-            visit = a.visit
+        if moved && (a.cache_disabled || a.pictures.len() > PICTURES) {
             painting -= drop_orders(wanted)
             drop_pictures(mut r, mut a, mut asked, mut anims)
             changed = true
         }
         while move (wishes.try_recv()) is .Ok(url) {
-            if asked.contains(url) { continue }
-            let .Some(order) = a.order(url) else { continue }
-            if asked.insert(url) { let _ = wanted.try_send(move order); painting += 1 }
-        }
-        // Drop pictures from earlier pages once more than `PICTURES` are loaded (the window holds up to 1,024).
-        if a.visit != visit && painting == 0 && a.pictures.len() > PICTURES {
-            visit = a.visit
-            drop_pictures(mut r, mut a, mut asked, mut anims)
-            changed = true
+            let .Some(order) = a.want(mut asked, url) else { continue }
+            let _ = wanted.try_send(move order)
+            painting += 1
         }
         // Before new pictures come, as those may take the room of what isn't on the page.
         look(mut r, mut anims)
@@ -530,6 +523,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                     if a.paste(target, seq, move text) { changed = true }
                 }
                 .Browse { url } => patch.browse(url)
+                .BrowseSigned { url, gen } => if a.may_open(gen) { patch.browse(url) }
                 .KeepTheme { mode } => {
                     theme_sync_until_ms = if mode == .Auto { a.now_ms + 1_500 } else { 0 }
                     while watch_themes.try_recv() is .Ok(_) {}
@@ -551,7 +545,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 .Restart => if going {
                     if patch.relaunch(a.page.url()) { going = false } else { a.restart_failed = true; changed = true }
                 }
-                .AskAgain { url } => { let _ = asked.remove(url); changed = true }
+                .AskAgain { url } => { let _ = asked.remove(patch.picture_key(url)); changed = true }
                 // Done already.
                 .Top { .. } | .RestoreScroll { .. } | .Reveal { .. } | .RevealSpan { .. } | .Hold { .. } => {}
                 .RefreshAuth => {
@@ -652,18 +646,21 @@ priv fn change_account(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut di
 
 /// Shows a picture that has arrived.
 pub fn hang(mut w: ui.Window, mut a: App, mut asked: Set<str>, mut anims: Anims, move x: Art, scripts: Scripts) needs { ui.WindowHost } {
+    let key = patch.picture_key(x.url)
     let Art { url, w: aw, h: ah, pw, ph, rgba, texts, vb_x, vb_y, vb_w, vb_h, gif, .. } = move x
     let id = if aw == 0 { ui.ImageId.none() } else { w.upload_image(rgba, pw.to_u64(), ph.to_u64()) }
     let words = texts.clone()
     measure_texts(mut texts, w, scripts)
     if !id.is_none() && move gif is .Some(g) {
         // Without its picture, the page that such a one is on asks for it again.
-        for old in anims.add(url, Anim.new(id, pw, ph, move g, a.now_ms)) {
+        for old in anims.add(key, Anim.new(id, pw, ph, move g, a.now_ms)) {
             if a.pictures.remove(old) is .Some(p) { w.release_image(p.id) }
             let _ = asked.remove(old)
         }
     }
-    a.show(url, move Picture { id, w: aw.to_f32(), h: ah.to_f32(), texts, words, vb_x, vb_y, vb_w, vb_h })
+    let tried: Vec<str> = if !id.is_none() { [] } else if a.pictures.lookup(key) is .Some(p) { p.tried } else { [] }
+    if id.is_none() && !tried.contains(url) { tried.push(url) }
+    a.show(key, move Picture { id, w: aw.to_f32(), h: ah.to_f32(), texts, words, vb_x, vb_y, vb_w, vb_h, tried })
 }
 
 /// Lets go of all pictures, and of which ones couldn't be shown.

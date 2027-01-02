@@ -1,0 +1,203 @@
+/// Pictures and videos that GitHub hosts. It signs the addresses of many of them anew in every answer, for a few
+/// minutes only, so one file has many addresses: what stays the same of them is here, and how to get a new one.
+namespace patch
+
+priv const PRIVATE_IMAGES: str = "private-user-images.githubusercontent.com"
+priv const ATTACHMENTS: str = "https://github.com/user-attachments/assets/"
+
+/// An address on the web in parts. `query` and `section` are without their `?` and `#`.
+priv struct WebAddress { scheme: str, host: str, path: str, query: str, section: str }
+
+priv fn WebAddress.of(url: str) -> Option<WebAddress> {
+    let low = std.text.ascii_lower_str(url)
+    let from: u64 = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else { return .None }
+    let n = url.len()
+    let host_end = from
+    while host_end < n && !(url.byte(host_end) is '/' | '?' | '#') { host_end += 1 }
+    let path_end = host_end
+    while path_end < n && !(url.byte(path_end) is '?' | '#') { path_end += 1 }
+    let query_end = path_end
+    while query_end < n && url.byte(query_end) != '#' { query_end += 1 }
+    .Some(WebAddress {
+        scheme: low[0..from].clone(), host: low[from..host_end].clone(), path: url[host_end..path_end].clone(),
+        query: if query_end > path_end { url[(path_end + 1)..query_end].clone() } else { "" },
+        section: if n > query_end { url[(query_end + 1)..n].clone() } else { "" },
+    })
+}
+
+/// What a part of a query like `jwt=…` is called, in lower case. Nothing for one without a value.
+priv fn part_name(part: str) -> str {
+    let end = part.find("=") catch { _ => return "" }
+    std.text.ascii_lower_str(part[0..end].clone())
+}
+
+/// Whether a part of a query only says who may see the file, and until when.
+priv fn is_ephemeral(part: str) -> bool {
+    let name = part_name(part)
+    match name {
+        "jwt" | "token" | "signature" | "expires" | "policy" | "key-pair-id" | "awsaccesskeyid" | "googleaccessid" => true
+        _ => name.starts_with("x-amz-") || name.starts_with("x-goog-")
+    }
+}
+
+/// The non-ephemeral parts of a query string, in their original order.
+priv fn kept_query(query: str) -> str {
+    if query.is_empty() { return "" }
+    std.text.join([p.clone() for p in query.split("&") if !p.is_empty() && !is_ephemeral(p)], "&")
+}
+
+/// The address without the parts of its query that are signed anew each time. The others stay, in their order, as with
+/// another `id` it may be another file. `url` is the same address as it was written, for when it has none of those.
+priv fn WebAddress.unsigned(x: WebAddress, url: str) -> str {
+    let parts = x.query.split("&")
+    if !parts.any({ p => is_ephemeral(p) }) { return url.clone() }
+    let kept = kept_query(x.query)
+    "${x.scheme}${x.host}${x.path}${if kept.is_empty() { "" } else { "?$kept" }}"
+}
+
+/// Whether a host serves the files that people put in what they write on GitHub.
+priv fn WebAddress.is_githubs(x: WebAddress) -> bool { x.host.ends_with(".githubusercontent.com") || x.host == "github.com" && x.path.starts_with("/user-attachments/") }
+
+/// What a picture is known by: its address, without what GitHub writes anew in every answer. Everything else in the
+/// query stays, as that may be another picture, like an avatar of another size. An uploaded file goes by its lasting
+/// address, whether that or a signed one is what a document has, preserving any non-auth query parameters.
+pub fn picture_key(url: str) -> str {
+    let .Some(x) = WebAddress.of(url) else { return url.clone() }
+    if attachment_url(url) is .Some(lasting) {
+        let base = std.text.ascii_lower_str(lasting)
+        let kept = kept_query(x.query)
+        return if kept.is_empty() { base } else { "$base?$kept" }
+    }
+    if !url.contains("?") { return url.clone() }
+    if x.is_githubs() { x.unsigned(url) } else { url.clone() }
+}
+
+/// Whether an address stops working a few minutes after GitHub gave it.
+pub fn is_expiring(url: str) -> bool {
+    let .Some(x) = WebAddress.of(url) else { return false }
+    if x.host == PRIVATE_IMAGES { return true }
+    let names = [part_name(p) for p in x.query.split("&")]
+    names.any({ n => n == "jwt" || n == "x-amz-signature" || n == "x-goog-signature" }) || names.contains("signature") && names.contains("expires")
+}
+
+/// The address of an uploaded file that always works in a browser that may see it: GitHub signs a new one for each
+/// visit. None for anything else.
+pub fn attachment_url(url: str) -> Option<str> {
+    let x = WebAddress.of(url)?
+    let name = x.path.split("/")
+    let last = name[name.len() - 1].clone()
+    if x.host == "github.com" && x.path.starts_with("/user-attachments/assets/") { return if is_uuid(last) { .Some("$ATTACHMENTS$last") } else { .None } }
+    if x.host != PRIVATE_IMAGES { return .None }
+    // Like `768569320-3333ff22-de39-4a29-b6ab-e1e5543f5cde.mp4`.
+    let dash = last.find("-") catch { _ => return .None }
+    let id = last[(dash + 1)..last.len()].clone()
+    let dot = id.find(".") catch { _ => id.len() }
+    let id = id[0..dot].clone()
+    if is_uuid(id) { .Some("$ATTACHMENTS$id") } else { .None }
+}
+
+priv fn is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let is_dash = i == 8 || i == 13 || i == 18 || i == 23
+        if is_dash != (c == '-') || !is_dash && !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') { return false }
+    }
+    true
+}
+
+/// Whether two addresses are of one file, whenever each was signed.
+pub fn is_same_asset(a: str, b: str) -> bool {
+    a == b || asset_key(a) == asset_key(b)
+}
+
+/// The same as `picture_key`, for files that are signed by others than GitHub too.
+priv fn asset_key(url: str) -> str {
+    let key = picture_key(url)
+    if key != url || !is_expiring(url) { return key }
+    if WebAddress.of(url) is .Some(x) { x.unsigned(url) } else { key }
+}
+
+/// Where to open an uploaded file when GitHub gave no new address for it. `page` is the address of where it was.
+pub fn asset_fallback(url: str, page: str) -> str {
+    if attachment_url(url) is .Some(lasting) { return lasting }
+    // What GitHub signed is of no use by now. What someone wrote is as good as it was.
+    if WebAddress.of(url) is .Some(x) && x.is_githubs() && !page.is_empty() { page.clone() } else { url.clone() }
+}
+
+/// The address that a document has for the file at `url`: of its video or picture, or a link to it.
+pub fn Doc.asset(d: Doc, url: str) -> Option<str> { asset_in(d.blocks, url) }
+
+priv fn asset_in(blocks: Vec<Block>, url: str) -> Option<str> {
+    for b in blocks {
+        let found: Option<str> = match b {
+            .Heading { text, .. } | .Para { text, .. } => asset_of(text, url)
+            .List { items, .. } => {
+                let one: Option<str> = .None
+                for i in items { if one is .None { one = asset_in(i.blocks, url) } }
+                one
+            }
+            .Quote { blocks: inner } | .Alert { blocks: inner, .. } => asset_in(inner, url)
+            .Details { summary, blocks: inner, .. } => { let one = asset_of(summary, url); if one is .None { asset_in(inner, url) } else { one } }
+            .Table { rows } => {
+                let one: Option<str> = .None
+                for row in rows { for c in row { if one is .None { one = asset_of(c.text, url) } } }
+                one
+            }
+            .Video { url: own, .. } => if is_same_asset(own, url) { .Some(own.clone()) } else { .None }
+            .Code { .. } | .Suggestion { .. } | .Rule => .None
+        }
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+priv fn asset_of(text: Vec<Inline>, url: str) -> Option<str> {
+    for t in text {
+        match t {
+            .Text { link, .. } => if !link.is_empty() && is_same_asset(link, url) { return .Some(link.clone()) }
+            .Image { url: own, link, .. } => {
+                if !link.is_empty() && is_same_asset(link, url) { return .Some(link.clone()) }
+                if is_same_asset(own, url) { return .Some(own.clone()) }
+            }
+            .Chip { .. } | .State { .. } | .Break => {}
+        }
+    }
+    .None
+}
+
+/// What to ask again for a document with a new address in it.
+pub enum AssetSource {
+    /// An issue, a pull request, a comment or a review, by its GraphQL id.
+    Comment { id: str }
+    /// A README, another file, or a page of releases.
+    Answer { query: Query }
+    /// What someone is still writing, which GitHub draws.
+    Draft { repo: RepoId, text: str }
+}
+
+priv const COMMENT_HTML: str = "query($$id:ID!){node(id:$$id){...on Comment{bodyHTML}}}"
+
+/// The address of the file at `url` as GitHub signs it now. None when the document no longer has it.
+pub fn AssetSource.fresh(s: AssetSource, url: str) -> Option<str> needs { GitHub } fails { ApiError } {
+    match s {
+        .Comment { id } => {
+            let v = ask(.Graph { query: COMMENT_HTML, vars: [("id", id.clone())] })?
+            Doc.from_html(text(v, "data.node.bodyHTML")).asset(url)
+        }
+        .Answer { query } => { let answer: Answer = query.run()?; answer.asset(url) }
+        .Draft { repo, text } => render_markdown(repo, text)?.asset(url)
+    }
+}
+
+/// The same address in an answer that is a document, or has some.
+pub fn Answer.asset(x: Answer, url: str) -> Option<str> {
+    match x {
+        .Page { doc } => doc.asset(url)
+        .Releases { releases, .. } => {
+            for r in releases { if r.body.asset(url) is .Some(found) { return .Some(found) } }
+            .None
+        }
+        _ => .None
+    }
+}
