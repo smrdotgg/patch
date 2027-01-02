@@ -18,6 +18,10 @@ pub struct PendingCreate {
     pub error: str = ""
 }
 
+/// How long nobody may have pressed to send it before a draft that came back can be sent as it is, in milliseconds. Longer
+/// than a double click, or a key that is held takes to repeat.
+pub const HOLD_MS: u64 = 1_000
+
 /// How many of the issues that were just created a form has links to.
 priv const MOST_CREATED: u64 = 5
 
@@ -58,6 +62,7 @@ pub fn App.shown_thread(a: App) -> Option<view patch.Thread> {
 pub fn App.create(mut a: App) {
     let .NewIssue { repo, .. } = a.page else { return }
     let repo = repo.clone()
+    if a.draft.is_held(a.now_ms) { a.draft.held_ms = .Some(a.now_ms); return }
     if !a.draft.is_ready() || a.form_state(repo) != .Open || !a.is_form_drawn(repo) { return }
     let lacking = a.draft.lacking()
     if lacking.len() > 0 { a.point_at_lacking(lacking[0]); return }
@@ -79,8 +84,14 @@ pub fn App.create(mut a: App) {
     if goes_on { a.start_next(repo, file, created); return }
     a.close_form(repo)
     a.page = .Creating { repo, id: errand }
+    // The form went from between its neighbours.
+    a.join_pages()
     a.arrive()
 }
+
+/// Whether it just came back in the place of one that was sent. Somebody may have begun it and not finished, so a press that
+/// was for the other one, or is repeated, doesn't send it: only one after a pause, or after something was done to it.
+pub fn Draft.is_held(d: Draft, now_ms: u64) -> bool { d.held_ms is .Some(t) && now_ms < t + HOLD_MS }
 
 /// Lets go of what only counts while the draft is on the page.
 priv fn Draft.rest(mut d: Draft) {
@@ -99,16 +110,17 @@ priv fn Writing.rest(mut w: Writing) {
     w.readings.clear()
 }
 
-/// The form for another issue from the same template, once one was sent. What the address said was for that one.
+/// The form for another issue from the same template, once one was sent: the one that made way for that, as it was, or a new
+/// one. What the address said was for the one that was sent.
 priv fn App.start_next(mut a: App, repo: patch.RepoId, file: str, move created: Vec<u64>) {
     let template = if a.page is .NewIssue { template: x, .. } { x.clone() } else { file.clone() }
     a.page = .NewIssue { repo: repo.clone(), template }
-    if !a.take_aside(repo, file) {
+    if a.take_aside(repo, file) { a.draft.held_ms = .Some(a.now_ms) } else {
         a.new_draft(repo.clone())
         a.fill_draft(repo.clone(), file.clone(), patch.IssueFill {})
+        a.draft.wants_more = true
+        a.draft.is_next = true
     }
-    a.draft.wants_more = true
-    a.draft.is_next = true
     a.focus = .Title
     a.tag_draft(repo)
     a.draft.created = created
@@ -190,6 +202,7 @@ priv fn App.end_create(mut a: App, i: u64, number: u64) {
         if a.draft.created.len() > MOST_CREATED { let _ = try a.draft.created.remove(0) }
         a.mark_layout_dirty()
     }
+    a.join_pages()
     a.ask()
 }
 
@@ -256,7 +269,7 @@ priv fn App.failed_at(a: App, id: u64) -> Option<u64> {
 }
 
 /// Sends one again as it was. On the form of that repository the next one is being written, which goes on. Elsewhere its
-/// page shows how it goes, unless a comment would be lost by that.
+/// page shows how it goes, unless something is being written: that stays where it is.
 pub fn App.retry_create(mut a: App, id: u64) {
     let .Some(i) = a.failed_at(id) else { return }
     a.creates[i].error = ""
@@ -266,7 +279,21 @@ pub fn App.retry_create(mut a: App, id: u64) {
     let repo = a.creates[i].repo.clone()
     if a.page is .NewIssue { repo: r, .. } && r.is_same(repo) { return }
     let page = patch.Page.Creating { repo, id }
-    if !a.would_lose(page) { a.go(page) }
+    if !a.would_lose(page) && !a.is_writing() { a.go(page) }
+}
+
+/// Whether something is written or chosen on this page that isn't sent or saved, or for the thread that was opened last,
+/// beside what `would_lose` knows of.
+priv fn App.is_writing(a: App) -> bool {
+    let f = a.form
+    if f.renaming is .Some(_) || f.merging || f.sub_issue is .Some(_) || f.new_branch is .Some(_) { return true }
+    match a.page {
+        .NewIssue { .. } => a.draft.is_written() || a.draft.is_waiting()
+        .NewPull { .. } => a.pull.is_written() || a.pull.text.is_waiting()
+        .Settings { .. } => a.settings.edits.len() > 0 || a.settings.open is .Some(_)
+        .Project { .. } => a.is_item_unsaved() || !a.projects.status.project.is_empty() || a.projects.adding is .Some(_)
+        _ => false
+    }
 }
 
 /// Opens the form of one that failed, with everything in it.
@@ -310,6 +337,17 @@ pub fn App.move_creates(mut a: App, old: patch.RepoId, to: patch.RepoId) {
         c.draft.repo = .Some(to.clone())
         c.issue.repo = to.clone()
     }
+    // What nobody has sent yet goes to the new name, too.
+    let errands: Vec<Errand> = []
+    for e in move std.mem.take(mut a.errands) {
+        let Errand { id, gen, work } = move e
+        let next: Work = match move work {
+            .Create { issue } => { if issue.repo.is_same(old) { issue.repo = to.clone() }; .Create { issue: move issue } }
+            other => move other
+        }
+        errands.push(Errand { id, gen, work: move next })
+    }
+    a.errands = move errands
 }
 
 // Drawing.
@@ -332,6 +370,16 @@ pub fn creating_pill(mut v: ui.View<Do>, l: Look) needs { Pictures, Targets } {
     v.row("state", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 4.0, align: .Center, style: st }) { mut v =>
         icon(mut v, .Clock, 16.0, rgb(0xFFFFFF))
         say(mut v, "Creating issue…", medium(14.0), rgb(0xFFFFFF))
+    }
+}
+
+/// On the page of an issue that was just created, when GitHub couldn't say more of it: what can't be done about it here yet.
+pub fn seeded_trouble(l: Look, e: patch.ApiError, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(l.danger_tint), border: .Some(l.danger), border_w: 1.0, radius: 6.0 })
+    v.row("seeded", ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        v.row("sign", ui.Box { w: .Fixed(16.0), h: .Fixed(20.0), align: .Center }) { mut v => icon(mut v, .Alert, 16.0, l.danger) }
+        v.col("words", ui.Box {}) { mut v => prose(mut v, "why", "Issue created, but couldn't load full details. ${e.message()}", regular(14.0), l.fg) }
+        button(mut v, l, "Retry", .Some(.Sync), "Retry", .None, .Small, .Plain { act: .Refresh })
     }
 }
 

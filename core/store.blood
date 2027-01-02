@@ -76,6 +76,8 @@ pub struct Store {
     priv disk: Map<str, DiskMeta>
     /// Keys whose current in-memory answer came from disk and hasn't been replaced by network yet.
     priv hydrated: Set<str>
+    /// Keys of threads that were put there by `seed_thread`. It only counts while there is an answer, and GitHub's ends it.
+    priv seeded: Set<str>
     /// Active queries awaiting lazy hydration from disk.
     priv disk_loads: Vec<Query>
     /// Worker disk writes accepted by `land`, waiting to be committed in `DiskCache`.
@@ -192,7 +194,7 @@ pub fn Store.new() -> Store {
         answers: Map.new(), errors: Map.new(), asked: Map.new(), active: Set.new(),
         inflight: Map.new(), retrying: Map.new(), jobs: [], turn: 0, flying: 0,
         prefetch_queue: [], prefetch_inflight: Set.new(), prefetch_stale: Set.new(), prefetch_failed: Map.new(), prefetch_paused_until_ms: 0, prefetch_flying: 0,
-        account_gen: 0, disk: Map.new(), hydrated: Set.new(), disk_loads: [], disk_saves: [], disk_deletes: [], disk_delete_files: [],
+        account_gen: 0, disk: Map.new(), hydrated: Set.new(), seeded: Set.new(), disk_loads: [], disk_saves: [], disk_deletes: [], disk_delete_files: [],
         pending_comments: Map.new(), cache_disabled: false, epoch: 0, clock: 0, sent: Map.new(), touched: 0,
     }
 }
@@ -362,6 +364,7 @@ pub fn Store.hydrate(mut s: Store, q: Query, move answer: Answer, epoch: u64, no
         }
     }
     let _ = s.hydrated.insert(key.clone())
+    let _ = s.seeded.remove(key)
     s.answers.insert(key.clone(), move answer)
     s.agree(key, 0, false)
     s.make_room()
@@ -402,6 +405,7 @@ pub fn Store.reset_for_account_switch(mut s: Store, keep_me: Option<Answer>, now
     s.prefetch_flying = 0
     s.disk.clear()
     s.hydrated.clear()
+    s.seeded.clear()
     s.sent.clear()
     s.disk_loads.clear()
     s.disk_saves.clear()
@@ -535,7 +539,7 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
 
 /// Forces immediate re-fetch of `qs` (ignoring `staleTime`, cancelling any backoff wait, and
 /// resetting retries), keeping existing cached answers visible until the new answers land. With the
-/// cache disabled only `.Me` stays, so that the top bar keeps saying who is signed in. That also goes for
+/// cache disabled only `.Me` stays, so that the top bar keeps saying who is signed in, and what `seed_thread` put there. That also goes for
 /// what isn't in `qs`, or a shorter list would show in the place of the one that loads.
 pub fn Store.refresh(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
     let _ = now_ms
@@ -548,7 +552,8 @@ pub fn Store.refresh(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64)
         let _ = s.active.insert(key.clone())
         let _ = s.retrying.remove(key)
         let awaited = s.cache_disabled
-        if s.cache_disabled && !(q is .Me) { s.unload(key) }
+        // GitHub may not have the thread to show yet, so what was sent stays until it does.
+        if s.cache_disabled && !(q is .Me) && !s.is_seeded(q) { s.unload(key) }
         let old = s.asked.lookup(key)
         if old is .Some(a) && a.loading {
             s.asked.insert(key, Asked { used: s.turn, validated_epoch: epoch, unused_since: .None, retries: 0, awaited, ..a })
@@ -682,6 +687,7 @@ priv fn Store.land_prefetch(mut s: Store, move l: Landed, now_ms: u64) {
             let _ = s.prefetch_failed.remove(key)
             let _ = s.disk.remove(key)
             let _ = s.hydrated.remove(key)
+            let _ = s.seeded.remove(key)
             s.disk_loads = [q.clone() for q in s.disk_loads if q.key() != key]
             let on_disk = disk is .Some(_)
             if move disk is .Some(saved) {
@@ -783,6 +789,7 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
             let _ = s.errors.remove(key)
             let _ = s.disk.remove(key)
             let _ = s.hydrated.remove(key)
+            let _ = s.seeded.remove(key)
             s.disk_loads = [q.clone() for q in s.disk_loads if q.key() != key]
             let on_disk = disk is .Some(_)
             if move disk is .Some(saved) {
@@ -939,11 +946,18 @@ pub fn Store.seed_thread(mut s: Store, repo: RepoId, move thread: Thread, now_ms
     let unused_since: Option<u64> = if s.active.contains(key) { .None } else { .Some(now_ms) }
     let _ = s.errors.remove(key)
     s.asked.insert(key.clone(), Asked { used: s.turn, invalidated: true, unused_since, awaited: s.cache_disabled, validated_epoch: s.epoch, ..base })
+    let _ = s.seeded.insert(key.clone())
     s.answers.insert(key, .Thread { thread: move thread })
     s.make_room()
 }
 
-/// The same with its pull requests, after one from `head` into `base` was opened. What was known of that comparison is
+/// Whether a thread only shows as it was sent: GitHub hasn't said how it is.
+pub fn Store.is_seeded(s: Store, q: Query) -> bool {
+    let key = q.key()
+    s.seeded.contains(key) && s.answers.contains(key)
+}
+
+/// What `drop_issues` does, for pull requests, after one from `head` into `base` was opened. What was known of that comparison is
 /// out of date too.
 pub fn Store.drop_pulls(mut s: Store, repo: RepoId, base: str, head: str) {
     s.drop_tickets(repo, true, true)
