@@ -238,7 +238,25 @@ fn serve(mut a: patch_gui.App, html: str) -> Vec<str> {
 
 fn opened(mut a: patch_gui.App) -> Vec<str> {
     let out: Vec<str> = []
-    for c in move std.mem.take(mut a.chores) { if c is .Browse { url } { out.push(url) } }
+    for c in move a.take_chores(false) {
+        if c is .Browse { url } { out.push(url.clone()) }
+        if c is .BrowseSigned { url, gen } && a.may_open(gen) { out.push(url.clone()) }
+    }
+    out
+}
+
+/// Does all chores of one turn as the main loop does, where `gh` has gone over to another account too.
+fn turn(mut a: patch_gui.App) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in move a.take_chores(false) {
+        match move c {
+            .Browse { url } => out.push(url)
+            .BrowseSigned { url, gen } => if a.may_open(gen) { out.push(url) }
+            .SwitchAccount { login } => if login.is_empty() { a.reset_for_account_switch(.None) }
+            .RefreshAuth => a.reset_for_account_switch(.None)
+            _ => {}
+        }
+    }
     out
 }
 
@@ -359,6 +377,59 @@ test "a video opens from another page too, but not for another account" {
     assert b.openings.len() == 0
     for e in out { b.report(patch_gui.Report { id: e.id, gen: e.gen, outcome: .VideoSigned { result: .Ok(.Some("$FILMS/$ONE?jwt=NEW-1")) } }) }
     assert opened(mut b).len() == 0
+}
+
+test "an address that was signed for one account never opens once there is another, in whatever order that happens" {
+    for html in [films("NEW"), "", "<p>gone</p>"] {
+        for chore in [patch_gui.Chore.SwitchAccount { login: "" }, .SwitchAccount { login: "hubot" }, .RefreshAuth] {
+            for is_first in [true, false] {
+                let a = on_thread("PR_7")
+                a.act(.Browse { url: "$FILMS/$ONE?jwt=OLD-1" })
+                if is_first { a.chores.push(chore.clone()) }
+                // The answer comes in the same turn.
+                let _ = serve(mut a, html)
+                if !is_first { a.chores.push(chore.clone()) }
+                assert a.chores.any({ c => c is .BrowseSigned { .. } })
+                a.chores.push(.Browse { url: URL })
+                assert turn(mut a) == [URL] && turn(mut a).len() == 0
+            }
+        }
+    }
+    // Nor what waits for its turn when the switch comes from elsewhere, or when nobody could be asked.
+    let b = on_thread("PR_7")
+    b.act(.Browse { url: "$FILMS/$ONE?jwt=OLD-1" })
+    let _ = serve(mut b, films("NEW"))
+    b.reset_for_account_switch(.None)
+    assert turn(mut b).len() == 0
+    let c = patch_gui.App.new(.Home { search: "" }, true, 0)
+    c.act(.Browse { url: "https://x.dev/a.mp4?jwt=OLD" })
+    c.chores.push(.RefreshAuth)
+    assert turn(mut c).len() == 0
+    // `gh` is looked at often, and mostly nothing has changed.
+    let d = on_thread("PR_7")
+    d.act(.Browse { url: "$FILMS/$ONE?jwt=OLD-1" })
+    let _ = serve(mut d, films("NEW"))
+    d.chores.push(.RefreshAuth)
+    assert opened(mut d) == ["$FILMS/$ONE?jwt=NEW-1"]
+}
+
+/// Two films that only a part of the query tells apart.
+fn plays(at: str, jwt: str) -> str { "<video src=\"$at?id=1&amp;jwt=$jwt-A\"></video><video src=\"$at?id=2&amp;jwt=$jwt-B\"></video>" }
+
+test "two videos at one path open as themselves, whichever is clicked first" {
+    for at in ["$FILMS/play", "https://media.example.com/play"] {
+        for order in [[("1", "A"), ("2", "B")], [("2", "B"), ("1", "A")]] {
+            let a = on_thread("PR_7")
+            let opening = patch.Comment { body: patch.Doc.from_html(plays(at, "OLD")), ..patch_gui.thread_actions_tests.comment("PR_7", "x") }
+            let q = patch.Query.Thread { repo: patch_gui.thread_actions_tests.repo(), number: 7 }
+            a.land(patch.Landed { key: q.key(), result: .Ok(.Thread { thread: patch.Thread { opening, events: [], ..patch_gui.thread_actions_tests.pull(.Open) } }), gen: a.store.account_gen })
+            for x in order { a.act(.Browse { url: "$at?id=${x.0}&jwt=OLD-${x.1}" }) }
+            // The second click isn't taken for another on the first.
+            assert a.openings.len() == 2 && a.errands.len() == 2
+            let _ = serve(mut a, plays(at, "NEW"))
+            assert opened(mut a) == ["$at?id=${x.0}&jwt=NEW-${x.1}" for x in order]
+        }
+    }
 }
 
 test "an address that lasts opens at once, without asking GitHub" {
