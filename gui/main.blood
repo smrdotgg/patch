@@ -1,15 +1,19 @@
 /// Patch on the desktop.
 ///
-/// `patch-gui [owner/name | address]` opens there. `--auto`, `--light` and `--dark` pick a
-/// theme for this time only, `--zoom 125` a zoom, and `--shot FILE` saves a picture of the page
-/// once it has loaded, then quits.
+/// `patch-gui [owner/name | address]...` opens there, each in a tab. It shows the last one, or the one that
+/// `--tab 2` counts to; `--home` is a tab with the start page, and `--page=…` one at a page that has no
+/// address of its own, which is how a restart brings it back. `--auto`, `--light` and `--dark` pick a theme
+/// for this time only, `--zoom 125` a zoom, and `--shot FILE` saves a picture of the page once it has
+/// loaded, then quits.
 namespace patch_gui
 
-pub struct Flags { page: patch.Page, theme: ThemeMode, scale: Scale, shot: str, w: f32, h: f32, down: f32, flips: Vec<str>, split: bool, menu: Menu }
+pub struct Flags { page: patch.Page, before: Vec<patch.Page>, after: Vec<patch.Page>, theme: ThemeMode, scale: Scale, shot: str, w: f32, h: f32, down: f32, flips: Vec<str>, split: bool, menu: Menu }
 
 /// `kept` is the theme that was chosen before, and `scale` the zoom.
 pub fn read_flags(args: Vec<str>, kept: ThemeMode, scale: Scale = Scale.default()) -> Flags {
-    let f = Flags { page: .Home { search: "" }, theme: kept, scale, shot: "", w: 1280.0, h: 860.0, down: 0.0, flips: [], split: false, menu: .None }
+    let f = Flags { page: .Home { search: "" }, before: [], after: [], theme: kept, scale, shot: "", w: 1280.0, h: 860.0, down: 0.0, flips: [], split: false, menu: .None }
+    let pages: Vec<patch.Page> = []
+    let at: u64 = 0
     let i: u64 = 0
     while i < args.len() {
         let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
@@ -19,6 +23,7 @@ pub fn read_flags(args: Vec<str>, kept: ThemeMode, scale: Scale = Scale.default(
             "--dark" => f.theme = .Dark
             "--zoom" => { f.scale = Scale.parse(next); i += 1 }
             "--split" => f.split = true
+            "--tab" => { at = std.num.parse_u64(next) ?? 0; i += 1 }
             "--menu" => { f.menu = if next == "clone" { .Clone } else if next == "app" { .App } else if next == "theme" { .Theme } else if next == "network" { .Network } else if next == "shortcuts" { .Shortcuts } else if next == "labels" { .Labels } else if next == "assignees" { .Assignees } else { .Refs }; i += 1 }
             "--shot" => { f.shot = next; i += 1 }
             "--down" => { f.down = (std.num.parse_u64(next) ?? 0).to_f32(); i += 1 }
@@ -31,9 +36,14 @@ pub fn read_flags(args: Vec<str>, kept: ThemeMode, scale: Scale = Scale.default(
                 }
                 i += 1
             }
-            _ => { if patch.Page.typed(args[i]) is .Some(p) { f.page = p } }
+            _ => { if patch.Page.read_word(args[i]) is .Some(p) { pages.push(p) } }
         }
         i += 1
+    }
+    if pages.len() > 0 {
+        let on = if at > 0 && at <= pages.len() { at - 1 } else { pages.len() - 1 }
+        for k in 0..pages.len() { if k < on { f.before.push(pages[k].clone()) } else if k > on { f.after.push(pages[k].clone()) } }
+        f.page = pages[on].clone()
     }
     f
 }
@@ -260,13 +270,15 @@ priv fn run(flags: Flags, icons: str, gh: str, env: Vec<(str, str)>, access: Acc
 priv const FIRST_TITLE: str = "Patch GUI"
 
 /// How the window opens, and the least it can be at the scale it has. Its toolbar is empty: on macOS
-/// it makes the title bar as tall as the top bar, which centres the traffic lights in it. On Windows
-/// it would replace the system's title bar.
+/// it makes the title bar as tall as the strip of tabs, which centres the traffic lights in it. On
+/// Windows it would replace the system's title bar. `tabbed` is what leaves ⌘W to the app there: macOS
+/// closes the window with it otherwise.
 pub fn window_spec(macos: bool, w: f32, h: f32, dark: bool, scale: Scale) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
         kind: .Standard {
             initial_size: ui.Size { w, h }, min: .Some(least_size(scale)),
             toolbar: if macos { .Unified { sidebar_w: 0.0 } } else { .None },
+            tabbed: macos,
         },
         theme: if dark { .Dark } else { .Light },
     }
@@ -293,6 +305,7 @@ priv fn hydrate_disk(mut a: App, disk: patch.DiskCache) -> bool needs { std.sys.
             }
         }
         if round {
+            a.store_rev += 1
             a.laid.clear()
             a.rows.clear()
             a.mark_layout_dirty()
@@ -335,6 +348,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     a.w = flags.w
     a.h = flags.h
     a.split = flags.split
+    a.add_tabs(flags.before, flags.after)
     if flags.menu != .None { a.act(.Pop { menu: flags.menu }) }
     for f in flags.flips { a.act(.Flip { key: f.clone() }) }
     // Hydrate Frame 1 from disk immediately and dispatch initial SWR/miss network jobs up front.
@@ -357,6 +371,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     let scrolling = false
     // The page of the last turn.
     let last_visit = a.visit
+    let tab = a.tab_id()
     let named = false
     let painting: u64 = 0
     let quiet: u64 = 0
@@ -553,7 +568,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 .CheckUpdate => { let _ = ask_update.try_send(()) }
                 // A second click may be waiting too, and one new copy is enough.
                 .Restart => if going {
-                    if patch.relaunch(a.page.url()) { going = false } else { a.restart_failed = true; changed = true }
+                    if patch.relaunch(a.page.word(), a.tab_words(), a.tab_at) { going = false } else { a.restart_failed = true; changed = true }
                 }
                 .AskAgain { url } => { let _ = asked.remove(patch.picture_key(url)); changed = true }
                 // Done already.
@@ -590,6 +605,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
             }
         }
         if restoring.step(mut r, a) { changed = true }
+        a.settle_place(restoring)
         if !account.is_empty() && !notif_dir.is_empty() && a.inbox.ledger.dirty {
             a.inbox.ledger.save(notif_dir, account)
         }
@@ -610,6 +626,12 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
             look_ahead(mut r, mut a, frame)
             let prefetch_gen = a.store.account_gen
             for q in move a.store.take_prefetch_jobs(a.now_ms) { let _ = ahead.try_send((move q, prefetch_gen)) }
+        }
+        // The word that an input method is in the middle of was for a pad of the tab that was in front.
+        if a.tab_id() != tab {
+            tab = a.tab_id()
+            if caret is .Some(_) { let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.set_ime_cursor(ui.ImeCursor.inactive()) } }
+            caret = .None
         }
         let now_at = caret_in(mut r, a)
         if now_at != caret {
@@ -710,9 +732,6 @@ priv fn drop_orders(wanted: std.sync.Channel<Order>) -> u64 {
     n
 }
 
-/// The scrolling part of the window, on the page that is shown.
-pub fn pane(visit: u64) -> ui.Id { ui.key("root").child("page$visit") }
-
 /// Whether `pane(visit)` has been drawn into the scene yet.
 pub fn pane_drawn(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64) -> bool {
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
@@ -731,15 +750,21 @@ pub struct ScrollRestore {
     pub waiting: bool = false
     pub visit: u64 = 0
     pub offset: f32 = 0.0
+    /// Where this itself has the page meanwhile, as it goes no further yet, or -1 before it put it anywhere.
+    pub held: f32 = -1.0
+    /// Where the page is before that, unless somebody scrolls: at its top, or where its tab was left.
+    pub from: f32 = 0.0
     pub tries: u8 = 0
 }
 
-pub fn ScrollRestore.arm(mut sr: ScrollRestore, visit: u64, offset: f32) {
+pub fn ScrollRestore.arm(mut sr: ScrollRestore, visit: u64, offset: f32, from: f32 = 0.0) {
     if offset <= 0.0 { sr.cancel(); return }
     sr.active = true
     sr.waiting = false
     sr.visit = visit
     sr.offset = offset
+    sr.held = -1.0
+    sr.from = from
     sr.tries = 8
 }
 
@@ -776,11 +801,15 @@ pub fn ScrollRestore.step(mut sr: ScrollRestore, mut r: ui.app.Runner<ui.app.Mai
         sr.tries -= 1
         return true
     }
-    // If the user already scrolled manually elsewhere, stop restoring.
-    if cur > 0.5 && std.f32.abs(cur - sr.offset) > 1.0 && most >= sr.offset {
+    // If the user already scrolled manually elsewhere, stop restoring. The end of a page that was still too short is where
+    // this put it, or where the page got shorter.
+    let is_elsewhere = if sr.held >= 0.0 { std.f32.abs(cur - sr.held) > 1.0 && std.f32.abs(cur - most) > 1.0 } else { cur > 0.5 && std.f32.abs(cur - std.num.min(sr.from, most)) > 1.0 }
+    if is_elsewhere && std.f32.abs(cur - sr.offset) > 1.0 {
         sr.cancel()
         return false
     }
+    // While it is laid out anew a page has no height, and comes back at its top.
+    if sr.held >= 0.0 && std.f32.abs(cur - most) <= 1.0 { sr.held = cur }
     if most > 0.0 {
         if most + 0.5 >= sr.offset {
             scroll_to(mut r, sr.visit, sr.offset)
@@ -789,12 +818,14 @@ pub fn ScrollRestore.step(mut sr: ScrollRestore, mut r: ui.app.Runner<ui.app.Mai
         }
         if a.store.flying > 0 {
             if !sr.waiting || std.f32.abs(cur - most) > 1.0 { scroll_to(mut r, sr.visit, sr.offset) }
+            sr.held = most
             sr.waiting = true
             return false
         }
         let was_waiting = sr.waiting
         sr.waiting = false
         scroll_to(mut r, sr.visit, sr.offset)
+        sr.held = most
         if was_waiting {
             if sr.tries > 2 { sr.tries = 2 }
             if sr.tries == 0 { sr.cancel() } else { sr.tries -= 1 }
@@ -815,6 +846,11 @@ pub fn ScrollRestore.step(mut sr: ScrollRestore, mut r: ui.app.Runner<ui.app.Mai
     }
     sr.tries -= 1
     true
+}
+
+/// Once nothing is left to restore, the page is where it was left, or somebody scrolled meanwhile.
+pub fn App.settle_place(mut a: App, restoring: ScrollRestore) {
+    if !restoring.active && !a.chores.any({ c => c is .RestoreScroll { .. } }) { a.return_to = .None }
 }
 
 priv fn scroll_to_id(mut r: ui.app.Runner<ui.app.Main, Do>, id: ui.Id, y: f32) {
@@ -838,6 +874,7 @@ pub fn page_chores(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut change
 
 /// Like `page_chores`, while also coordinating deferred `RestoreScroll` retries with `restoring`.
 pub fn page_chores_restoring(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut changed: bool, mut restoring: ScrollRestore) -> Vec<Chore> needs { ui.WindowHost } {
+    // Nor does one start that still waits among the chores.
     if a.consume_user_scroll() { restoring.cancel() }
     if a.heed_press() { changed = true }
     if pick_in_line(mut r, mut a) { changed = true }
@@ -845,8 +882,8 @@ pub fn page_chores_restoring(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, 
     let rest: Vec<Chore> = []
     for c in move a.take_chores(stale) {
         match move c {
-            .Top { offset } => { a.clear_reveal_pin(); restoring.cancel(); scroll_to_id(mut r, pane(a.visit), offset); changed = true }
-            .RestoreScroll { offset } => { a.clear_reveal_pin(); restoring.arm(a.visit, offset) }
+            .Top { offset } => { a.clear_reveal_pin(); a.return_to = .None; restoring.cancel(); scroll_to_id(mut r, pane(a.visit), offset); changed = true }
+            .RestoreScroll { offset } => { a.clear_reveal_pin(); restoring.arm(a.visit, offset, a.left_here()) }
             .Reveal { id } => {
                 if a.menu == .Shortcuts {
                     let _ = reveal(mut r, shortcuts_pane(), id, ROW_BESIDE)
@@ -1044,13 +1081,6 @@ priv fn caret_in(mut r: ui.app.Runner<ui.app.Main, Do>, a: App) -> Option<ui.Rec
         r.restore_slot(ix, move lw)
     }
     at
-}
-
-/// How far a pane can scroll.
-priv fn content_h(w: ui.Scene<Do>, id: ui.Id) -> Option<f32> {
-    let port = w.slab.v.decl.find(id)?
-    let all = w.slab.v.decl.find(id.child("in"))?
-    .Some(std.num.max(w.slab.laid.target[all.to_u64()].h - w.slab.laid.target[port.to_u64()].h, 0.0))
 }
 
 /// Whether any scroll pane in the window is still easing or settling.

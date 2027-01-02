@@ -1818,3 +1818,350 @@ test "only a change to what the view uses counts as one" {
     s.land(landed(tickets_q(false, "is:closed"), tickets_answer(4)), 70)
     assert tabs(s) == (4, 1) && s.touched == 0
 }
+
+test "what a view in the background shows is kept, shows when it is out of date, and isn't asked for" {
+    let s = patch.Store.new()
+    let (r, q) = (repo(), thread_q(1))
+    let tickets = patch.Query.Tickets { repo: r.clone(), pulls: false, search: patch.OPEN, page: 1 }
+    s.sync([q.clone(), tickets.clone()], 1, 0)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q.key(), result: .Ok(repos_answer()) }, 0)
+    s.land(patch.Landed { key: tickets.key(), result: .Ok(tickets_answer(1)) }, 0)
+    s.sync([patch.Query.MyRepos], 2, 10)
+    let shown: Set<str> = Set.new()
+    for x in [q.key(), tickets.key()] { let _ = shown.insert(x.clone()) }
+    s.hold(move shown, 10)
+    let _ = s.take_jobs()
+    s.sweep(10 + patch.GC_TIME_MS * 3)
+    assert s.holds(q.key()) && s.next_gc_ms() is .None
+    // Something changed in it: there is still something to show, and it is asked for once it shows.
+    s.invalidate_thread(r, 1, false)
+    assert s.holds(q.key()) && s.holds(tickets.key()) && s.take_jobs().len() == 0
+    s.sync([q.clone(), tickets.clone()], 1, 20)
+    assert keys(s.take_jobs()) == [q.key(), tickets.key()] && s.holds(q.key())
+    // Let go of, it has a day like all others.
+    s.land(patch.Landed { key: q.key(), result: .Ok(repos_answer()) }, 30)
+    s.sync([patch.Query.MyRepos], 3, 40)
+    s.hold(Set.new(), 1_000)
+    s.sweep(1_000 + patch.GC_TIME_MS - 1)
+    assert s.holds(q.key())
+    s.sweep(1_000 + patch.GC_TIME_MS)
+    assert !s.holds(q.key())
+}
+
+test "a list that a view in the background shows loads again behind the page, and not once more when its view is back" {
+    let s = patch.Store.new()
+    let q = tickets_q(false)
+    let wants: Vec<patch.Query> = [about_q(), q.clone()]
+    s.sync(wants.clone(), 1, 0)
+    let _ = s.take_jobs()
+    s.land(landed(about_q(), about(3, 3)), 0)
+    s.land(landed(q, tickets_answer(3)), 0)
+    s.sync([patch.Query.MyRepos], 2, 10)
+    let _ = s.take_jobs()
+    s.land(landed(.MyRepos, repos_answer()), 20)
+    let shown: Set<str> = Set.new()
+    for x in wants { let _ = shown.insert(x.key()) }
+    s.hold(move shown, 20)
+    s.drop_issues(repo())
+    // That view would show both as they were.
+    assert open_in(s, q) == .Some(3) && s.holds(about_q().key()) && s.take_jobs().len() == 0
+    assert keys(s.take_prefetch_jobs(30)) == [q.key(), about_q().key()]
+    s.land(landed(q, tickets_answer(4)), 40)
+    s.land(landed(about_q(), about(4, 3)), 50)
+    s.sweep(50 + patch.GC_TIME_MS * 3)
+    assert open_in(s, q) == .Some(4) && s.is_settled(q) && tabs(s) == (4, 3)
+    s.sync(wants.clone(), 1, 60)
+    assert s.take_jobs().len() == 0 && s.take_prefetch_jobs(60).len() == 0
+}
+
+test "what one view asked for counts for another one that was opened later" {
+    let s = patch.Store.new()
+    let q = thread_q(1)
+    // A visit in one view, another in a second one, and then a new question in the first.
+    s.sync([patch.Query.MyRepos], 1, 0)
+    s.sync([patch.Query.AllMyRepos], 5, 10)
+    s.sync([q.clone()], 1, 20)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q.key(), result: .Ok(repos_answer()) }, 30)
+    s.sync([q.clone()], 5, 40)
+    assert s.take_jobs().len() == 0
+    // Going back to an older visit doesn't make it older for the later one.
+    s.sync([q.clone()], 1, 50)
+    s.sync([q.clone()], 5, 60)
+    assert s.take_jobs().len() == 0
+    s.sync([q.clone()], 6, 70)
+    assert keys(s.take_jobs()) == [q.key()]
+}
+
+test "a refresh that was still to be tried again is asked for when its view is back, in the same visit" {
+    let s = patch.Store.new()
+    let q = thread_q(1)
+    s.sync([q.clone()], 1, 0)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q.key(), result: .Ok(repos_answer()) }, 0)
+    // It fails while someone looks, and waits.
+    s.sync([q.clone()], 2, 10)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q.key(), result: .Err(.Offline) }, 20)
+    assert s.next_retry_ms() is .Some(_)
+    s.sync([patch.Query.MyRepos], 3, 30)
+    let _ = s.take_jobs()
+    assert s.next_retry_ms() is .None && s.holds(q.key())
+    s.sync([q.clone()], 2, 40)
+    assert keys(s.take_jobs()) == [q.key()] && s.holds(q.key())
+    // It fails while nobody does.
+    s.sync([patch.Query.MyRepos], 3, 50)
+    s.land(patch.Landed { key: q.key(), result: .Err(.Offline) }, 60)
+    assert s.next_retry_ms() is .None
+    s.sync([q.clone()], 2, 70)
+    assert keys(s.take_jobs()) == [q.key()]
+    // Once is enough when it works, and what won't ever work isn't tried again.
+    s.land(patch.Landed { key: q.key(), result: .Ok(repos_answer()) }, 80)
+    for t in [90u64, 110] {
+        s.sync([patch.Query.MyRepos], 3, t)
+        s.sync([q.clone()], 2, t + 10)
+        assert s.take_jobs().len() == 0
+    }
+    s.sync([q.clone()], 4, 130)
+    let _ = s.take_jobs()
+    s.sync([patch.Query.MyRepos], 3, 140)
+    s.land(patch.Landed { key: q.key(), result: .Err(.NotFound) }, 150)
+    s.sync([q.clone()], 4, 160)
+    assert s.take_jobs().len() == 0
+}
+
+test "an answer is out of date by its own age, whichever view asked for it" {
+    let s = patch.Store.new()
+    let (old, new, me, all) = (thread_q(1), thread_q(2), patch.Query.Me, patch.Query.AllMyRepos)
+    let want: Vec<patch.Query> = [old.clone(), me.clone(), all.clone()]
+    s.sync(want.clone(), 1, 1_000)
+    let _ = s.take_jobs()
+    for q in want { s.land(patch.Landed { key: q.key(), result: .Ok(if q == me { me_answer("mona") } else { repos_answer() }) }, 1_000) }
+    s.sync([new.clone()], 2, 50_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: new.key(), result: .Ok(repos_answer()) }, 50_000)
+    let both: Vec<patch.Query> = [old.clone(), new.clone(), me.clone(), all.clone()]
+    s.expire(both, 60_000, 60_999)
+    s.sync(both.clone(), 1, 60_999)
+    assert s.take_jobs().len() == 0
+    // The list of all repositories is good for five minutes.
+    s.expire(both, 60_000, 61_000)
+    s.sync(both.clone(), 1, 61_000)
+    assert keys(s.take_jobs()) == [old.key(), me.key()] && s.holds(old.key())
+    // While it is on its way, nobody asks a second time.
+    s.expire(both, 60_000, 61_001)
+    s.sync(both.clone(), 1, 61_001)
+    assert s.take_jobs().len() == 0
+}
+
+test "another account's views in the background keep nothing" {
+    let s = patch.Store.new()
+    let q = thread_q(1)
+    let shown: Set<str> = Set.new()
+    let _ = shown.insert(q.key())
+    s.hold(move shown, 0)
+    s.reset_for_account_switch(.None, 0)
+    s.sync([q.clone()], 1, 0)
+    s.land(patch.Landed { key: q.key(), result: .Ok(repos_answer()), gen: s.account_gen }, 0)
+    s.sync([], 2, 10)
+    assert s.next_gc_ms() is .Some(_)
+    s.sweep(10 + patch.GC_TIME_MS)
+    assert !s.holds(q.key())
+}
+
+// What depends on the last commit of a pull request, and on what it goes into.
+
+/// Pull request 7 as it is at this commit, into this branch.
+fn proposal(head: str, base: str = "main") -> patch.Answer {
+    let t = make_thread(7, .Open, true, [])
+    if t.pull is .Some(p) { t.pull = .Some(patch.Pull { head_oid: head.clone(), base: base.clone(), ..p.clone() }) }
+    .Thread { thread: t }
+}
+
+fn files_q(owner: str = "a", name: str = "b") -> patch.Query { .PullFiles { repo: patch.RepoId { owner: owner.clone(), name: name.clone() }, number: 7, page: 1 } }
+fn commits_q() -> patch.Query { .PullCommits { repo: repo(), number: 7 } }
+
+/// A store in which the pull request, its files and its commits are loaded, and the questions of its page.
+fn at_proposal() -> (patch.Store, Vec<patch.Query>) {
+    let s = patch.Store.new()
+    let wants: Vec<patch.Query> = [thread_q(7), files_q(), commits_q()]
+    s.sync(wants.clone(), 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(landed(thread_q(7), proposal("aaa")), 1_000)
+    s.land(landed(files_q(), .Files { files: [] }), 1_000)
+    s.land(landed(commits_q(), .Commits { commits: [], more: false }), 1_000)
+    (move s, wants)
+}
+
+/// Has the thread load again like this, and says what is asked for after that.
+fn reloads(mut s: patch.Store, wants: Vec<patch.Query>, move answer: patch.Answer) -> Vec<str> {
+    s.outdate(thread_q(7))
+    s.sync(wants.clone(), 1, 2_000)
+    let _ = s.take_jobs()
+    s.land(landed(thread_q(7), move answer), 2_000)
+    s.sync(wants.clone(), 1, 2_000)
+    keys(s.take_jobs())
+}
+
+test "another last commit, or another base, has the files and the commits load again once" {
+    let (s, wants) = at_proposal()
+    assert reloads(mut s, wants, proposal("aaa")) == []
+    assert reloads(mut s, wants, proposal("bbb")) == [files_q().key(), commits_q().key()]
+    // The same news again takes nothing from what is on its way, nor from what came.
+    assert reloads(mut s, wants, proposal("bbb")) == []
+    s.land(landed(files_q(), .Files { files: [] }), 2_000)
+    s.land(landed(commits_q(), .Commits { commits: [], more: false }), 2_000)
+    // Nor does another view that shows the same ask once more.
+    for epoch in [1u64, 1] { s.sync(wants.clone(), epoch, 2_000); assert keys(s.take_jobs()) == [] && s.look(files_q()) is .Some(_) && s.look(commits_q()) is .Some(_) }
+    let (s, wants) = at_proposal()
+    let asked = reloads(mut s, wants, proposal("aaa", "dev"))
+    assert asked.len() == 2 && asked.contains(files_q().key()) && asked.contains(commits_q().key())
+    // An answer that doesn't say which commit it is at tells nothing new.
+    let (s, wants) = at_proposal()
+    assert reloads(mut s, wants, proposal("")) == [] && reloads(mut s, wants, proposal("aaa")) == []
+}
+
+test "a change to a pull request in the background has its lists load again, and what it was at is still known" {
+    let (s, wants) = at_proposal()
+    s.sync([patch.Query.MyRepos], 2, 1_010)
+    let _ = s.take_jobs()
+    s.land(landed(.MyRepos, repos_answer()), 1_020)
+    let shown: Set<str> = Set.new()
+    for x in wants { let _ = shown.insert(x.key()) }
+    s.hold(move shown, 1_020)
+    s.invalidate_thread(repo(), 7, true)
+    assert keys(s.take_prefetch_jobs(1_030)) == [tickets_q(true).key(), about_q().key()]
+    s.land(landed(tickets_q(true), tickets_answer(2)), 1_040)
+    s.land(landed(about_q(), about(3, 2)), 1_050)
+    s.sweep(1_060)
+    // Its view is back, and hears of another commit.
+    s.sync(wants.clone(), 1, 1_070)
+    assert keys(s.take_jobs()) == [thread_q(7).key()]
+    s.land(landed(thread_q(7), proposal("bbb")), 1_080)
+    s.sync(wants.clone(), 1, 1_090)
+    assert keys(s.take_jobs()) == [files_q().key(), commits_q().key()]
+}
+
+test "a pull request that was loaded ahead, or for an address in another case, tells of other commits too" {
+    let (s, _) = at_proposal()
+    let loud = patch.RepoId { owner: "A", name: "B" }
+    let there = patch.Query.Thread { repo: loud.clone(), number: 7 }
+    s.sync([files_q("A", "B")], 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(landed(files_q("A", "B"), .Files { files: [] }), 1_000)
+    s.prefetch([there.clone()], 2_000)
+    assert keys(s.take_prefetch_jobs(2_000)) == [there.key()]
+    s.land(landed(there, proposal("bbb")), 2_000)
+    for q in [files_q(), files_q("A", "B")] { s.sync([q.clone()], 1, 2_000); assert keys(s.take_jobs()) == [q.key()] }
+}
+
+test "what was known of a pull request goes with its account and its repository" {
+    for is_gone in [true, false] {
+        let (s, wants) = at_proposal()
+        if is_gone { s.forget_repo(patch.RepoId { owner: "A", name: "B" }); s.forget_repo(repo()) } else { s.reset_for_account_switch(.None, 1_500) }
+        s.sync(wants.clone(), 2, 1_500)
+        let _ = s.take_jobs()
+        let gen = s.account_gen
+        s.land(patch.Landed { key: files_q().key(), result: .Ok(.Files { files: [] }), gen }, 1_500)
+        // It is the first that is heard of it, so nothing that came before is from an older commit.
+        s.land(patch.Landed { key: thread_q(7).key(), result: .Ok(proposal("bbb")), gen }, 1_500)
+        s.sync([files_q()], 2, 1_500)
+        assert keys(s.take_jobs()) == []
+    }
+}
+
+test "what its checks came to has a pull request asked for once, until there is another commit" {
+    let (s, wants) = at_proposal()
+    assert s.settle_checks(repo(), 7, "done") && !s.settle_checks(patch.RepoId { owner: "A", name: "B" }, 7, "done") && s.settle_checks(repo(), 7, "done again") && !s.settle_checks(repo(), 7, "done")
+    let _ = reloads(mut s, wants, proposal("bbb"))
+    assert s.settle_checks(repo(), 7, "done")
+}
+
+fn checks_q() -> patch.Query { .PullChecks { repo: repo(), number: 7 } }
+
+test "what was asked ahead of time for an older commit, or for another base, never counts for the new one" {
+    let more = patch.Query.MoreChecks { repo: repo(), number: 7, sha: "aaa", after: "x" }
+    for q in [files_q(), files_q("A", "B"), checks_q(), commits_q(), more] {
+        for base in ["main", "dev"] {
+            let s = patch.Store.new()
+            let wants: Vec<patch.Query> = [thread_q(7)]
+            s.sync(wants.clone(), 1, 1_000)
+            let _ = s.take_jobs()
+            s.land(landed(thread_q(7), proposal("aaa")), 1_000)
+            s.prefetch([q.clone()], 1_000)
+            assert keys(s.take_prefetch_jobs(1_000)) == [q.key()]
+            let _ = reloads(mut s, wants, proposal(if base == "dev" { "aaa" } else { "bbb" }, base))
+            assert s.is_prefetching(q.key())
+            let old: patch.Answer = if q is .PullFiles { .. } { .Files { files: [] } } else if q is .PullCommits { .. } { .Commits { commits: [], more: false } } else { .Checks { checks: [] } }
+            s.land(kept(q, old, "old.bin"), 2_000)
+            assert s.look(q) is .None && s.take_disk_saves().len() == 0 && s.take_disk_delete_files() == ["old.bin"] && s.prefetch_flying == 0
+            s.sync([q.clone()], 1, 2_000)
+            assert keys(s.take_jobs()) == [q.key()]
+        }
+    }
+}
+
+test "a view that takes over what was asked ahead for an older commit asks again" {
+    let s = patch.Store.new()
+    let wants: Vec<patch.Query> = [thread_q(7)]
+    s.sync(wants.clone(), 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(landed(thread_q(7), proposal("aaa")), 1_000)
+    s.prefetch([files_q()], 1_000)
+    let _ = s.take_prefetch_jobs(1_000)
+    let _ = reloads(mut s, wants, proposal("bbb"))
+    s.sync([files_q()], 1, 2_000)
+    assert keys(s.take_jobs()) == []
+    s.land(landed(files_q(), .Files { files: [] }), 2_000)
+    assert s.look(files_q()) is .None
+    s.sync([files_q()], 1, 2_000)
+    assert keys(s.take_jobs()) == [files_q().key()]
+}
+
+test "what a pull request was at is forgotten once nothing of it is left" {
+    // `settle_checks` tells, as it is true only for what isn't known.
+    let late = 2_000 + patch.GC_TIME_MS
+    let (s, _) = at_proposal()
+    assert s.settle_checks(repo(), 7, "done")
+    s.sync([], 2, 2_000)
+    s.sweep(late - 1)
+    assert !s.settle_checks(repo(), 7, "done")
+    s.sweep(late)
+    assert !s.holds(thread_q(7).key()) && s.settle_checks(repo(), 7, "done")
+    // While some view shows it, it stays, however long that is.
+    let (s, _) = at_proposal()
+    assert s.settle_checks(repo(), 7, "done")
+    s.sweep(late * 3)
+    assert !s.settle_checks(repo(), 7, "done")
+    // What makes room for others goes with all of it.
+    s.sync([], 2, 2_000)
+    for i in 0..300u64 { prefetched(mut s, thread_q(100 + i), 2_000) }
+    assert !s.holds(thread_q(7).key()) && !s.holds(files_q().key()) && s.settle_checks(repo(), 7, "done")
+    // So does what is gone, and nothing of another repository.
+    let (s, wants) = at_proposal()
+    let there = patch.Query.Thread { repo: repo("c"), number: 7 }
+    wants.push(there.clone())
+    s.sync(wants, 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(landed(there, proposal("ccc")), 1_000)
+    assert s.settle_checks(repo(), 7, "done") && s.settle_checks(repo("c"), 7, "done")
+    s.forget_repo(repo())
+    s.sweep(1_500)
+    assert s.settle_checks(repo(), 7, "done") && !s.settle_checks(repo("c"), 7, "done")
+}
+
+test "the files of a pull request whose thread made room still load again after another commit" {
+    let (s, wants) = at_proposal()
+    // The thread is left first, and goes first.
+    s.sync([files_q()], 2, 2_000)
+    let _ = s.take_jobs()
+    s.land(landed(files_q(), .Files { files: [] }), 2_000)
+    s.sweep(2_000 + patch.GC_TIME_MS)
+    assert !s.holds(thread_q(7).key()) && s.holds(files_q().key())
+    s.sync(wants.clone(), 2, 2_000 + patch.GC_TIME_MS)
+    let _ = s.take_jobs()
+    s.land(landed(thread_q(7), proposal("bbb")), 2_000 + patch.GC_TIME_MS)
+    s.sync([files_q()], 2, 2_000 + patch.GC_TIME_MS)
+    assert keys(s.take_jobs()) == [files_q().key()]
+}

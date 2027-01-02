@@ -26,7 +26,10 @@
 ///
 /// With the cache disabled (`set_cache_disabled`) an answer lasts only for as long as the view uses it:
 /// every new `epoch` asks GitHub again, and so does a menu that opens again. Nothing is read from disk,
-/// written there, or prefetched. `is_kept` has the few answers that outlast their use.
+/// written there, or prefetched. The function `is_kept` has the few answers that outlast their use.
+///
+/// Several views can share the store, as the window's tabs do. The one in front is the active view. What the others show
+/// is held for them (`hold`): it stays in memory until they are back in front, and they ask for it anew then if that is due.
 namespace patch
 
 /// How long an unused cached entry stays cached before garbage collection (24 hours).
@@ -99,15 +102,23 @@ pub struct Store {
     priv pending_comments: Map<str, Vec<Comment>>
     /// Whether nothing that was loaded before counts. Changed by `set_cache_disabled`.
     pub cache_disabled: bool
-    /// The visit epoch of the last `sync` or `refresh`.
+    /// What views in the background show: see `hold`.
+    priv held: Set<str>
+    /// The latest visit any view has asked for, so that what is asked for now counts for all of them.
     priv epoch: u64
     /// Counts the questions sent and the answers filed, to tell which of two came first.
     priv clock: u64
     /// When each question that is out was sent, by `clock`.
     priv sent: Map<str, u64>
-    /// Counts how often an answer to one question changed what the view has of another one, or has that load again.
+    /// Counts how often an answer to one question changed what some view has of another one, or has that load again.
     pub touched: u64
+    /// What the answers that depend on a pull request were last asked for, by `tip_key`: see `follow_pull`.
+    priv tips: Map<str, Tip>
 }
+
+/// The last commit of a pull request, and the branch that it goes into. `settled` is all that its checks had come to at
+/// that commit when the thread was asked for again after them.
+priv struct Tip { head: str, base: str, settled: Vec<str> = [] }
 
 /// Monotonic deadlines for an unhydrated disk cache entry (avoids `u64` underflow across reboots).
 @derive(Copy)
@@ -203,9 +214,32 @@ pub fn Store.new() -> Store {
         inflight: Map.new(), retrying: Map.new(), jobs: [], turn: 0, flying: 0,
         prefetch_queue: [], renewals: [], prefetch_inflight: Set.new(), prefetch_stale: Set.new(), prefetch_failed: Map.new(), prefetch_paused_until_ms: 0, prefetch_flying: 0,
         account_gen: 0, disk: Map.new(), hydrated: Set.new(), seeded: Set.new(), disk_loads: [], disk_saves: [], disk_deletes: [], disk_delete_files: [],
-        pending_comments: Map.new(), cache_disabled: false, epoch: 0, clock: 0, sent: Map.new(), touched: 0,
+        pending_comments: Map.new(), cache_disabled: false, held: Set.new(), epoch: 0, clock: 0, sent: Map.new(), touched: 0, tips: Map.new(),
     }
 }
+
+/// Keeps the answers to these for views that are in the background and show them again later. They are
+/// asked for no more than anything else that nobody looks at, but they don't expire, they are the last to
+/// make room, and one that is out of date stays to be shown until the next `sync` has a newer one.
+pub fn Store.hold(mut s: Store, move keys: Set<str>, now_ms: u64) {
+    let gone: Vec<str> = []
+    s.held.for_each { key => if !keys.contains(key) && !s.active.contains(key) { gone.push(key.clone()) } }
+    // From here on they count as unused.
+    for key in move gone { if s.asked.lookup(key) is .Some(a) { s.asked.insert(key, Asked { unused_since: .Some(now_ms), ..a }) } }
+    s.held = move keys
+}
+
+/// Whether some view shows this answer, now or once it is back in front.
+priv fn Store.is_kept(s: Store, key: str) -> bool { s.active.contains(key) || s.held.contains(key) }
+
+/// How an answer is noted that some view shows and that is out of date.
+priv fn Store.outdated(s: Store, key: str, a: Asked, now_ms: Option<u64> = .None) -> Asked {
+    let since: Option<u64> = if a.unused_since is .Some(t) { .Some(t) } else { now_ms }
+    a.outdated(if s.active.contains(key) { .None } else { since })
+}
+
+/// The later of a visit and the last one there was.
+priv fn Store.visit(mut s: Store, epoch: u64) -> u64 { s.epoch = std.num.max(s.epoch, epoch); s.epoch }
 
 /// Seeds the store's pure disk index from `(key, wall_ms)` metadata read on startup.
 /// Converts wall-clock age into monotonic deadlines so small uptimes never underflow `u64`.
@@ -272,7 +306,7 @@ pub fn Store.set_cache_disabled(mut s: Store, disabled: bool) {
     }
     let waiting = s.waiting_lists(s.active)
     let unused: Vec<str> = []
-    s.asked.for_each { key, a => if !s.active.contains(key) && !s.retrying.contains(key) && !is_kept(key, a, waiting, s.epoch) { unused.push(key.clone()) } }
+    s.asked.for_each { key, a => if !s.is_kept(key) && !s.retrying.contains(key) && !is_kept(key, a, waiting, s.epoch) { unused.push(key.clone()) } }
     for key in unused { s.forget(key) }
 }
 
@@ -301,7 +335,7 @@ priv fn Store.drop_unused(mut s: Store, next: Set<str>, epoch: u64) {
     let found: Vec<str> = []
     s.asked.for_each { key, a =>
         if !next.contains(key) { return }
-        if !s.active.contains(key) && !is_kept(key, a, waiting, epoch) { old.push(key.clone()) }
+        if !s.is_kept(key) && !is_kept(key, a, waiting, epoch) { old.push(key.clone()) }
         if a.awaited { found.push(key.clone()) }
     }
     for key in found { if s.asked.lookup(key) is .Some(a) { s.asked.insert(key.clone(), Asked { awaited: false, ..a }) } }
@@ -309,7 +343,7 @@ priv fn Store.drop_unused(mut s: Store, next: Set<str>, epoch: u64) {
     // Only now is it known what `next` has to wait for.
     let waiting = s.waiting_lists(next)
     let left: Vec<str> = []
-    s.asked.for_each { key, a => if !next.contains(key) && !is_kept(key, a, waiting, epoch) { left.push(key.clone()) } }
+    s.asked.for_each { key, a => if !next.contains(key) && !s.held.contains(key) && !is_kept(key, a, waiting, epoch) { left.push(key.clone()) } }
     for key in left { s.forget(key) }
 }
 
@@ -375,6 +409,8 @@ pub fn Store.hydrate(mut s: Store, q: Query, move answer: Answer, epoch: u64, no
     let _ = s.hydrated.insert(key.clone())
     let _ = s.seeded.remove(key)
     s.answers.insert(key.clone(), move answer)
+    // What is on disk may be older than what GitHub has said since, and then it is no news.
+    if thread_of_key(key) is .Some((repo, number)) && !s.tips.contains(tip_key(repo, number)) { s.follow_pull(repo, number) }
     s.agree(key, 0, false)
     s.make_room()
     true
@@ -422,6 +458,9 @@ pub fn Store.reset_for_account_switch(mut s: Store, keep_me: Option<Answer>, now
     s.disk_deletes.clear()
     s.disk_delete_files.clear()
     s.pending_comments.clear()
+    s.tips.clear()
+    // Views in the background show nothing of the old account either.
+    s.held.clear()
     if keep_me is .Some(me_ans) {
         let is_active = s.active.contains("me")
         let unused_since: Option<u64> = if is_active { .None } else { .Some(now_ms) }
@@ -442,7 +481,7 @@ pub fn Store.has_disk(s: Store, key: str, now_ms: u64) -> bool {
 /// Whether `key` has any unexpired cached answer, either in memory or on disk.
 pub fn Store.has_cached(s: Store, key: str, now_ms: u64) -> bool {
     if s.answers.contains(key) {
-        if s.asked.lookup(key) is .Some(a) && !a.loading && !s.active.contains(key) {
+        if s.asked.lookup(key) is .Some(a) && !a.loading && !s.is_kept(key) {
             if a.unused_since is .Some(since) && now_ms >= since + GC_TIME_MS { return false }
         }
         return true
@@ -485,6 +524,8 @@ priv fn Store.unqueue(mut s: Store, key: str) {
 pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
     s.sweep(now_ms)
     s.turn += 1
+    // An answer that is asked for now is as new as can be, also for a view that was opened later.
+    let latest = s.visit(epoch)
     let next_active: Set<str> = Set.new()
     let unique: Vec<(str, Query)> = []
     for q in move qs {
@@ -495,7 +536,7 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
     let dropped: Vec<str> = []
     s.active.for_each { key => if !next_active.contains(key) { dropped.push(key.clone()) } }
     for key in dropped {
-        let _ = s.retrying.remove(key)
+        let was_retrying = s.retrying.remove(key) is .Some(_)
         if s.asked.lookup(key) is .Some(a) {
             if !a.loading && !s.answers.contains(key) {
                 let _ = s.errors.remove(key)
@@ -505,12 +546,12 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
                 // A speculative job log discovered to be live must not land later as a terminal 404
                 // if the job finishes before the old request returns.
                 let stale = a.stale || (a.loading && !s.answers.contains(key) && key.starts_with("log "))
-                s.asked.insert(key.clone(), Asked { stale, unused_since: since, retries: 0, ..a })
+                // A refresh that was still to be tried again is owed to whoever comes back, also in the same visit.
+                s.asked.insert(key.clone(), Asked { stale, unused_since: since, retries: 0, invalidated: a.invalidated || was_retrying, ..a })
             }
         }
     }
     if s.cache_disabled { s.drop_unused(next_active, epoch) }
-    s.epoch = epoch
     s.active = move next_active
     for item in move unique {
         let (key, q) = move item
@@ -518,14 +559,14 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
         let in_retry = s.retrying.contains(key)
         if (old is .Some(a) && a.loading) || in_retry {
             let base = old ?? Asked { loading: false, used: s.turn }
-            s.asked.insert(key, Asked { used: s.turn, validated_epoch: epoch, unused_since: .None, ..base })
+            s.asked.insert(key, Asked { used: s.turn, validated_epoch: std.num.max(base.validated_epoch, epoch), unused_since: .None, ..base })
             continue
         }
         // A prefetch that is out is newer than anything cached, so there is nothing to compare.
         if old is .Some(a) && !a.invalidated && !s.prefetch_inflight.contains(key) {
             let stale_ms = q.stale_time_ms()
             if !s.cache_disabled && s.answers.contains(key) && stale_ms > 0 && now_ms < a.fresh_until_ms {
-                s.asked.insert(key, Asked { used: s.turn, validated_epoch: epoch, unused_since: .None, ..a })
+                s.asked.insert(key, Asked { used: s.turn, validated_epoch: std.num.max(a.validated_epoch, epoch), unused_since: .None, ..a })
                 continue
             }
             if a.validated_epoch >= epoch {
@@ -542,9 +583,22 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
             }
         }
         let _ = s.errors.remove(key)
-        s.start(key, move q, Asked.again(old, s.turn, epoch))
+        s.start(key, move q, Asked.again(old, s.turn, latest))
     }
     s.make_room()
+}
+
+/// Has the next `sync` ask again for those of `qs` whose answers are `age_ms` old or older, whatever visit
+/// they were asked for in. An answer that came in since stays, whichever view asked for it, and so does one
+/// that is fresh for longer than that.
+pub fn Store.expire(mut s: Store, qs: Vec<Query>, age_ms: u64, now_ms: u64) {
+    for q in qs {
+        let key = q.key()
+        let .Some(a) = s.asked.lookup(key) else { continue }
+        if a.loading || !s.answers.contains(key) || s.retrying.contains(key) { continue }
+        if now_ms < a.fresh_until_ms || now_ms < a.fetched_at_ms + age_ms { continue }
+        s.asked.insert(key, Asked { invalidated: true, ..a })
+    }
 }
 
 /// Forces immediate re-fetch of `qs` (ignoring `staleTime`, cancelling any backoff wait, and
@@ -554,7 +608,7 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
 pub fn Store.refresh(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
     let _ = now_ms
     s.turn += 1
-    s.epoch = epoch
+    let latest = s.visit(epoch)
     let seen: Set<str> = Set.new()
     for q in move qs {
         let key = q.key()
@@ -566,19 +620,20 @@ pub fn Store.refresh(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64)
         if s.cache_disabled && !(q is .Me) && !s.is_seeded(q) { s.unload(key) }
         let old = s.asked.lookup(key)
         if old is .Some(a) && a.loading {
-            s.asked.insert(key, Asked { used: s.turn, validated_epoch: epoch, unused_since: .None, retries: 0, awaited, ..a })
+            s.asked.insert(key, Asked { used: s.turn, validated_epoch: latest, unused_since: .None, retries: 0, awaited, ..a })
             continue
         }
         let _ = s.errors.remove(key)
-        s.start(key, move q, Asked { awaited, ..Asked.again(old, s.turn, epoch) })
+        s.start(key, move q, Asked { awaited, ..Asked.again(old, s.turn, latest) })
     }
     if !s.cache_disabled { return }
     let rest: Vec<(str, Asked)> = []
-    s.asked.for_each { key, a => if key != "me" && !seen.contains(key) { rest.push((key.clone(), a)) } }
+    // What a view in the background shows isn't what is refreshed here.
+    s.asked.for_each { key, a => if key != "me" && !seen.contains(key) && !s.held.contains(key) { rest.push((key.clone(), a)) } }
     for item in move rest {
         let (key, a) = move item
         // What the last refresh asked for is as new as this one needs. Anything else on its way is from before it.
-        if a.loading && a.awaited { s.asked.insert(key.clone(), Asked { validated_epoch: epoch, ..a }) }
+        if a.loading && a.awaited { s.asked.insert(key.clone(), Asked { validated_epoch: latest, ..a }) }
         else if a.loading { s.asked.insert(key.clone(), Asked { stale: true, ..a }) }
         let _ = s.retrying.remove(key)
         s.forget(key)
@@ -756,6 +811,7 @@ priv fn Store.land_prefetch(mut s: Store, move l: Landed, now_ms: u64) {
             s.reconcile_pending(key, answer)
             s.asked.insert(key.clone(), Asked { loading: false, used: s.turn, fetched_at_ms: now_ms, fresh_until_ms, validated_epoch: s.epoch, unused_since: .Some(now_ms), on_disk, landed: s.clock })
             s.answers.insert(key.clone(), move answer)
+            if thread_of_key(key) is .Some((repo, number)) { s.follow_pull(repo, number) }
             s.agree(key, sent, false)
             s.make_room()
         }
@@ -806,11 +862,9 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
         // Invalidated while in-flight: discard so the next `sync` asks again, and delete only this staged file.
         let _ = s.retrying.remove(key)
         if move disk is .Some(saved) { s.disk_delete_files.push(move saved.file) }
-        let is_active = s.active.contains(key)
         // A list that the person left while it loaded still shows once they come back.
-        if s.answers.contains(key) && (is_active || key.starts_with("tickets") && !s.cache_disabled) {
-            let unused_since: Option<u64> = if is_active { .None } else { .Some(a.unused_since ?? now_ms) }
-            s.asked.insert(key, a.outdated(unused_since))
+        if s.answers.contains(key) && (s.is_kept(key) || key.starts_with("tickets") && !s.cache_disabled) {
+            s.asked.insert(key.clone(), s.outdated(key, a, .Some(now_ms)))
         } else {
             let _ = s.answers.remove(key)
             let _ = s.errors.remove(key)
@@ -821,7 +875,7 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
         return
     }
     let is_active = s.active.contains(key)
-    if s.cache_disabled && !is_active && !(old is .Some(a) && is_kept(key, a, s.waiting_lists(s.active), s.epoch)) {
+    if s.cache_disabled && !s.is_kept(key) && !(old is .Some(a) && is_kept(key, a, s.waiting_lists(s.active), s.epoch)) {
         // For a page that the person has left, or a menu that has closed.
         if old is .Some(a) { s.asked.insert(key.clone(), Asked { loading: false, ..a }) }
         s.forget(key)
@@ -858,6 +912,7 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
             s.reconcile_pending(key, answer)
             s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: now_ms, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk, awaited, landed: s.clock })
             s.answers.insert(key.clone(), move answer)
+            if thread_of_key(key) is .Some((repo, number)) { s.follow_pull(repo, number) }
             s.agree(key, sent, settling)
             s.make_room()
         }
@@ -870,6 +925,8 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
                 return
             }
             let _ = s.retrying.remove(key)
+            // Nobody looks, so nothing is tried again now. The next view that shows it asks anew.
+            let is_owed = !is_active && why.is_transient()
             if !is_active && !s.answers.contains(key) {
                 let _ = s.errors.remove(key)
                 let _ = s.asked.remove(key)
@@ -878,7 +935,7 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
             let denied = why is .NotFound | .Refused { .. } | .MissingScope { .. } | .SignedOut
             if denied && s.answers.contains(key) { let _ = s.hydrated.insert(key.clone()) }
             let fresh_until_ms: u64 = if denied { 0 } else { prev_fresh }
-            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk: prev_on_disk, landed: prev_landed })
+            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: is_owed, fetched_at_ms: prev_fetched, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk: prev_on_disk, landed: prev_landed })
             s.errors.insert(key, move why)
             s.make_room()
         }
@@ -900,7 +957,7 @@ pub fn Store.tick(mut s: Store, now_ms: u64) {
                 let _ = s.errors.remove(key)
                 let _ = s.asked.remove(key)
             } else {
-                s.asked.insert(key.clone(), Asked { retries: 0, ..a })
+                s.asked.insert(key.clone(), Asked { retries: 0, invalidated: true, ..a })
             }
         }
     }
@@ -912,13 +969,13 @@ pub fn Store.tick(mut s: Store, now_ms: u64) {
     }
 }
 
-/// Evicts cached entries that have been unused by the active view for at least `GC_TIME_MS`,
+/// Evicts cached entries that have been unused by every view for at least `GC_TIME_MS`,
 /// and expires unhydrated disk entries past their monotonic expiration deadline.
 pub fn Store.sweep(mut s: Store, now_ms: u64) {
     s.prefetch_failed.retain { _, until => now_ms < until }
     let expired: Vec<(str, bool)> = []
     s.asked.for_each { key, a =>
-        if !a.loading && !s.active.contains(key) && !s.retrying.contains(key) {
+        if !a.loading && !s.is_kept(key) && !s.retrying.contains(key) {
             if a.unused_since is .Some(since) && now_ms >= since + GC_TIME_MS {
                 expired.push((key.clone(), a.on_disk))
             }
@@ -946,6 +1003,7 @@ pub fn Store.sweep(mut s: Store, now_ms: u64) {
         s.disk_deletes.push(key.clone())
     }
     s.disk_loads = [q.clone() for q in s.disk_loads if s.has_disk(q.key(), now_ms)]
+    s.drop_tips()
 }
 
 /// Earliest monotonic timestamp at which a pending retry is due, if any.
@@ -964,7 +1022,7 @@ pub fn Store.next_retry_ms(s: Store) -> Option<u64> {
 pub fn Store.next_gc_ms(s: Store) -> Option<u64> {
     let best: Option<u64> = .None
     s.asked.for_each { key, a =>
-        if !a.loading && !s.active.contains(key) && !s.retrying.contains(key) {
+        if !a.loading && !s.is_kept(key) && !s.retrying.contains(key) {
             if a.unused_since is .Some(since) {
                 let due = since + GC_TIME_MS
                 best = match best {
@@ -1052,8 +1110,8 @@ pub fn Store.invalidate_thread(mut s: Store, repo: RepoId, number: u64, state_ch
         if o.1.on_disk { s.disk_deletes.push(o.0.clone()) }
         if o.1.loading {
             s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..o.1 })
-        } else if s.active.contains(o.0) && s.answers.contains(o.0) {
-            s.asked.insert(o.0.clone(), o.1.outdated(.None))
+        } else if s.is_kept(o.0) && s.answers.contains(o.0) {
+            s.asked.insert(o.0.clone(), s.outdated(o.0, o.1))
         } else {
             let _ = s.answers.remove(o.0)
             let _ = s.errors.remove(o.0)
@@ -1571,6 +1629,7 @@ pub fn Store.apply_viewed(mut s: Store, repo: RepoId, number: u64, path: str, vi
     let q = Query.PullViewed { repo: repo.clone(), number }
     let key = q.key()
     if s.asked.lookup(key) is .Some(a) && a.loading { s.outdate(q) }
+    if s.prefetch_inflight.contains(key) { let _ = s.prefetch_stale.insert(key.clone()) }
     // What is on the disk, or about to be, says otherwise.
     s.cancel_disk_saves_if { k => k == key }
     if s.disk.remove(key) is .Some(_) { s.disk_deletes.push(key.clone()) }
@@ -1583,7 +1642,7 @@ pub fn Store.apply_viewed(mut s: Store, repo: RepoId, number: u64, path: str, vi
 }
 
 /// Has an answer load again with the next `sync`. What is there stays until then, and an answer that is on its way was
-/// asked for too early to count.
+/// asked for too early to count, also one that was asked for ahead of time.
 pub fn Store.outdate(mut s: Store, q: Query) { s.outdate_key(q.key()) }
 
 /// The same with every list of a repository's branches and tags, whatever was looked for in it: it has another one now.
@@ -1606,17 +1665,102 @@ priv fn refs_head(repo: RepoId) -> str { "refs ${repo.slug()} " }
 /// The same with what else is known of a pull request that only its answers lead to: the checks after the first, and the
 /// stacks it is or was in.
 pub fn Store.outdate_later(mut s: Store, repo: RepoId, number: u64) {
-    let keys: Vec<str> = []
-    s.asked.for_each { key, _ => if key.starts_with(more_checks_head(repo, number)) || key.starts_with("stack ${repo.slug()} $number ") { keys.push(key.clone()) } }
-    s.disk.for_each { key, _ => if (key.starts_with(more_checks_head(repo, number)) || key.starts_with("stack ${repo.slug()} $number ")) && !keys.contains(key) { keys.push(key.clone()) } }
-    for key in keys { s.outdate_key(key) }
+    for head in [more_checks_head(repo, number), "stack ${repo.slug()} $number "] { s.outdate_all(head) }
 }
 
 /// What the keys of all `Query.MoreChecks` of a pull request start with.
 priv fn more_checks_head(repo: RepoId, number: u64) -> str { "more-checks ${repo.slug()} $number " }
 
+/// Asks again for what depends on the last commit of a pull request, or on the branch that it goes into, when the thread
+/// has another one than it had the last time. That is once for each change, however many views have the thread open and
+/// whatever each of them last saw: what was asked for since is as new as the change.
+pub fn Store.follow_pull(mut s: Store, repo: RepoId, number: u64) {
+    let .Some(t) = s.thread(repo, number) else { return }
+    let .Some(p) = t.pull else { return }
+    if p.head_oid.is_empty() && p.base.is_empty() { return }
+    let key = tip_key(repo, number)
+    let was = s.tips.lookup(key)
+    let now = Tip { head: p.head_oid.clone(), base: p.base.clone() }
+    let .Some(old) = was else { s.tips.insert(key, now); return }
+    // What it doesn't say hasn't changed.
+    if now.head.is_empty() { now.head = old.head.clone() }
+    if now.base.is_empty() { now.base = old.base.clone() }
+    let (moved, rebased) = (!old.head.is_empty() && now.head != old.head, !old.base.is_empty() && now.base != old.base)
+    if !moved { now.settled = old.settled.clone() }
+    s.tips.insert(key, now)
+    if !moved && !rebased { return }
+    // An address may write the repository in another case, and its answers are kept apart.
+    for r in s.spellings(repo) {
+        for page in 1..=MAX_FILE_PAGES { s.outdate(.PullFiles { repo: r.clone(), number, page }) }
+        s.outdate(.PullChecks { repo: r.clone(), number })
+        s.outdate(.PullViewed { repo: r.clone(), number })
+        s.outdate(.PullCommits { repo: r.clone(), number })
+        if rebased { s.outdate(.ReviewThreads { repo: r.clone(), number }) }
+        s.outdate_later(r, number)
+    }
+}
+
+/// Notes what the checks of a pull request came to, as the thread is about to be asked for again after that. False when it
+/// was already, for whichever view.
+pub fn Store.settle_checks(mut s: Store, repo: RepoId, number: u64, seen: str) -> bool {
+    let key = tip_key(repo, number)
+    let t = s.tips.lookup(key) ?? Tip { head: "", base: "" }
+    if t.settled.contains(seen) { return false }
+    t.settled.push(seen.clone())
+    s.tips.insert(key, t)
+    true
+}
+
+/// The same for every way to write the repository.
+priv fn tip_key(repo: RepoId, number: u64) -> str { "${std.text.ascii_lower_str(repo.slug())} $number" }
+
+/// Whether a key is of a pull request's thread, or of something that `follow_pull` has load again, and if so its `tip_key`.
+priv fn tip_of_key(key: str) -> Option<str> {
+    if !["thread ", "files", "checks ", "more-checks ", "pull-viewed ", "pull-commits ", "review-threads ", "stack "].any({ x => key.starts_with(x) }) { return .None }
+    let p = key.split(" ")
+    if p.len() < 3 { return .None }
+    .Some("${std.text.ascii_lower_str(p[1])} ${p[2]}")
+}
+
+/// Forgets what pull requests were at of which nothing is left that could be from before that, nor is on its way. The
+/// next answer is the first that is heard of such a one.
+priv fn Store.drop_tips(mut s: Store) {
+    if s.tips.len() == 0 { return }
+    let known: Set<str> = Set.new()
+    s.asked.for_each { key, _ => if tip_of_key(key) is .Some(t) { let _ = known.insert(t) } }
+    for key in s.prefetch_inflight.items_view() { if tip_of_key(key) is .Some(t) { let _ = known.insert(t) } }
+    s.tips.retain { key, _ => known.contains(key) }
+}
+
+/// The thread that a key is of.
+priv fn thread_of_key(key: str) -> Option<(RepoId, u64)> {
+    let p = key.split(" ")
+    if p.len() != 3 || p[0] != "thread" { return .None }
+    let .Some(repo) = RepoId.parse(p[1]) else { return .None }
+    let number = std.num.parse_u64(p[2]) ?? return .None
+    .Some((repo, number))
+}
+
+priv fn note_spelling(mut found: Vec<str>, key: str, slug: str) {
+    let p = key.split(" ")
+    if p.len() > 1 && is_same_key(p[1], slug) && !found.contains(p[1]) { found.push(p[1].clone()) }
+}
+
+/// A repository as the questions about it write it.
+priv fn Store.spellings(s: Store, repo: RepoId) -> Vec<RepoId> {
+    let slug = repo.slug()
+    let found: Vec<str> = [slug.clone()]
+    s.asked.for_each { key, _ => note_spelling(mut found, key, slug) }
+    s.disk.for_each { key, _ => note_spelling(mut found, key, slug) }
+    for key in s.prefetch_inflight.items_view() { note_spelling(mut found, key, slug) }
+    let out: Vec<RepoId> = []
+    for x in found { if RepoId.parse(x) is .Some(r) { out.push(r) } }
+    out
+}
+
 fn Store.outdate_key(mut s: Store, key: str) {
     s.cancel_disk_saves_if { k => k == key }
+    if s.prefetch_inflight.contains(key) { let _ = s.prefetch_stale.insert(key.clone()) }
     let had_disk = s.disk.remove(key) is .Some(_)
     if had_disk { s.disk_deletes.push(key.clone()) }
     let .Some(a) = s.asked.lookup(key) else { return }
@@ -1697,8 +1841,7 @@ pub fn Store.invalidate_notifications(mut s: Store) {
         if o.1.loading {
             s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..o.1 })
         } else if s.answers.contains(o.0) {
-            let unused_since: Option<u64> = if s.active.contains(o.0) { .None } else { o.1.unused_since }
-            s.asked.insert(o.0.clone(), o.1.outdated(unused_since))
+            s.asked.insert(o.0.clone(), s.outdated(o.0, o.1))
         } else {
             let _ = s.errors.remove(o.0)
             let _ = s.asked.remove(o.0)
@@ -2007,8 +2150,8 @@ priv fn Store.drop_tickets(mut s: Store, repo: RepoId, pulls: Option<bool>, drop
         if (drop_repo && is_same_key(o.0, about)) || is_same_key(o.0, refs_key) {
             if o.1.loading {
                 s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..o.1 })
-            } else if s.active.contains(o.0) && s.answers.contains(o.0) {
-                s.asked.insert(o.0.clone(), o.1.outdated(.None))
+            } else if s.is_kept(o.0) && s.answers.contains(o.0) {
+                s.asked.insert(o.0.clone(), s.outdated(o.0, o.1))
             } else {
                 let _ = s.answers.remove(o.0)
                 let _ = s.errors.remove(o.0)
@@ -2017,10 +2160,10 @@ priv fn Store.drop_tickets(mut s: Store, repo: RepoId, pulls: Option<bool>, drop
             }
             continue
         }
-        // What a list had stays to show until the next `sync` that wants it has it anew. One that nobody looks at goes
-        // when it would have anyway.
+        // What a list had stays to show until the next `sync` that wants it has it anew. One that no view shows goes when
+        // it would have anyway.
         let is_active = s.active.contains(o.0)
-        let is_kept = s.answers.contains(o.0) && (is_active || !s.cache_disabled)
+        let is_kept = s.answers.contains(o.0) && (s.is_kept(o.0) || !s.cache_disabled)
         let _ = s.errors.remove(o.0)
         if !is_kept {
             let _ = s.answers.remove(o.0)
@@ -2148,7 +2291,7 @@ priv fn Store.set_open_count(mut s: Store, key: str, pulls: bool, count: u64) {
         other => move other
     }
     s.answers.insert(key.clone(), move next)
-    if s.active.contains(key) { s.touched += 1 }
+    if s.is_kept(key) { s.touched += 1 }
     s.cancel_disk_save(key)
     if s.asked.lookup(key) is .Some(a) && a.on_disk {
         s.disk_deletes.push(key.clone())
@@ -2163,7 +2306,7 @@ priv fn Store.ask_list_again(mut s: Store, key: str) {
     let .Some(a) = s.asked.lookup(key) else { return }
     if a.loading || a.invalidated { return }
     s.asked.insert(key.clone(), Asked { invalidated: true, settling: true, ..a })
-    if s.active.contains(key) { s.touched += 1 }
+    if s.is_kept(key) { s.touched += 1 }
 }
 
 /// Whether a key is that of a list in the repository `slug` that has issues or pull requests in it, by `pulls`. `.None` is either.
@@ -2244,10 +2387,12 @@ priv fn Store.prune_pending_events(mut s: Store, pkey: str, events: Vec<Event>) 
 
 priv fn Store.make_room(mut s: Store) {
     if s.asked.len() <= ROOM { return }
+    // What a view in the background shows goes last.
+    let held_from = s.turn + 1
     let old: Vec<(u64, str)> = []
     s.asked.for_each { key, a =>
         if !a.loading && !s.active.contains(key) && !s.retrying.contains(key) {
-            old.push((a.used, key.clone()))
+            old.push((if s.held.contains(key) { held_from + a.used } else { a.used }, key.clone()))
         }
     }
     old.sort_by { a, b => a.0.cmp(b.0) }
@@ -2255,6 +2400,7 @@ priv fn Store.make_room(mut s: Store) {
         if s.asked.len() <= ROOM * 3 / 4 { break }
         s.forget(o.1)
     }
+    s.drop_tips()
 }
 
 pub fn Store.look(s: Store, q: Query) -> Option<view Answer> { s.answers.get_view(q.key()) }
@@ -2291,6 +2437,8 @@ pub fn Store.distrust(mut s: Store, q: Query) {
 /// Forgets all that is known of a repository under this name: it has another one now, or is gone.
 pub fn Store.forget_repo(mut s: Store, repo: RepoId) {
     let slug = repo.slug()
+    let low = "${std.text.ascii_lower_str(slug)} "
+    s.tips.retain { key, _ => !key.starts_with(low) }
     // What no worker has taken yet isn't asked at all.
     for q in s.jobs {
         let key = q.key()
@@ -2348,8 +2496,8 @@ pub fn Store.invalidate_profile(mut s: Store, login: str) {
         if a.on_disk { s.disk_deletes.push(key.clone()) }
         if a.loading {
             s.asked.insert(key, Asked { stale: true, invalidated: true, on_disk: false, ..a })
-        } else if s.active.contains(key) && s.answers.contains(key) {
-            s.asked.insert(key, a.outdated(.None))
+        } else if s.is_kept(key) && s.answers.contains(key) {
+            s.asked.insert(key.clone(), s.outdated(key, a))
         } else {
             let _ = s.answers.remove(key)
             let _ = s.errors.remove(key)

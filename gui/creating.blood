@@ -8,6 +8,10 @@ pub struct PendingCreate {
     pub id: u64
     /// The errand whose answer it waits for.
     pub errand: u64
+    /// The tab that sent it last. Only its forms go on with it when it failed.
+    pub tab: u64
+    /// The form that it was sent from, by `Draft.form_id`. Only that one says that it was created, while it is open in `tab`.
+    pub form_id: u64
     pub repo: patch.RepoId
     /// The form that it was written in, and everything in that, to go on with when it fails.
     pub page: patch.Page
@@ -35,7 +39,7 @@ pub fn App.create_named(a: App, id: u64) -> Option<view PendingCreate> {
 }
 
 /// Which of them an errand is for.
-priv fn App.create_for(a: App, errand: u64) -> Option<u64> {
+pub fn App.create_for(a: App, errand: u64) -> Option<u64> {
     for i in 0..a.creates.len() { if a.creates[i].errand == errand && a.creates[i].is_out() { return .Some(i) } }
     .None
 }
@@ -79,9 +83,10 @@ pub fn App.create(mut a: App) {
     let draft = std.mem.replace(mut a.draft, Draft {})
     draft.rest()
     let goes_on = draft.wants_more
+    let form_id = draft.form_id
     let file = draft.template.clone()
-    a.creates.push(PendingCreate { id: errand, errand, repo: repo.clone(), page: a.page.clone(), draft: move draft, issue, thread })
-    if goes_on { a.start_next(repo, file, created); return }
+    a.creates.push(PendingCreate { id: errand, errand, tab: a.tab_id(), form_id, repo: repo.clone(), page: a.page.clone(), draft: move draft, issue, thread })
+    if goes_on { a.start_next(repo, file, form_id, created); return }
     a.close_form(repo)
     a.page = .Creating { repo, id: errand }
     // The form went from between its neighbours.
@@ -111,8 +116,8 @@ priv fn Writing.rest(mut w: Writing) {
 }
 
 /// The form for another issue from the same template, once one was sent: the one that made way for that, as it was, or a new
-/// one. What the address said was for the one that was sent.
-priv fn App.start_next(mut a: App, repo: patch.RepoId, file: str, move created: Vec<u64>) {
+/// one. What the address said was for the one that was sent. It is still the form `form_id`.
+priv fn App.start_next(mut a: App, repo: patch.RepoId, file: str, form_id: u64, move created: Vec<u64>) {
     let template = if a.page is .NewIssue { template: x, .. } { x.clone() } else { file.clone() }
     a.page = .NewIssue { repo: repo.clone(), template }
     if a.take_aside(repo, file) { a.draft.held_ms = .Some(a.now_ms) } else {
@@ -121,6 +126,7 @@ priv fn App.start_next(mut a: App, repo: patch.RepoId, file: str, move created: 
         a.draft.wants_more = true
         a.draft.is_next = true
     }
+    a.draft.form_id = form_id
     a.focus = .Title
     a.tag_draft(repo)
     a.draft.created = created
@@ -184,35 +190,42 @@ pub fn App.resend_creates(mut a: App, unsent: Vec<u64>) {
 /// The issue is there. Wherever its page is, it is the real one from now on, and shows what was sent until GitHub answers.
 priv fn App.end_create(mut a: App, i: u64, number: u64) {
     let .Ok(c) = move (try a.creates.remove(i)) else { return }
-    let PendingCreate { id, repo, issue, thread, .. } = move c
+    let PendingCreate { id, tab, form_id, repo, issue, thread, .. } = move c
     a.store.drop_issues(repo)
     thread.number = number
     thread.opening.raw = issue.body.clone()
     a.store.seed_thread(repo, move thread, a.now_ms)
     let to = patch.Page.Thread { repo: repo.clone(), number, tab: .Talk, hint: patch.AN_ISSUE }
-    a.back = [if is_creating(p, id) { to.clone() } else { p.clone() } for p in a.back]
-    a.forward = [if is_creating(p, id) { to.clone() } else { p.clone() } for p in a.forward]
-    if is_creating(a.page, id) {
-        // In place: whoever reads it stays where they are.
-        a.page = to
-        a.start_thread()
-        a.mark_layout_dirty()
-    } else if a.page is .NewIssue { repo: r, .. } && r.is_same(repo) {
-        a.draft.created.push(number)
-        if a.draft.created.len() > MOST_CREATED { let _ = try a.draft.created.remove(0) }
-        a.mark_layout_dirty()
+    a.in_every_tab { mut a =>
+        a.back = [if is_creating(p, id) { to.clone() } else { p.clone() } for p in a.back]
+        a.forward = [if is_creating(p, id) { to.clone() } else { p.clone() } for p in a.forward]
+        if is_creating(a.page, id) {
+            // In place: whoever reads it stays where they are.
+            a.page = to.clone()
+            a.start_thread()
+            a.mark_layout_dirty()
+        } else if a.tab_id() == tab && a.page is .NewIssue { .. } && a.draft.form_id == form_id {
+            a.draft.created.push(number)
+            if a.draft.created.len() > MOST_CREATED { let _ = try a.draft.created.remove(0) }
+            a.mark_layout_dirty()
+        }
+        a.join_pages()
     }
-    a.join_pages()
     a.ask()
 }
 
-/// It isn't there. Whoever looks at it is back in its form. Anywhere else, a notice says so, and keeps what was written.
+/// It isn't there. Whoever looks at it is back in its form. Anywhere else, a notice says so, and keeps what was written. A
+/// tab in the background that is at its page goes on with its form when it is shown, unless the notice was heeded by then.
 priv fn App.fail_create(mut a: App, i: u64, why: str) {
     let id = a.creates[i].id
     a.creates[i].error = why.clone()
+    let form = a.creates[i].page.clone()
     let is_here = is_creating(a.page, id)
     if is_here { a.open_failed(i) }
-    a.drop_creating(id)
+    a.in_every_tab { mut a =>
+        if is_creating(a.page, id) { a.start_later(form.clone()); a.failed_create = id }
+        a.drop_creating(id)
+    }
     if is_here { a.arrive() } else { a.mark_layout_dirty(); a.ask() }
 }
 
@@ -227,22 +240,43 @@ priv fn App.open_failed(mut a: App, i: u64) {
     a.settle_pads()
 }
 
-/// Goes on with one that failed for this form. False when there is none.
+/// Goes on with one of this tab's that failed for this form. False when there is none. What another tab sent is for that
+/// one, and for whoever heeds the notice.
 pub fn App.take_failed(mut a: App, repo: patch.RepoId, file: str, fill: patch.IssueFill) -> bool {
+    let tab = a.tab_id()
     let i = a.creates.len()
     while i > 0 {
         i -= 1
         let c = a.creates[i]
-        if c.is_out() || !c.repo.is_same(repo) || !c.draft.is_from(file, fill) { continue }
-        let here = a.page.clone()
-        a.open_failed(i)
-        a.page = here
-        a.laid.clear()
-        a.rows.clear()
+        if c.is_out() || c.tab != tab || !c.repo.is_same(repo) || !c.draft.is_from(file, fill) { continue }
+        a.open_failed_here(i)
         return true
     }
     false
 }
+
+/// Goes on with the one that this page was of until it failed, whatever else failed since. False when there is none, or not
+/// any more.
+pub fn App.take_own_failed(mut a: App) -> bool {
+    let id = std.mem.replace(mut a.failed_create, 0)
+    let .NewIssue { repo, .. } = a.page else { return false }
+    let .Some(i) = a.failed_at(id) else { return false }
+    if !a.creates[i].repo.is_same(repo) { return false }
+    a.open_failed_here(i)
+    true
+}
+
+/// Puts the draft of one that failed in the form that is open.
+priv fn App.open_failed_here(mut a: App, i: u64) {
+    let here = a.page.clone()
+    a.open_failed(i)
+    a.page = here
+    a.laid.clear()
+    a.rows.clear()
+}
+
+/// Has no tab wait to go on with one that failed, as somebody has seen to it.
+priv fn App.heed_failed(mut a: App, id: u64) { a.in_every_tab { mut a => if a.failed_create == id { a.failed_create = 0 } } }
 
 /// Takes the page of one that is no longer on its way out of those to go back and forward to.
 priv fn App.drop_creating(mut a: App, id: u64) {
@@ -252,7 +286,7 @@ priv fn App.drop_creating(mut a: App, id: u64) {
 
 /// Leaves one of two same pages next to each other, which happens when the one between them goes: going back from a page
 /// leads to another one.
-priv fn App.join_pages(mut a: App) {
+pub fn App.join_pages(mut a: App) {
     while a.back.len() > 0 && a.back[a.back.len() - 1] == a.page { let _ = try a.back.pop(); let _ = try a.back_scroll.pop() }
     while a.forward.len() > 0 && a.forward[a.forward.len() - 1] == a.page { let _ = try a.forward.pop(); let _ = try a.forward_scroll.pop() }
     let i: u64 = 1
@@ -272,7 +306,9 @@ priv fn App.failed_at(a: App, id: u64) -> Option<u64> {
 /// page shows how it goes, unless something is being written: that stays where it is.
 pub fn App.retry_create(mut a: App, id: u64) {
     let .Some(i) = a.failed_at(id) else { return }
+    a.heed_failed(id)
     a.creates[i].error = ""
+    a.creates[i].tab = a.tab_id()
     a.creates[i].thread.opening.at = a.now
     a.send_create(i)
     a.mark_layout_dirty()
@@ -300,6 +336,7 @@ priv fn App.is_writing(a: App) -> bool {
 /// Opens the form of one that failed, with everything in it.
 pub fn App.mend_create(mut a: App, id: u64) {
     let .Some(i) = a.failed_at(id) else { return }
+    a.heed_failed(id)
     let here = a.page.clone()
     a.draft.is_aside = here is .NewIssue { .. }
     a.open_failed(i)
@@ -309,6 +346,7 @@ pub fn App.mend_create(mut a: App, id: u64) {
 
 pub fn App.dismiss_create(mut a: App, id: u64) {
     let .Some(i) = a.failed_at(id) else { return }
+    a.heed_failed(id)
     let _ = try a.creates.remove(i)
     a.mark_layout_dirty()
 }
@@ -326,8 +364,10 @@ pub fn App.forget_creates(mut a: App) {
 /// The same with those of a repository that is gone. The page is left to whoever does that.
 pub fn App.forget_creates_in(mut a: App, repo: patch.RepoId) {
     a.creates.retain { c => !c.repo.is_same(repo) }
-    a.drop_pages({ p => p is .Creating { repo: r, .. } && r.is_same(repo) })
-    a.join_pages()
+    a.in_every_tab { mut a =>
+        a.drop_pages({ p => p is .Creating { repo: r, .. } && r.is_same(repo) })
+        a.join_pages()
+    }
 }
 
 pub fn App.move_creates(mut a: App, old: patch.RepoId, to: patch.RepoId) {

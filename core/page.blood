@@ -462,6 +462,156 @@ pub fn Page.profile_url(p: Page, is_org: bool) -> str {
     }
 }
 
+/// The page as one word on the command line, which `Page.read_word` reads. That is its address, unless the
+/// address says less than there is to say: most have no room for a search, for the page of a list, or for a
+/// branch with a slash in its name.
+pub fn Page.word(p: Page) -> str {
+    if p is .Home { search } && search.is_empty() { return HOME_WORD }
+    let url = p.url()
+    // An issue that is still being made has none of its own, and another copy of the app can't know of it.
+    if p is .Creating { .. } || is_word(url) && Page.typed(url) is .Some(same) && same == p { return url }
+    let parts = p.parts()
+    let out = PAGE_WORD
+    for i in 0..parts.len() {
+        if i > 0 { out.push("/") }
+        std.url.encode_component(mut out, parts[i])
+    }
+    out
+}
+
+priv fn is_word(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if b <= 0x20 || b >= 0x7F { return false } }
+    !s.is_empty()
+}
+
+/// All that a page is, as `read_parts` reads it: its kind, for most the repository, and then the rest.
+priv fn Page.parts(p: Page) -> Vec<str> {
+    let (kind, rest): (str, Vec<str>) = match p {
+        .Home { search } => return ["home", search.clone()]
+        .Notifications { folder, read, reason, repo, search, group, sort, page } => return ["notifications", "$folder", "$read", "$reason", repo.clone(), search.clone(), "$group", "$sort", "$page"]
+        .Profile { login, tab, search, repo_type, language, sort, page, org_hint, star_sort, after, before, odd_type, year } =>
+            return ["profile", login.clone(), "$tab", search.clone(), "$repo_type", language.clone(), "$sort", "$page", "$org_hint", "$star_sort", after.clone(), before.clone(), odd_type.clone(), "$year"]
+        .Project { owner, is_org, number, view } => return ["project", owner.clone(), "$is_org", "$number", "$view"]
+        .Broken { repo, url } => return ["broken", if repo is .Some(r) { r.owner.clone() } else { "" }, if repo is .Some(r) { r.name.clone() } else { "" }, url.clone()]
+        .Code { rev, path, .. } => ("code", [rev.clone(), path.clone()])
+        .File { rev, path, .. } => ("file", [rev.clone(), path.clone()])
+        .Commits { rev, path, page, .. } => ("commits", [rev.clone(), path.clone(), "$page"])
+        .Commit { sha, .. } => ("commit", [sha.clone()])
+        .Releases { page, .. } => ("releases", ["$page"])
+        .Tickets { pulls, mixed, search, page, .. } => ("tickets", ["$pulls", "$mixed", search.clone(), "$page"])
+        .Milestone { number, closed, .. } => ("milestone", ["$number", "$closed"])
+        .NewIssue { choose, template, fill, .. } => {
+            let rest: Vec<str> = ["$choose", template.clone()]
+            for x in fill.params { rest.push(x.0.clone()); rest.push(x.1.clone()) }
+            ("new-issue", move rest)
+        }
+        .Creating { .. } => ("issues", [])
+        .NewPull { base, head, expand, .. } => ("new-pull", [base.clone(), head.clone(), "$expand"])
+        .Thread { number, tab, target, commit, job, hint, .. } => {
+            let (place, id): (str, u64) = match target {
+                .None => ("", 0)
+                .IssueComment { id } => ("comment", id)
+                .PullReview { id } => ("review", id)
+                .PullReviewComment { id } => ("line", id)
+                .CommitComment { id } => ("commit", id)
+            }
+            let known = if hint.is_pull is .Some(is_pull) { "$is_pull" } else { "" }
+            ("thread", ["$number", "$tab", place, "$id", commit.clone(), "$job", known])
+        }
+        .Actions { workflow, page, .. } => ("actions", ["$workflow", "$page"])
+        .Run { id, job, .. } => ("run", ["$id", "$job"])
+        .Settings { tab, sub, .. } => ("settings", ["$tab", sub.clone()])
+        .Projects { search, .. } => ("projects", [search.clone()])
+    }
+    let out: Vec<str> = [kind]
+    if p.repo() is .Some(repo) { out.push(repo.owner.clone()); out.push(repo.name.clone()) }
+    for x in move rest { out.push(move x) }
+    out
+}
+
+/// The word for the start page.
+pub const HOME_WORD: str = "--home"
+/// What a word starts with that has a page's parts and not its address.
+pub const PAGE_WORD: str = "--page="
+
+/// The page that a word of the command line is about, if it is about one. What starts like a page always
+/// is one, so that those after it keep their places: the start page, if it can't be read.
+pub fn Page.read_word(word: str) -> Option<Page> {
+    if word == HOME_WORD { return .Some(.Home { search: "" }) }
+    if !word.starts_with(PAGE_WORD) { return Page.typed(word) }
+    let rest = word[PAGE_WORD.len()..word.len()].clone()
+    .Some(read_parts([decoded(x) for x in rest.split("/")]) ?? .Home { search: "" })
+}
+
+/// The one of `all` that shows as `word`.
+priv fn shown_as<T: std.Show + std.Copy>(all: [T], word: str) -> Option<T> {
+    for x in all { if "$x" == word { return .Some(x) } }
+    .None
+}
+
+priv fn bool_of(s: str) -> Option<bool> { if s == "true" { .Some(true) } else if s == "false" { .Some(false) } else { .None } }
+
+priv fn read_parts(p: Vec<str>) -> Option<Page> {
+    match (p[0], p.len()) {
+        ("home", 2) => return .Some(.Home { search: p[1].clone() })
+        ("notifications", 9) => return .Some(.Notifications {
+            folder: shown_as([NotificationFolder.Inbox, .Saved, .Done], p[1])?,
+            read: shown_as([NotificationReadFilter.All, .Unread, .Read], p[2])?,
+            reason: shown_as([NotificationReasonFilter.All, .Assigned, .Participating, .Mentioned, .TeamMentioned, .ReviewRequested], p[3])?,
+            repo: p[4].clone(), search: p[5].clone(),
+            group: shown_as([NotificationGroupBy.Date, .Repo], p[6])?,
+            sort: shown_as([NotificationSort.Newest, .Oldest], p[7])?,
+            page: number_of(p[8])?,
+        })
+        ("profile", 14) => return if !is_profile_login(p[1]) { .None } else { .Some(.Profile {
+            login: p[1].clone(),
+            tab: shown_as([ProfileTab.Overview, .Repositories, .Projects, .Stars, .People], p[2])?,
+            search: p[3].clone(),
+            repo_type: shown_as([RepoTypeFilter.All, .Public, .Private, .Sources, .Forks, .Archived, .Mirrors, .Templates], p[4])?,
+            language: p[5].clone(),
+            sort: shown_as([RepoSort.Pushed, .Name, .Stars], p[6])?,
+            page: number_of(p[7])?, org_hint: bool_of(p[8])?,
+            star_sort: shown_as([StarSort.Default, .RecentlyStarred, .RecentlyActive, .MostStars], p[9])?,
+            after: p[10].clone(), before: p[11].clone(), odd_type: p[12].clone(),
+            year: number_of(p[13])?.to_u32(),
+        }) }
+        ("project", 5) => return if p[1].is_empty() { .None } else { .Some(.Project { owner: p[1].clone(), is_org: bool_of(p[2])?, number: number_of(p[3])?, view: number_of(p[4])? }) }
+        ("broken", 4) => return .Some(.Broken { repo: if p[1].is_empty() || p[2].is_empty() { .None } else { .Some(RepoId { owner: p[1].clone(), name: p[2].clone() }) }, url: p[3].clone() })
+        _ => {}
+    }
+    if p.len() < 3 || p[1].is_empty() || p[2].is_empty() { return .None }
+    let repo = RepoId { owner: p[1].clone(), name: p[2].clone() }
+    if p[0] == "new-issue" {
+        if p.len() < 5 || p.len() % 2 == 0 { return .None }
+        let params: Vec<(str, str)> = []
+        let i: u64 = 5
+        while i < p.len() { params.push((p[i].clone(), p[i + 1].clone())); i += 2 }
+        return .Some(.NewIssue { repo, choose: bool_of(p[3])?, template: p[4].clone(), fill: IssueFill { params } })
+    }
+    match (p[0], p.len()) {
+        ("code", 5) => .Some(.Code { repo, rev: p[3].clone(), path: p[4].clone() })
+        ("file", 5) => .Some(.File { repo, rev: p[3].clone(), path: p[4].clone() })
+        ("commits", 6) => .Some(.Commits { repo, rev: p[3].clone(), path: p[4].clone(), page: number_of(p[5])? })
+        ("commit", 4) => .Some(.Commit { repo, sha: p[3].clone() })
+        ("releases", 4) => .Some(.Releases { repo, page: number_of(p[3])? })
+        ("tickets", 7) => .Some(.Tickets { repo, pulls: bool_of(p[3])?, mixed: bool_of(p[4])?, search: p[5].clone(), page: number_of(p[6])? })
+        ("milestone", 5) => .Some(.Milestone { repo, number: number_of(p[3])?, closed: bool_of(p[4])? })
+        ("new-pull", 6) => .Some(.NewPull { repo, base: p[3].clone(), head: p[4].clone(), expand: bool_of(p[5])? })
+        ("thread", 10) => {
+            let id = number_of(p[6])?
+            let target: NotificationTarget = match p[5] { "" => .None, "comment" => .IssueComment { id }, "review" => .PullReview { id }, "line" => .PullReviewComment { id }, "commit" => .CommitComment { id }, _ => return .None }
+            .Some(.Thread { repo, number: number_of(p[3])?, tab: shown_as([ThreadTab.Talk, .Commits, .Checks, .Files], p[4])?, target, commit: p[7].clone(), job: number_of(p[8])?, hint: ThreadHint { is_pull: bool_of(p[9]) } })
+        }
+        ("actions", 5) => .Some(.Actions { repo, workflow: number_of(p[3])?, page: number_of(p[4])? })
+        ("run", 5) => .Some(.Run { repo, id: number_of(p[3])?, job: number_of(p[4])? })
+        ("settings", 5) => .Some(.Settings { repo, tab: shown_as([SettingsTab.General, .Access, .Branches, .Rules, .Actions, .Hooks, .Environments, .Pages, .Security, .Keys, .Secrets, .Variables, .Autolinks, .Other], p[3])?, sub: p[4].clone() })
+        ("projects", 4) => .Some(.Projects { repo, search: p[3].clone() })
+        _ => .None
+    }
+}
+
+priv fn number_of(s: str) -> Option<u64> { (try std.num.parse_u64(s)).ok() }
+
 /// Where a link on page `from` leads: to a page here, or `.None` for the browser. `#section` links
 /// are neither, so ask `is_section` first.
 pub fn Page.follow(from: Page, href: str) -> Option<Page> {
