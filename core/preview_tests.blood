@@ -287,3 +287,73 @@ test "needs_github_markdown detects GitHub-specific references and syntax" {
         assert patch.needs_github_markdown(special)
     }
 }
+
+const PASTED: str = "<img width=\"1158\" height=\"656\" alt=\"Image\" src=\"https://github.com/user-attachments/assets/3333ff22-de39-4a29-b6ab-e1e5543f5cde\" />"
+const PASTED_URL: str = "https://github.com/user-attachments/assets/3333ff22-de39-4a29-b6ab-e1e5543f5cde"
+
+test "a pasted picture is a picture at once, as is one in Markdown" {
+    let d = patch.render_markdown_local(repo(), PASTED)
+    assert d.blocks.len() == 1 && d.images() == [PASTED_URL]
+    let .Para { text, .. } = d.blocks[0] else { assert false; return }
+    let .Image { alt, width, height, .. } = text[0] else { assert false; return }
+    assert text.len() == 1 && alt == "Image" && width == 1158 && height == 656
+    assert local("![Image]($PASTED_URL)") == "p(!$PASTED_URL)"
+    assert local("See:\n\n$PASTED\n\nand ![b](https://x.dev/b.png) too") == "p(See:) p(!$PASTED_URL) p(and !https://x.dev/b.png too)"
+    assert local("- a $PASTED b\n- c") == "ul[p(a !$PASTED_URL b);p(c);]"
+    assert local("[$PASTED](https://x.dev)") == "p(!$PASTED_URL)" && local("> $PASTED") == "quote(p(!$PASTED_URL))"
+    assert local("| a |\n| - |\n| $PASTED |") == "table(a,/!$PASTED_URL,/)"
+    assert local("<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://x.dev/d.png\"><img src=\"https://x.dev/l.png\"></picture>") == "p(!https://x.dev/l.png)"
+    // In code it is text.
+    assert local("`$PASTED`") == "p(`$PASTED)" && local("```html\n$PASTED\n```") == "code($PASTED)"
+    assert patch.needs_github_markdown(PASTED) && patch.needs_github_markdown("![Image]($PASTED_URL)")
+}
+
+test "HTML that GitHub keeps shows here as it does there" {
+    assert local("<details><summary>More</summary>\n\n**hi**\n\n- a\n\n</details>\n\nafter") == "details(More: p(*hi) ul[p(a);]) p(after)"
+    assert local("Press <kbd>Ctrl</kbd>, H<sub>2</sub>O<br>x<sup>2</sup>") == "p(Press Ctrl, H2O\\x2)"
+    assert local("<p align=\"center\"><b>a</b></p>") == "center(*a)"
+    assert local("<!-- hidden -->\n\na <!-- this too --> b") == "p(a b)"
+    assert local("<table><tr><th>a<td>b<tr><td>c</table>") == "table(a,b,/c,/)"
+    assert local("<ul><li>a<li>b</ul>") == "ul[p(a);p(b);]"
+    // Nothing else counts as an element there, and only its inside stays.
+    assert local("a <blink>b</blink> c") == "p(a b c)" && local("1 < 2 & 3 > 2") == "p(1 < 2 & 3 > 2)" && local("`Vec<u8>` and Vec\\<u8>") == "p(`Vec<u8> and Vec<u8>)"
+}
+
+test "HTML that isn't closed, or closed twice, leaves the rest as it is" {
+    assert local("<details><summary>a</summary>b\n\nc") == "details(a: p(b) p(c))"
+    assert local("- <b>a\n- c</li></ul>\n- d\n\nafter").ends_with("p(after)")
+    assert local("</p></div></b>a\n\nb") == "p(a) p(b)"
+    assert local("x <i>y\n\nz") == "p(x _y) p(z)"
+    let deep = ""
+    for _ in 0..20_000 { deep.push("<div>") }
+    let _ = local("$deep\n\na")
+    for _ in 0..20_000 { deep.push("</span>") }
+    let _ = local(deep)
+}
+
+test "nothing that runs, loads or hides something gets through a preview" {
+    for bad in [
+        "<script>alert(1)</script>", "<SCRIPT SRC=\"https://x.dev/a.js\">alert(1)</SCRIPT>", "<script\ttype=\"x\" >alert(1)</script >", "<style>alert(1)</style>", "<iframe src=\"https://x.dev\">alert(1)</iframe>", "<iframe src=\"javascript:alert(1)\"></iframe>",
+        "<object data=\"x\">alert(1)</object>", "<embed src=\"javascript:alert(1)\">", "<img src=\"javascript:alert(1)\">", "<img src=\"data:image/svg+xml,<svg onload=alert(1)>\">", "<img src=\"file:///etc/passwd\">",
+        "<img src=x:alert(1) onerror=alert(1)>", "<video src=\"javascript:alert(1)\"></video>", "<svg onload=\"alert(1)\"><text>alert(1)</text></svg>", "<textarea>alert(1)</textarea>", "<noembed>alert(1)</noembed>", "<!-- alert(1) -->",
+        "![](javascript:alert(1))", "<link rel=\"stylesheet\" href=\"javascript:alert(1)\">", "<scr<script>x</script>",
+    ] {
+        for text in [bad.clone(), "a $bad", "<div>$bad</div>", "<div>\n\n$bad\n\n</div>", "- $bad", "<details><summary>$bad</summary>$bad</details>"] {
+            // Markdown isn't read on a line of HTML, so that it stays as it was typed.
+            if bad.starts_with("![") && text.starts_with("<") && !text.contains("\n") { continue }
+            let got = local(text)
+            let what = "$text => $got"
+            assert (if !got.contains("javascript:") && !got.contains("<script") && !got.contains("data:") && !got.contains("file:") && !got.contains("x.dev") { "" } else { what.clone() }) == ""
+            assert (if bad.starts_with("<scr<") || !got.contains("alert") { "" } else { what.clone() }) == ""
+        }
+        assert local("before\n\n$bad\n\nafter").starts_with("p(before)") && local("before\n\n$bad\n\nafter").ends_with("p(after)")
+    }
+    // What only looks like an element once another is gone stays words.
+    assert local("<<u8>script>alert(1)<<u8>/script>") == "p(<script>alert(1)</script>)"
+    for bad in ["javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "vbscript:x"] {
+        assert local("<a href=\"$bad\" onclick=\"alert(1)\">a</a>") == "p(a)" && local("<img onerror=\"alert(1)\" src=\"https://x.dev/a.png\">") == "p(!https://x.dev/a.png)"
+        assert !local("[a]($bad)").contains(bad)
+    }
+    // Written as text, it stays text.
+    assert local("`<script>alert(1)</script>`") == "p(`<script>alert(1)</script>)" && local("\\<script>alert(1)\\</script>") == "p(<script>alert(1)</script>)"
+}
