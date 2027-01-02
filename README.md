@@ -53,6 +53,23 @@ unless others are chosen:
 The network debugger, on the top bar and in the account's menu, disables every cache and slows requests down to 3G, Slow 4G
 or Fast 4G, as Chrome's DevTools do. Patch always starts with the cache on and no throttling.
 
+The window has tabs. Each has its own page, history, scrolling and drafts, and all of them share one account, one cache and
+one queue to GitHub: what loads or changes in a tab is there in the others, and nothing is asked for twice. `⌘` or `Ctrl`
+with a click opens a link in a tab in the background, and with `⇧` as well in front. The middle button still opens it in the
+browser, and closes a tab when it is pressed on one. These keys are always the same:
+
+| | macOS | Windows and Linux |
+| --- | --- | --- |
+| New tab | `⌘ T` | `Ctrl T` |
+| Close the tab | `⌘ W` | `Ctrl W` |
+| Close the window with all its tabs | `⌘ ⇧ W` | |
+| Next tab | `⌃ Tab` or `⌘ ⇧ ]` | `Ctrl Tab` or `Ctrl Shift ]` |
+| Previous tab | `⌃ ⇧ Tab` or `⌘ ⇧ [` | `Ctrl Shift Tab` or `Ctrl Shift [` |
+| The first to the eighth tab | `⌘ 1` to `⌘ 8` | `Ctrl 1` to `Ctrl 8` |
+| The last tab | `⌘ 9` | `Ctrl 9` |
+
+`patch-gui cli/cli --home cli/cli#1` opens three tabs and shows the last one, or with `--tab 1` the first.
+
 Patch opens ready to type. On the start page every key press filters your repositories, `↓` and `↑` choose one, and `Enter`
 opens it. With none chosen, `Enter` searches GitHub, or opens what is typed as `owner/name`. The list comes from the disk
 cache at once, and is refreshed in the background.
@@ -66,12 +83,14 @@ Windows and Linux:
 | Go Home | `⌘ ⇧ H` |
 | Back, Forward | `⌘ [` or `⌥ ←`, `⌘ ]` or `⌥ →` |
 | Refresh | `⌘ R` |
-| Code, Issues, Pull requests, Actions, Projects, Settings of a repository | `⌘ 1` to `⌘ 6` |
+| Code, Issues, Pull requests, Actions, Projects, Settings of a repository | `⌥ 1` to `⌥ 6`, or `Alt 1` to `Alt 6` |
 | Zoom in, Zoom out, Reset zoom | as above |
 | Submit issue or comment | `⌘ ↩` |
 | Keyboard shortcuts | `⌘ /` |
 
-While ⌘ or Ctrl is held, the tabs of a repository show their shortcuts above them.
+While ⌥ or Alt is held, the tabs of a repository show their shortcuts above them, and with other keys those that go with what
+is held. `⌘ 1` to `⌘ 9` are for the window's own tabs. Where an older version saved one of those for a repository's tab, that
+has its keys from above again.
 
 Patch remembers them in `patch/shortcuts` in the config folder, a line for each, like `go_home=cmd+shift+h`, `back=alt+b` or
 `refresh=none`. Until that file is there, Go Home has the keys in `patch/home_shortcut`, where older versions kept them.

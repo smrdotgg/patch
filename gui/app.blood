@@ -322,6 +322,19 @@ pub enum Do {
     Settings { act: SettingsAct }
     /// Something about a project, or a list of them.
     Project { act: ProjectAct }
+    /// Open another tab, ready to type a repository's name.
+    NewTab
+    /// Do what a link does in a tab of its own, and go there if it is to `show`.
+    InTab { act: Do, show: bool }
+    ShowTab { id: u64 }
+    CloseTab { id: u64 }
+    /// Go to the next tab, or the one before.
+    TurnTab { back: bool }
+    /// Go to a tab by its place: 1 is the first, and 9 the last.
+    GoToTab { n: u64 }
+    /// Move the strip, when it doesn't show all tabs: by one, or by so many points.
+    SlideTabs { back: bool }
+    PullTabs { by: f32 }
 }
 
 @derive(Copy, Eq)
@@ -369,8 +382,28 @@ pub struct RevealPin {
     pub end: ui.Id = ui.Id.none()
 }
 
+/// All of the app. What a tab has to itself is that of the tab in front: `Tab` lists it. The rest is the
+/// same for all tabs, above all the store, which nobody has another one of.
 pub struct App {
     pub store: patch.Store
+    /// The tabs, in the order of the strip, and which one is in front. That one's own place here only says
+    /// which it is, as the rest of it is in the fields below.
+    pub tabs: Vec<Tab>
+    pub tab_at: u64
+    /// The first tab that shows when the strip has no room for all, and how far it is pulled to the next.
+    pub tab_first: u64
+    pub tab_pull: f32
+    /// The numbers of the last tab, the last page visited in any of them, and the last visit that asks
+    /// GitHub again for what it shows.
+    pub tab_seq: u64
+    pub visit_seq: u64
+    pub epoch_seq: u64
+    /// Counts whatever may change how a page reads, in any tab.
+    pub store_rev: u64
+    /// Which tab asked for each errand that is out.
+    pub origins: Map<u64, u64>
+    /// Whether the fields below are those of a tab that nobody looks at, for a moment.
+    pub aside: bool
     pub page: patch.Page
     pub back: Vec<patch.Page>
     pub forward: Vec<patch.Page>
@@ -397,7 +430,7 @@ pub struct App {
     pub now: i64
     /// Monotonic milliseconds for cache freshness, GC, retry backoff, and focus cooldown.
     pub now_ms: u64
-    /// Increments on view navigation, window refocus, and explicit refresh.
+    /// Increments on view navigation, window refocus, and explicit refresh. Another tab may be ahead.
     pub visit_epoch: u64
     /// Last known window focus state.
     pub window_focused: bool
@@ -429,6 +462,11 @@ pub struct App {
     pub scroll: f32
     /// How far it is scrolled, exactly.
     pub scrolled: f32
+    /// Where the window had the page when its tab was left, and which visit that was. It is there again at first.
+    pub left_at: f32
+    pub left_visit: u64
+    /// Where the page is still to be scrolled to, as it was left there, until the window shows enough of it for that.
+    pub return_to: Option<f32>
     /// Where the page's long text starts, measured from its top.
     pub long_top: f32
     /// Where the buttons over the files start in Files changed, measured from the page's top, or 0 before that is known.
@@ -467,6 +505,9 @@ pub struct App {
     pub chores: Vec<Chore>
     /// Counts the pages visited, so each has its own scroll position.
     pub visit: u64
+    /// The visit that the window opened with, or that the last change of accounts left it with. Nobody went
+    /// to that page with what an account shows.
+    pub first_visit: u64
     /// What was just copied, to say so on its button.
     pub copied: str
     /// The same for a block of code in a document: its key, and what it said.
@@ -481,6 +522,8 @@ pub struct App {
     pub drafts: Vec<Draft>
     /// The issues that GitHub is making of those that were sent, and the ones it couldn't.
     pub creates: Vec<PendingCreate>
+    /// The one among them that the page was of until it failed behind another tab, or 0. Its form goes on with it.
+    pub failed_create: u64 = 0
     /// The same with a pull request, and what couldn't be set on the last one.
     pub pull: PullForm
     pub pull_notice: Option<PullNotice>
@@ -505,7 +548,7 @@ pub struct App {
     pub pinning: Vec<Pinning>
     pub edits: Vec<Editing>
     pub turns: Vec<Turning>
-    /// What else is on its way to change about threads, and what failed.
+    /// What else is on its way to change about threads, and what failed of what this tab tried.
     pub changes: Vec<Changing>
     pub change_troubles: Vec<ChangeTrouble>
     pub form: ThreadForm
@@ -524,6 +567,8 @@ pub struct App {
     pub inbox: Inbox
     /// The number of the last editor that was opened.
     pub pad_seq: u64
+    /// How many forms for a new issue there have been: see `Draft.form_id`.
+    pub form_seq: u64
     /// What is looked for among the issues that this one may duplicate.
     pub dup: TicketSearch
     /// The milestones that were opened by their number, with the titles that their lists go by.
@@ -594,7 +639,7 @@ pub struct App {
     pub pending_merge: Option<bool> = .None
     /// Pending review thread index to reveal on Conversation when `comment_id == 0`.
     pub pending_talk_ix: Option<u64>
-    /// Who is being followed or no longer followed until GitHub answers, and why the last one failed.
+    /// Who is being followed or no longer followed until GitHub answers, and why the last one failed that this tab tried.
     pub follows: Vec<Following>
     pub follow_trouble: FollowTrouble
     /// The day of the calendar that the pointer is over, and the one that was clicked.
@@ -643,13 +688,14 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         _ => .None
     }
     let a = App {
-        store: patch.Store.new(), page: page.clone(), back: [], forward: [], back_scroll: [], forward_scroll: [], swipe: Swipe {}, crossed: std.cell.Cell.new(false), theme_mode: .Auto, system_dark, dark: system_dark,
+        store: patch.Store.new(), tabs: [Tab { id: 1 }], tab_at: 0, tab_first: 0, tab_pull: 0.0, tab_seq: 1, visit_seq: 0, epoch_seq: 1, store_rev: 0, origins: Map.new(), aside: false,
+        page: page.clone(), back: [], forward: [], back_scroll: [], forward_scroll: [], swipe: Swipe {}, crossed: std.cell.Cell.new(false), theme_mode: .Auto, system_dark, dark: system_dark,
         scale: Scale.default(), prefetch_mode: .Viewport, prefetcher: Prefetcher.new(),
         now, now_ms, visit_epoch: 1, window_focused: false, has_focused: false, last_focus_refetch_ms: .None, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), diff_filter: "", methods: Map.new(), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
-        scroll: 0.0, scrolled: 0.0, long_top: 0.0, long_measured: false, layout_gen: 0, drawn_gen: std.cell.Cell.new(0), laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, auth_scope_refused: false, adv: 7.2, chores: [], visit: 0, copied: "", copied_code: ("", ""), copied_until_ms: 0, is_production: !patch.is_non_production(),
+        scroll: 0.0, scrolled: 0.0, left_at: 0.0, left_visit: 0, return_to: .None, long_top: 0.0, long_measured: false, layout_gen: 0, drawn_gen: std.cell.Cell.new(0), laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, auth_scope_refused: false, adv: 7.2, chores: [], visit: 0, first_visit: 0, copied: "", copied_code: ("", ""), copied_until_ms: 0, is_production: !patch.is_non_production(),
         draft: Draft {}, drafts: [], creates: [], pull: PullForm {}, pull_notice: .None, errands: [], running: 0, errand: 0, focus: .None,
-        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], hiding: [], pinning: [], dup: TicketSearch {}, milestones: [], react_pointed: "", edits: [], turns: [], changes: [], change_troubles: [], form: ThreadForm {}, notes: Notes {}, suggest: Suggest {}, view: FilesView {}, resolving: [], viewing: [], review_trouble: ReviewTrouble {}, picks: Picks {}, trouble: Trouble {}, inbox: Inbox.new(), pad_seq: 0, mention: MentionState {}, pad_room: .None, setting_at: std.cell.Cell.new(ui.Id.none()), setting_room: .None, selection: Selection {}, let_go_of: .None, bar: Bar {}, bar_drawn: std.cell.Cell.new(0.0), roll: Roll {}, follows: [], follow_trouble: FollowTrouble {}, day_pointed: "", day_kept: "",
+        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], hiding: [], pinning: [], dup: TicketSearch {}, milestones: [], react_pointed: "", edits: [], turns: [], changes: [], change_troubles: [], form: ThreadForm {}, notes: Notes {}, suggest: Suggest {}, view: FilesView {}, resolving: [], viewing: [], review_trouble: ReviewTrouble {}, picks: Picks {}, trouble: Trouble {}, inbox: Inbox.new(), pad_seq: 0, form_seq: 0, mention: MentionState {}, pad_room: .None, setting_at: std.cell.Cell.new(ui.Id.none()), setting_room: .None, selection: Selection {}, let_go_of: .None, bar: Bar {}, bar_drawn: std.cell.Cell.new(0.0), roll: Roll {}, follows: [], follow_trouble: FollowTrouble {}, day_pointed: "", day_kept: "",
         repos: [], repos_found: 0, repo_at: .None, repo_held: false, pressed_search: std.cell.Cell.new(false), keymap: Keymap.default(), recording: .None, held_mods: ui.Mods {}, record_error: .None, pad_behind: .None,
         focused_field: .None, line: LineMouse {}, from_notification: .None, from_notification_page: .None, from_notification_scroll: 0.0, pending_target: initial_target, highlighted_comment_id: 0, reveal_pin: .None, user_scrolled: std.cell.Cell.new(false), pending_release_tag: "", highlighted_release_tag: "", pending_file_jump: "", pending_talk_ix: .None,
     }
@@ -667,15 +713,48 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
     a
 }
 
-/// Lets go of everything that was loaded and written with the account that was signed in. `me` is who
-/// is now, if anyone.
+/// The page that the window goes on at with another account: the one it is at, without anything that was
+/// looked for there. A page that only the account before may see is no place to go on, and neither is one that
+/// nothing is known of, unless the window opened there.
+priv fn App.common_page(a: App) -> patch.Page {
+    let start = patch.Page.Home { search: "" }
+    let opened_here = a.visit == a.first_visit
+    match a.page {
+        .Home { .. } => return start
+        .Notifications { .. } => return .Notifications {}
+        // Everybody has one, but not everybody sees the same on it.
+        .Profile { login, tab, org_hint, .. } => return .Profile { login: login.clone(), tab, org_hint }
+        _ => {}
+    }
+    let .Some(repo) = a.page.repo() else { return if opened_here { a.page.clone() } else { start } }
+    let info = a.store.repo(repo)
+    let is_common = if info is .Some(x) { !x.is_private } else { opened_here }
+    if !is_common { return start }
+    match a.page {
+        .Tickets { repo, pulls, mixed, .. } => .Tickets { repo: repo.clone(), pulls, mixed, search: patch.OPEN, page: 1 }
+        .Projects { repo, .. } => .Projects { repo: repo.clone(), search: "" }
+        // What the address had for it was written with the other account.
+        .NewIssue { repo, choose, template, .. } => .NewIssue { repo: repo.clone(), choose, template: template.clone() }
+        // The issue was for the other account to open.
+        .Creating { repo, .. } => .Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 }
+        // Nobody knows yet whether this one may change anything there. Until they do the page says nothing of it.
+        .Settings { repo, .. } => if opened_here { a.page.clone() } else { .Code { repo: repo.clone(), rev: "", path: "" } }
+        _ => a.page.clone()
+    }
+}
+
+/// Lets go of everything that was loaded, written and looked for with the account that was signed in, and of
+/// all tabs but one. `me` is who is now, if anyone.
 pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
+    // While the store still knows who may see it.
+    let page = a.common_page()
     a.store.reset_for_account_switch(me, a.now_ms)
     // None of the errands that are left is for this account.
     let _ = a.take_errands()
     a.draft = Draft {}
     a.drafts.clear()
     a.forget_creates()
+    a.failed_create = 0
     a.picking = 0
     a.openings.clear()
     a.pull = PullForm {}
@@ -728,29 +807,47 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.log_find = ""
     a.methods.clear()
     a.focused_field = .None
+    a.line = LineMouse {}
     a.held_mods = ui.Mods {}
     a.auth_token_refused = false
     a.auth_scope_refused = false
     a.prefetcher = Prefetcher.new()
+    a.page = move page
+    a.back.clear()
+    a.back_scroll.clear()
+    a.forward.clear()
+    a.forward_scroll.clear()
+    a.swipe = Swipe {}
+    a.open.clear()
+    a.tags = false
+    a.raw = false
+    a.drop_place_chores()
     // These are about the app.
     if !(a.menu is .App | .Theme | .Network | .Shortcuts) { a.menu = .None }
     a.menu_on = ""
     a.confirm = false
     a.laid.clear()
     a.rows.clear()
+    a.store_rev += 1
+    a.reset_tabs()
     // As another page, so that nothing in the window keeps the keyboard for what was there.
-    a.visit += 1
+    a.visit = a.next_visit()
+    a.first_visit = a.visit
     a.bar = Bar {}
     a.stop_roll()
     a.scroll = 0.0
     a.scrolled = 0.0
     a.long_top = 0.0
+    a.return_to = .None
     a.files_top = 0.0
     a.mark_layout_dirty()
     // Which folders are open came from the other account's repositories, too.
     a.tree_of = .None
     a.unfold_to_page()
-    // What was typed was to find something among the other account's repositories.
+    // What was typed was to find something among what the other account sees.
+    a.go_words = ""
+    a.ref_words = ""
+    a.file_words = ""
     a.search_words = words_of(a.page)
     a.leave_repos()
     if a.page is .NewIssue { repo, .. } { let repo = repo.clone(); a.new_draft(repo) }
@@ -758,7 +855,7 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.start_thread()
     a.start_settings()
     // The search field on the start page is a new one, too.
-    a.focus = if a.is_home() && a.go_words.is_empty() { .HomeSearch } else { .None }
+    a.focus = if a.is_home() { .HomeSearch } else { .None }
     a.ask()
 }
 
@@ -772,6 +869,8 @@ pub fn App.reset_for_token_refresh(mut a: App, mut asked: Set<str>) {
     a.laid.clear()
     a.rows.clear()
     let unsent = [e.id for e in a.errands if e.work is .Create { .. }]
+    // A dialog that is open says so when it closes. One that nobody has opened yet never will.
+    if a.errands.any({ e => e.id == a.picking }) { a.picking = 0 }
     let _ = a.take_errands()
     a.resend_creates(unsent)
     a.openings.clear()
@@ -786,12 +885,26 @@ pub fn App.reset_for_token_refresh(mut a: App, mut asked: Set<str>) {
     a.viewing.clear()
     a.follows.clear()
     a.settings.queue.clear()
-    a.projects = std.mem.replace(mut a.projects, Projects {}).kept()
+    if a.dup.id != 0 { a.dup.id = 0; a.dup.asked = false }
+    a.inbox.busy.clear()
+    a.inbox.queued.clear()
+    a.inbox.marking_all_read = false
+    a.inbox.marking_repo_read = ""
+    a.inbox.read_until = 0
     a.auth_token_refused = false
     a.auth_scope_refused = false
     a.prefetcher = Prefetcher.new()
-    a.visit_epoch += 1
+    a.visit_epoch = a.next_epoch()
     a.mark_layout_dirty()
+    // The same in the other tabs. Each asks again once it is shown.
+    let epoch = a.epoch_seq
+    for t in mut a.tabs {
+        t.visit_epoch = epoch
+        t.laid.clear()
+        t.rows.clear()
+    }
+    a.in_every_tab { mut a => a.stop_waiting() }
+    a.store_rev += 1
     a.ask()
 }
 
@@ -927,14 +1040,22 @@ pub fn App.menu_visible(a: App) -> bool {
 /// Whether something is open that a click beside it closes.
 pub fn App.is_floating(a: App) -> bool { a.menu_visible() || a.is_finding() || a.mentions() is .Some(_) }
 
+/// The number of a visit to a page, which no other visit in any tab has.
+pub fn App.next_visit(mut a: App) -> u64 { a.visit_seq += 1; a.visit_seq }
+
+/// The number of a visit that asks GitHub again for what it shows, after all others.
+pub fn App.next_epoch(mut a: App) -> u64 { a.epoch_seq += 1; a.epoch_seq }
+
 /// Asks for whatever the page still needs.
 pub fn App.ask(mut a: App) {
+    if a.aside { return }
     a.settle_profile()
     a.settle_thread()
     a.settle_notif_page()
     a.settle_milestone()
     // The settings are only for those who GitHub says are admins now, not when it was last asked.
     if a.page.repo() is .Some(repo) && (a.page is .Settings { .. } || a.store.repo(repo) is .Some(info) && patch.is_repo_admin(info.permission)) { a.store.distrust(.Repo { repo }) }
+    a.hold_tabs()
     a.store.sync(a.page_wants(), a.visit_epoch, a.now_ms)
     // Every answer comes by here, and so does every page.
     a.list_repos()
@@ -1020,7 +1141,7 @@ pub fn App.ref_find(a: App) -> str {
 }
 
 /// What the search box starts with on a page.
-priv fn words_of(p: patch.Page) -> str {
+pub fn words_of(p: patch.Page) -> str {
     match p {
         .Tickets { pulls, mixed, search, .. } => patch.whole_search(pulls, mixed, search)
         .Projects { search, .. } | .Profile { tab: .Projects, search, .. } => patch.ProjectSearch.parse(search).text()
@@ -1058,7 +1179,7 @@ priv fn App.canonical_page(a: App, p: patch.Page) -> patch.Page {
 
 /// Canonicalizes `a.page` in place when a `Query.ResolveRef` match is available in `a.store`,
 /// retaining the original unsplit page in `a.resolve_origin` until fresh network revalidation settles.
-fn App.apply_resolved_ref(mut a: App) -> bool {
+pub fn App.apply_resolved_ref(mut a: App) -> bool {
     let origin: patch.Page = match a.resolve_origin {
         .Some(p) => p.clone()
         .None => a.page.clone()
@@ -1205,7 +1326,7 @@ pub fn App.go(mut a: App, move page: patch.Page) {
         && page is .Thread { repo: rb, number: nb, tab: tb, target: .None }
         && ra == rb && na == nb && ta == tb
     let keep_notif = is_same_notif_destination(a.page, page)
-    let saved_scroll = a.scrolled
+    let saved_scroll = a.place()
     a.back.push(std.mem.replace(mut a.page, move page))
     a.back_scroll.push(saved_scroll)
     a.forward.clear()
@@ -1215,9 +1336,17 @@ pub fn App.go(mut a: App, move page: patch.Page) {
     if refilters { a.keep_scroll(saved_scroll) }
 }
 
+/// How far the page is scrolled, or is about to be.
+pub fn App.place(a: App) -> f32 { a.return_to ?? a.scrolled }
+
+/// Where the window has this page before anything scrolls it.
+pub fn App.left_here(a: App) -> f32 { if a.left_visit == a.visit { a.left_at } else { 0.0 } }
+
 /// Has the page where it was scrolled to before it arrived.
-priv fn App.keep_scroll(mut a: App, at: f32) {
+pub fn App.keep_scroll(mut a: App, at: f32) {
+    a.return_to = .None
     if at <= 0.0 { return }
+    a.return_to = .Some(at)
     a.scroll = std.f32.floor(at / STRIDE) * STRIDE
     a.scrolled = at
     a.chores.push(.RestoreScroll { offset: at })
@@ -1235,18 +1364,22 @@ pub fn App.clear_reveal_pin(mut a: App) {
     }
 }
 
-/// Consumes an explicit user scroll interaction noted during input routing and releases any reveal pin.
+/// Consumes an explicit user scroll interaction noted during input routing and releases any reveal pin. The page isn't
+/// put back anywhere after that either: whoever goes to another page lets go of the flag first.
 pub fn App.consume_user_scroll(mut a: App) -> bool {
     if !a.user_scrolled.get() { return false }
     a.user_scrolled.set(false)
+    a.return_to = .None
     a.clear_reveal_pin()
+    a.chores.retain { c => !(c is .RestoreScroll { .. }) }
     true
 }
 
 /// Re-queues a reveal chore when late layout, images, or paginated events settle while a
 /// deep-link target pin is still held on the current visit.
 pub fn App.repin_reveal(mut a: App) {
-    if a.consume_user_scroll() { return }
+    // The flag is left for `page_chores_restoring`, which has more to stop.
+    if a.user_scrolled.get() { a.clear_reveal_pin(); return }
     let .Some(pin) = a.reveal_pin else { return }
     if pin.visit != a.visit { a.reveal_pin = .None; return }
     for c in a.chores {
@@ -1293,7 +1426,7 @@ pub fn App.expire_copied(mut a: App) -> bool {
     true
 }
 
-priv fn App.forget_copied(mut a: App) {
+pub fn App.forget_copied(mut a: App) {
     a.copied = ""
     a.copied_code = ("", "")
     a.copied_until_ms = 0
@@ -1306,12 +1439,13 @@ pub fn App.arrive(mut a: App, keep_notif: bool = false, clear_target: bool = fal
     a.unselect()
     a.mention = MentionState {}
     a.react_pointed = ""
-    a.visit += 1
-    a.visit_epoch += 1
+    a.visit = a.next_visit()
+    a.visit_epoch = a.next_epoch()
     a.bar = Bar {}
     a.stop_roll()
     a.scroll = 0.0
     a.scrolled = 0.0
+    a.return_to = .None
     a.long_top = 0.0
     a.files_top = 0.0
     a.mark_layout_dirty()
@@ -1378,7 +1512,11 @@ pub fn App.arrive(mut a: App, keep_notif: bool = false, clear_target: bool = fal
 pub fn App.step(mut a: App, move act: Do, mut c: ui.Cmds<Do>) {
     // That came first.
     let _ = a.heed_press()
+    let tab = a.tab_id()
     a.act(move act)
+    // Whatever had the keyboard was of the other tab. This also ends the word that an input method is in the
+    // middle of, which would come here otherwise.
+    if a.tab_id() != tab { c.focus(ui.Id.none()) }
     match std.mem.replace(mut a.focus, .None) {
         .None => {}
         .Title => { a.unselect(); c.focus(a.in_form("Title")) }
@@ -1394,12 +1532,13 @@ pub fn App.step(mut a: App, move act: Do, mut c: ui.Cmds<Do>) {
         .Repos => if a.keys_at() is .Some(id) { c.focus(id) }
         .At { id } => c.focus(id)
     }
+    a.mention.away = false
     a.drop_hidden_focus()
 }
 
 pub fn App.act(mut a: App, move act: Do) {
     // The press on a control in a text ended with what it does.
-    if act is .Follow { .. } | .Flip { .. } | .Browse { .. } | .Go { .. } { a.selection.pressed = false }
+    if act is .Follow { .. } | .Flip { .. } | .Browse { .. } | .Go { .. } | .InTab { .. } { a.selection.pressed = false }
     // A press takes the keyboard from what is selected, which lets go of that. Scrolling isn't meant to, nor is
     // a press that selects further.
     let was = std.mem.replace(mut a.let_go_of, .None)
@@ -1419,7 +1558,7 @@ pub fn App.act(mut a: App, move act: Do) {
                 a.back_scroll.truncate(n - 1)
                 s
             } else { 0.0 }
-            let cur_scroll = a.scrolled
+            let cur_scroll = a.place()
             a.forward.push(std.mem.replace(mut a.page, move last))
             a.forward_scroll.push(cur_scroll)
             a.arrive()
@@ -1435,7 +1574,7 @@ pub fn App.act(mut a: App, move act: Do) {
                 a.forward_scroll.truncate(n - 1)
                 s
             } else { 0.0 }
-            let cur_scroll = a.scrolled
+            let cur_scroll = a.place()
             a.back.push(std.mem.replace(mut a.page, move last))
             a.back_scroll.push(cur_scroll)
             a.arrive()
@@ -1609,7 +1748,7 @@ pub fn App.act(mut a: App, move act: Do) {
         .SetScale { scale } => a.zoom(scale)
         .SystemTheme { dark } => { a.system_dark = dark; let mode = a.theme_mode; a.wear(mode) }
         .Refresh => {
-            a.visit_epoch += 1
+            a.visit_epoch = a.next_epoch()
             a.store.refresh(a.page_wants(), a.visit_epoch, a.now_ms)
             if a.cache_disabled {
                 // Enter would open a repository that isn't listed any more.
@@ -1657,6 +1796,7 @@ pub fn App.act(mut a: App, move act: Do) {
                 a.settle_pads()
                 a.drop_lost_menu()
                 a.repin_reveal()
+                a.reach_tab(a.tab_at)
             }
         }
         .Window { w, h, focused } => a.window_changed(w, h, focused)
@@ -1869,6 +2009,14 @@ pub fn App.act(mut a: App, move act: Do) {
         .Bulk { act } => a.bulk_act(move act)
         .Settings { act } => a.settings_act(move act)
         .Project { act } => a.project_act(move act)
+        .NewTab => a.open_tab(.Home { search: "" })
+        .InTab { act: to, show } => a.in_tab(move to, show)
+        .ShowTab { id } => if a.tab_index(id) is .Some(i) { a.show_tab(i) }
+        .CloseTab { id } => a.close_tab(id)
+        .TurnTab { back } => a.turn_tab(back)
+        .GoToTab { n } => a.go_to_tab(n)
+        .SlideTabs { back } => a.slide_tabs(back)
+        .PullTabs { by } => a.pull_tabs(by)
     }
 }
 
@@ -1889,7 +2037,7 @@ priv fn App.keep_shortcuts(mut a: App, m: Keymap) {
     a.chores.push(.KeepShortcuts { shortcuts: m })
 }
 
-priv fn App.stop_recording(mut a: App) { a.recording = .None; a.record_error = .None }
+pub fn App.stop_recording(mut a: App) { a.recording = .None; a.record_error = .None }
 
 /// Goes back to what was written in before.
 priv fn App.close_shortcuts(mut a: App) {
@@ -1904,9 +2052,11 @@ priv fn App.zoom(mut a: App, scale: Scale) {
     a.bar.grab = .None
     a.stop_roll()
     a.scale = scale
+    a.store_rev += 1
     a.laid.clear()
     a.rows.clear()
     a.mark_layout_dirty()
+    a.reach_tab(a.tab_at)
     a.chores.push(.KeepScale { scale })
 }
 
@@ -1991,6 +2141,7 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
         a.settle_pads()
         a.drop_lost_menu()
         a.repin_reveal()
+        a.reach_tab(a.tab_at)
     }
     let was = a.window_focused
     a.window_focused = focused
@@ -2013,7 +2164,9 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
             }
             if cooled {
                 a.last_focus_refetch_ms = .Some(a.now_ms)
-                a.visit_epoch += 1
+                a.visit_epoch = a.next_epoch()
+                // The other tabs ask again too, once each of them is shown.
+                for t in mut a.tabs { t.visit_epoch = a.epoch_seq }
                 // The token may have got the scope in a terminal meanwhile.
                 a.projects.no_scope = false
                 a.ask()
@@ -2027,8 +2180,26 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
 pub fn App.take_landed(mut a: App, move l: patch.Landed) -> bool {
     let was = a.store.touched
     let is_quiet = a.store.is_prefetching(l.key)
+    let is_thread = l.key.starts_with("thread ")
     a.land(move l)
-    !is_quiet || a.store.touched != was
+    // The strip says of a thread in the background what it is.
+    !is_quiet || a.store.touched != was || a.tabs.len() > 1 && is_thread
+}
+
+/// The thread that an answer is of, and whether it is a pull request.
+priv fn landed_thread(l: patch.Landed) -> Option<(patch.RepoId, u64, bool)> {
+    let .Ok(.Thread { thread }) = l.result else { return .None }
+    let parts = l.key.split(" ")
+    if parts.len() < 3 || parts[0] != "thread" { return .None }
+    let .Some(repo) = patch.RepoId.parse(parts[1]) else { return .None }
+    .Some((repo, thread.number, thread.pull is .Some(_)))
+}
+
+/// Has every tab's pages say what an answer said of their thread, unless the store didn't take it.
+priv fn App.settle_landed(mut a: App, landed: Option<(patch.RepoId, u64, bool)>) {
+    let .Some((repo, number, is_pull)) = landed else { return }
+    if !(a.store.thread(repo, number) is .Some(t) && t.pull is .Some(_) == is_pull) { return }
+    a.in_every_tab { mut a => a.settle_thread_kind(repo.slug(), number, is_pull) }
 }
 
 /// Files an answer from a worker.
@@ -2038,13 +2209,20 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
     if l.result is .Err(e) { a.note_scope(e) }
     a.note_project_scope(l.key, l.result)
     if l.result is .Ok(.Notifications { items, .. }) { a.inbox.ledger.reconcile_live(items) }
-    // Nothing on screen waits for a prefetch. It may have a list there load again, though.
+    // Nothing on screen waits for a prefetch. It may have a list there load again, though, and a tab in the background may
+    // have been drawn with what it replaces.
+    let thread = landed_thread(l)
     if a.store.is_prefetching(l.key) {
         let was = a.store.touched
+        let is_news = l.result is .Ok(_) && a.store.holds(l.key)
         a.store.land(move l, a.now_ms)
+        // The page that it was loaded for may be another tab's.
+        a.settle_landed(thread)
+        if is_news || a.store.touched != was { a.store_rev += 1 }
         if a.store.touched != was { a.ask() }
         return
     }
+    a.store_rev += 1
     // An answer that replaces another may read differently. Other layouts stay.
     let was_ok = l.result is .Ok(_)
     if was_ok && a.store.holds(l.key) {
@@ -2052,15 +2230,11 @@ pub fn App.land(mut a: App, move l: patch.Landed) {
         a.rows.clear()
     }
     let landed_key = l.key.clone()
-    let landed_thread: Option<(str, u64, bool)> = if l.gen == a.store.account_gen && l.result is .Ok(.Thread { thread }) {
-        let parts = landed_key.split(" ")
-        if parts.len() >= 3 && parts[0] == "thread" { .Some((parts[1].clone(), thread.number, thread.pull is .Some(_))) } else { .None }
-    } else { .None }
     let landed_err = l.result is .Err(_)
     let was_pinned = a.reveal_pin is .Some(_)
     let (was_head, was_base, was_checks) = (a.head_here(), a.base_here(), a.checks_here())
     a.restock(move l)
-    if landed_thread is .Some(t) { a.settle_thread_kind(t.0, t.1, t.2) }
+    a.settle_landed(thread)
     a.begin_draft()
     a.follow_head(was_head, was_base, was_checks)
     if was_ok && landed_key.starts_with("own-review ") { a.meet_draft() }
@@ -2086,6 +2260,7 @@ pub fn App.is_live(a: App) -> bool { a.store.is_live(a.page) || a.is_unsettled()
 pub fn App.show(mut a: App, url: str, move p: Picture) {
     a.pictures.insert(patch.picture_key(url), move p)
     if !url.starts_with(EMOJI) {
+        a.store_rev += 1
         a.laid.retain { _, laid => !laid.has_images }
         a.repin_reveal()
     }
