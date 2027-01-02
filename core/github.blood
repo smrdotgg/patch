@@ -430,6 +430,9 @@ pub fn upload_gh_args(url: str, content_type: str, input_path: str) -> Vec<str> 
     args
 }
 
+/// How long an upload may take: a minute, and the time that a slow line of 1 Mbit/s needs for it.
+pub fn upload_timeout_ns(size: u64) -> u64 { 60_000_000_000 + size * 8_000 }
+
 /// Uploads binary `bytes` via a unique private temporary file (`--input <tmp_path>`) inside
 /// `<temp_dir>/patch-uploads/`, because GitHub's uploads server rejects chunked stdin with
 /// `HTTP 400 Bad Content-Length`.
@@ -456,18 +459,22 @@ priv fn upload_gh(
     let cmd = std.sys.command(program)
     for a in upload_gh_args(url, content_type, tmp_path) { std.sys.arg(mut cmd, a) }
     cmd.env = move env
-    cmd.timeout_ns = 60_000_000_000
-    let out = std.sys.run_bytes(cmd, 0) catch { e => fail if e.kind is .TimedOut { unsure() } else { not_run(e) } }
-    if out.timed_out { fail unsure() }
+    cmd.timeout_ns = upload_timeout_ns(bytes.len())
+    let out = std.sys.run_bytes(cmd, 0) catch { e => fail if e.kind is .TimedOut { slow_upload() } else { not_run(e) } }
+    if out.timed_out { fail slow_upload() }
     if !(out.status is .Code(0)) {
         let stderr = scrub_secrets(std.text.from_utf8_lossy(out.stderr), secrets)
         let low = std.text.ascii_lower_str(stderr)
         let pre = low.contains("dial tcp") || low.contains("no such host") || low.contains("error connecting")
-        if !pre && (low.contains("timeout") || low.contains("timed out") || low.contains("deadline exceeded")) { fail unsure() }
-        fail read_error(stderr)
+        if !pre && !has_http_class(low, "http 4") && (low.contains("timeout") || low.contains("timed out") || low.contains("deadline exceeded")) { fail slow_upload() }
+        // What GitHub has against a file, as its size, is only in the answer itself.
+        fail read_write_error(stderr, scrub_secrets(std.text.from_utf8_lossy(out.stdout), secrets))
     }
     out.stdout
 }
+
+/// Nothing refers to a file whose address never came, so it can be sent again.
+priv fn slow_upload() -> ApiError { .Refused { why: "The upload took too long. Check your connection, then try again." } }
 
 /// Why `gh` didn't get to answer.
 fn not_run(e: std.sys.IoError) -> ApiError {
