@@ -1226,3 +1226,423 @@ test "Store.ticket_refs and Store.known_ticket_refs merge TicketRefs, Tickets, T
     s.sync([q_refs.clone()], 2, 100 + 60_001)
     assert keys(s.take_jobs()) == [q_refs.key()]
 }
+
+fn tickets_q(pulls: bool, search: str = patch.OPEN, page: u64 = 1, mixed: bool = false) -> patch.Query { .Tickets { repo: repo(), pulls, search: search.clone(), page, mixed } }
+
+fn about_q() -> patch.Query { .Repo { repo: repo() } }
+
+fn about(issues: u64, pulls: u64) -> patch.Answer { .Repo { info: patch.RepoInfo { pulls, ..repo_info(repo(), issues) } } }
+
+fn landed(q: patch.Query, move answer: patch.Answer) -> patch.Landed { patch.Landed { key: q.key(), result: .Ok(move answer) } }
+
+/// An answer that was also written to disk.
+fn kept(q: patch.Query, move answer: patch.Answer, file: str) -> patch.Landed { patch.Landed { key: q.key(), result: .Ok(move answer), disk: .Some(patch.DiskSaved { file: file.clone(), size: 1, wall_ms: 1 }) } }
+
+/// How many a list says are open, and how many issues and pull requests the repository says are.
+fn open_in(s: patch.Store, q: patch.Query) -> Option<u64> { if s.look(q) is .Some(.Tickets { open, .. }) { .Some(open) } else { .None } }
+fn tabs(s: patch.Store) -> (u64, u64) { if s.repo(repo()) is .Some(info) { (info.issues, info.pulls) } else { (0, 0) } }
+
+test "#105: a list that is left and then out of date shows at once to whoever comes back, and loads again behind that" {
+    for pulls in [false, true] {
+        let s = patch.Store.new()
+        let (q, form) = (tickets_q(pulls), thread_q(9))
+        s.sync([q.clone()], 1, 1_000)
+        let _ = s.take_jobs()
+        s.land(kept(q, tickets_answer(3), "old.bin"), 1_050)
+        assert [x.0.clone() for x in s.take_disk_saves()] == [q.key()]
+        s.sync([form.clone()], 2, 2_000)
+        let _ = s.take_jobs()
+        s.land(patch.Landed { key: form.key(), result: .Err(.NotFound) }, 2_050)
+
+        if pulls { s.drop_pulls(repo(), "main", "x") } else { s.drop_issues(repo()) }
+        assert open_in(s, q) == .Some(3) && !s.is_settled(q) && s.take_jobs().len() == 0
+        // A restart must not find it, and nobody asks for it before someone wants it.
+        assert s.take_disk_deletes() == [q.key()] && !s.has_disk(q.key(), 2_100)
+        // It goes when it would have gone anyway.
+        assert s.next_gc_ms() == .Some(2_000 + patch.GC_TIME_MS)
+
+        s.sync([q.clone()], 3, 3_000)
+        assert open_in(s, q) == .Some(3) && keys(s.take_jobs()) == [q.key()] && s.take_disk_loads().len() == 0
+        s.land(landed(q, tickets_answer(4)), 3_050)
+        assert open_in(s, q) == .Some(4) && s.is_settled(q)
+        s.sync([q.clone()], 3, 3_060)
+        assert s.take_jobs().len() == 0
+    }
+}
+
+test "#105: a list that is out of date goes after its time like any other, however often it is put out of date" {
+    let s = patch.Store.new()
+    let q = tickets_q(false)
+    s.sync([q.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(landed(q, tickets_answer(3)), 1_050)
+    s.sync([patch.Query.Me], 2, 2_000)
+    let _ = s.take_jobs()
+    for _ in 0..3 { s.drop_issues(repo()); s.invalidate_thread(repo(), 7, false) }
+    s.sweep(2_000 + patch.GC_TIME_MS - 1)
+    assert open_in(s, q) == .Some(3)
+    s.sweep(2_000 + patch.GC_TIME_MS)
+    assert s.look(q) is .None && s.next_gc_ms() is .None
+}
+
+test "#105: what was asked before the change is thrown away, and the list from before that stays" {
+    for is_left in [false, true] {
+        let s = patch.Store.new()
+        let q = tickets_q(false)
+        s.sync([q.clone()], 1, 1_000)
+        let _ = s.take_jobs()
+        s.land(landed(q, tickets_answer(3)), 1_050)
+        s.sync([q.clone()], 2, 2_000)
+        assert keys(s.take_jobs()) == [q.key()]
+        if is_left { s.sync([patch.Query.Me], 3, 3_000); let _ = s.take_jobs() }
+        s.drop_issues(repo())
+        s.land(kept(q, tickets_answer(99), "late.bin"), 3_050)
+        assert open_in(s, q) == .Some(3) && s.take_disk_saves().len() == 0 && s.take_disk_delete_files() == ["late.bin"]
+        assert s.next_gc_ms() == (if is_left { .Some(3_000 + patch.GC_TIME_MS) } else { .None })
+        s.sync([q.clone()], 3, 3_100)
+        assert open_in(s, q) == .Some(3) && keys(s.take_jobs()) == [q.key()]
+    }
+}
+
+test "#105: without a cache a list that nobody looks at isn't kept when it is out of date" {
+    let s = patch.Store.new()
+    s.set_cache_disabled(true)
+    let q = tickets_q(false)
+    s.sync([q.clone()], 1, 0)
+    let _ = s.take_jobs()
+    s.land(landed(q, tickets_answer(3)), 10)
+    // What is on screen stays there.
+    s.drop_issues(repo())
+    assert open_in(s, q) == .Some(3)
+    s.sync([patch.Query.Me], 2, 20)
+    assert s.look(q) is .None
+}
+
+test "#95: a list that lands corrects what the repository says of its kind, whatever else it is sorted by or shows" {
+    for x in [(true, "is:open", 1u64), (true, "is:closed", 1), (true, "state:open", 2), (false, "is:open sort:comments-desc", 1), (false, patch.ACTIVE, 1)] {
+        let s = patch.Store.new()
+        let q = tickets_q(x.0, x.1, x.2)
+        s.sync([about_q(), q.clone()], 1, 0)
+        let _ = s.take_jobs()
+        s.land(kept(about_q(), about(1, 1), "about.bin"), 10)
+        s.land(landed(q, tickets_answer(2)), 20)
+        assert tabs(s) == (if x.0 { (1, 2) } else { (2, 1) })
+        // The old number doesn't get to the disk, and nothing is asked again.
+        assert s.take_disk_saves().len() == 0 && s.take_disk_delete_files() == ["about.bin"] && s.take_disk_deletes() == [about_q().key()]
+        s.sync([about_q(), q.clone()], 1, 30)
+        assert s.take_jobs().len() == 0
+    }
+}
+
+test "#95: what was on disk already goes too, but only when the number was another" {
+    for open in [1u64, 2] {
+        let s = patch.Store.new()
+        s.sync([about_q(), tickets_q(true)], 1, 0)
+        let _ = s.take_jobs()
+        s.land(kept(about_q(), about(1, 1), "about.bin"), 10)
+        let _ = s.take_disk_saves()
+        s.land(landed(tickets_q(true), tickets_answer(open)), 20)
+        assert tabs(s) == (1, open) && s.take_disk_deletes() == (if open == 1 { [] } else { [about_q().key()] })
+    }
+}
+
+test "#95: a list of only some, or of both kinds, never says how many the repository has" {
+    for q in [tickets_q(false, "is:open label:bug"), tickets_q(false, "is:open category:planned"), tickets_q(false, "is:open ${patch.ACTIVE}"), tickets_q(true, "is:open author:mona"), tickets_q(true, "is:open crash"), tickets_q(false, patch.OPEN, 1, true), tickets_q(true, patch.OPEN, 1, true), .Tickets { repo: repo("bb"), pulls: false, search: patch.OPEN, page: 1 }] {
+        let s = patch.Store.new()
+        s.sync([about_q(), q.clone()], 1, 0)
+        let _ = s.take_jobs()
+        s.land(landed(about_q(), about(11, 7)), 10)
+        s.land(landed(q, tickets_answer(2)), 20)
+        assert tabs(s) == (11, 7) && open_in(s, q) == .Some(2)
+        // Nor does the repository have it asked for again.
+        s.outdate(about_q())
+        s.sync([about_q(), q.clone()], 1, 30)
+        assert keys(s.take_jobs()) == [about_q().key()]
+        s.land(landed(about_q(), about(12, 8)), 40)
+        s.sync([about_q(), q.clone()], 1, 50)
+        assert s.take_jobs().len() == 0 && tabs(s) == (12, 8)
+    }
+}
+
+test "#95: the repository's answer has older lists with another number load again, and they show meanwhile" {
+    let s = patch.Store.new()
+    let (issues, closed, pulls, bugs) = (tickets_q(false), tickets_q(false, "is:closed"), tickets_q(true), tickets_q(false, "is:open label:bug"))
+    let all: Vec<patch.Query> = [about_q(), issues.clone(), closed.clone(), pulls.clone(), bugs.clone()]
+    s.sync(all.clone(), 1, 0)
+    let _ = s.take_jobs()
+    s.land(landed(about_q(), about(3, 2)), 10)
+    for x in [(issues.clone(), 3u64), (closed.clone(), 3), (pulls.clone(), 2), (bugs.clone(), 1)] { s.land(landed(x.0, tickets_answer(x.1)), 20) }
+    s.outdate(about_q())
+    s.sync(all.clone(), 1, 30)
+    assert keys(s.take_jobs()) == [about_q().key()]
+    s.land(landed(about_q(), about(11, 2)), 40)
+    assert tabs(s) == (11, 2) && open_in(s, issues) == .Some(3) && open_in(s, closed) == .Some(3)
+    s.sync(all.clone(), 1, 50)
+    assert keys(s.take_jobs()) == [issues.key(), closed.key()] && open_in(s, issues) == .Some(3)
+    for q in [issues.clone(), closed.clone()] { s.land(landed(q, tickets_answer(11)), 60) }
+    s.sync(all.clone(), 1, 70)
+    assert s.take_jobs().len() == 0 && tabs(s) == (11, 2) && open_in(s, issues) == .Some(11)
+}
+
+test "#95: a list from disk whose refresh failed loads again once the repository has another number" {
+    let s = patch.Store.new()
+    let q = tickets_q(false)
+    s.seed_disk([(q.key(), 9_000), (about_q().key(), 9_000)], 1_000, 200_000)
+    s.sync([about_q(), q.clone()], 1, 1_000)
+    assert s.take_jobs().len() == 2 && s.take_disk_loads().len() == 2
+    assert s.hydrate(about_q(), about(3, 0), 1, 1_000) && s.hydrate(q, tickets_answer(3), 1, 1_000)
+    s.land(patch.Landed { key: q.key(), result: .Err(.Refused { why: "No" }) }, 1_010)
+    s.land(landed(about_q(), about(11, 0)), 1_020)
+    assert tabs(s) == (11, 0) && open_in(s, q) == .Some(3) && !s.is_settled(q)
+    s.sync([about_q(), q.clone()], 1, 1_030)
+    assert keys(s.take_jobs()) == [q.key()] && open_in(s, q) == .Some(3)
+    // Failing again doesn't go around.
+    s.land(patch.Landed { key: q.key(), result: .Err(.Refused { why: "No" }) }, 1_040)
+    s.sync([about_q(), q.clone()], 1, 1_050)
+    assert s.take_jobs().len() == 0 && tabs(s) == (11, 0)
+}
+
+test "#95: what comes from disk never changes what GitHub said, and is asked for again where it differs" {
+    // The list is the old one.
+    let s = patch.Store.new()
+    let q = tickets_q(false)
+    s.sync([about_q()], 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(landed(about_q(), about(11, 0)), 1_010)
+    s.seed_disk([(q.key(), 9_000)], 1_020, 10_000)
+    assert s.hydrate(q, tickets_answer(3), 1, 1_020)
+    assert tabs(s) == (11, 0) && open_in(s, q) == .Some(3) && !s.is_settled(q)
+    s.sync([about_q(), q.clone()], 1, 1_030)
+    assert keys(s.take_jobs()) == [q.key()]
+    // The repository is.
+    let s = patch.Store.new()
+    s.sync([q.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(landed(q, tickets_answer(3)), 1_010)
+    s.seed_disk([(about_q().key(), 9_990)], 1_020, 10_000)
+    assert s.hydrate(about_q(), about(11, 5), 1, 1_020)
+    assert tabs(s) == (3, 5) && open_in(s, q) == .Some(3) && s.is_settled(q) && s.take_disk_deletes() == [about_q().key()]
+    // Of two from disk nobody knows which is right, but both are on their way.
+    let s = patch.Store.new()
+    s.seed_disk([(q.key(), 9_000), (about_q().key(), 9_000)], 1_000, 200_000)
+    s.sync([about_q(), q.clone()], 1, 1_000)
+    assert keys(s.take_jobs()) == [about_q().key(), q.key()]
+    assert s.hydrate(q, tickets_answer(3), 1, 1_000) && s.hydrate(about_q(), about(11, 0), 1, 1_000)
+    assert tabs(s) == (11, 0) && open_in(s, q) == .Some(3)
+    s.land(landed(q, tickets_answer(4)), 1_010)
+    assert tabs(s) == (4, 0)
+}
+
+test "#95: when GitHub's two counts keep differing nothing goes around, and both show the same in the end" {
+    for is_list_first in [false, true] {
+        let s = patch.Store.new()
+        let q = tickets_q(true)
+        let asked: u64 = 0
+        for visit in 1..=5 {
+            let now = visit * 100_000
+            // Far more often than it could take.
+            for turn in 0..10 {
+                s.sync([about_q(), q.clone()], visit, now + turn * 10)
+                let jobs = s.take_jobs()
+                asked += jobs.len()
+                let order = if is_list_first { [q.clone(), about_q()] } else { [about_q(), q.clone()] }
+                for x in order { if jobs.any({ j => j.key() == x.key() }) { s.land(landed(x, if x.key() == q.key() { tickets_answer(2) } else { about(0, 1) }), now + turn * 10 + 5) } }
+            }
+            assert tabs(s) == (0, 2) && open_in(s, q) == .Some(2) && s.flying == 0
+        }
+        // Both once for each visit: they were asked together, so neither is older.
+        assert asked == 10
+        // Only the repository, over and over: one more for the list each time.
+        for n in 0..3 {
+            s.outdate(about_q())
+            s.sync([about_q(), q.clone()], 5, 600_000)
+            assert keys(s.take_jobs()) == [about_q().key()]
+            s.land(landed(about_q(), about(0, 1)), 600_010)
+            s.sync([about_q(), q.clone()], 5, 600_020)
+            assert keys(s.take_jobs()) == [q.key()]
+            s.land(landed(q, tickets_answer(2)), 600_030)
+            s.sync([about_q(), q.clone()], 5, 600_040)
+            assert s.take_jobs().len() == 0 && tabs(s) == (0, 2)
+        }
+    }
+}
+
+test "#95: answers that were asked for ahead of time are made to agree as well" {
+    let s = patch.Store.new()
+    let q = tickets_q(true)
+    s.sync([about_q()], 1, 0)
+    let _ = s.take_jobs()
+    s.land(landed(about_q(), about(4, 1)), 10)
+    s.prefetch([q.clone()], 20)
+    assert keys(s.take_prefetch_jobs(20)) == [q.key()]
+    s.land(landed(q, tickets_answer(2)), 30)
+    assert tabs(s) == (4, 2)
+    // Another account's answer changes nothing.
+    s.land(patch.Landed { gen: 7, ..landed(q, tickets_answer(9)) }, 40)
+    assert tabs(s) == (4, 2)
+}
+
+test "#95: a list that lands has the older one on screen load again, and GitHub saying two things doesn't go around" {
+    for x in [(tickets_q(false, "is:closed"), 4u64), (tickets_q(false, "is:closed"), 3), (tickets_q(false, patch.OPEN, 2), 4)] {
+        let (other, now_open) = x
+        let s = patch.Store.new()
+        let open = tickets_q(false)
+        let wants: Vec<patch.Query> = [about_q(), open.clone()]
+        s.sync(wants.clone(), 1, 0)
+        let _ = s.take_jobs()
+        s.land(landed(about_q(), about(3, 1)), 10)
+        s.land(landed(open, tickets_answer(3)), 20)
+        s.prefetch([other.clone()], 30)
+        assert keys(s.take_prefetch_jobs(30)) == [other.key()]
+        let was = s.touched
+        s.land(landed(other, tickets_answer(4)), 40)
+        // The list shows meanwhile.
+        assert tabs(s) == (4, 1) && open_in(s, open) == .Some(3) && !s.is_settled(open) && s.touched > was
+        s.sync(wants.clone(), 1, 50)
+        assert keys(s.take_jobs()) == [open.key()] && open_in(s, open) == .Some(3)
+        // It says the same again, or what the other one does.
+        s.land(landed(open, tickets_answer(now_open)), 60)
+        assert tabs(s) == (now_open, 1) && open_in(s, open) == .Some(now_open) && s.is_settled(open)
+        for turn in 0..5 { s.sync(wants.clone(), 1, 70 + turn); assert s.take_jobs().len() == 0 }
+    }
+}
+
+test "#95: two lists that the view wants at once and that never agree each load a few times at most" {
+    for is_first in [false, true] {
+        let s = patch.Store.new()
+        let (open, closed) = (tickets_q(false), tickets_q(false, "is:closed"))
+        for visit in 1..=3 {
+            let asked: u64 = 0
+            for turn in 0..20 {
+                s.sync([about_q(), open.clone(), closed.clone()], visit, visit * 1_000 + turn * 10)
+                let jobs = s.take_jobs()
+                asked += jobs.len()
+                for q in (if is_first { [open.clone(), closed.clone(), about_q()] } else { [about_q(), closed.clone(), open.clone()] }) {
+                    if jobs.any({ j => j.key() == q.key() }) { s.land(landed(q, if q.key() == open.key() { tickets_answer(3) } else if q.key() == closed.key() { tickets_answer(4) } else { about(5, 0) }), visit * 1_000 + turn * 10 + 5) }
+                }
+            }
+            assert asked <= 6 && s.flying == 0
+            assert s.is_settled(open) && s.is_settled(closed)
+        }
+    }
+}
+
+test "#95: staggered disagreeing sibling lists settle without an unbounded self-retry loop" {
+    let s = patch.Store.new()
+    let (open, closed) = (tickets_q(false), tickets_q(false, "is:closed"))
+    let wants: Vec<patch.Query> = [about_q(), open.clone(), closed.clone()]
+    s.sync(wants.clone(), 1, 0)
+    let _ = s.take_jobs()
+    s.land(landed(about_q(), about(3, 0)), 10)
+    // Open lands first while Closed stays in flight, then Open refreshes while Closed is still in flight.
+    s.land(landed(open, tickets_answer(3)), 20)
+    s.refresh(wants.clone(), 2, 30)
+    let _ = s.take_jobs()
+    s.land(landed(about_q(), about(3, 0)), 35)
+    // Alternate landing Closed (4) and Open (3) with a sync after every single landing.
+    let pending: Vec<patch.Query> = [closed.clone(), open.clone()]
+    let asked: u64 = 0
+    for turn in 0..20 {
+        if pending.len() == 0 { break }
+        let q = pending.remove(0)?
+        s.land(landed(q, if q.key() == open.key() { tickets_answer(3) } else { tickets_answer(4) }), 40 + turn * 20)
+        s.sync(wants.clone(), 2, 50 + turn * 20)
+        let more = s.take_jobs()
+        asked += more.len()
+        for m in move more { pending.push(move m) }
+    }
+    assert pending.len() == 0 && asked <= 4 && s.flying == 0
+    assert s.is_settled(open) && s.is_settled(closed)
+}
+
+test "#95: a list that was asked before another landed doesn't overrule it, and loads again" {
+    let s = patch.Store.new()
+    let (open, closed) = (tickets_q(true), tickets_q(true, "is:closed"))
+    // The other kind has its own count.
+    let issues = tickets_q(false)
+    let wants: Vec<patch.Query> = [about_q(), open.clone(), closed.clone(), issues.clone()]
+    s.sync(wants.clone(), 1, 0)
+    let _ = s.take_jobs()
+    s.land(landed(about_q(), about(7, 1)), 10)
+    s.land(landed(issues, tickets_answer(7)), 15)
+    s.land(landed(closed, tickets_answer(4)), 20)
+    s.land(landed(open, tickets_answer(3)), 30)
+    assert tabs(s) == (7, 4) && open_in(s, open) == .Some(3) && !s.is_settled(open) && s.is_settled(closed) && s.is_settled(issues)
+    s.sync(wants.clone(), 1, 40)
+    assert keys(s.take_jobs()) == [open.key()]
+    s.land(landed(open, tickets_answer(4)), 50)
+    s.sync(wants.clone(), 1, 60)
+    assert tabs(s) == (7, 4) && s.take_jobs().len() == 0
+}
+
+test "#95: what GitHub said stays newer than the disk while it is asked again, and when that fails" {
+    for how in ["sync", "refresh", "poll", "outdate", "retry"] {
+        for is_failed in [false, true] {
+            for is_prefetched in [false, true] {
+                let s = patch.Store.new()
+                let q = tickets_q(false)
+                if is_prefetched {
+                    s.prefetch([q.clone()], 1_000)
+                    assert s.take_prefetch_jobs(1_000).len() == 1
+                } else {
+                    s.sync([q.clone()], 1, 1_000)
+                    let _ = s.take_jobs()
+                }
+                s.land(landed(q, tickets_answer(3)), 1_010)
+                match how {
+                    "refresh" => s.refresh([q.clone()], 2, 1_020)
+                    "poll" => s.poll(q.clone(), 1_020)
+                    "outdate" => { s.outdate(q); s.sync([q.clone()], 2, 1_020) }
+                    _ => s.sync([q.clone()], 2, 1_020)
+                }
+                assert keys(s.take_jobs()) == [q.key()]
+                if how == "retry" {
+                    s.land(patch.Landed { key: q.key(), result: .Err(.Offline) }, 1_030)
+                    s.tick(1_030 + patch.RETRY_BASE_MS)
+                    assert keys(s.take_jobs()) == [q.key()]
+                }
+                if is_failed { s.land(patch.Landed { key: q.key(), result: .Err(.NotFound) }, 2_100) }
+                s.seed_disk([(about_q().key(), 9_990)], 2_200, 10_000)
+                assert s.hydrate(about_q(), about(11, 5), 2, 2_200)
+                assert tabs(s) == (3, 5) && open_in(s, q) == .Some(3)
+            }
+        }
+    }
+}
+
+test "#95: an answer about the repository from before a list landed doesn't overrule it, though the list loads again" {
+    for is_failed in [false, true] {
+        let s = patch.Store.new()
+        let q = tickets_q(false)
+        s.sync([about_q(), q.clone()], 1, 1_000)
+        let _ = s.take_jobs()
+        s.land(landed(q, tickets_answer(3)), 1_010)
+        s.sync([about_q(), q.clone()], 2, 1_020)
+        assert keys(s.take_jobs()) == [q.key()]
+        if is_failed { s.land(patch.Landed { key: q.key(), result: .Err(.NotFound) }, 1_030) }
+        s.land(landed(about_q(), about(11, 5)), 1_040)
+        assert tabs(s) == (3, 5)
+    }
+}
+
+test "only a change to what the view uses counts as one" {
+    let s = patch.Store.new()
+    let q = tickets_q(false)
+    s.sync([about_q()], 1, 0)
+    let _ = s.take_jobs()
+    s.land(landed(about_q(), about(3, 1)), 10)
+    // The same number.
+    s.prefetch([q.clone(), tickets_q(true, "is:open label:bug")], 20)
+    let _ = s.take_prefetch_jobs(20)
+    s.land(landed(q, tickets_answer(3)), 30)
+    s.land(landed(tickets_q(true, "is:open label:bug"), tickets_answer(9)), 30)
+    assert s.touched == 0
+    // Another one, of a repository that has been left.
+    s.sync([patch.Query.Me], 2, 40)
+    let _ = s.take_jobs()
+    s.land(landed(patch.Query.Me, me_answer("mona")), 50)
+    s.prefetch([tickets_q(false, "is:closed")], 60)
+    assert s.take_prefetch_jobs(60).len() == 1
+    s.land(landed(tickets_q(false, "is:closed"), tickets_answer(4)), 70)
+    assert tabs(s) == (4, 1) && s.touched == 0
+}

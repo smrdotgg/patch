@@ -18,6 +18,9 @@
 /// waits for nothing, and nobody hears of them: not in `flying`, not when they fail. When the view
 /// turns out to want a question that is already out, it takes that one over.
 ///
+/// A repository's answer and its whole lists both say how many issues and pull requests are open. `agree` keeps them
+/// saying the same.
+///
 /// With the cache disabled (`set_cache_disabled`) an answer lasts only for as long as the view uses it:
 /// every new `epoch` asks GitHub again, and so does a menu that opens again. Nothing is read from disk,
 /// written there, or prefetched. `is_kept` has the few answers that outlast their use.
@@ -88,6 +91,12 @@ pub struct Store {
     pub cache_disabled: bool
     /// The visit epoch of the last `sync` or `refresh`.
     priv epoch: u64
+    /// Counts the questions sent and the answers filed, to tell which of two came first.
+    priv clock: u64
+    /// When each question that is out was sent, by `clock`.
+    priv sent: Map<str, u64>
+    /// Counts how often an answer to one question changed what the view has of another one, or has that load again.
+    pub touched: u64
 }
 
 /// Monotonic deadlines for an unhydrated disk cache entry (avoids `u64` underflow across reboots).
@@ -109,6 +118,9 @@ priv struct DiskMeta {
 /// - `on_disk`: whether a corresponding entry is known to exist on disk.
 /// - `awaited`: asked again by a `refresh` without a cache, and not wanted since. The view wants it once
 ///   it has the answers that lead to it.
+/// - `landed`: when GitHub's answer that is there was filed, by `Store.clock`. 0 for one from disk. It stays while the
+///   question is asked again, and when that fails.
+/// - `settling`: asked again only because another answer has another count. What comes of it has no other list load again.
 @derive(Copy)
 priv struct Asked {
     loading: bool
@@ -122,6 +134,19 @@ priv struct Asked {
     retries: u64 = 0
     on_disk: bool = false
     awaited: bool = false
+    landed: u64 = 0
+    settling: bool = false
+}
+
+/// The entry of an answer that is out of date and shows until the next `sync` has asked for it anew.
+priv fn Asked.outdated(a: Asked, unused_since: Option<u64>) -> Asked {
+    Asked { loading: false, used: a.used, invalidated: true, unused_since, landed: a.landed }
+}
+
+/// The entry of a question that is asked again in `turn`. What is known of its old answer stays.
+priv fn Asked.again(a: Option<Asked>, turn: u64, epoch: u64) -> Asked {
+    let base = a ?? Asked { loading: true, used: turn }
+    Asked { loading: true, used: turn, validated_epoch: epoch, retries: 0, awaited: false, ..base }
 }
 
 priv struct PendingRetry {
@@ -168,7 +193,7 @@ pub fn Store.new() -> Store {
         inflight: Map.new(), retrying: Map.new(), jobs: [], turn: 0, flying: 0,
         prefetch_queue: [], prefetch_inflight: Set.new(), prefetch_stale: Set.new(), prefetch_failed: Map.new(), prefetch_paused_until_ms: 0, prefetch_flying: 0,
         account_gen: 0, disk: Map.new(), hydrated: Set.new(), disk_loads: [], disk_saves: [], disk_deletes: [], disk_delete_files: [],
-        pending_comments: Map.new(), cache_disabled: false, epoch: 0,
+        pending_comments: Map.new(), cache_disabled: false, epoch: 0, clock: 0, sent: Map.new(), touched: 0,
     }
 }
 
@@ -326,6 +351,7 @@ pub fn Store.hydrate(mut s: Store, q: Query, move answer: Answer, epoch: u64, no
                 validated_epoch,
                 unused_since: if is_active { .None } else if a.unused_since is .Some(t) { .Some(t) } else { .Some(now_ms) },
                 on_disk: true,
+                landed: 0,
                 ..a
             })
         }
@@ -336,7 +362,8 @@ pub fn Store.hydrate(mut s: Store, q: Query, move answer: Answer, epoch: u64, no
         }
     }
     let _ = s.hydrated.insert(key.clone())
-    s.answers.insert(key, move answer)
+    s.answers.insert(key.clone(), move answer)
+    s.agree(key, 0, false)
     s.make_room()
     true
 }
@@ -375,6 +402,7 @@ pub fn Store.reset_for_account_switch(mut s: Store, keep_me: Option<Answer>, now
     s.prefetch_flying = 0
     s.disk.clear()
     s.hydrated.clear()
+    s.sent.clear()
     s.disk_loads.clear()
     s.disk_saves.clear()
     s.disk_deletes.clear()
@@ -417,8 +445,14 @@ priv fn Store.start(mut s: Store, key: str, move q: Query, entry: Asked) {
     s.inflight.insert(key.clone(), q.clone())
     s.flying += 1
     if is_out { s.prefetch_flying -= 1; return }
+    s.note_sent(key)
     s.unqueue(key)
     s.jobs.push(move q)
+}
+
+priv fn Store.note_sent(mut s: Store, key: str) {
+    s.clock += 1
+    s.sent.insert(key.clone(), s.clock)
 }
 
 /// Takes a question off the prefetch queue.
@@ -493,11 +527,8 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
                 continue
             }
         }
-        let fetched_at_ms = if old is .Some(a) { a.fetched_at_ms } else { 0 }
-        let fresh_until_ms = if old is .Some(a) { a.fresh_until_ms } else { 0 }
-        let on_disk = if old is .Some(a) { a.on_disk } else { false }
         let _ = s.errors.remove(key)
-        s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, fresh_until_ms, validated_epoch: epoch, on_disk })
+        s.start(key, move q, Asked.again(old, s.turn, epoch))
     }
     s.make_room()
 }
@@ -523,11 +554,8 @@ pub fn Store.refresh(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64)
             s.asked.insert(key, Asked { used: s.turn, validated_epoch: epoch, unused_since: .None, retries: 0, awaited, ..a })
             continue
         }
-        let fetched_at_ms = if old is .Some(a) { a.fetched_at_ms } else { 0 }
-        let fresh_until_ms = if old is .Some(a) { a.fresh_until_ms } else { 0 }
-        let on_disk = if old is .Some(a) { a.on_disk } else { false }
         let _ = s.errors.remove(key)
-        s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, fresh_until_ms, validated_epoch: epoch, on_disk, awaited })
+        s.start(key, move q, Asked { awaited, ..Asked.again(old, s.turn, epoch) })
     }
     if !s.cache_disabled { return }
     let rest: Vec<(str, Asked)> = []
@@ -552,11 +580,8 @@ pub fn Store.poll(mut s: Store, move q: Query, now_ms: u64) {
     if old is .Some(a) && a.loading { return }
     s.turn += 1
     let _ = s.active.insert(key.clone())
-    let fetched_at_ms = if old is .Some(a) { a.fetched_at_ms } else { 0 }
-    let fresh_until_ms = if old is .Some(a) { a.fresh_until_ms } else { 0 }
     let validated_epoch = if old is .Some(a) { a.validated_epoch } else { 0 }
-    let on_disk = if old is .Some(a) { a.on_disk } else { false }
-    s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, fresh_until_ms, validated_epoch, on_disk })
+    s.start(key, move q, Asked.again(old, s.turn, validated_epoch))
 }
 
 /// The questions to hand to the workers.
@@ -620,6 +645,7 @@ pub fn Store.take_prefetch_jobs(mut s: Store, now_ms: u64) -> Vec<Query> {
         let key = q.key()
         // It may have been asked, or answered, since it was queued.
         if !s.may_prefetch(key, now_ms) { continue }
+        s.note_sent(key)
         let _ = s.prefetch_inflight.insert(key)
         s.prefetch_flying += 1
         out.push(move q)
@@ -641,6 +667,8 @@ priv fn Store.land_prefetch(mut s: Store, move l: Landed, now_ms: u64) {
     let _ = s.prefetch_inflight.remove(key)
     if s.prefetch_flying > 0 { s.prefetch_flying -= 1 }
     let stale = s.prefetch_stale.remove(key)
+    let sent = s.sent.remove(key) ?? s.clock
+    s.clock += 1
     match move result {
         .Ok(answer) => {
             // With the cache disabled there is nowhere to keep it.
@@ -665,8 +693,9 @@ priv fn Store.land_prefetch(mut s: Store, move l: Landed, now_ms: u64) {
             let stale_ms = stale_time_for_key(key)
             let fresh_until_ms: u64 = if stale_ms > 0 { now_ms + stale_ms } else { 0 }
             s.reconcile_pending(key, answer)
-            s.asked.insert(key.clone(), Asked { loading: false, used: s.turn, fetched_at_ms: now_ms, fresh_until_ms, unused_since: .Some(now_ms), on_disk })
-            s.answers.insert(key, move answer)
+            s.asked.insert(key.clone(), Asked { loading: false, used: s.turn, fetched_at_ms: now_ms, fresh_until_ms, unused_since: .Some(now_ms), on_disk, landed: s.clock })
+            s.answers.insert(key.clone(), move answer)
+            s.agree(key, sent, false)
             s.make_room()
         }
         .Err(why) => {
@@ -710,12 +739,17 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
     let old = s.asked.lookup(key)
     if old is .Some(a) && a.loading && s.flying > 0 { s.flying -= 1 }
     let query = s.inflight.remove(key)
+    let sent = s.sent.remove(key) ?? s.clock
+    s.clock += 1
     if old is .Some(a) && a.stale {
         // Invalidated while in-flight: discard so the next `sync` asks again, and delete only this staged file.
         let _ = s.retrying.remove(key)
         if move disk is .Some(saved) { s.disk_delete_files.push(move saved.file) }
-        if s.answers.contains(key) && s.active.contains(key) {
-            s.asked.insert(key, Asked { loading: false, used: a.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since: .None, retries: 0, on_disk: false })
+        let is_active = s.active.contains(key)
+        // A list that the person left while it loaded still shows once they come back.
+        if s.answers.contains(key) && (is_active || key.starts_with("tickets") && !s.cache_disabled) {
+            let unused_since: Option<u64> = if is_active { .None } else { .Some(a.unused_since ?? now_ms) }
+            s.asked.insert(key, a.outdated(unused_since))
         } else {
             let _ = s.answers.remove(key)
             let _ = s.errors.remove(key)
@@ -738,6 +772,8 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
     let prev_fresh = if old is .Some(a) { a.fresh_until_ms } else { 0 }
     let prev_on_disk = if old is .Some(a) { a.on_disk } else { false }
     let prev_retries = if old is .Some(a) { a.retries } else { 0 }
+    let prev_landed = if old is .Some(a) { a.landed } else { 0 }
+    let settling = old is .Some(a) && a.settling
     let awaited = !is_active && old is .Some(a) && a.awaited
     let unused_since: Option<u64> = if is_active { .None } else if old is .Some(a) && a.unused_since is .Some(t) { .Some(t) } else { .Some(now_ms) }
     match move result {
@@ -758,15 +794,16 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
             let stale_ms = stale_time_for_key(key)
             let fresh_until_ms: u64 = if stale_ms > 0 { now_ms + stale_ms } else { 0 }
             s.reconcile_pending(key, answer)
-            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: now_ms, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk, awaited })
-            s.answers.insert(key, move answer)
+            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: now_ms, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk, awaited, landed: s.clock })
+            s.answers.insert(key.clone(), move answer)
+            s.agree(key, sent, settling)
             s.make_room()
         }
         .Err(why) => {
             if move disk is .Some(saved) { s.disk_delete_files.push(move saved.file) }
             if why.is_transient() && prev_retries < MAX_RETRIES && is_active && query is .Some(q) {
                 let delay_ms = RETRY_BASE_MS << prev_retries
-                s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, fresh_until_ms: prev_fresh, validated_epoch, unused_since: .None, retries: prev_retries + 1, on_disk: prev_on_disk })
+                s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, fresh_until_ms: prev_fresh, validated_epoch, unused_since: .None, retries: prev_retries + 1, on_disk: prev_on_disk, landed: prev_landed, settling })
                 s.retrying.insert(key, PendingRetry { query: move q, due_ms: now_ms + delay_ms })
                 return
             }
@@ -779,7 +816,7 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
             let denied = why is .NotFound | .Refused { .. } | .MissingScope { .. } | .SignedOut
             if denied && s.answers.contains(key) { let _ = s.hydrated.insert(key.clone()) }
             let fresh_until_ms: u64 = if denied { 0 } else { prev_fresh }
-            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk: prev_on_disk })
+            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk: prev_on_disk, landed: prev_landed })
             s.errors.insert(key, move why)
             s.make_room()
         }
@@ -885,8 +922,9 @@ pub fn Store.next_gc_ms(s: Store) -> Option<u64> {
 }
 
 /// After an issue was made in `repo`: its lists of issues are out of date, and so is its count of
-/// open ones. The next `sync` asks for them again. While active, the repository's old answer stays
-/// on screen until refreshed; inactive repository answers are removed so they cannot be orphaned.
+/// open ones. The next `sync` that wants them asks for them again. Until then the lists show what they did, also to
+/// whoever comes back to one. So does the repository's old answer while active; inactive repository answers are removed
+/// so they cannot be orphaned. Nothing of either stays on disk.
 /// Prefetches of either are dropped, or their answers are once they land.
 pub fn Store.drop_issues(mut s: Store, repo: RepoId) {
     s.drop_tickets(repo, false, true)
@@ -901,7 +939,7 @@ pub fn Store.drop_pulls(mut s: Store, repo: RepoId, base: str, head: str) {
 
 /// Invalidates cached `Thread`, `Events`, `ReviewThreads`, and `OwnReview` entries for `repo#number` (and
 /// ticket lists for `repo`; when `state_changed` is true, also invalidates `Repo` open counts).
-/// Active answers stay visible on screen while marked invalidated until the background refresh lands.
+/// Active answers, and all lists, stay visible while marked invalidated until the background refresh lands.
 pub fn Store.invalidate_thread(mut s: Store, repo: RepoId, number: u64, state_changed: bool) {
     let slug = repo.slug()
     s.cancel_disk_saves_if { key => is_thread_key(key, slug, number) }
@@ -928,7 +966,7 @@ pub fn Store.invalidate_thread(mut s: Store, repo: RepoId, number: u64, state_ch
         if o.1.loading {
             s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..o.1 })
         } else if s.active.contains(o.0) && s.answers.contains(o.0) {
-            s.asked.insert(o.0.clone(), Asked { loading: false, used: o.1.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since: .None, retries: 0, on_disk: false })
+            s.asked.insert(o.0.clone(), o.1.outdated(.None))
         } else {
             let _ = s.answers.remove(o.0)
             let _ = s.errors.remove(o.0)
@@ -1496,7 +1534,7 @@ fn Store.outdate_key(mut s: Store, key: str) {
     let .Some(a) = s.asked.lookup(key) else { return }
     if a.on_disk && !had_disk { s.disk_deletes.push(key.clone()) }
     if a.loading { s.asked.insert(key.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..a }) }
-    else { s.asked.insert(key.clone(), Asked { loading: false, used: a.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since: a.unused_since, retries: 0, on_disk: false }) }
+    else { s.asked.insert(key.clone(), a.outdated(a.unused_since)) }
 }
 
 /// Shows the checks of a workflow run as waiting to run again: all of them, or only those that failed. They stay so until
@@ -1572,7 +1610,7 @@ pub fn Store.invalidate_notifications(mut s: Store) {
             s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..o.1 })
         } else if s.answers.contains(o.0) {
             let unused_since: Option<u64> = if s.active.contains(o.0) { .None } else { o.1.unused_since }
-            s.asked.insert(o.0.clone(), Asked { loading: false, used: o.1.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since, retries: 0, on_disk: false })
+            s.asked.insert(o.0.clone(), o.1.outdated(unused_since))
         } else {
             let _ = s.errors.remove(o.0)
             let _ = s.asked.remove(o.0)
@@ -1880,7 +1918,7 @@ priv fn Store.drop_tickets(mut s: Store, repo: RepoId, pulls_too: bool, drop_rep
             if o.1.loading {
                 s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..o.1 })
             } else if s.active.contains(o.0) && s.answers.contains(o.0) {
-                s.asked.insert(o.0.clone(), Asked { loading: false, used: o.1.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since: .None, retries: 0, on_disk: false })
+                s.asked.insert(o.0.clone(), o.1.outdated(.None))
             } else {
                 let _ = s.answers.remove(o.0)
                 let _ = s.errors.remove(o.0)
@@ -1889,11 +1927,141 @@ priv fn Store.drop_tickets(mut s: Store, repo: RepoId, pulls_too: bool, drop_rep
             }
             continue
         }
-        let _ = s.answers.remove(o.0)
+        // What a list had stays to show until the next `sync` that wants it has it anew. One that nobody looks at goes
+        // when it would have anyway.
+        let is_active = s.active.contains(o.0)
+        let is_kept = s.answers.contains(o.0) && (is_active || !s.cache_disabled)
         let _ = s.errors.remove(o.0)
-        let _ = s.hydrated.remove(o.0)
-        if o.1.loading { s.asked.insert(o.0.clone(), Asked { stale: true, on_disk: false, ..o.1 }) } else { let _ = s.asked.remove(o.0) }
+        if !is_kept {
+            let _ = s.answers.remove(o.0)
+            let _ = s.hydrated.remove(o.0)
+        }
+        if o.1.loading {
+            s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..o.1 })
+        } else if is_kept {
+            let unused_since: Option<u64> = if is_active { .None } else { .Some(o.1.unused_since ?? o.1.fetched_at_ms) }
+            s.asked.insert(o.0.clone(), o.1.outdated(unused_since))
+        } else {
+            let _ = s.asked.remove(o.0)
+        }
     }
+}
+
+/// The repository and the kind (pull requests or issues) whose open ones a list counts, by its key. None for a list of
+/// both kinds or of only some, and for any other key.
+priv fn counted_by(key: str) -> Option<(str, bool)> {
+    let p = key.split(" ")
+    if p.len() < 3 || !p[0].starts_with("tickets") || p[2] != "true" && p[2] != "false" { return .None }
+    let from = p[0].len() + p[1].len() + p[2].len() + 3
+    if from < key.len() && !counts_all(key[from..key.len()].clone()) { return .None }
+    .Some((p[1].clone(), p[2] == "true"))
+}
+
+/// After an answer was filed under `key`, has the repository and its lists say the same about how many are open.
+///
+/// - A list that GitHub answered gives the repository its count, and has those lists with another one load again that
+///   landed before it was asked for. They show meanwhile.
+/// - When another list landed while it was on its way, nothing says which of the two is newer. So the repository keeps what
+///   it has, and the list that came last loads again if it says something else.
+/// - A repository takes the count of a list that landed after it was asked about, as nothing says that its own is newer.
+///   Lists from before that are asked for again in the same way.
+/// - What comes from disk never changes what GitHub said since.
+///
+/// A list never has the repository asked for again, and a repository only lists from before it was. A list that was itself
+/// asked for only to settle this (`settling`) has no other one load again. So where GitHub's counts keep differing, each
+/// answer that the view wants or that was prefetched costs one more request for another list at most.
+///
+/// `sent` is when the question was asked, by `Store.clock`, and 0 for an answer from disk.
+priv fn Store.agree(mut s: Store, key: str, sent: u64, settling: bool) {
+    let is_live = !s.hydrated.contains(key)
+    if counted_by(key) is .Some((slug, pulls)) {
+        let .Some(open) = s.open_count(key, pulls) else { return }
+        let others: Vec<str> = []
+        let abouts: Vec<str> = []
+        s.answers.for_each { k, _ =>
+            if k.starts_with("repo ") && is_key_of(k, slug) { abouts.push(k.clone()) }
+            else if k != key && counted_by(k) is .Some((other, p)) && p == pulls && is_same_key(other, slug) { others.push(k.clone()) }
+        }
+        if is_live {
+            let newest = sent
+            let count = open
+            for other in others {
+                let .Some(a) = s.asked.lookup(other) else { continue }
+                if a.landed <= newest || a.invalidated { continue }
+                if s.open_count(other, pulls) is .Some(n) { newest = a.landed; count = n }
+            }
+            if newest > sent {
+                if count != open && !settling { s.ask_list_again(key) }
+                return
+            }
+        }
+        for about in abouts {
+            if is_live { s.set_open_count(about, pulls, open) }
+            else if !s.hydrated.contains(about) && s.open_count(about, pulls) != .Some(open) { s.ask_list_again(key) }
+        }
+        if !is_live || settling { return }
+        for other in others {
+            if s.asked.lookup(other) is .Some(a) && a.landed <= sent && s.open_count(other, pulls) != .Some(open) { s.ask_list_again(other) }
+        }
+        return
+    }
+    if !key.starts_with("repo ") { return }
+    for pulls in [false, true] {
+        let .Some(said) = s.open_count(key, pulls) else { return }
+        let lists: Vec<str> = []
+        s.answers.for_each { k, _ => if counted_by(k) is .Some((slug, p)) && p == pulls && is_key_of(key, slug) { lists.push(k.clone()) } }
+        let count = said
+        let newest = sent
+        for list in lists {
+            let .Some(a) = s.asked.lookup(list) else { continue }
+            // One that is to load again is still newer than the disk.
+            if a.landed <= newest || a.invalidated && is_live { continue }
+            if s.open_count(list, pulls) is .Some(open) { newest = a.landed; count = open }
+        }
+        if count != said { s.set_open_count(key, pulls, count) }
+        if !is_live { continue }
+        for list in lists { if s.open_count(list, pulls) != .Some(count) { s.ask_list_again(list) } }
+    }
+}
+
+/// How many issues or pull requests are open, as the answer under `key` has it: that about a repository or a list.
+priv fn Store.open_count(s: Store, key: str, pulls: bool) -> Option<u64> {
+    match s.answers.get_view(key) {
+        .Some(.Repo { info }) => .Some(if pulls { info.pulls } else { info.issues })
+        .Some(.Tickets { open, .. }) => .Some(open)
+        _ => .None
+    }
+}
+
+/// Corrects how many are open in what is known of a repository. The disk would still have the old number, so it lets go
+/// of the answer.
+priv fn Store.set_open_count(mut s: Store, key: str, pulls: bool, count: u64) {
+    if s.open_count(key, pulls) == .Some(count) { return }
+    let .Some(ans) = s.answers.remove(key) else { return }
+    let next: Answer = match move ans {
+        .Repo { info } => {
+            if pulls { info.pulls = count } else { info.issues = count }
+            .Repo { info: move info }
+        }
+        other => move other
+    }
+    s.answers.insert(key.clone(), move next)
+    if s.active.contains(key) { s.touched += 1 }
+    s.cancel_disk_save(key)
+    if s.asked.lookup(key) is .Some(a) && a.on_disk {
+        s.disk_deletes.push(key.clone())
+        s.asked.insert(key.clone(), Asked { on_disk: false, ..a })
+    }
+}
+
+/// Has the next `sync` that wants a list ask for it to settle how many are open, and shows what it had until then. Nothing
+/// to do for one that is on its way or about to be.
+priv fn Store.ask_list_again(mut s: Store, key: str) {
+    if s.retrying.contains(key) { return }
+    let .Some(a) = s.asked.lookup(key) else { return }
+    if a.loading || a.invalidated { return }
+    s.asked.insert(key.clone(), Asked { invalidated: true, settling: true, ..a })
+    if s.active.contains(key) { s.touched += 1 }
 }
 
 /// Whether a key is that of a list of issues (or pull requests too) in the repository `slug`.
@@ -2025,6 +2193,7 @@ pub fn Store.forget_repo(mut s: Store, repo: RepoId) {
         let key = q.key()
         if !is_key_of(key, slug) { continue }
         let _ = s.inflight.remove(key)
+        let _ = s.sent.remove(key)
         let _ = s.asked.remove(key)
         if s.flying > 0 { s.flying -= 1 }
     }
@@ -2076,7 +2245,7 @@ pub fn Store.invalidate_profile(mut s: Store, login: str) {
         if a.loading {
             s.asked.insert(key, Asked { stale: true, invalidated: true, on_disk: false, ..a })
         } else if s.active.contains(key) && s.answers.contains(key) {
-            s.asked.insert(key, Asked { loading: false, used: a.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since: .None, retries: 0, on_disk: false })
+            s.asked.insert(key, a.outdated(.None))
         } else {
             let _ = s.answers.remove(key)
             let _ = s.errors.remove(key)
