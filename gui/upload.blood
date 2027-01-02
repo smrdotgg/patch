@@ -1,8 +1,8 @@
-/// Putting a picture in a pad: it is read from the clipboard, or from a file that the person picks, and sent to GitHub by a worker, and a
-/// placeholder keeps its place in the text until GitHub has it.
+/// Putting a picture or a video in a pad: a picture is read from the clipboard, and either from a file that the person picks. A worker
+/// sends it to GitHub, and a placeholder keeps its place in the text until GitHub has it.
 namespace patch_gui
 
-/// Where a picture comes from.
+/// Where a picture or a video comes from.
 pub shareable service Clipboard {
     fn image() -> patch.ClipboardRead
     /// Has the person pick a file, and takes as long as they do.
@@ -12,31 +12,52 @@ pub shareable service Clipboard {
 /// The system's own, read with its tools. `env` is what this process started with.
 pub layer Clipboard.Tools(move env: Vec<(str, str)>): Clipboard needs { std.sys.Process, std.sys.Fs } {
     fn image() -> patch.ClipboardRead { patch.read_clipboard_image_with_env(env) }
-    fn pick() -> patch.FilePick { patch.pick_image_file(env) }
+    fn pick() -> patch.FilePick { patch.pick_media_file(env) }
 }
 
-/// A picture on its way to GitHub, by the number of its errand, and what stands for it in the text.
-pub struct Upload { pub errand: u64, pub placeholder: str }
+/// A picture or a video on its way to GitHub, by the number of its errand, and what stands for it in the text. `before` and
+/// `after` are the empty lines that came with it.
+pub struct Upload { pub errand: u64, pub placeholder: str, pub is_video: bool = false, pub before: str = "", pub after: str = "" }
 
 /// Somebody looking at the clipboard for a picture, by the number of the errand, and what they found. `fallback` is
 /// the text to paste when there is none.
 pub struct Reading { pub errand: u64, pub found: Option<patch.ClipboardRead> = .None, pub fallback: str = "" }
 
-/// What the banner over a failed one says.
+/// What the banner over a failed one says, and over a file that nobody can tell to be either.
 pub const UPLOAD_FAILED: str = "Couldn't upload the image"
+pub const VIDEO_UPLOAD_FAILED: str = "Couldn't upload the video"
+pub const ATTACH_FAILED: str = "Couldn't attach the file"
+
+pub fn upload_failed(is_video: bool) -> str { if is_video { VIDEO_UPLOAD_FAILED } else { UPLOAD_FAILED } }
+
+/// Whether the title of a banner is about an attachment, and not about the text itself.
+pub fn is_upload_failure(title: str) -> bool { title == UPLOAD_FAILED || title == VIDEO_UPLOAD_FAILED || title == ATTACH_FAILED }
+
+priv fn too_large(is_video: bool) -> str { if is_video { "Video is larger than 100 MB." } else { "Image is larger than 10 MB." } }
 
 pub fn Writing.is_uploading(w: Writing) -> bool { w.uploads.len() > 0 }
 
-/// Whether something that was pasted isn't in the text yet, or stands there for a picture that GitHub doesn't have.
-/// Until then, nothing sends the text.
-pub fn Writing.is_waiting(w: Writing) -> bool { w.body.is_waiting() || w.is_uploading() }
+/// Whether something that was pasted isn't in the text yet, a file is still being picked for it, or something stands there for
+/// a picture or a video that GitHub doesn't have. Until then, nothing sends the text.
+pub fn Writing.is_waiting(w: Writing) -> bool { w.body.is_waiting() || w.picking != 0 || w.is_uploading() }
 
 /// What a pad's composer says meanwhile, or nothing.
-pub fn Writing.upload_note(w: Writing) -> str {
-    match w.uploads.len() { 0 => "", 1 => "Uploading image…", n => "Uploading $n images…" }
+pub fn Writing.upload_note(w: Writing) -> str { uploads_note(w.uploads.len(), w.videos_on_way()) }
+
+pub fn Writing.videos_on_way(w: Writing) -> u64 {
+    let n: u64 = 0
+    for u in w.uploads { if u.is_video { n += 1 } }
+    n
 }
 
-/// What stands for a picture. No two in a text are the same, also when one of them was deleted and may
+/// The same for `all` of them, where `videos` are no pictures.
+pub fn uploads_note(all: u64, videos: u64) -> str {
+    if all == 0 { return "" }
+    let what = if videos == 0 { "image" } else if videos == all { "video" } else { "file" }
+    if all == 1 { "Uploading $what…" } else { "Uploading $all ${what}s…" }
+}
+
+/// What stands for a picture or a video. No two in a text are the same, also when one of them was deleted and may
 /// come back with undo. Nor is it anything that the person wrote, now or before, as `Pad.substitute` would take that
 /// for the picture.
 priv fn Writing.new_placeholder(w: Writing, name: str) -> str {
@@ -60,34 +81,49 @@ pub fn App.writing_repo(a: App, target: PadTarget) -> Option<patch.RepoId> {
     }
 }
 
-/// Whether pictures can go in a pad.
+/// Whether pictures and videos can go in a pad.
 pub fn App.can_attach(a: App, target: PadTarget) -> bool { a.writing_repo(target) is .Some(_) }
 
-/// Has the person pick a picture for a pad from their files. There is only one dialog at a time.
+/// Has the person pick a picture or a video for a pad from their files. There is only one dialog at a time.
 pub fn App.attach(mut a: App, target: PadTarget) {
     if a.picking != 0 || a.is_locked(target) || !a.can_attach(target) || a.writing(target).seq == 0 { return }
     a.forget_upload_error(target)
-    let id = a.run(.PickImage { target, seq: a.writing(target).seq })
+    let id = a.run(.PickFile { target, seq: a.writing(target).seq })
     a.picking = id
+    let w = a.swap_writing(target, Writing {})
+    w.picking = id
+    let _ = a.swap_writing(target, move w)
 }
 
 /// Takes what the person picked, and puts it where the caret is by now.
 pub fn App.take_pick(mut a: App, target: PadTarget, seq: u64, errand: u64, move pick: patch.FilePick) {
-    if seq == 0 || a.writing(target).seq != seq || a.is_locked(target) { return }
+    if seq == 0 { return }
+    if a.kept_note(target, seq) is .Some(i) { a.take_kept_pick(i, target, seq, errand, move pick); return }
+    if a.writing(target).seq != seq { return }
+    // However it went, the text no longer waits for the dialog.
+    let w = a.swap_writing(target, Writing {})
+    if w.picking == errand { w.picking = 0 }
+    let _ = a.swap_writing(target, move w)
+    if a.is_locked(target) { return }
     match move pick {
         .Cancelled => {}
-        .NoDialog => a.fail_upload(target, if std.os.linux() { "There is no file dialog to choose one with. Install zenity or kdialog, or paste the image instead." } else { "The file dialog didn't open. You can paste the image instead." })
-        .NotImage { name } => a.fail_upload(target, "$name isn't an image that GitHub takes, which are PNG, JPEG, GIF and WebP.")
-        .TooLarge { .. } => a.fail_upload(target, "Image is larger than 10 MB.")
-        .BadName => a.fail_upload(target, "Patch can't read that file's name. Rename it and choose it again.")
-        .Image { image } => {
-            let w = a.swap_writing(target, Writing {})
-            w.body.hold()
-            w.body.name_slot(errand)
-            let _ = a.swap_writing(target, move w)
-            a.place_image(target, seq, errand, .Image { image: move image }, "")
-        }
+        .NoDialog => a.fail_upload(target, ATTACH_FAILED, if std.os.linux() { "There is no file dialog to choose one with. Install zenity or kdialog, or paste an image instead." } else { "The file dialog didn't open. You can paste an image instead." })
+        .Unsupported { name } => a.fail_upload(target, ATTACH_FAILED, "$name isn't an image or video that GitHub takes, which are PNG, JPEG, GIF, WebP, MP4, MOV, and WebM.")
+        .TooLarge { is_video, .. } => a.fail_upload(target, upload_failed(is_video), too_large(is_video))
+        .BadName => a.fail_upload(target, ATTACH_FAILED, "Patch can't read that file's name. Rename it and choose it again.")
+        .Image { image } => { let patch.ClipboardImage { name, bytes, .. } = move image; a.place_pick(target, seq, errand, name, move bytes, false) }
+        .Video { video } => { let patch.PickedVideo { name, bytes, .. } = move video; a.place_pick(target, seq, errand, name, move bytes, true) }
     }
+}
+
+/// Puts what stands for a picked file where the caret is, and sends the file to GitHub.
+priv fn App.place_pick(mut a: App, target: PadTarget, seq: u64, key: u64, name: str, move bytes: Vec<u8>, is_video: bool) {
+    let w = a.swap_writing(target, Writing {})
+    w.body.hold()
+    w.body.name_slot(key)
+    let _ = a.swap_writing(target, move w)
+    a.place_file(target, seq, key, name, move bytes, is_video)
+    a.drop_slot(target, key)
 }
 
 /// Whether the clipboard's text may be a picture's bytes: some tools, as xclip 0.13, hand those out when they are asked
@@ -173,70 +209,96 @@ priv fn App.place_image(mut a: App, target: PadTarget, seq: u64, key: u64, move 
         .Empty => if !fallback.is_empty() && !is_binary_image_payload(fallback) { a.fill_slot(target, key, move fallback) }
         .TooLarge { .. } => {
             a.forget_upload_error(target)
-            a.fail_upload(target, "Image is larger than 10 MB.")
-            return
+            a.fail_upload(target, UPLOAD_FAILED, too_large(false))
         }
-        .Image { image: img } => {
-            let .Some(repo) = a.writing_repo(target) else { return }
-            a.forget_upload_error(target)
-            let patch.ClipboardImage { name, bytes, .. } = move img
-            if bytes.len() > patch.MAX_UPLOAD_IMAGE_BYTES { a.fail_upload(target, "Image is larger than 10 MB."); return }
-            let placeholder = a.writing(target).new_placeholder(name)
-            a.write(target, .Fill { key, text: placeholder.clone() })
-            let errand = a.run(.UploadImage { target, seq, repo, name, bytes: move bytes })
-            let w = a.swap_writing(target, Writing {})
-            w.uploads.push(Upload { errand, placeholder })
-            let _ = a.swap_writing(target, move w)
-            if a.writing(target).preview { a.preview(target, true) }
-        }
+        .Image { image: img } => { let patch.ClipboardImage { name, bytes, .. } = move img; a.place_file(target, seq, key, name, move bytes, false) }
     }
 }
 
-/// Puts a picture that GitHub has in the place of what stood for it, or takes that away when it failed.
+/// Puts what stands for a file in a pad's slot, and has a worker send the file. A video gets a paragraph of its own, as
+/// GitHub shows one within other text as nothing but a link.
+priv fn App.place_file(mut a: App, target: PadTarget, seq: u64, key: u64, name: str, move bytes: Vec<u8>, is_video: bool) {
+    let .Some(repo) = a.writing_repo(target) else { return }
+    a.forget_upload_error(target)
+    if bytes.len() > if is_video { patch.MAX_UPLOAD_VIDEO_BYTES } else { patch.MAX_UPLOAD_IMAGE_BYTES } { a.fail_upload(target, upload_failed(is_video), too_large(is_video)); return }
+    let placeholder = a.writing(target).new_placeholder(name)
+    let (before, after) = if is_video { a.writing(target).body.gaps(key) } else { ("", "") }
+    // What is written next is a paragraph of its own as well, also when the empty line after the video was there before.
+    a.write(target, .Fill { key, text: "$before$placeholder$after", past: if is_video { 2 - after.len() } else { 0 } })
+    let errand = a.run(.UploadMedia { target, seq, repo, name: name.clone(), bytes: move bytes })
+    let w = a.swap_writing(target, Writing {})
+    w.uploads.push(Upload { errand, placeholder, is_video, before, after })
+    let _ = a.swap_writing(target, move w)
+    if a.writing(target).preview { a.preview(target, true) }
+}
+
+/// Takes an upload that is over from those that a text waits for.
+pub fn Writing.take_upload(mut w: Writing, errand: u64) -> Option<Upload> {
+    for i in 0..w.uploads.len() { if w.uploads[i].errand == errand { return move (try w.uploads.remove(i)).ok() } }
+    .None
+}
+
+/// What of `text` the end of an upload replaces, and with what. One that failed takes its empty lines along, but leaves
+/// those that by now are between two paragraphs.
+pub fn Upload.swap(u: Upload, text: str, result: Result<(str, patch.MediaInfo), patch.ApiError>) -> (str, str) {
+    if result is .Ok(x) { return (u.placeholder.clone(), pad_clean(x.1.markdown(x.0))) }
+    let whole = "${u.before}${u.placeholder}${u.after}"
+    let at = text.find(whole) catch { _ => return (u.placeholder.clone(), "") }
+    let with = if text[at + whole.len()..text.len()].trim().is_empty() { "" } else { u.before.clone() }
+    (whole, with)
+}
+
+/// Does that, also in what undo and redo lead to.
+pub fn Pad.settle_upload(mut p: Pad, u: Upload, what: str, with: str, g: Sheet) {
+    p.substitute(what, with, g)
+    if what != u.placeholder { p.substitute(u.placeholder, "", g) }
+}
+
+/// Puts a picture or a video that GitHub has in the place of what stood for it, or takes that away when it failed.
 /// One that the person deleted meanwhile doesn't come back.
-pub fn App.end_upload(mut a: App, target: PadTarget, seq: u64, errand: u64, move result: Result<(str, patch.ImageInfo), patch.ApiError>) {
+pub fn App.end_upload(mut a: App, target: PadTarget, seq: u64, errand: u64, move result: Result<(str, patch.MediaInfo), patch.ApiError>) {
     if a.end_kept_upload(target, seq, errand, result) { return }
     if seq == 0 || a.writing(target).seq != seq { return }
-    let placeholder = ""
-    for u in a.writing(target).uploads { if u.errand == errand { placeholder = u.placeholder.clone() } }
-    if placeholder.is_empty() { return }
-    let with = if result is .Ok(x) { pad_clean(patch.image_markdown(x.0, "Image", x.1.width, x.1.height)) } else { "" }
+    let w = a.swap_writing(target, Writing {})
+    let ended = w.take_upload(errand)
+    let _ = a.swap_writing(target, move w)
+    let .Some(u) = move ended else { return }
+    let (what, with) = u.swap(a.writing(target).body.text, result)
     let g = a.sheet(target)
     let asked = a.mention_kind()
     let before = a.writing(target).body.text.clone()
     // The name or reference that is being written goes on where it is then.
-    let was: Option<MentionQuery> = if mention_at(a.writing(target).body, a.is_locked(target)) is .Some(q) { .Some(MentionQuery { at: moved_to(before, q.at, placeholder, with).0, end: moved_to(before, q.end, placeholder, with).0, ..q }) } else { .None }
+    let was: Option<MentionQuery> = if mention_at(a.writing(target).body, a.is_locked(target)) is .Some(q) { .Some(MentionQuery { at: moved_to(before, q.at, what, with).0, end: moved_to(before, q.end, what, with).0, ..q }) } else { .None }
     // A closed list stays closed when its `@` or `#` moves.
-    if a.mention.dismissed_at is .Some(x) && x.0 == target { a.mention.dismissed_at = .Some((target, moved_to(before, x.1, placeholder, with).0)) }
+    if a.mention.dismissed_at is .Some(x) && x.0 == target { a.mention.dismissed_at = .Some((target, moved_to(before, x.1, what, with).0)) }
     let w = a.swap_writing(target, Writing {})
-    w.uploads.retain { u => u.errand != errand }
-    w.body.substitute(placeholder, with, g)
+    w.body.settle_upload(u, what, with, g)
     let _ = a.swap_writing(target, move w)
     // Another pad's list has nothing to do with this.
     if a.writing(target).body.focused { a.follow_mention(target, was, false, false) }
     a.ask_mentions(asked)
-    if result is .Err(e) { a.fail_upload(target, e.message()) }
+    if result is .Err(e) { a.fail_upload(target, upload_failed(u.is_video), e.message()) }
     if a.writing(target).preview { a.preview(target, true) }
 }
 
-priv fn App.fail_upload(mut a: App, target: PadTarget, why: str) {
+priv fn App.fail_upload(mut a: App, target: PadTarget, title: str, why: str) {
     match target {
-        .NewIssue | .Area { .. } => { a.draft.error = why.clone(); a.draft.is_upload_error = true }
-        .NewPull => { a.pull.error = why.clone(); a.pull.is_upload_error = true }
-        .Reply => { a.compose.error = UPLOAD_FAILED; a.compose.why = why.clone() }
-        .Edit => { a.edit.error = why.clone(); a.edit.is_upload_error = true }
+        .NewIssue | .Area { .. } => { a.draft.error = why.clone(); a.draft.upload_error = title.clone() }
+        .NewPull => { a.pull.error = why.clone(); a.pull.upload_error = title.clone() }
+        .Reply => { a.compose.error = title.clone(); a.compose.why = why.clone() }
+        .Edit => { a.edit.error = why.clone(); a.edit.upload_error = title.clone() }
         .Merge | .DraftBody | .StatusBody => {}
-        .TalkReply | .LineNote | .Review => a.fail_note(target, UPLOAD_FAILED, why)
+        .TalkReply | .LineNote | .Review => a.fail_note(target, title, why)
     }
 }
 
 /// What went wrong with the text itself stays.
 priv fn App.forget_upload_error(mut a: App, target: PadTarget) {
     match target {
-        .NewIssue | .Area { .. } => if a.draft.is_upload_error { a.draft.error = ""; a.draft.is_upload_error = false }
-        .NewPull => if a.pull.is_upload_error { a.pull.error = ""; a.pull.is_upload_error = false }
-        .Reply => if a.compose.error == UPLOAD_FAILED { a.compose.error = ""; a.compose.why = "" }
-        .Edit => if a.edit.is_upload_error { a.edit.error = ""; a.edit.is_upload_error = false }
+        .NewIssue | .Area { .. } => if !a.draft.upload_error.is_empty() { a.draft.error = ""; a.draft.upload_error = "" }
+        .NewPull => if !a.pull.upload_error.is_empty() { a.pull.error = ""; a.pull.upload_error = "" }
+        .Reply => if is_upload_failure(a.compose.error) { a.compose.error = ""; a.compose.why = "" }
+        .Edit => if !a.edit.upload_error.is_empty() { a.edit.error = ""; a.edit.upload_error = "" }
         .Merge | .DraftBody | .StatusBody => {}
         .TalkReply | .LineNote | .Review => a.forget_note_upload(target)
     }
