@@ -2756,12 +2756,30 @@ pub fn Store.known_pull(s: Store, repo: RepoId, number: u64) -> Option<TicketSta
     if s.known_kind(repo, number) is .Some(state) { state } else { .None }
 }
 
+/// Authoritative loaded thread state for `repo#number` (case-insensitive on repository slug):
+/// `.Some(.Some(state))` for a loaded PR, `.Some(.None)` for a loaded issue, `.None` if not loaded.
+priv fn Store.loaded_thread_state(s: Store, repo: RepoId, number: u64) -> Option<Option<TicketState>> {
+    if number == 0 { return .None }
+    if s.thread(repo, number) is .Some(t) {
+        return .Some(if t.pull is .Some(_) { .Some(t.state) } else { .None })
+    }
+    let slug = repo.slug()
+    let found: Option<Option<TicketState>> = .None
+    s.answers.for_each { key, ans =>
+        if found is .Some(_) { return }
+        if ans is .Thread { thread } && thread.number == number && is_key_of(key, slug) {
+            found = .Some(if thread.pull is .Some(_) { .Some(thread.state) } else { .None })
+        }
+    }
+    found
+}
+
 /// Whether the thread on a page is a pull request. Once it is loaded, it says so itself. Until then whatever else names it
 /// does, and only then the link that led to it: GitHub goes on from an issue's address to the pull request with that number,
 /// and the other way round. `.None` when nothing does.
 pub fn Store.is_pull(s: Store, p: Page) -> Option<bool> {
     let .Thread { repo, number, .. } = p else { return .None }
-    if s.thread(repo, number) is .Some(t) { return .Some(t.pull is .Some(_)) }
+    if s.loaded_thread_state(repo, number) is .Some(state) { return .Some(state is .Some(_)) }
     if s.known_kind(repo, number) is .Some(state) { return .Some(state is .Some(_)) }
     if s.named_kind(repo, number) is .Some(is_pull) { return .Some(is_pull) }
     p.says_pull()
@@ -2834,16 +2852,29 @@ priv fn is_key_about(key: str, repo: RepoId) -> bool {
 
 priv fn is_slug_of(slug: str, repo: RepoId) -> bool { std.text.ascii_lower_str(slug) == std.text.ascii_lower_str(repo.slug()) }
 
-/// A workflow's name and its file, from the list of them or from a run of it. Empty while neither is here.
+/// A workflow's name and its file, from the list of them or from the newest matching run of it. Empty while neither is here.
 pub fn Store.workflow_named(s: Store, repo: RepoId, id: u64) -> (str, str) {
     if s.look(.Workflows { repo: repo.clone() }) is .Some(.Workflows { workflows }) { for w in workflows { if w.id == id { return (w.name.clone(), w.path.clone()) } } }
     let slug = repo.slug()
     let found: (str, str) = ("", "")
+    let best_created: i64 = -1
+    let best_id: u64 = 0
     s.answers.for_each { key, ans =>
-        if !found.0.is_empty() || !key_repo_is(key, slug) { return }
+        if !is_key_of(key, slug) { return }
         match ans {
-            .Run { run } => if run.workflow_id == id { found = (run.workflow.clone(), run.file.clone()) }
-            .Runs { runs, .. } => for r in runs { if r.workflow_id == id { found = (r.workflow.clone(), r.file.clone()) } }
+            .Workflows { workflows } => for w in workflows { if w.id == id && !w.name.is_empty() { found = (w.name.clone(), w.path.clone()); best_created = 9_223_372_036_854_775_807 } }
+            .Run { run } => if run.workflow_id == id && !run.workflow.is_empty() && (found.0.is_empty() || run.created > best_created || (run.created == best_created && run.id > best_id)) {
+                found = (run.workflow.clone(), run.file.clone())
+                best_created = run.created
+                best_id = run.id
+            }
+            .Runs { runs, .. } => for r in runs {
+                if r.workflow_id == id && !r.workflow.is_empty() && (found.0.is_empty() || r.created > best_created || (r.created == best_created && r.id > best_id)) {
+                    found = (r.workflow.clone(), r.file.clone())
+                    best_created = r.created
+                    best_id = r.id
+                }
+            }
             _ => {}
         }
     }
@@ -2854,9 +2885,7 @@ pub fn Store.workflow_named(s: Store, repo: RepoId, id: u64) -> (str, str) {
 /// when none of them has it.
 priv fn Store.known_kind(s: Store, repo: RepoId, number: u64) -> Option<Option<TicketState>> {
     if number == 0 { return .None }
-    if s.thread(repo, number) is .Some(t) {
-        return .Some(if t.pull is .Some(_) { .Some(t.state) } else { .None })
-    }
+    if s.loaded_thread_state(repo, number) is .Some(state) { return .Some(state) }
     let slug = repo.slug()
     let has_ticket = false
     let ticket_at: u64 = 0
@@ -2866,7 +2895,7 @@ priv fn Store.known_kind(s: Store, repo: RepoId, number: u64) -> Option<Option<T
     let linked_pull: Option<TicketState> = .None
     let from_run = false
     s.answers.for_each { key, ans =>
-        if key_repo_is(key, slug) {
+        if is_key_of(key, slug) {
             let fetched_at = if s.asked.lookup(key) is .Some(a) { a.fetched_at_ms } else { 0 }
             match ans {
                 .Tickets { tickets, .. } => {
@@ -2880,7 +2909,7 @@ priv fn Store.known_kind(s: Store, repo: RepoId, number: u64) -> Option<Option<T
                 }
                 .Thread { thread } => {
                     for l in thread.linked {
-                        if l.number == number && (l.repo.is_empty() || l.repo == slug) && (!has_linked || fetched_at >= linked_at) {
+                        if l.number == number && (l.repo.is_empty() || is_slug_of(l.repo, repo)) && (!has_linked || fetched_at >= linked_at) {
                             has_linked = true
                             linked_at = fetched_at
                             linked_pull = if l.is_pull { .Some(l.state) } else { .None }
