@@ -11,7 +11,7 @@ layer RecordingSend(sent: std.sync.Channel<str>, move answer: Result<str, patch.
             .Post { path, body, accept } => "POST $path $body$accept"
             .Patch { path, body, accept } => "PATCH $path $body$accept"
             .Put { path, body, accept } => "PUT $path $body$accept"
-            .Delete { path, accept } => "DELETE $path $accept"
+            .Delete { path, accept, body } => "DELETE $path $body$accept"
             .Upload { url, content_type, .. } => "UPLOAD $url $content_type"
         }
         let _ = sent.try_send(words)
@@ -53,7 +53,7 @@ test "ReactionKind helpers cover all 8 GitHub reactions in order" {
     assert patch.ReactionKind.Rocket.emoji() == "🚀" && patch.ReactionKind.Rocket.api() == "ROCKET" && patch.ReactionKind.Rocket.label() == "Rocket"
     assert patch.ReactionKind.Eyes.emoji() == "👀" && patch.ReactionKind.Eyes.api() == "EYES" && patch.ReactionKind.Eyes.label() == "Eyes"
     assert patch.ReactionKind.parse("UNKNOWN") is .None
-    assert patch.CACHE_VERSION == 10
+    assert patch.CACHE_VERSION == 21
 }
 
 test "Thread, Events, and ReviewThreads parse ids, raw bodies, viewer permissions, lock state, and reactionGroups" {
@@ -233,6 +233,29 @@ test "close_issue, reopen_issue, close_pull, and reopen_pull send verified mutat
     assert patch.text(r5, "query").contains("reopenPullRequest(input:{pullRequestId:$$pullRequestId})") && patch.text(r5, "query").contains("viewerCanClose viewerCanReopen")
 }
 
+test "a pull request is archived and taken out again, and only what GitHub confirms is done" {
+    for on in [true, false] {
+        let name = if on { "archivePullRequest" } else { "unarchivePullRequest" }
+        for (answer, is_done) in [("{\"data\":{\"$name\":{\"pullRequest\":{\"isArchived\":$on}}}}", true), ("{\"data\":{\"$name\":{\"pullRequest\":{\"isArchived\":${!on}}}}}", false), ("{\"data\":{\"$name\":null},\"errors\":[{\"message\":\"No.\"}]}", false)] {
+            let sent = std.sync.Channel.new<str>(4)
+            let got: Result<(), patch.ApiError> = provide { RecordingSend(sent, .Ok(answer.clone())) } { try patch.archive_pull("PR_1", on) }
+            let v = sent_json(std.sync.Channel.into_vec(move sent)[0])
+            assert got is .Ok(_) == is_done
+            assert patch.text(v, "query").contains("{$name(input:{pullRequestId:$$pullRequestId})") && patch.text(v, "variables.pullRequestId") == "PR_1"
+        }
+    }
+    // Nothing is sent without an id, nor for an issue, which GitHub has no such thing for.
+    let sent = std.sync.Channel.new<str>(4)
+    provide { RecordingSend(sent, .Ok("{\"data\":{\"archivePullRequest\":{\"pullRequest\":{\"isArchived\":true}}}}")) } {
+        let none: Result<(), patch.ApiError> = try patch.archive_pull(" ", true)
+        assert none is .Err(.Refused { .. })
+        let did = patch.change_all(repo(), [patch.BulkStep { number: 1, id: "I_1", is_pull: false, change: .Archive { on: true } }, patch.BulkStep { number: 2, id: "PR_2", is_pull: true, change: .Archive { on: true } }])
+        assert did.done == [2] && did.failed.len() == 1 && did.failed[0].0 == 1
+    }
+    let all = std.sync.Channel.into_vec(move sent)
+    assert all.len() == 1 && all[0].contains("PR_2")
+}
+
 test "toggle_reaction dispatches addReaction and removeReaction and returns fresh reactions" {
     let add_resp = "{\"data\":{\"addReaction\":{\"subject\":{\"reactionGroups\":[{\"content\":\"ROCKET\",\"viewerHasReacted\":true,\"reactors\":{\"totalCount\":1}},{\"content\":\"THUMBS_UP\",\"viewerHasReacted\":false,\"reactors\":{\"totalCount\":0}}]}}}}"
     let s1 = std.sync.Channel.new<str>(4)
@@ -383,12 +406,13 @@ test "Store.invalidate_thread preserves active thread while invalidating, cancel
     // Invalidate thread #7 with state_changed: false.
     s.invalidate_thread(r, 7, false)
 
-    // Active thread & events stay visible on screen; ticket lists for `r` are dropped; other thread #70 and other repo untouched.
+    // Active thread & events stay visible on screen; lists of issues for `r` stay too, but are out of date; those of pull requests, other thread #70 and other repo untouched.
     assert s.thread(r, 7) is .Some(_)
     assert s.look(q_events.clone()) is .Some(_)
     assert s.thread(r, 70) is .Some(_)
-    assert s.look(q_issues.clone()) is .None && s.look(q_pulls.clone()) is .None
-    assert s.look(q_other_issues.clone()) is .Some(_)
+    assert s.look(q_issues) is .Some(.Tickets { .. }) && !s.is_settled(q_issues)
+    assert s.look(q_pulls) is .Some(.Tickets { .. }) && s.is_settled(q_pulls)
+    assert s.look(q_other_issues.clone()) is .Some(_) && s.is_settled(q_other_issues)
     assert !s.has_disk(q_rt.key(), 1_020)
 
     // Pending disk saves for thread #7 and its events were cancelled and queued for file deletion, and disk_deletes scheduled.
@@ -912,4 +936,700 @@ test "edit_comment queries and preserves pending and minimized metadata on revie
     let q2 = patch.text(sent_json(std.sync.Channel.into_vec(move s2)[0]), "query")
     assert q2.contains("id state author") && q2.contains("isMinimized minimizedReason") && q2.contains("pullRequestReview{state}")
     assert g2 is .Ok(c) && c.is_pending && !c.is_minimized && c.minimized_reason.is_empty()
+}
+
+/// What a change sent to GitHub, and what came of it.
+fn told(move sent: std.sync.Channel<str>, got: Result<(), patch.ApiError>) -> (Vec<str>, str) {
+    (std.sync.Channel.into_vec(move sent), if got is .Err(e) { e.message() } else { "ok" })
+}
+fn line() -> std.sync.Channel<str> { std.sync.Channel.new<str>(8) }
+
+test "merge_pull sends the head, the method and the commit, and says why GitHub refused" {
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"merged\":true}")) } { try patch.merge_pull(repo(), 7, "abc", .Merge, "Merge #7", "Why \"so\"") }
+    let (sent, got) = told(move hub, got_back)
+    assert got == "ok" && sent == ["PUT repos/a/b/pulls/7/merge {\"sha\":\"abc\",\"merge_method\":\"merge\",\"commit_title\":\"Merge #7\",\"commit_message\":\"Why \\\"so\\\"\"}"]
+    // GitHub writes what is left empty.
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.merge_pull(repo(), 7, "abc", .Squash, " ", "") }
+    let (sent, _) = told(move hub, got_back)
+    assert sent == ["PUT repos/a/b/pulls/7/merge {\"sha\":\"abc\",\"merge_method\":\"squash\"}"]
+    // A rebase has no commit of its own.
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.merge_pull(repo(), 7, "abc", .Rebase, "title", "message") }
+    let (sent, _) = told(move hub, got_back)
+    assert sent == ["PUT repos/a/b/pulls/7/merge {\"sha\":\"abc\",\"merge_method\":\"rebase\"}"]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Err(.Refused { why: "Head branch was modified. Review and try the merge again. (HTTP 409)" })) } { try patch.merge_pull(repo(), 7, "abc", .Merge, "", "") }
+    let (_, got) = told(move hub, got_back)
+    assert got == "Head branch was modified. Review and try the merge again."
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.merge_pull(repo(), 7, " ", .Merge, "", "") }
+    let (sent, got) = told(move hub, got_back)
+    assert sent.is_empty() && got == "Missing head commit."
+}
+
+test "update_pull_branch and set_pull_draft name the pull request, and need GitHub to confirm" {
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"data\":{\"updatePullRequestBranch\":{\"pullRequest\":{\"id\":\"PR_7\"}}}}")) } { try patch.update_pull_branch("PR_7", "abc") }
+    let (sent, got) = told(move hub, got_back)
+    assert got == "ok" && sent.len() == 1 && sent[0].contains("updatePullRequestBranch(input:{pullRequestId:$$pullRequestId,expectedHeadOid:$$expectedHeadOid})")
+    let v = sent_json(sent[0])
+    assert patch.text(v, "variables.pullRequestId") == "PR_7" && patch.text(v, "variables.expectedHeadOid") == "abc"
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"data\":{\"updatePullRequestBranch\":null},\"errors\":[{\"message\":\"merge conflict between base and head\"}]}")) } { try patch.update_pull_branch("PR_7", "abc") }
+    let (_, got) = told(move hub, got_back)
+    assert got == "merge conflict between base and head"
+    for x in [(true, "convertPullRequestToDraft"), (false, "markPullRequestReadyForReview")] {
+        let hub = line()
+        let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"data\":{\"${x.1}\":{\"pullRequest\":{\"isDraft\":${x.0}}}}}")) } { try patch.set_pull_draft("PR_7", x.0) }
+        let (sent, got) = told(move hub, got_back)
+        assert got == "ok" && sent[0].contains("${x.1}(input:{pullRequestId:$$pullRequestId})") && patch.text(sent_json(sent[0]), "variables.pullRequestId") == "PR_7"
+        let hub = line()
+        let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_pull_draft("PR_7", x.0) }
+        let (_, got) = told(move hub, got_back)
+        assert got != "ok"
+    }
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_pull_draft("", true) }
+    let (sent, got) = told(move hub, got_back)
+    assert sent.is_empty() && got == "Missing pull request ID."
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.update_pull_branch("PR_7", "") }
+    let (sent, got) = told(move hub, got_back)
+    assert sent.is_empty() && got == "Missing head commit."
+}
+
+test "delete_branch and restore_branch take a name with slashes and marks" {
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("")) } { try patch.delete_branch(repo(), "fix/a#1") }
+    let (sent, got) = told(move hub, got_back)
+    assert got == "ok" && sent == ["DELETE repos/a/b/git/refs/heads/${patch.encoded("fix/a#1")} "]
+    assert !sent[0].contains("#")
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.restore_branch(repo(), "fix/a#1", "abc") }
+    let (sent, got) = told(move hub, got_back)
+    assert got == "ok" && sent == ["POST repos/a/b/git/refs {\"ref\":\"refs/heads/fix/a#1\",\"sha\":\"abc\"}"]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("")) } { try patch.delete_branch(repo(), "") }
+    let (sent, got) = told(move hub, got_back)
+    assert sent.is_empty() && got == "Missing branch name."
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Err(.Refused { why: "Reference already exists (HTTP 422)" })) } { try patch.restore_branch(repo(), "x", "abc") }
+    let (_, got) = told(move hub, got_back)
+    assert got == "Reference already exists"
+}
+
+test "update_thread_title renames issues and pull requests, but not to nothing" {
+    for x in [(true, "updatePullRequest", "pullRequest"), (false, "updateIssue", "issue")] {
+        let hub = line()
+        let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"data\":{\"${x.1}\":{\"${x.2}\":{\"title\":\"New\"}}}}")) } { try patch.update_thread_title(x.0, "ID_7", " New \"one\" ") }
+        let (sent, got) = told(move hub, got_back)
+        assert got == "ok" && sent[0].contains("${x.1}(input:")
+        let v = sent_json(sent[0])
+        assert patch.text(v, "variables.id") == "ID_7" && patch.text(v, "variables.title") == "New \"one\""
+    }
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.update_thread_title(true, "ID_7", "  ") }
+    let (sent, got) = told(move hub, got_back)
+    assert sent.is_empty() && got == "The title can't be empty."
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"data\":{\"updateIssue\":null},\"errors\":[{\"message\":\"Title is too long\"}]}")) } { try patch.update_thread_title(false, "ID_7", "x") }
+    let (_, got) = told(move hub, got_back)
+    assert got == "Title is too long"
+}
+
+test "assignees, labels, milestone and reviewers go to GitHub's REST API" {
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"assignees\":[{\"login\":\"mona\"},{\"login\":\"hubot\"}]}")) } { try patch.set_thread_assignees(repo(), 7, ["mona", "hubot"], ["zed"]) }
+    let (sent, got) = told(move hub, got_back)
+    assert got == "ok"
+    assert sent == ["DELETE repos/a/b/issues/7/assignees {\"assignees\":[\"zed\"]}", "POST repos/a/b/issues/7/assignees {\"assignees\":[\"mona\",\"hubot\"]}"]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_thread_assignees(repo(), 7, [], []) }
+    let (sent, _) = told(move hub, got_back)
+    assert sent.is_empty()
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.set_thread_labels(repo(), 7, ["good \"first\" issue"], ["area/ui", "c#"]) }
+    let (sent, _) = told(move hub, got_back)
+    // Only these: a thread may have labels that were never loaded. A name is one part of the path.
+    assert sent == ["POST repos/a/b/issues/7/labels {\"labels\":[\"good \\\"first\\\" issue\"]}", "DELETE repos/a/b/issues/7/labels/area%2Fui ", "DELETE repos/a/b/issues/7/labels/c%23 "]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"milestone\":{\"number\":3}}")) } { try patch.set_thread_milestone(repo(), 7, .Some(3)) }
+    let (sent, got) = told(move hub, got_back)
+    assert got == "ok"
+    assert sent == ["PATCH repos/a/b/issues/7 {\"milestone\":3}"]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"milestone\":null}")) } { try patch.set_thread_milestone(repo(), 7, .None) }
+    let (sent, got) = told(move hub, got_back)
+    assert got == "ok"
+    assert sent == ["PATCH repos/a/b/issues/7 {\"milestone\":null}"]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok(asked(["mona"]))) } { try ask_reviewers(["mona"], ["hubot"]) }
+    let (sent, _) = told(move hub, got_back)
+    let path = "repos/a/b/pulls/7/requested_reviewers"
+    assert sent == ["POST $path {\"reviewers\":[\"mona\"]}", "DELETE $path {\"reviewers\":[\"hubot\"]}"]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok(asked([]))) } { try ask_reviewers([], ["hubot"]) }
+    let (sent, _) = told(move hub, got_back)
+    assert sent == ["DELETE $path {\"reviewers\":[\"hubot\"]}"]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Err(.Refused { why: "Validation Failed (HTTP 422)" })) } { try patch.set_thread_labels(repo(), 7, ["x"], []) }
+    let (_, got) = told(move hub, got_back)
+    assert got == "Validation Failed"
+    // A body makes gh read it from where nobody else can see it.
+    assert patch.gh_args(.Delete { path: "x", accept: "", body: "{}" }).contains("--input")
+    assert !patch.gh_args(.Delete { path: "x", accept: "" }).contains("--input")
+}
+
+test "update_subscription and rerun_jobs" {
+    for x in [(true, "SUBSCRIBED"), (false, "UNSUBSCRIBED")] {
+        let hub = line()
+        let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{\"data\":{\"updateSubscription\":{\"subscribable\":{\"viewerSubscription\":\"${x.1}\"}}}}")) } { try patch.update_subscription("I_7", x.0) }
+        let (sent, got) = told(move hub, got_back)
+        assert got == "ok" && sent[0].contains("updateSubscription(input:")
+        let v = sent_json(sent[0])
+        assert patch.text(v, "variables.id") == "I_7" && patch.text(v, "variables.state") == x.1
+    }
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.update_subscription("I_7", true) }
+    let (_, got) = told(move hub, got_back)
+    assert got != "ok"
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.rerun_jobs(repo(), 99, true) }
+    let (sent, _) = told(move hub, got_back)
+    assert sent == ["POST repos/a/b/actions/runs/99/rerun-failed-jobs "]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.rerun_jobs(repo(), 99, false) }
+    let (sent, _) = told(move hub, got_back)
+    assert sent == ["POST repos/a/b/actions/runs/99/rerun "]
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Ok("{}")) } { try patch.rerun_jobs(repo(), 0, false) }
+    let (sent, got) = told(move hub, got_back)
+    assert sent.is_empty() && got == "Missing workflow run."
+}
+
+/// A pull request as GitHub answers a request for reviews: with everyone who is asked now.
+fn asked(people: Vec<str>, teams: Vec<str> = []) -> str {
+    "{\"requested_reviewers\":[${std.text.join(["{\"login\":\"$x\"}" for x in people], ",")}],\"requested_teams\":[${std.text.join(["{\"slug\":\"$x\"}" for x in teams], ",")}]}"
+}
+
+fn ask_reviewers(add: Vec<str>, remove: Vec<str>) needs { patch.GitHub } fails { patch.ApiError } { let _ = patch.set_pull_reviewers(repo(), 7, add, remove)? }
+
+fn job(name: str, run: u64, check: patch.Check) -> patch.CheckRun { patch.CheckRun { name: name.clone(), group: "CI", check, about: "", started: 1, ended: 2, run, job: 1, url: "" } }
+
+test "a changed thread shows at once and loads again; checks that run again wait" {
+    let s = patch.Store.new()
+    let (q, qc) = (patch.Query.Thread { repo: repo(), number: 7 }, patch.Query.PullChecks { repo: repo(), number: 7 })
+    s.sync([q.clone(), qc.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    assert !s.change_thread(repo(), 7, false, { mut t => t.title = "x" })
+    s.land(patch.Landed { key: q.key(), result: .Ok(.Thread { thread: make_thread(7, .Open, 0, []) }) }, 1_000)
+    s.land(patch.Landed { key: qc.key(), result: .Ok(.Checks { checks: [job("a", 1, .Failed), job("b", 1, .Passed), job("c", 2, .Failed)] }) }, 1_000)
+    assert s.change_thread(repo(), 7, false, { mut t => t.title = "x" })
+    assert s.thread(repo(), 7) is .Some(t) && t.title == "x"
+    s.sync([q.clone(), qc.clone()], 2, 2_000)
+    assert s.take_jobs().any { j => j == q }
+    s.requeue_checks(repo(), 7, 1, true)
+    assert s.look(qc) is .Some(.Checks { checks, .. }) && [c.check for c in checks] == [patch.Check.Queued, .Passed, .Failed]
+    s.requeue_checks(repo(), 7, 1, false)
+    assert s.look(qc) is .Some(.Checks { checks, .. }) && [c.check for c in checks] == [patch.Check.Queued, .Queued, .Failed]
+}
+
+test "a label that is gone already counts as taken off, but other refusals don't" {
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Err(.NotFound)) } { try patch.set_thread_labels(repo(), 7, [], ["a", "b"]) }
+    let (sent, got) = told(move hub, got_back)
+    assert got == "ok" && sent.len() == 2
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Err(.Refused { why: "Must have triage rights (HTTP 403)" })) } { try patch.set_thread_labels(repo(), 7, [], ["a", "b"]) }
+    let (sent, got) = told(move hub, got_back)
+    assert got == "Must have triage rights" && sent.len() == 1
+    let hub = line()
+    let got_back: Result<(), patch.ApiError> = provide { RecordingSend(hub, .Err(.NotFound)) } { try patch.set_thread_labels(repo(), 7, ["a"], []) }
+    let (sent, got) = told(move hub, got_back)
+    assert got != "ok" && sent.len() == 1
+}
+
+test "an answer that was asked for before it was outdated doesn't count" {
+    let s = patch.Store.new()
+    let q = patch.Query.PullChecks { repo: repo(), number: 7 }
+    s.sync([q.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q.key(), result: .Ok(.Checks { checks: [job("first", 1, .Passed)] }) }, 1_000)
+    s.poll(q.clone(), 2_000)
+    assert s.take_jobs().len() == 1
+    s.outdate(q)
+    s.land(patch.Landed { key: q.key(), result: .Ok(.Checks { checks: [job("old", 1, .Passed)] }) }, 2_000)
+    assert s.look(q) is .Some(.Checks { checks, .. }) && checks[0].name == "first"
+    s.sync([q.clone()], 1, 2_000)
+    assert s.take_jobs().len() == 1
+    s.land(patch.Landed { key: q.key(), result: .Ok(.Checks { checks: [job("new", 1, .Passed)] }) }, 3_000)
+    assert s.look(q) is .Some(.Checks { checks, .. }) && checks[0].name == "new"
+}
+
+enum Ask {
+    Reply { id: str, body: str }
+    Resolve { id: str, on: bool }
+    Review { id: str, oid: str, event: patch.ReviewEvent, body: str }
+    Line { id: str, oid: str, path: str, line: u32, side: str, body: str }
+    Viewed { id: str, path: str, on: bool }
+}
+
+fn Ask.run(q: Ask) -> str needs { patch.GitHub } fails { patch.ApiError } {
+    match q {
+        .Reply { id, body } => { let c = patch.reply_review_thread(id, body)?; "${c.id} ${c.raw} ${c.can_delete}" }
+        .Resolve { id, on } => "${patch.set_review_thread_resolved(id, on)?}"
+        .Review { id, oid, event, body } => { patch.submit_pull_review(id, oid, event, body)?; "" }
+        .Line { id, oid, path, line, side, body } => { patch.add_diff_comment(id, oid, patch.DraftThread { path: path.clone(), line: line.to_u64(), is_old: side == "LEFT", body: body.clone() })?; "" }
+        .Viewed { id, path, on } => { patch.set_file_viewed(id, path, on)?; "" }
+    }
+}
+
+/// What was sent to GitHub, and what came of it.
+fn sent_by(answer: str, q: Ask) -> (Vec<str>, Result<str, patch.ApiError>) {
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<str, patch.ApiError> = provide { RecordingSend(sent, .Ok(answer.clone())) } { try q.run() }
+    (std.sync.Channel.into_vec(move sent), move got)
+}
+
+const DENIED: str = "{\"data\":null,\"errors\":[{\"type\":\"FORBIDDEN\",\"message\":\"Nope.\"}]}"
+
+test "Track 1B: a reply to a conversation posts to its thread and comes back as a comment" {
+    let body = "{\"data\":{\"addPullRequestReviewThreadReply\":{\"comment\":${sample_comment_json("PRRC_9", "Done", "<p>Done</p>", true)}}}}"
+    let (reqs, got) = sent_by(body, .Reply { id: "PRRT_1", body: "Done" })
+    assert reqs.len() == 1
+    let req = sent_json(reqs[0])
+    assert patch.text(req, "query").contains("addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$$threadId,body:$$body}){comment{")
+    assert patch.text(req, "variables.threadId") == "PRRT_1" && patch.text(req, "variables.body") == "Done"
+    assert got is .Ok(c) && c == "PRRC_9 Done true"
+
+    for (id, words) in [("", "Done"), ("PRRT_1", " \n")] {
+        let (none, refused) = sent_by(body, .Reply { id: id.clone(), body: words.clone() })
+        assert none.len() == 0 && refused is .Err(.Refused { .. })
+    }
+    let (_, denied) = sent_by(DENIED, .Reply { id: "PRRT_1", body: "Done" })
+    assert denied is .Err(.Refused { why }) && why == "Nope."
+    let (_, odd) = sent_by("{\"data\":{\"addPullRequestReviewThreadReply\":{\"comment\":null}}}", .Reply { id: "PRRT_1", body: "Done" })
+    assert odd is .Err(.Refused { .. })
+}
+
+test "Track 1B: a conversation is resolved and opened again" {
+    for (on, name) in [(true, "resolveReviewThread"), (false, "unresolveReviewThread")] {
+        let (reqs, got) = sent_by("{\"data\":{\"$name\":{\"thread\":{\"isResolved\":$on}}}}", .Resolve { id: "PRRT_1", on })
+        let req = sent_json(reqs[0])
+        assert patch.text(req, "query") == "mutation($$threadId:ID!){$name(input:{threadId:$$threadId}){thread{isResolved}}}"
+        assert patch.text(req, "variables.threadId") == "PRRT_1"
+        assert got is .Ok(now) && now == "$on"
+        let (_, denied) = sent_by(DENIED, .Resolve { id: "PRRT_1", on })
+        assert denied is .Err(.Refused { why }) && why == "Nope."
+    }
+    let (none, refused) = sent_by("{}", .Resolve { id: " ", on: true })
+    assert none.len() == 0 && refused is .Err(.Refused { .. })
+}
+
+test "Track 1B: a review is of one commit, and only an approval goes without words" {
+    let ok = "{\"data\":{\"addPullRequestReview\":{\"pullRequestReview\":{\"id\":\"PRR_1\",\"state\":\"APPROVED\"}}}}"
+    for (event, name) in [(patch.ReviewEvent.Comment, "COMMENT"), (.Approve, "APPROVE"), (.RequestChanges, "REQUEST_CHANGES")] {
+        let (reqs, got) = sent_by(ok, .Review { id: "PR_1", oid: "abc", event, body: "Looks \"good\"" })
+        let req = sent_json(reqs[0])
+        assert patch.text(req, "query").contains("addPullRequestReview(input:{pullRequestId:$$pullRequestId,commitOID:$$commitOID,event:$$event,body:$$body,threads:$$threads})")
+        assert patch.text(req, "variables.pullRequestId") == "PR_1" && patch.text(req, "variables.commitOID") == "abc"
+        assert patch.text(req, "variables.event") == name && patch.text(req, "variables.body") == "Looks \"good\""
+        assert !patch.has(req, "variables.threads")
+        assert got is .Ok(_)
+        let (sent, empty) = sent_by(ok, .Review { id: "PR_1", oid: "abc", event, body: " \n" })
+        assert if event == .Approve { sent.len() == 1 && empty is .Ok(_) } else { sent.len() == 0 && empty is .Err(.Refused { .. }) }
+    }
+    for (id, oid) in [("", "abc"), ("PR_1", "")] {
+        let (none, refused) = sent_by(ok, .Review { id: id.clone(), oid: oid.clone(), event: .Approve, body: "" })
+        assert none.len() == 0 && refused is .Err(.Refused { .. })
+    }
+    let (_, denied) = sent_by(DENIED, .Review { id: "PR_1", oid: "abc", event: .Approve, body: "" })
+    assert denied is .Err(.Refused { why }) && why == "Nope."
+}
+
+test "Track 1B: a comment on a line is published at once, on its commit and side" {
+    let ok = "{\"data\":{\"node\":{\"headRefOid\":\"abc\"},\"addPullRequestReview\":{\"pullRequestReview\":{\"id\":\"PRR_1\",\"state\":\"COMMENTED\"}}}}"
+    for side in ["RIGHT", "LEFT"] {
+        let (reqs, got) = sent_by(ok, .Line { id: "PR_1", oid: "abc", path: "src/a \"b\".blood", line: 12, side: side.clone(), body: "Why?" })
+        assert reqs.len() == 2
+        let req = sent_json(reqs[1])
+        assert patch.text(req, "variables.event") == "COMMENT" && patch.text(req, "variables.commitOID") == "abc" && !patch.has(req, "variables.body")
+        let .Some(threads) = patch.at(req, "variables.threads") else { assert false; return }
+        let .Some(t) = threads.at_view(0) else { assert false; return }
+        assert threads.len() == 1 && patch.text(t, "path") == "src/a \"b\".blood" && patch.count(t, "line") == 12
+        assert patch.text(t, "side") == side && patch.text(t, "body") == "Why?"
+        assert got is .Ok(_)
+    }
+    for (oid, path, line, side, body) in [("", "a", 1u32, "RIGHT", "x"), ("abc", "", 1, "RIGHT", "x"), ("abc", "a", 1, "RIGHT", " ")] {
+        let (none, refused) = sent_by(ok, .Line { id: "PR_1", oid: oid.clone(), path: path.clone(), line, side: side.clone(), body: body.clone() })
+        assert none.len() == 0 && refused is .Err(.Refused { .. })
+    }
+    let (_, denied) = sent_by(DENIED, .Line { id: "PR_1", oid: "abc", path: "a", line: 1, side: "RIGHT", body: "x" })
+    assert denied is .Err(.Refused { why }) && why == "Nope."
+}
+
+test "Track 1B: a file is marked as viewed and as not viewed" {
+    for (on, name) in [(true, "markFileAsViewed"), (false, "unmarkFileAsViewed")] {
+        let (reqs, got) = sent_by("{\"data\":{\"$name\":{\"pullRequest\":{\"id\":\"PR_1\"}}}}", .Viewed { id: "PR_1", path: "src/a.blood", on })
+        let req = sent_json(reqs[0])
+        assert patch.text(req, "query").contains("$name(input:{pullRequestId:$$pullRequestId,path:$$path})")
+        assert patch.text(req, "variables.pullRequestId") == "PR_1" && patch.text(req, "variables.path") == "src/a.blood"
+        assert got is .Ok(_)
+        let (_, denied) = sent_by(DENIED, .Viewed { id: "PR_1", path: "a", on })
+        assert denied is .Err(.Refused { why }) && why == "Nope."
+    }
+    for (id, path) in [("", "a"), ("PR_1", "")] {
+        let (none, refused) = sent_by("{}", .Viewed { id: id.clone(), path: path.clone(), on: true })
+        assert none.len() == 0 && refused is .Err(.Refused { .. })
+    }
+}
+
+test "closing as a duplicate sends the other issue along, and refuses to without one" {
+    let s1 = std.sync.Channel.new<str>(4)
+    let g1: Result<patch.ThreadStateUpdate, patch.ApiError> = provide { RecordingSend(s1, .Ok("{\"data\":{\"closeIssue\":{\"issue\":{\"state\":\"CLOSED\",\"stateReason\":\"DUPLICATE\",\"viewerCanClose\":false,\"viewerCanReopen\":true}}}}")) } {
+        try patch.close_issue("I_1", .Duplicate, "I_2")
+    }
+    let r1 = sent_json(std.sync.Channel.into_vec(move s1)[0])
+    assert g1 is .Ok(u) && u.state == .Duplicate && u.can_reopen == .Some(true)
+    assert patch.text(r1, "query").contains("duplicateIssueId:$$duplicateIssueId")
+    assert patch.text(r1, "variables.issueId") == "I_1" && patch.text(r1, "variables.reason") == "DUPLICATE" && patch.text(r1, "variables.duplicateIssueId") == "I_2"
+
+    let s2 = std.sync.Channel.new<str>(4)
+    let g2: Result<patch.ThreadStateUpdate, patch.ApiError> = provide { RecordingSend(s2, .Ok("{}")) } { try patch.close_issue("I_1", .Duplicate, " ") }
+    assert g2 is .Err(.Refused { why }) && why == "Choose the issue that this one duplicates."
+    assert std.sync.Channel.into_vec(move s2).len() == 0
+}
+
+test "find_issue_id finds an issue, and says why a number won't do" {
+    let missing = "There is no issue #9 in a/b."
+    let cases: Vec<(str, str, str)> = [
+        ("{\"data\":{\"repository\":{\"issue\":{\"id\":\"I_9\"}}}}", "I_9", ""),
+        ("{\"data\":{\"repository\":{\"issue\":null}},\"errors\":[{\"type\":\"NOT_FOUND\",\"message\":\"Could not resolve to an Issue with the number of 9.\"}]}", "", missing.clone()),
+        ("{\"data\":{\"repository\":{\"issue\":null}}}", "", missing),
+        ("{\"data\":{\"repository\":{\"issue\":{\"id\":\"I_1\"}}}}", "", "An issue can't be a duplicate of itself."),
+    ]
+    for c in cases {
+        let sent = std.sync.Channel.new<str>(4)
+        let got: Result<str, patch.ApiError> = provide { RecordingSend(sent, .Ok(c.0.clone())) } { try patch.find_issue_id(repo(), 9, "I_1") }
+        let asked = std.sync.Channel.into_vec(move sent)
+        assert asked.len() == 1 && asked[0].contains("issue(number:9){id}")
+        if c.2.is_empty() { assert got == .Ok(c.1.clone()) } else { assert got is .Err(.Refused { why }) && why == c.2 }
+    }
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<str, patch.ApiError> = provide { RecordingSend(sent, .Ok("{}")) } { try patch.find_issue_id(repo(), 0) }
+    let asked = std.sync.Channel.into_vec(move sent)
+    assert got is .Err(.Refused { .. }) && asked.len() == 0
+}
+
+test "moderators lock issues without being able to push" {
+    for x in [("ADMIN", true, true), ("MAINTAIN", true, true), ("WRITE", true, true), ("MODERATE", false, true), ("TRIAGE_PLUS", false, true), ("TRIAGE", false, false), ("READ", false, false), ("", false, false)] {
+        assert patch.can_write(x.0) == x.1 && patch.can_moderate(x.0) == x.2
+    }
+}
+
+test "locking, pinning, and choosing a type send their mutations and need GitHub to confirm them" {
+    // What is done, what GitHub says, whether that's a yes, and what was sent.
+    let cases: Vec<(str, str, bool, str, str)> = [
+        ("lock none", "{\"data\":{\"lockLockable\":{\"lockedRecord\":{\"locked\":true,\"activeLockReason\":null}}}}", true, "lockLockable(input:{lockableId:$$id,lockReason:$$reason})", "{\"id\":\"X_1\",\"reason\":null}"),
+        ("lock heated", "{\"data\":{\"lockLockable\":{\"lockedRecord\":{\"locked\":true,\"activeLockReason\":\"TOO_HEATED\"}}}}", true, "lockLockable", "{\"id\":\"X_1\",\"reason\":\"TOO_HEATED\"}"),
+        ("lock none", "{\"data\":{\"lockLockable\":{\"lockedRecord\":{\"locked\":false}}}}", false, "lockLockable", ""),
+        ("unlock", "{\"data\":{\"unlockLockable\":{\"unlockedRecord\":{\"locked\":false}}}}", true, "unlockLockable(input:{lockableId:$$id})", "{\"id\":\"X_1\"}"),
+        ("unlock", "{\"data\":{\"unlockLockable\":{\"unlockedRecord\":null}}}", false, "unlockLockable", ""),
+        ("pin", "{\"data\":{\"pinIssue\":{\"issue\":{\"isPinned\":true}}}}", true, "{pinIssue(input:{issueId:$$issueId})", "{\"issueId\":\"X_1\"}"),
+        ("pin", "{\"data\":{\"pinIssue\":null},\"errors\":[{\"type\":\"UNPROCESSABLE\",\"message\":\"Maximum 3 pinned issues per repository\"}]}", false, "pinIssue", ""),
+        ("unpin", "{\"data\":{\"unpinIssue\":{\"issue\":{\"isPinned\":false}}}}", true, "unpinIssue(input:{issueId:$$issueId})", "{\"issueId\":\"X_1\"}"),
+        ("type", "{\"data\":{\"updateIssueIssueType\":{\"issue\":{\"issueType\":{\"id\":\"IT_1\"}}}}}", true, "updateIssueIssueType(input:{issueId:$$issueId,issueTypeId:$$issueTypeId})", "{\"issueId\":\"X_1\",\"issueTypeId\":\"IT_1\"}"),
+        ("no type", "{\"data\":{\"updateIssueIssueType\":{\"issue\":{\"issueType\":null}}}}", true, "updateIssueIssueType", "{\"issueId\":\"X_1\",\"issueTypeId\":null}"),
+        // An answer that says something else than what was asked for isn't a yes.
+        ("type", "{\"data\":{\"updateIssueIssueType\":{\"issue\":{\"issueType\":null}}}}", false, "updateIssueIssueType", ""),
+        ("type", "{\"data\":{\"updateIssueIssueType\":{\"issue\":{\"issueType\":{\"id\":\"IT_2\"}}}}}", false, "updateIssueIssueType", ""),
+        ("no type", "{\"data\":{\"updateIssueIssueType\":{\"issue\":{\"issueType\":{\"id\":\"IT_1\"}}}}}", false, "updateIssueIssueType", ""),
+        ("no type", "{\"data\":{\"updateIssueIssueType\":{\"issue\":{}}}}", false, "updateIssueIssueType", ""),
+        ("no type", "{\"data\":{\"updateIssueIssueType\":{\"issue\":null}}}", false, "updateIssueIssueType", ""),
+    ]
+    for c in cases {
+        let sent = std.sync.Channel.new<str>(4)
+        let got: Result<(), patch.ApiError> = provide { RecordingSend(sent, .Ok(c.1.clone())) } {
+            match c.0 {
+                "lock none" => try patch.lock_thread("X_1", .None)
+                "lock heated" => try patch.lock_thread("X_1", .TooHeated)
+                "unlock" => try patch.unlock_thread("X_1")
+                "pin" => try patch.set_issue_pinned("X_1", true)
+                "unpin" => try patch.set_issue_pinned("X_1", false)
+                "type" => try patch.set_issue_type("X_1", .Some("IT_1"))
+                _ => try patch.set_issue_type("X_1", .None)
+            }
+        }
+        assert got.is_ok() == c.2
+        let asked = std.sync.Channel.into_vec(move sent)
+        assert asked.len() == 1
+        assert patch.text(sent_json(asked[0]), "query").contains(c.3)
+        if !c.4.is_empty() { assert asked[0].contains("\"variables\":${c.4}") }
+        if c.1.contains("Maximum 3") { assert got is .Err(.Refused { why }) && why == "Maximum 3 pinned issues per repository" }
+    }
+
+    let sent = std.sync.Channel.new<str>(8)
+    provide { RecordingSend(sent, .Ok("{}")) } {
+        assert (try patch.lock_thread("", .Spam)) is .Err(.Refused { .. })
+        assert (try patch.unlock_thread(" ")) is .Err(.Refused { .. })
+        assert (try patch.set_issue_pinned("", true)) is .Err(.Refused { .. })
+        assert (try patch.set_issue_type("", .None)) is .Err(.Refused { .. })
+        assert (try patch.set_comment_hidden("", .Some(.Spam))) is .Err(.Refused { .. })
+    }
+    assert std.sync.Channel.into_vec(move sent).len() == 0
+}
+
+fn status_json(id: str, state: str, reason: str) -> str { "{\"data\":{\"setIssueStatus\":{\"issue\":{\"state\":\"$state\",\"stateReason\":$reason,\"viewerCanClose\":false,\"viewerCanReopen\":true,\"status\":{\"id\":\"$id\",\"name\":\"Done\",\"category\":{\"key\":\"completed\",\"state\":\"CLOSED\",\"stateReason\":\"COMPLETED\"}}}}}}" }
+
+fn set_status(answer: str, id: str = "I_1", to: str = "IS_6", state: patch.TicketState = .Closed, duplicate: str = "") -> (Vec<str>, Result<patch.StatusUpdate, patch.ApiError>) {
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<patch.StatusUpdate, patch.ApiError> = provide { RecordingSend(sent, .Ok(answer.clone())) } { try patch.set_issue_status(id, patch.IssueStatus { id: to.clone(), name: "N", category: "c", state }, duplicate) }
+    (std.sync.Channel.into_vec(move sent), move got)
+}
+
+test "a status is set by its ID, and says what the issue became" {
+    let (sent, got) = set_status(status_json("IS_6", "CLOSED", "\"COMPLETED\""))
+    assert sent.len() == 1 && patch.text(sent_json(sent[0]), "query").contains("setIssueStatus(input:{issueId:$$issueId,statusId:$$statusId})") && sent[0].contains("\"variables\":{\"issueId\":\"I_1\",\"statusId\":\"IS_6\"}")
+    assert got is .Ok(x) && x.can_set_status is .None && x.status == patch.IssueStatus { id: "IS_6", name: "Done", category: "completed", state: .Closed } && x.state.state == .Closed && x.state.can_reopen == .Some(true)
+    // Another status than the one that was asked for isn't a yes, and neither is a refusal.
+    assert set_status(status_json("IS_1", "OPEN", "null")).1.is_err() && set_status(DENIED).1 is .Err(_) && set_status("{\"data\":{\"setIssueStatus\":null}}").1.is_err()
+    for (id, to) in [("", "IS_6"), ("I_1", " ")] { let (sent, got) = set_status("{}", id, to); assert sent.is_empty() && got is .Err(.Refused { .. }) }
+}
+
+test "a duplicate's status is only ever set with what it duplicates" {
+    let answer = status_json("IS_7", "CLOSED", "\"DUPLICATE\"").replace("\"viewerCanReopen\":true", "\"viewerCanReopen\":false,\"viewerCanSetStatus\":false")
+    for x in ["", "  ", "I_1"] { let (sent, got) = set_status(answer, "I_1", "IS_7", .Duplicate, x); assert sent.is_empty() && got is .Err(.Refused { .. }) }
+    let (sent, got) = set_status(answer, "I_1", "IS_7", .Duplicate, "I_3")
+    assert sent.len() == 1 && patch.text(sent_json(sent[0]), "query").contains("setIssueStatus(input:{issueId:$$issueId,statusId:$$statusId,duplicateIssueId:$$duplicateIssueId})")
+    assert sent[0].contains("\"variables\":{\"issueId\":\"I_1\",\"statusId\":\"IS_7\",\"duplicateIssueId\":\"I_3\"}")
+    // What the person may do then is as GitHub says.
+    assert got is .Ok(x) && x.state.state == .Duplicate && x.state.can_reopen == .Some(false) && x.state.can_close == .Some(false) && x.can_set_status == .Some(false)
+}
+
+test "an issue is named with its repository" {
+    assert patch.read_issue_name(" cli/cli#9569 ") == .Some((patch.RepoId { owner: "cli", name: "cli" }, 9569)) && patch.read_issue_name("a-b/c.d_e#1") == .Some((patch.RepoId { owner: "a-b", name: "c.d_e" }, 1))
+    for s in ["", "#3", "3", "cli#3", "cli/cli", "cli/cli#", "cli/cli#0", "cli/cli#x", "cli/cli#1#2", "a/b/c#1", "a b/c#1", "a/b\"#1", "a/..#1", "a/b#99999999999", "/b#1", "a/#1"] { assert patch.read_issue_name(s) is .None }
+    assert patch.RepoId { owner: "A", name: "b" }.is_same(patch.RepoId { owner: "a", name: "B" }) && !patch.RepoId { owner: "a", name: "b" }.is_same(patch.RepoId { owner: "a", name: "c" })
+}
+
+/// What was sent to relate `I_1` to `I_2`, and whether GitHub's answer counted as a yes.
+fn relate(kind: patch.RelationKind, on: bool, answer: str) -> (str, bool) {
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<(), patch.ApiError> = provide { RecordingSend(sent, .Ok(answer.clone())) } { try patch.set_relation("I_1", kind, "I_2", on) }
+    (std.sync.Channel.into_vec(move sent)[0].clone(), got.is_ok())
+}
+
+test "sub-issues and blockers are added and removed from either side" {
+    // What it is called, whether it is added, and which of the two is above the other.
+    let cases: Vec<(patch.RelationKind, bool, str, str, str, str)> = [
+        (.SubIssue, true, "addSubIssue(input:{issueId:$$a,subIssueId:$$b}){issue{id} subIssue{id}}", "addSubIssue\":{\"issue\":{\"id\":\"I_1\"},\"subIssue\":{\"id\":\"I_2\"}}", "I_1", "I_2"),
+        (.SubIssue, false, "removeSubIssue(input:{issueId:$$a,subIssueId:$$b})", "removeSubIssue\":{\"issue\":{\"id\":\"I_1\"},\"subIssue\":{\"id\":\"I_2\"}}", "I_1", "I_2"),
+        (.Parent, true, "addSubIssue(", "addSubIssue\":{\"issue\":{\"id\":\"I_2\"},\"subIssue\":{\"id\":\"I_1\"}}", "I_2", "I_1"),
+        (.BlockedBy, true, "addBlockedBy(input:{issueId:$$a,blockingIssueId:$$b}){issue{id} blockingIssue{id}}", "addBlockedBy\":{\"issue\":{\"id\":\"I_1\"},\"blockingIssue\":{\"id\":\"I_2\"}}", "I_1", "I_2"),
+        (.BlockedBy, false, "removeBlockedBy(", "removeBlockedBy\":{\"issue\":{\"id\":\"I_1\"},\"blockingIssue\":{\"id\":\"I_2\"}}", "I_1", "I_2"),
+        // What this one blocks is blocked by it.
+        (.Blocking, true, "addBlockedBy(", "addBlockedBy\":{\"issue\":{\"id\":\"I_2\"},\"blockingIssue\":{\"id\":\"I_1\"}}", "I_2", "I_1"),
+        (.Blocking, false, "removeBlockedBy(", "removeBlockedBy\":{\"issue\":{\"id\":\"I_2\"},\"blockingIssue\":{\"id\":\"I_1\"}}", "I_2", "I_1"),
+    ]
+    for c in cases {
+        let (sent, ok) = relate(c.0, c.1, "{\"data\":{\"${c.3}}}")
+        assert ok && patch.text(sent_json(sent), "query").contains(c.2) && sent.contains("\"variables\":{\"a\":\"${c.4}\",\"b\":\"${c.5}\"}")
+        assert !relate(c.0, c.1, "{\"data\":{\"${c.3.replace("I_2", "I_9")}}}").1 && !relate(c.0, c.1, DENIED).1
+    }
+    let sent = std.sync.Channel.new<str>(4)
+    provide { RecordingSend(sent, .Ok("{}")) } {
+        assert (try patch.set_relation("", .SubIssue, "I_2", true)) is .Err(.Refused { .. }) && (try patch.set_relation("I_1", .BlockedBy, "", true)) is .Err(.Refused { .. })
+        assert (try patch.set_relation("I_1", .SubIssue, "I_1", true)) is .Err(.Refused { why }) && why == "An issue can't have itself as a sub-issue."
+        assert (try patch.create_sub_issue(repo(), "I_1", "  ")) is .Err(.Refused { .. }) && (try patch.create_sub_issue(repo(), "", "x")) is .Err(.Refused { .. })
+        assert (try patch.issue_node_id(repo(), 0)) is .Err(.Refused { .. })
+    }
+    assert std.sync.Channel.into_vec(move sent).is_empty()
+}
+
+test "a new sub-issue is created under its parent, in the same repository" {
+    let sent = std.sync.Channel.new<str>(4)
+    // The same answer says both what the repository is called and what was made.
+    let answer = "{\"data\":{\"repository\":{\"id\":\"R_1\"},\"createIssue\":{\"issue\":{\"id\":\"I_9\",\"number\":9,\"title\":\"Write docs\",\"state\":\"OPEN\",\"stateReason\":null,\"repository\":{\"nameWithOwner\":\"a/b\"}}}}}"
+    let got: Result<patch.Linked, patch.ApiError> = provide { RecordingSend(sent, .Ok(answer)) } { try patch.create_sub_issue(repo(), "I_1", " Write docs ") }
+    let asked = std.sync.Channel.into_vec(move sent)
+    assert asked.len() == 2 && asked[1].contains("\"variables\":{\"repositoryId\":\"R_1\",\"title\":\"Write docs\",\"parentIssueId\":\"I_1\"}") && patch.text(sent_json(asked[1]), "query").contains("createIssue(input:{repositoryId:$$repositoryId,title:$$title,parentIssueId:$$parentIssueId})")
+    assert got == .Ok(patch.Linked { number: 9, title: "Write docs", state: .Open, is_pull: false, repo: "a/b", id: "I_9" })
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<patch.Linked, patch.ApiError> = provide { RecordingSend(sent, .Ok("{\"data\":{\"repository\":{\"id\":\"R_1\"}}}")) } { try patch.create_sub_issue(repo(), "I_1", "x") }
+    std.sync.Channel.release(move sent)
+    assert got is .Err(.Refused { .. })
+}
+
+test "a comment is hidden for each of GitHub's reasons, and shown again" {
+    for r in patch.HideReason.all() {
+        let sent = std.sync.Channel.new<str>(4)
+        let got: Result<patch.HiddenState, patch.ApiError> = provide { RecordingSend(sent, .Ok("{\"data\":{\"minimizeComment\":{\"minimizedComment\":{\"isMinimized\":true,\"minimizedReason\":\"off-topic\",\"viewerCanMinimize\":true,\"viewerCanUnminimize\":true}}}}")) } {
+            try patch.set_comment_hidden("IC_1", .Some(r))
+        }
+        assert got == .Ok(patch.HiddenState { is_minimized: true, reason: "off-topic", can_minimize: true, can_unminimize: true })
+        let v = sent_json(std.sync.Channel.into_vec(move sent)[0])
+        assert patch.text(v, "query").contains("minimizeComment(input:{subjectId:$$subjectId,classifier:$$classifier})")
+        assert patch.text(v, "variables.subjectId") == "IC_1" && patch.text(v, "variables.classifier") == r.api()
+    }
+    assert [r.api() for r in patch.HideReason.all()] == ["SPAM", "ABUSE", "OFF_TOPIC", "OUTDATED", "DUPLICATE", "RESOLVED"]
+
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<patch.HiddenState, patch.ApiError> = provide { RecordingSend(sent, .Ok("{\"data\":{\"unminimizeComment\":{\"unminimizedComment\":{\"isMinimized\":false,\"minimizedReason\":null,\"viewerCanMinimize\":true,\"viewerCanUnminimize\":true}}}}")) } {
+        try patch.set_comment_hidden("IC_1", .None)
+    }
+    assert got == .Ok(patch.HiddenState { is_minimized: false, reason: "", can_minimize: true, can_unminimize: true })
+    assert std.sync.Channel.into_vec(move sent)[0].contains("unminimizeComment(input:{subjectId:$$subjectId})")
+}
+
+fn hidden_as(c: patch.Comment, to: patch.HiddenState) -> bool {
+    c.is_minimized == to.is_minimized && c.minimized_reason == to.reason && c.can_minimize && c.can_unminimize == to.can_unminimize
+}
+
+test "Store.apply_hidden hides a comment wherever it is loaded, and shows it again" {
+    let s = patch.Store.new()
+    let r = repo()
+    let q_repo = patch.Query.Repo { repo: r.clone() }
+    let q_thread = patch.Query.Thread { repo: r.clone(), number: 7 }
+    let q_events = patch.Query.Events { repo: r.clone(), number: 7, after: "C1" }
+    let q_rt = patch.Query.ReviewThreads { repo: r.clone(), number: 7 }
+    s.sync([q_repo.clone(), q_thread.clone(), q_events.clone(), q_rt.clone()], 1, 1_000)
+    let _ = s.take_jobs()
+    let talk = patch.ReviewThread { review: 10, path: "a.blood", line: 5, is_old: false, is_resolved: false, is_outdated: false, hunk: [], comments: [make_comment("PRRC_1", "inline")] }
+    s.land(patch.Landed { key: q_repo.key(), result: .Ok(.Repo { info: make_repo_info(r) }) }, 1_010)
+    s.land(patch.Landed { key: q_thread.key(), result: .Ok(.Thread { thread: make_thread(7, .Open, 2, [.Comment { comment: make_comment("IC_1", "first") }, .Review { id: 10, state: .Commented, comment: make_comment("PRR_1", "review") }], "C1") }) }, 1_010)
+    s.land(patch.Landed { key: q_events.key(), result: .Ok(.Events { events: [.Comment { comment: make_comment("IC_2", "second") }], more: "" }) }, 1_010)
+    s.land(patch.Landed { key: q_rt.key(), result: .Ok(.ReviewThreads { threads: [move talk] }) }, 1_010)
+
+    let on = patch.HiddenState { is_minimized: true, reason: "spam", can_minimize: true, can_unminimize: true }
+    let off = patch.HiddenState { is_minimized: false, reason: "", can_minimize: true, can_unminimize: false }
+    assert !s.apply_hidden(r, 7, "", on) && !s.apply_hidden(r, 7, "NO_SUCH", on)
+    for to in [on.clone(), off.clone()] {
+        for id in ["IC_1", "PRR_1", "IC_2", "PRRC_1"] { assert s.apply_hidden(r, 7, id, to) }
+        assert s.thread(r, 7) is .Some(t) && t.events[0] is .Comment { comment: a } && hidden_as(a, to) && t.events[1] is .Review { comment: b, .. } && hidden_as(b, to)
+        assert s.look(q_events.clone()) is .Some(.Events { events: pe, .. }) && pe[0] is .Comment { comment: c } && hidden_as(c, to)
+        assert s.look(q_rt.clone()) is .Some(.ReviewThreads { threads: rts, .. }) && hidden_as(rts[0].comments[0], to)
+    }
+}
+
+fn about(raw: str) -> (str, str) { patch.refer_to(patch.CommentRef { raw: raw.clone(), login: "mona", link: "https://github.com/a/b/issues/7#issuecomment-1" }) }
+
+test "a new issue about a comment starts with its words, and says whose they are" {
+    let (title, body) = about("It breaks when I click.\r\n\r\nEvery time.\n")
+    assert title == "It breaks when I click." && body == "It breaks when I click.\n\nEvery time.\n\n_Originally posted by @mona in https://github.com/a/b/issues/7#issuecomment-1_"
+    // What is quoted, hidden or drawn isn't a title, and neither are the marks of what is.
+    for x in [
+        ("> They said so\n\n## Still broken", "Still broken"), ("<!-- hidden -->\n- [ ] Check the **door**", "Check the **door**"), ("```\ncode\n```\nAfter it", "After it"), ("![shot](x.png)\n* One", "One"),
+        ("> only a quote", ""), ("   ", ""), ("#", ""),
+    ] { assert about(x.0).0 == x.1 }
+    let long = about("é".repeat(200)).0
+    assert long.len() <= 124 && long.ends_with("…") && long.starts_with("éé")
+}
+
+test "issues relate to each other from either side alike" {
+    let cases: Vec<(bool, str)> = [(true, "addRelatesTo"), (false, "removeRelatesTo")]
+    for (on, name) in cases {
+        let (sent, ok) = relate(.RelatesTo, on, "{\"data\":{\"$name\":{\"issue\":{\"id\":\"I_1\"},\"relatedIssue\":{\"id\":\"I_2\"}}}}")
+        assert ok && patch.text(sent_json(sent), "query").contains("$name(input:{issueId:$$a,relatedIssueId:$$b}){issue{id} relatedIssue{id}}") && sent.contains("\"variables\":{\"a\":\"I_1\",\"b\":\"I_2\"}")
+        assert !relate(.RelatesTo, on, "{\"data\":{\"$name\":{\"issue\":{\"id\":\"I_1\"},\"relatedIssue\":null}}}").1 && !relate(.RelatesTo, on, DENIED).1
+    }
+    let sent = std.sync.Channel.new<str>(4)
+    provide { RecordingSend(sent, .Ok("{}")) } { assert (try patch.set_relation("I_1", .RelatesTo, "I_1", true)) is .Err(.Refused { why }) && why == "An issue can't have itself as a related issue." }
+    assert std.sync.Channel.into_vec(move sent).is_empty()
+}
+
+test "a comment is pinned and unpinned, and GitHub has to say so" {
+    for on in [true, false] {
+        let name = if on { "pinIssueComment" } else { "unpinIssueComment" }
+        let sent = std.sync.Channel.new<str>(4)
+        let got: Result<patch.PinState, patch.ApiError> = provide { RecordingSend(sent, .Ok("{\"data\":{\"$name\":{\"issueComment\":{\"id\":\"IC_1\",\"isPinned\":$on,\"viewerCanPin\":true,\"viewerCanUnpin\":true}}}}")) } { try patch.set_comment_pinned("IC_1", on) }
+        assert got == .Ok(patch.PinState { is_pinned: on, can_pin: true, can_unpin: true })
+        let v = sent_json(std.sync.Channel.into_vec(move sent)[0])
+        assert patch.text(v, "query").contains("{$name(input:{issueCommentId:$$id}){issueComment{id isPinned viewerCanPin viewerCanUnpin}}}") && patch.text(v, "variables.id") == "IC_1"
+        // One that stays as it was, another one, and a refusal.
+        for answer in ["{\"data\":{\"$name\":{\"issueComment\":{\"id\":\"IC_1\",\"isPinned\":${!on}}}}}", "{\"data\":{\"$name\":{\"issueComment\":{\"id\":\"IC_2\",\"isPinned\":$on}}}}", "{\"data\":{\"$name\":{\"issueComment\":{\"id\":\"IC_1\"}}}}", DENIED] {
+            let sent = std.sync.Channel.new<str>(4)
+            let got: Result<patch.PinState, patch.ApiError> = provide { RecordingSend(sent, .Ok(answer.clone())) } { try patch.set_comment_pinned("IC_1", on) }
+            std.sync.Channel.release(move sent)
+            assert got is .Err(_)
+        }
+    }
+    let sent = std.sync.Channel.new<str>(4)
+    provide { RecordingSend(sent, .Ok("{}")) } { assert (try patch.set_comment_pinned(" ", true)) is .Err(.Refused { .. }) }
+    assert std.sync.Channel.into_vec(move sent).is_empty()
+}
+
+fn branched(name: str, base: str, answer: str) -> (Vec<str>, Result<patch.LinkedBranch, patch.ApiError>) {
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<patch.LinkedBranch, patch.ApiError> = provide { RecordingSend(sent, .Ok(answer.clone())) } { try patch.create_linked_branch(repo(), "I_1", name, base) }
+    (std.sync.Channel.into_vec(move sent), move got)
+}
+
+test "a branch for an issue starts where another one is now" {
+    // The same answer says both where that is and what was made.
+    let made = "{\"data\":{\"repository\":{\"base\":{\"target\":{\"oid\":\"abc123\"}}},\"createLinkedBranch\":{\"linkedBranch\":{\"id\":\"LB_1\",\"ref\":{\"name\":\"7-fix/it\",\"repository\":{\"nameWithOwner\":\"a/b\"}}}}}}"
+    for (base, asks) in [("", "base:defaultBranchRef{target{oid}}"), ("release/1", "base:ref(qualifiedName:\"refs/heads/release/1\"){target{oid}}")] {
+        let (sent, got) = branched(" 7-fix/it ", base, made)
+        assert sent.len() == 2 && sent[0].contains(asks)
+        let v = sent_json(sent[1])
+        assert patch.text(v, "query").contains("createLinkedBranch(input:{issueId:$$issueId,oid:$$oid,name:$$name})")
+        assert patch.text(v, "variables.issueId") == "I_1" && patch.text(v, "variables.oid") == "abc123" && patch.text(v, "variables.name") == "7-fix/it"
+        assert got == .Ok(patch.LinkedBranch { id: "LB_1", name: "7-fix/it", repo: "a/b" })
+    }
+    // GitHub answers with nothing and no error when the name is taken.
+    let (_, got) = branched("taken", "", "{\"data\":{\"repository\":{\"base\":{\"target\":{\"oid\":\"abc123\"}}},\"createLinkedBranch\":{\"linkedBranch\":null}}}")
+    assert got is .Err(.Refused { why }) && why.contains("already be one called “taken”")
+    // Without a place to start from nothing is made, nor with a name that Git wouldn't take.
+    let (sent, got) = branched("x", "gone", "{\"data\":{\"repository\":{\"base\":null}}}")
+    assert sent.len() == 1 && got is .Err(.Refused { why }) && why == "There is no branch “gone” in a/b anymore."
+    let (sent, got) = branched("x", "", "{\"data\":{\"repository\":{\"base\":null}}}")
+    assert sent.len() == 1 && got is .Err(.Refused { why }) && why == "a/b has no branch to start from yet."
+    for bad in ["", "  ", "a b", "-x", "/x", "x/", "x.", "a..b", "a//b", "a~b", "a^b", "a:b", "a?b", "a*b", "a[b", "a\\b", "@", "a@{b", ".x", "a/.b", "x.lock", "x.lock/y", "a\tb"] {
+        let (sent, got) = branched(bad, "", made)
+        assert sent.is_empty() && got is .Err(.Refused { .. }) && !patch.branch_name_trouble(bad).is_empty()
+    }
+    for good in ["7-it-breaks", "feat/a.b_c", "é", "a@b", "#7"] { assert patch.branch_name_trouble(good) == "" }
+}
+
+test "a branch for an issue is called after it" {
+    assert patch.branch_name_for(7, "It breaks: on *start*!") == "7-it-breaks-on-start"
+    assert patch.branch_name_for(7, "") == "7" && patch.branch_name_for(7, "…") == "7" && patch.branch_name_for(12, "Ünïcode ok") == "12-n-code-ok"
+    let long = patch.branch_name_for(7, std.text.join(["word" for _ in 0..40], " "))
+    assert long.len() < 60 && long.ends_with("-word") && patch.branch_name_trouble(long) == ""
+}
+
+test "a branch and a pull request are taken off an issue, and a pull request is put on it" {
+    let sent = std.sync.Channel.new<str>(4)
+    let got: Result<(), patch.ApiError> = provide { RecordingSend(sent, .Ok("{\"data\":{\"deleteLinkedBranch\":{\"issue\":{\"id\":\"I_1\"}}}}")) } { try patch.unlink_branch("I_1", "LB_1") }
+    let v = sent_json(std.sync.Channel.into_vec(move sent)[0])
+    assert got.is_ok() && patch.text(v, "query").contains("deleteLinkedBranch(input:{linkedBranchId:$$id})") && patch.text(v, "variables.id") == "LB_1"
+    for on in [true, false] {
+        let name = if on { "addCloseIssueReferences" } else { "removeCloseIssueReferences" }
+        let sent = std.sync.Channel.new<str>(4)
+        let got: Result<(), patch.ApiError> = provide { RecordingSend(sent, .Ok("{\"data\":{\"$name\":{\"issue\":{\"id\":\"I_1\"}}}}")) } { try patch.set_closing_pull("I_1", "PR_2", on) }
+        let all = std.sync.Channel.into_vec(move sent)
+        assert got.is_ok() && patch.text(sent_json(all[0]), "query").contains("$name(input:{issueId:$$issueId,pullRequestIds:$$pulls})") && all[0].contains("\"variables\":{\"issueId\":\"I_1\",\"pulls\":[\"PR_2\"]}")
+        for answer in ["{\"data\":{\"$name\":{\"issue\":null}}}", DENIED] {
+            let sent = std.sync.Channel.new<str>(4)
+            let got: Result<(), patch.ApiError> = provide { RecordingSend(sent, .Ok(answer.clone())) } { try patch.set_closing_pull("I_1", "PR_2", on) }
+            std.sync.Channel.release(move sent)
+            assert got is .Err(_)
+        }
+    }
+    let sent = std.sync.Channel.new<str>(4)
+    provide { RecordingSend(sent, .Ok("{}")) } {
+        assert (try patch.unlink_branch("", "LB_1")) is .Err(.Refused { .. }) && (try patch.unlink_branch("I_1", "")) is .Err(.Refused { .. })
+        assert (try patch.set_closing_pull("", "PR_2", true)) is .Err(.Refused { .. }) && (try patch.set_closing_pull("I_1", "", true)) is .Err(.Refused { .. }) && (try patch.pull_node_id(repo(), 0)) is .Err(.Refused { .. })
+    }
+    assert std.sync.Channel.into_vec(move sent).is_empty()
+}
+
+test "a pull request is found by its number, and an issue isn't one" {
+    for (answer, want) in [("{\"data\":{\"repository\":{\"pullRequest\":{\"id\":\"PR_2\"}}}}", "PR_2"), ("{\"data\":{\"repository\":{\"pullRequest\":null}},\"errors\":[{\"type\":\"NOT_FOUND\",\"message\":\"x\"}]}", "")] {
+        let sent = std.sync.Channel.new<str>(4)
+        let got: Result<str, patch.ApiError> = provide { RecordingSend(sent, .Ok(answer.clone())) } { try patch.pull_node_id(repo(), 2) }
+        assert std.sync.Channel.into_vec(move sent)[0].contains("pullRequest(number:2){id}")
+        if want.is_empty() { assert got is .Err(.Refused { why }) && why == "There is no pull request #2 in a/b." } else { assert got == .Ok(want.clone()) }
+    }
 }

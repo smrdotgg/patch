@@ -24,8 +24,8 @@ pub enum Request {
     Patch { path: str, body: str, accept: str }
     /// Sends a `PUT` request; `body` is JSON (or empty for a bodiless PUT).
     Put { path: str, body: str, accept: str }
-    /// Sends a `DELETE` request.
-    Delete { path: str, accept: str }
+    /// Sends a `DELETE` request; `body` is JSON (or empty for a bodiless DELETE).
+    Delete { path: str, accept: str, body: str = "" }
     /// Sends raw binary bytes as `POST` via a private temporary file (`--input <file>`).
     Upload { url: str, content_type: str, bytes: Vec<u8> }
 }
@@ -41,6 +41,8 @@ pub enum ApiError {
     Offline
     /// A transient server failure (such as HTTP 5xx) that is safe to retry for reads.
     Temporary { why: str }
+    /// The token isn't allowed to ask for that. `scope` is one that would be enough, or empty when GitHub doesn't say.
+    MissingScope { scope: str, message: str }
     Refused { why: str }
 }
 
@@ -53,6 +55,7 @@ pub fn ApiError.message(e: ApiError) -> str {
         .RateLimited => "GitHub's request limit for your account is used up. It resets within the hour."
         .Offline => "Can't reach GitHub. Check your connection, then try again."
         .Temporary { why } => why.clone()
+        .MissingScope { scope, message } => if scope.is_empty() { message.clone() } else { "GitHub needs the $scope scope for this, which your token doesn't have. Run ${scope_command(scope)} in a terminal, then try again." }
         .Refused { why } => why.clone()
     }
 }
@@ -61,7 +64,7 @@ pub fn ApiError.message(e: ApiError) -> str {
 pub fn ApiError.is_transient(e: ApiError) -> bool {
     match e {
         .Offline | .Temporary { .. } => true
-        .NoCli | .SignedOut | .NotFound | .RateLimited | .Refused { .. } => false
+        .NoCli | .SignedOut | .NotFound | .RateLimited | .MissingScope { .. } | .Refused { .. } => false
     }
 }
 
@@ -137,6 +140,15 @@ pub fn AuthOverride.is_current(o: AuthOverride, gen: u64) -> bool {
     }
 }
 
+/// Takes over the token of `from` in one step, if that is still at account generation `gen`. Otherwise
+/// nothing changes, and it is false.
+pub fn AuthOverride.follow(o: AuthOverride, from: AuthOverride, gen: u64) -> bool {
+    let got: Option<Option<str>> = from.state.with_mutex { mut slot => if slot.gen == gen { .Some(slot.token.clone()) } else { .None } }
+    let .Some(token) = got else { return false }
+    o.set_for(token, gen)
+    true
+}
+
 /// Replaces every occurrence of a non-empty `secret` in `text` with `"[redacted]"`.
 pub fn scrub_secret(text: str, secret: Option<str>) -> str {
     match secret {
@@ -197,6 +209,16 @@ pub layer GitHub.CliWithOverride(move program: str, override: AuthOverride, move
     }
 }
 
+/// Only sends requests for account generation `gen` of `auth`, and fails once that has another. `own` belongs
+/// to one worker, and is what the `GitHub` underneath signs in with. It gets the token together with the
+/// check, so an account that changes right after it can't change who a request is sent as.
+pub layer GitHub.Pinned(auth: AuthOverride, own: AuthOverride, gen: u64): GitHub needs { GitHub } {
+    fn send(r: Request) -> Vec<u8> fails { ApiError } {
+        if !own.follow(auth, gen) { fail .SignedOut }
+        GitHub.send(r)?
+    }
+}
+
 priv fn send_gh(
     program: str,
     r: Request,
@@ -206,8 +228,7 @@ priv fn send_gh(
 ) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } fails { ApiError } {
     let secrets = collect_gh_secrets(secret, base_env)
     match r {
-        .Post { body, .. } | .Patch { body, .. } | .Put { body, .. } => return post_gh(program, r, body, move env, secrets)?
-        .Delete { .. } => return post_gh(program, r, "", move env, secrets)?
+        .Post { body, .. } | .Patch { body, .. } | .Put { body, .. } | .Delete { body, .. } => return post_gh(program, r, body, move env, secrets)?
         .Upload { url, content_type, bytes } => return upload_gh(program, url, content_type, bytes, move env, secrets, temp_dir_from_env(base_env))?
         _ => {}
     }
@@ -261,7 +282,7 @@ priv fn post_gh(program: str, r: Request, body: str, move env: Option<Vec<str>>,
         if r is .Post { path, .. } && path == "graphql" && has_graphql_body(out.stdout) {
             return std.bytes.of_str(out.stdout)
         }
-        fail read_error(stderr)
+        fail read_write_error(stderr, out.stdout)
     }
     std.bytes.of_str(out.stdout)
 }
@@ -409,6 +430,12 @@ pub fn upload_gh_args(url: str, content_type: str, input_path: str) -> Vec<str> 
     args
 }
 
+/// How long an upload may take: a minute, and the time that a slow line of 1 Mbit/s needs for it.
+pub fn upload_timeout_ns(size: u64) -> u64 { 60_000_000_000 + size * 8_000 }
+
+/// The most that is read of what GitHub answers to an upload, which is a few hundred bytes.
+pub const MAX_UPLOAD_ANSWER_BYTES: u64 = 1_048_576
+
 /// Uploads binary `bytes` via a unique private temporary file (`--input <tmp_path>`) inside
 /// `<temp_dir>/patch-uploads/`, because GitHub's uploads server rejects chunked stdin with
 /// `HTTP 400 Bad Content-Length`.
@@ -435,18 +462,23 @@ priv fn upload_gh(
     let cmd = std.sys.command(program)
     for a in upload_gh_args(url, content_type, tmp_path) { std.sys.arg(mut cmd, a) }
     cmd.env = move env
-    cmd.timeout_ns = 60_000_000_000
-    let out = std.sys.run_bytes(cmd, 0) catch { e => fail if e.kind is .TimedOut { unsure() } else { not_run(e) } }
-    if out.timed_out { fail unsure() }
+    cmd.timeout_ns = upload_timeout_ns(bytes.len())
+    let out = std.sys.run_bytes(cmd, MAX_UPLOAD_ANSWER_BYTES) catch { e => fail if e.kind is .TimedOut { slow_upload() } else { not_run(e) } }
+    if out.timed_out { fail slow_upload() }
+    if out.truncated { fail .Refused { why: "GitHub returned an unreadable upload response." } }
     if !(out.status is .Code(0)) {
         let stderr = scrub_secrets(std.text.from_utf8_lossy(out.stderr), secrets)
         let low = std.text.ascii_lower_str(stderr)
         let pre = low.contains("dial tcp") || low.contains("no such host") || low.contains("error connecting")
-        if !pre && (low.contains("timeout") || low.contains("timed out") || low.contains("deadline exceeded")) { fail unsure() }
-        fail read_error(stderr)
+        if !pre && !has_http_class(low, "http 4") && (low.contains("timeout") || low.contains("timed out") || low.contains("deadline exceeded")) { fail slow_upload() }
+        // What GitHub has against a file, as its size, is only in the answer itself.
+        fail read_write_error(stderr, scrub_secrets(std.text.from_utf8_lossy(out.stdout), secrets))
     }
     out.stdout
 }
+
+/// Nothing refers to a file whose address never came, so it can be sent again.
+priv fn slow_upload() -> ApiError { .Refused { why: "The upload took too long. Check your connection, then try again." } }
 
 /// Why `gh` didn't get to answer.
 fn not_run(e: std.sys.IoError) -> ApiError {
@@ -513,13 +545,17 @@ pub fn gh_args(r: Request) -> Vec<str> {
                 args.push("-")
             }
         }
-        .Delete { path, accept } => {
+        .Delete { path, accept, body } => {
             args.push("--method")
             args.push("DELETE")
             args.push(path.clone())
             if !accept.is_empty() {
                 args.push("-H")
                 args.push("Accept: $accept")
+            }
+            if !body.is_empty() {
+                args.push("--input")
+                args.push("-")
             }
         }
         .Upload { url, content_type, .. } => {
@@ -579,8 +615,64 @@ priv fn has_eof_word(low: str) -> bool {
     false
 }
 
+/// The same for something that was to be changed, where it matters what exactly GitHub has against it. `gh` leaves that to
+/// the answer itself, and says on a line of its own which scope the sign-in lacks.
+pub fn read_write_error(stderr: str, answer: str) -> ApiError {
+    let e = read_error(stderr)
+    let scope = missing_scope(stderr)
+    let hint = if scope.is_empty() { "" } else { "The GitHub CLI may need the $scope scope: run gh auth refresh -h github.com -s $scope in a terminal, then try again." }
+    match e {
+        .NotFound => if hint.is_empty() { .NotFound } else { .Refused { why: "Not Found. It may be gone already. $hint" } }
+        .Refused { why } => {
+            let end = why.find(" (HTTP ") ?? why.len()
+            let (words, code) = (why[0..end].clone(), why[end..why.len()].clone())
+            let details = error_details(answer)
+            if details.len() > 0 { words = "$words: ${std.text.join(details, "; ")}" }
+            if !hint.is_empty() { words = "${words.trim()}${if words.ends_with(".") { "" } else { "." }} $hint" }
+            .Refused { why: "$words$code" }
+        }
+        other => other
+    }
+}
+
+/// What `errors` of a REST answer say, each once.
+priv fn error_details(answer: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = std.json.Value.parse(answer.trim()) catch { _ => return out }
+    let whole = text(v, "message")
+    let one = text(v, "errors")
+    if !one.is_empty() && !whole.contains(one) { out.push(one) }
+    for line in each(v, "errors", { x => error_detail(x) }) {
+        if !line.is_empty() && !out.contains(line) && !whole.contains(line) { out.push(line.clone()) }
+    }
+    out
+}
+
+priv fn error_detail(x: std.json.Value) -> str {
+    let said = either(text(x, ""), text(x, "message"))
+    if !said.is_empty() { return said }
+    let field = text(x, "field")
+    match text(x, "code") {
+        "" => ""
+        "already_exists" => "$field already exists"
+        "missing_field" => "$field is missing"
+        "invalid" => "$field is invalid"
+        code => if field.is_empty() { code } else { "$field: $code" }
+    }
+}
+
+/// The scope in `This API operation needs the "admin:repo_hook" scope.`
+priv fn missing_scope(stderr: str) -> str {
+    let mark = "operation needs the \""
+    let from = stderr.find(mark) catch { _ => return "" }
+    let rest_of = stderr[(from + mark.len())..stderr.len()].clone()
+    let end = rest_of.find("\"") catch { _ => return "" }
+    rest_of[0..end].clone()
+}
+
 /// Reads `gh`'s complaint.
 pub fn read_error(stderr: str) -> ApiError {
+    if scope_error(stderr) is .Some(e) { return e }
     let low = std.text.ascii_lower_str(stderr)
     if low.contains("gh auth login") || low.contains("http 401") || low.contains("bad credentials") { return .SignedOut }
     if low.contains("rate limit") || low.contains("http 429") || low.contains("abuse") { return .RateLimited }

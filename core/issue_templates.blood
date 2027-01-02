@@ -1,0 +1,440 @@
+/// What a repository has people start an issue from: the Markdown templates and forms in its `ISSUE_TEMPLATE` folder,
+/// and the places that its `config.yml` sends them instead. GitHub's API only lists the Markdown ones, so Patch reads
+/// the files.
+namespace patch
+
+/// The file GitHub's address has for an issue without a template.
+pub const BLANK_TEMPLATE: str = "BLANK_ISSUE"
+
+pub struct IssueSetup {
+    pub has_issues: bool = true
+    pub is_archived: bool = false
+    /// The person's role, as `Thread.permission`.
+    pub permission: str = ""
+    /// Whether an issue may start from nothing, by the repository's settings and by its `config.yml`.
+    pub is_blank_enabled: bool = true
+    /// In the order of their files' names, as GitHub lists them.
+    pub templates: Vec<IssueTemplate> = []
+    pub links: Vec<ContactLink> = []
+    /// What every issue starts from in a repository with one `ISSUE_TEMPLATE.md` instead of a folder.
+    pub starter: str = ""
+    /// Where to report a vulnerability, and how to contribute. Either is empty when the repository doesn't say.
+    pub security_url: str = ""
+    pub contributing_url: str = ""
+}
+
+/// Somewhere else to ask.
+@derive(Eq, Show)
+pub struct ContactLink { pub name: str, pub url: str, pub about: str = "" }
+
+@derive(Eq, Show)
+pub struct IssueTemplate {
+    /// Its file, which is what GitHub's addresses call it by.
+    pub file: str
+    pub name: str
+    pub about: str = ""
+    /// What the title starts as.
+    pub title: str = ""
+    pub labels: Vec<str> = []
+    pub assignees: Vec<str> = []
+    pub issue_type: str = ""
+    /// Whether it is among those to choose from. A Markdown file that doesn't say what it is called only opens by address.
+    pub is_listed: bool = true
+    /// What GitHub's API knows it by, or nothing when it doesn't: it leaves forms out, for one.
+    pub api_name: str = ""
+    pub body: TemplateBody
+}
+
+@derive(Eq, Show)
+pub enum TemplateBody {
+    Markdown { text: str }
+    Form { parts: Vec<FormPart> }
+    /// One that Patch can't show, and why.
+    Broken { why: str }
+}
+
+/// `Words` are for reading only.
+@derive(Copy, Eq, Show)
+pub enum PartKind { Words, Input, Area, Choice, Checks }
+
+@derive(Eq, Show)
+pub struct FormPart {
+    pub kind: PartKind
+    /// What GitHub's addresses fill it in by.
+    pub id: str = ""
+    pub label: str = ""
+    /// Markdown.
+    pub about: str = ""
+    pub placeholder: str = ""
+    /// The Markdown of `Words`, or what an `Input` or `Area` starts as.
+    pub value: str = ""
+    pub is_required: bool = false
+    /// The language that an `Area`'s text is code in.
+    pub render: str = ""
+    pub options: Vec<FormOption> = []
+    /// The option that a `Choice` starts with.
+    pub first: Option<u64> = .None
+    /// Whether a `Choice` can have several.
+    pub is_many: bool = false
+}
+
+@derive(Eq, Show)
+pub struct FormOption { pub label: str, pub is_required: bool = false }
+
+/// What somebody put in one part of a form: the text of an `Input` or `Area`, or the options of a `Choice` or `Checks`.
+@derive(Eq, Show)
+pub struct FormAnswer { pub text: str = "", pub picks: Vec<u64> = [] }
+
+/// The template that an address calls `file`.
+pub fn IssueSetup.template(s: IssueSetup, file: str) -> Option<view IssueTemplate> {
+    for t in s.templates { if t.file == file { return .Some(t) } }
+    .None
+}
+
+/// Whether there is anything to choose between before writing.
+pub fn IssueSetup.has_choices(s: IssueSetup) -> bool { s.links.len() > 0 || s.templates.any({ t => t.is_listed }) }
+
+// What a form comes to.
+
+/// What a form starts as. `fill` says what an address has for a part, by its id.
+pub fn first_answers(parts: [FormPart], fill: str -> str from { fill }) -> Vec<FormAnswer> {
+    let out: Vec<FormAnswer> = []
+    for p in parts {
+        let given = if p.id.is_empty() { "" } else { fill(p.id) }
+        match p.kind {
+            .Words | .Checks => out.push(FormAnswer {})
+            .Input | .Area => out.push(FormAnswer { text: if given.is_empty() { p.value.clone() } else { given } })
+            .Choice => {
+                let picks: Vec<u64> = []
+                if !given.is_empty() {
+                    for i in 0..p.options.len() {
+                        let name = p.options[i].label
+                        if name == given || p.is_many && comma_list(given).contains(name) { picks.push(i) }
+                    }
+                }
+                if picks.len() > 1 && !p.is_many { picks.truncate(1) }
+                if picks.len() == 0 && p.first is .Some(i) { picks.push(i) }
+                out.push(FormAnswer { picks })
+            }
+        }
+    }
+    out
+}
+
+/// What is wrong with an answer, or nothing.
+pub fn FormPart.trouble(p: FormPart, a: FormAnswer) -> str {
+    match p.kind {
+        .Words => ""
+        .Input | .Area => if p.is_required && a.text.trim().is_empty() { "This is required." } else { "" }
+        .Choice => if p.is_required && a.picks.len() == 0 { if p.is_many { "Choose at least one." } else { "Choose one." } } else { "" }
+        .Checks => {
+            for i in 0..p.options.len() { if p.options[i].is_required && !a.picks.contains(i) { return "Check every box marked as required." } }
+            if p.is_required && a.picks.len() == 0 { "Check at least one." } else { "" }
+        }
+    }
+}
+
+/// The issue's text, the same as GitHub makes of a form.
+pub fn form_markdown(parts: [FormPart], answers: [FormAnswer]) -> str {
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.kind == .Words || i >= answers.len() { continue }
+        let a = answers[i]
+        let said = match p.kind {
+            .Words => ""
+            .Input => a.text.trim()
+            .Area => if p.render.is_empty() { trim_lines(a.text) } else { fenced(p.render, trim_lines(a.text)) }
+            .Choice => std.text.join([p.options[n].label.clone() for n in 0..p.options.len() if a.picks.contains(n)], ", ")
+            .Checks => std.text.join(["- [${if a.picks.contains(n) { "x" } else { " " }}] ${p.options[n].label}" for n in 0..p.options.len()], "\n")
+        }
+        out.push("### ${p.label}\n\n${if said.trim().is_empty() { "_No response_" } else { said }}")
+    }
+    std.text.join(out, "\n\n")
+}
+
+/// Text as a block of code, which GitHub leaves there when it is empty. The fence is longer than any in the text.
+priv fn fenced(language: str, text: str) -> str {
+    let longest: u64 = 0
+    let run: u64 = 0
+    for i in 0..text.len() {
+        run = if text.byte(i) == '`' { run + 1 } else { 0 }
+        longest = std.num.max(longest, run)
+    }
+    let fence = "`".repeat(std.num.max(longest + 1, 3))
+    "$fence$language\n$text\n$fence"
+}
+
+/// Without the empty lines around it. What the first line is indented by stays.
+priv fn trim_lines(text: str) -> str {
+    let s = text.trim_end()
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' { from = i + 1 } else if b != ' ' && b != '\t' && b != '\r' { break }
+    }
+    s[from..s.len()].clone()
+}
+
+// Reading the files.
+
+/// The fields that `read_issue_setup` reads, in whichever places GitHub takes them from.
+priv fn issue_setup_query() -> str {
+    let dirs = ""
+    for i in 0..TEMPLATE_DIRS.len() { dirs.push(" d$i:object(expression:${quoted("HEAD:${TEMPLATE_DIRS[i]}")}){...on Tree{entries{name type object{...on Blob{text isTruncated}}}}}") }
+    for i in 0..TEMPLATE_FILES.len() { dirs.push(" f$i:object(expression:${quoted("HEAD:${TEMPLATE_FILES[i]}")}){...on Blob{text}}") }
+    "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){hasIssuesEnabled isArchived isPrivate viewerPermission isBlankIssuesEnabled isSecurityPolicyEnabled securityPolicyUrl contributingGuidelines{url} issueTemplates{name filename}$dirs}}"
+}
+
+priv const TEMPLATE_DIRS: [str; 6] = [".github/ISSUE_TEMPLATE", "ISSUE_TEMPLATE", "docs/ISSUE_TEMPLATE", ".github/issue_template", "issue_template", "docs/issue_template"]
+priv const TEMPLATE_FILES: [str; 6] = [".github/ISSUE_TEMPLATE.md", "ISSUE_TEMPLATE.md", "docs/ISSUE_TEMPLATE.md", ".github/issue_template.md", "issue_template.md", "docs/issue_template.md"]
+
+/// Reads the answer's `repository`.
+priv fn read_issue_setup(v: std.json.Value) -> IssueSetup {
+    let out = IssueSetup {
+        has_issues: flag(v, "hasIssuesEnabled"), is_archived: flag(v, "isArchived"), permission: text(v, "viewerPermission"),
+        // One that doesn't say has them, as GitHub's own default is.
+        is_blank_enabled: !has(v, "isBlankIssuesEnabled") || flag(v, "isBlankIssuesEnabled"),
+        security_url: if flag(v, "isSecurityPolicyEnabled") { web_url(text(v, "securityPolicyUrl")) } else { "" },
+        contributing_url: web_url(text(v, "contributingGuidelines.url")),
+    }
+    out.add_files(v)
+    out
+}
+
+/// Whether the repository has a folder or file for templates, whatever is in it. Then GitHub doesn't use its owner's.
+fn has_template_files(v: std.json.Value) -> bool {
+    for i in 0..TEMPLATE_DIRS.len() { if size(v, "d$i.entries") > 0 { return true } }
+    for i in 0..TEMPLATE_FILES.len() { if has(v, "f$i.text") { return true } }
+    false
+}
+
+/// Notes which templates GitHub's API knows, and by what name.
+fn IssueSetup.add_api_names(mut s: IssueSetup, v: std.json.Value) {
+    for (file, name) in each(v, "issueTemplates", { t => (text(t, "filename"), text(t, "name")) }) {
+        for i in 0..s.templates.len() { if s.templates[i].file == file { s.templates[i].api_name = name.clone() } }
+    }
+}
+
+/// Adds what there is in the first folder that has any of it.
+fn IssueSetup.add_files(mut s: IssueSetup, v: std.json.Value) {
+    for i in 0..TEMPLATE_DIRS.len() {
+        let found = false
+        for f in each(v, "d$i.entries", { e => (text(e, "name"), text(e, "object.text"), flag(e, "object.isTruncated"), has(e, "object.text")) }) {
+            let (name, words, is_cut, is_text) = f
+            if !is_text { continue }
+            let low = std.text.ascii_lower_str(name)
+            if low == "config.yml" || low == "config.yaml" {
+                let c = read_template_config(words)
+                s.is_blank_enabled = s.is_blank_enabled && c.0
+                s.links = c.1
+                found = true
+                continue
+            }
+            let t = if is_cut && is_template_file(low) { broken_template(name, "GitHub only sent part of it.") } else if low.ends_with(".md") { read_markdown_template(name, words) } else if low.ends_with(".yml") || low.ends_with(".yaml") { read_form_template(name, words) } else { continue }
+            s.templates.push(t)
+            found = true
+        }
+        if found { return }
+    }
+    for i in 0..TEMPLATE_FILES.len() {
+        let words = text(v, "f$i.text")
+        if words.trim().is_empty() { continue }
+        s.starter = split_front(words).1
+        return
+    }
+}
+
+priv fn is_template_file(low: str) -> bool { low.ends_with(".md") || low.ends_with(".yml") || low.ends_with(".yaml") }
+
+priv fn broken_template(file: str, why: str) -> IssueTemplate { IssueTemplate { file: file.clone(), name: file.clone(), body: .Broken { why: why.clone() } } }
+
+/// An address of the web, or nothing. Anything else could start a program when it is opened.
+fn web_url(url: str) -> str { if url.starts_with("https://") || url.starts_with("http://") { url.clone() } else { "" } }
+
+/// Whether `config.yml` allows an issue without a template, and its links. One that can't be read has no say.
+pub fn read_template_config(text: str) -> (bool, Vec<ContactLink>) {
+    let d = Front.parse(text) catch { _ => return (true, []) }
+    let .Some(root) = d.doc.root_id() else { return (true, []) }
+    let links: Vec<ContactLink> = []
+    for x in d.items(root, "contact_links") {
+        let (name, url) = (d.word(x, "name"), d.word(x, "url"))
+        if name.is_empty() || web_url(url).is_empty() { continue }
+        links.push(ContactLink { name, url, about: d.word(x, "about") })
+    }
+    (d.is_on(root, "blank_issues_enabled", true), links)
+}
+
+/// Splits `---` lines and the YAML between them from the text after. Without them, all of it is text.
+priv fn split_front(text: str) -> (Option<str>, str) {
+    let s = (if text.starts_with("\u{FEFF}") { text[3..text.len()].clone() } else { text.clone() }).replace("\r\n", "\n")
+    if !s.starts_with("---") { return (.None, s) }
+    let line = line_end(s, 0)
+    if s[0..line].trim_end() != "---" || line == s.len() { return (.None, s) }
+    let start = line + 1
+    let at = start
+    while at < s.len() {
+        let end = line_end(s, at)
+        if s[at..end].trim_end() == "---" {
+            let from = std.num.min(end + 1, s.len())
+            while from < s.len() && s.byte(from) == '\n' { from += 1 }
+            return (.Some(s[start..at].clone()), s[from..s.len()].clone())
+        }
+        at = end + 1
+    }
+    (.None, s)
+}
+
+/// Where the line that `at` is on ends.
+priv fn line_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) != '\n' { i += 1 }
+    i
+}
+
+/// A Markdown template, which has what is set about the issue in YAML before its text.
+pub fn read_markdown_template(file: str, text: str) -> IssueTemplate {
+    let (front, rest) = split_front(text)
+    let .Some(front) = front else { return IssueTemplate { file: file.clone(), name: file.clone(), is_listed: false, body: .Markdown { text: rest } } }
+    let d = Front.parse(front) catch { e => return broken_template(file, yaml_trouble(e, 1)) }
+    let .Some(root) = d.doc.root_id() else { return IssueTemplate { file: file.clone(), name: file.clone(), is_listed: false, body: .Markdown { text: rest } } }
+    let name = d.word(root, "name")
+    IssueTemplate {
+        file: file.clone(), is_listed: !name.is_empty(), name: if name.is_empty() { file.clone() } else { name }, about: d.word(root, "about"),
+        title: d.string(root, "title"), labels: d.names(root, "labels"), assignees: d.names(root, "assignees"), issue_type: d.word(root, "type"),
+        body: .Markdown { text: rest },
+    }
+}
+
+/// A form. One with a part that Patch doesn't know is `Broken`, as an issue without that part would be missing something.
+pub fn read_form_template(file: str, text: str) -> IssueTemplate {
+    let d = Front.parse(text) catch { e => return broken_template(file, yaml_trouble(e, 0)) }
+    let .Some(root) = d.doc.root_id() else { return broken_template(file, "It is empty.") }
+    let name = d.word(root, "name")
+    let parts: Vec<FormPart> = []
+    let why = ""
+    for x in d.items(root, "body") {
+        match d.form_part(x) {
+            .Ok(p) => parts.push(p)
+            .Err(e) => if why.is_empty() { why = e }
+        }
+    }
+    if why.is_empty() && !parts.any({ p => p.kind != .Words }) { why = "It has nothing to fill in." }
+    IssueTemplate {
+        file: file.clone(), name: if name.is_empty() { file.clone() } else { name }, about: d.word(root, "description"),
+        title: d.string(root, "title"), labels: d.names(root, "labels"), assignees: d.names(root, "assignees"), issue_type: d.word(root, "type"),
+        body: if why.is_empty() { TemplateBody.Form { parts } } else { .Broken { why } },
+    }
+}
+
+/// What is wrong with YAML that starts `skip` lines into its file.
+priv fn yaml_trouble(e: yaml.Error, skip: u64) -> str { "Line ${e.line + skip} isn't valid YAML." }
+
+/// Reads one part of a form, or says why Patch can't show it.
+priv fn Front.form_part(d: Front, x: yaml.NodeId) -> Result<FormPart, str> {
+    let kind: PartKind = match d.word(x, "type") {
+        "markdown" => .Words
+        "input" => .Input
+        "textarea" => .Area
+        "dropdown" => .Choice
+        "checkboxes" => .Checks
+        "" => return .Err("A part of it doesn't say what it is.")
+        other => return .Err("Patch doesn't support its “$other” part yet.")
+    }
+    let .Some(a) = d.child(x, "attributes") else { return .Err("A part of it has no attributes.") }
+    let p = FormPart { kind, id: d.word(x, "id"), label: d.word(a, "label"), about: d.string(a, "description").trim(), placeholder: d.string(a, "placeholder").trim_end(), value: d.string(a, "value").trim_end(), render: d.word(a, "render") }
+    if d.child(x, "validations") is .Some(rules) { p.is_required = d.is_on(rules, "required", false) }
+    if kind == .Words { return .Ok(p) }
+    if p.label.is_empty() { return .Err("A part of it has no label.") }
+    if kind == .Choice {
+        for o in d.items(a, "options") { p.options.push(FormOption { label: d.name(o) }) }
+        p.is_many = d.is_on(a, "multiple", false)
+        if d.child(a, "default") is .Some(n) {
+            p.first = d.doc.as_u64(n)
+            if p.first is .Some(i) { if i >= p.options.len() { p.first = .None } }
+            if p.first is .None { return .Err("The default of “${p.label}” isn't one of its options.") }
+        }
+    }
+    if kind == .Checks { for o in d.items(a, "options") { p.options.push(FormOption { label: if d.child(o, "label") is .Some(y) { d.name(y) } else { "" }, is_required: d.is_on(o, "required", false) }) } }
+    if kind == .Choice || kind == .Checks {
+        if p.options.len() == 0 { return .Err("“${p.label}” has no options.") }
+        let why = p.option_trouble()
+        if !why.is_empty() { return .Err(why) }
+    }
+    .Ok(p)
+}
+
+/// What GitHub wouldn't take about the options.
+priv fn FormPart.option_trouble(p: FormPart) -> str {
+    let seen: Vec<str> = []
+    for o in p.options {
+        if o.label.is_empty() { return "An option of “${p.label}” isn't text." }
+        if seen.contains(o.label) { return "“${p.label}” has the option “${o.label}” twice." }
+        if p.kind == .Choice {
+            // GitHub adds one called this to a dropdown that needn't be answered.
+            let low = std.text.ascii_lower_str(o.label)
+            if low == "none" || low == "n/a" && p.first is .Some(_) { return "“${p.label}” has the option “${o.label}”, which GitHub keeps for itself." }
+        }
+        seen.push(o.label.clone())
+    }
+    ""
+}
+
+// Reading YAML. Anything may be missing or something else than expected.
+
+/// A file's YAML.
+priv struct Front { doc: yaml.Doc }
+
+priv fn Front.parse(text: str) -> Front fails { yaml.Error } { Front { doc: yaml.parse(text)? } }
+
+/// What `key` of a map has, unless that is null.
+priv fn Front.child(d: Front, x: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    let .Some(map) = d.doc.resolve(x) else { return .None }
+    if d.doc.kind(map) != .Map { return .None }
+    let .Some(found) = d.doc.get(map, key) else { return .None }
+    let .Some(y) = d.doc.resolve(found) else { return .None }
+    if d.doc.is_null(y) { .None } else { .Some(y) }
+}
+
+priv fn Front.items(d: Front, x: yaml.NodeId, key: str) -> Vec<yaml.NodeId> {
+    let out: Vec<yaml.NodeId> = []
+    let .Some(list) = d.child(x, key) else { return out }
+    if d.doc.kind(list) != .Seq { return out }
+    for i in 0..d.doc.child_count(list) { if d.doc.at(list, i) is .Some(at) && d.doc.resolve(at) is .Some(y) { out.push(y) } }
+    out
+}
+
+priv fn Front.scalar(d: Front, x: yaml.NodeId) -> str { if d.doc.kind(x) == .Scalar { d.doc.as_str(x) ?? "" } else { "" } }
+
+/// What an option is called, or nothing when it isn't text. GitHub refuses a bare yes or no, which YAML may take for
+/// true or false, and takes a number as it is written.
+priv fn Front.name(d: Front, x: yaml.NodeId) -> str {
+    let s = d.scalar(x).trim()
+    if d.doc.kind(x) != .Scalar || d.doc.scalar_style(x) != .Plain || d.doc.tag(x) is .Some(_) { return s }
+    match std.text.ascii_lower_str(s) {
+        "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "~" => ""
+        _ => s
+    }
+}
+
+priv fn Front.string(d: Front, x: yaml.NodeId, key: str) -> str { if d.child(x, key) is .Some(y) { d.scalar(y) } else { "" } }
+
+priv fn Front.word(d: Front, x: yaml.NodeId, key: str) -> str { d.string(x, key).trim() }
+
+priv fn Front.is_on(d: Front, x: yaml.NodeId, key: str, or: bool) -> bool { if d.child(x, key) is .Some(y) { d.doc.as_bool(y) ?? or } else { or } }
+
+/// Names, as a list or with commas between them.
+priv fn Front.names(d: Front, x: yaml.NodeId, key: str) -> Vec<str> {
+    let all = d.items(x, key)
+    if all.len() == 0 { return comma_list(d.string(x, key)) }
+    let out: Vec<str> = []
+    for y in all { let s = d.scalar(y).trim(); if !s.is_empty() && !out.contains(s) { out.push(s) } }
+    out
+}
+
+/// What is between commas, without doubles.
+pub fn comma_list(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in s.split(",") { let t = x.trim(); if !t.is_empty() && !out.contains(t) { out.push(t) } }
+    out
+}

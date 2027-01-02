@@ -1,0 +1,732 @@
+/// What can be done on an issue's page: closing it as a duplicate, locking, pinning, its type, hiding comments, and
+/// formatting what is written. Also who reacted, events that read as one, and what leads to a list from beside it.
+namespace patch_gui.issue_actions_tests
+
+const NOW: i64 = 1_800_000_000
+const CMD: ui.Mods = ui.Mods { cmd: true }
+const BOX: str = "main/compose/box"
+const SIDE: str = "page/cols/side"
+
+/// GitHub: confirms what it is asked and writes that down, and refuses whatever has `not` in it.
+layer Hub(sent: std.sync.Channel<str>, not: str): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let words = match r {
+            .Post { body, .. } => body.clone()
+            .Graph { query, vars } => "GRAPH $query ${std.text.join([x.1.clone() for x in vars], " ")}"
+            _ => fail .NotFound
+        }
+        let _ = sent.try_send(words.clone())
+        if !not.is_empty() && words.contains(not) { fail .Refused { why: "Not today." } }
+        std.bytes.of_str(said(words))
+    }
+}
+
+/// GitHub with one answer to everything.
+layer Saying(body: str): patch.GitHub { fn send(_r: patch.Request) -> Vec<u8> fails { patch.ApiError } { std.bytes.of_str(body) } }
+
+fn said(words: str) -> str {
+    let hidden = words.contains("minimizeComment(") && !words.contains("unminimizeComment(")
+    let state = "{\"isMinimized\":$hidden,\"minimizedReason\":${if hidden { "\"off-topic\"" } else { "null" }},\"viewerCanMinimize\":true,\"viewerCanUnminimize\":true}"
+    for x in [
+        ("unlockLockable(", "{\"unlockLockable\":{\"unlockedRecord\":{\"locked\":false}}}"), ("lockLockable(", "{\"lockLockable\":{\"lockedRecord\":{\"locked\":true}}}"),
+        ("unpinIssue(", "{\"unpinIssue\":{\"issue\":{\"isPinned\":false}}}"), ("pinIssue(", "{\"pinIssue\":{\"issue\":{\"isPinned\":true}}}"),
+        ("unpinIssueComment(", pinned(words, "unpinIssueComment", false)), ("pinIssueComment(", pinned(words, "pinIssueComment", true)),
+        ("base:", "{\"repository\":{\"base\":{\"target\":{\"oid\":\"abc123\"}}}}"), ("createLinkedBranch(", if words.contains("\"name\":\"taken\"") { "{\"createLinkedBranch\":{\"linkedBranch\":null}}" } else { "{\"createLinkedBranch\":{\"linkedBranch\":{\"id\":\"LB_9\",\"ref\":{\"name\":\"7-it-breaks\",\"repository\":{\"nameWithOwner\":\"a/b\"}}}}}" }),
+        ("deleteLinkedBranch(", "{\"deleteLinkedBranch\":{\"issue\":{\"id\":\"I_7\"}}}"), ("addCloseIssueReferences(", "{\"addCloseIssueReferences\":{\"issue\":{\"id\":\"I_7\"}}}"), ("removeCloseIssueReferences(", "{\"removeCloseIssueReferences\":{\"issue\":{\"id\":\"I_7\"}}}"),
+        ("pullRequest(number:4)", "{\"repository\":{\"pullRequest\":{\"id\":\"PR_4\"}}}"), ("pullRequest(number:", "{\"repository\":{\"pullRequest\":null}}"),
+        ("addRelatesTo(", related(words, "addRelatesTo", "relatedIssue")), ("removeRelatesTo(", related(words, "removeRelatesTo", "relatedIssue")),
+        ("updateIssueIssueType(", "{\"updateIssueIssueType\":{\"issue\":{\"issueType\":${typed(words)}}}}"),
+        ("unminimizeComment(", "{\"unminimizeComment\":{\"unminimizedComment\":$state}}"), ("minimizeComment(", "{\"minimizeComment\":{\"minimizedComment\":$state}}"),
+        ("issue(number:3)", "{\"repository\":{\"issue\":{\"id\":\"I_3\"}}}"), ("issue(number:77)", if words.ends_with(" c d") { "{\"repository\":{\"issue\":{\"id\":\"I_cd77\"}}}" } else { "{\"repository\":{\"issue\":null}}" }),
+        ("exact:issueOrPullRequest(number:77)", "{\"repository\":{\"exact\":${ref(77, "Far away").replace("\"title\"", "\"repository\":{\"nameWithOwner\":\"c/d\"},\"title\"")}},\"search\":{\"nodes\":[${ref(770, "Another far one")}]}}"), ("issue(number:", "{\"repository\":{\"issue\":null}}"),
+        ("closeIssue(", "{\"closeIssue\":{\"issue\":{\"state\":\"CLOSED\",\"stateReason\":\"DUPLICATE\",\"viewerCanReopen\":true}}}"),
+        ("setIssueStatus(", "{\"setIssueStatus\":{\"issue\":${moved(words)}}}"),
+        ("addSubIssue(", related(words, "addSubIssue", "subIssue")), ("removeSubIssue(", related(words, "removeSubIssue", "subIssue")),
+        ("addBlockedBy(", related(words, "addBlockedBy", "blockingIssue")), ("removeBlockedBy(", related(words, "removeBlockedBy", "blockingIssue")),
+        ("createIssue(", "{\"createIssue\":{\"issue\":{\"id\":\"I_31\",\"number\":31,\"title\":\"A new part\",\"state\":\"OPEN\",\"repository\":{\"nameWithOwner\":\"a/b\"}}}}"), ("name:$$n){id}", "{\"repository\":{\"id\":\"R_1\"}}"),
+        (" is:pr ", "{\"search\":{\"nodes\":[${ref(901, "A distant fix").replace("\"Issue\"", "\"PullRequest\"")}]}}"), ("search(", "{\"search\":{\"nodes\":[${ref(900, "An ancient zebra")}]}}"),
+    ] { if words.contains(x.0) { return "{\"data\":${x.1}}" } }
+    "{\"data\":{}}"
+}
+
+/// The type that an issue has then. GitHub says yes to the one that is gone, and leaves the issue without any.
+fn typed(words: str) -> str {
+    for id in ["IT_1", "IT_2"] { if words.contains("\"issueTypeId\":\"$id\"") { return "{\"id\":\"$id\"}" } }
+    "null"
+}
+
+/// An issue once it has the status that was asked for.
+fn moved(words: str) -> str {
+    for x in [("PS_todo", "Todo", "PLANNED", "OPEN", "null"), ("PS_doing", "In progress", "STARTED", "OPEN", "null"), ("PS_done", "Done", "COMPLETED", "CLOSED", "\"COMPLETED\""), ("PS_not", "Not planned", "NOT_PLANNED", "CLOSED", "\"NOT_PLANNED\"")] {
+        if words.contains("\"statusId\":\"${x.0}\"") {
+            return "{\"state\":\"${x.3}\",\"stateReason\":${x.4},\"viewerCanClose\":${x.3 == "OPEN"},\"viewerCanReopen\":${x.3 == "CLOSED"},\"status\":{\"id\":\"${x.0}\",\"name\":\"${x.1}\",\"category\":{\"key\":\"${x.2}\",\"state\":\"${x.3}\",\"stateReason\":${x.4}}}}"
+        }
+    }
+    // A duplicate needs the other one. Nobody can open this one again, whoever could close it.
+    if words.contains("\"statusId\":\"PS_dup\"") && words.contains("\"duplicateIssueId\":\"I_") {
+        return "{\"state\":\"CLOSED\",\"stateReason\":\"DUPLICATE\",\"viewerCanClose\":false,\"viewerCanReopen\":false,\"viewerCanSetStatus\":false,\"status\":{\"id\":\"PS_dup\",\"name\":\"Duplicate\",\"category\":{\"key\":\"DUPLICATE\",\"state\":\"CLOSED\",\"stateReason\":\"DUPLICATE\"}}}"
+    }
+    if words.contains("\"statusId\":\"PS_held\"") {
+        return "{\"state\":\"CLOSED\",\"stateReason\":\"NOT_PLANNED\",\"viewerCanClose\":true,\"viewerCanReopen\":false,\"viewerCanSetStatus\":false,\"status\":{\"id\":\"PS_held\",\"name\":\"Held back\",\"category\":{\"key\":\"STARTED\",\"state\":\"OPEN\",\"stateReason\":null}}}"
+    }
+    "null"
+}
+
+/// The comment that a mutation named, once that is done.
+fn pinned(words: str, name: str, on: bool) -> str {
+    let parts = words.split("\"variables\":{\"id\":\"")
+    "{\"$name\":{\"issueComment\":{\"id\":\"${if parts.len() > 1 { parts[1].split("\"")[0].clone() } else { "" }}\",\"isPinned\":$on,\"viewerCanPin\":true,\"viewerCanUnpin\":true}}}"
+}
+
+/// The two issues that a mutation named, as GitHub gives them back.
+fn related(words: str, name: str, other: str) -> str {
+    let ids: Vec<str> = []
+    for key in ["\"a\":\"", "\"b\":\""] { let parts = words.split(key); ids.push(if parts.len() > 1 { parts[1].split("\"")[0].clone() } else { "" }) }
+    "{\"$name\":{\"issue\":{\"id\":\"${ids[0]}\"},\"$other\":{\"id\":\"${ids[1]}\"}}}"
+}
+
+fn ref(number: u64, title: str) -> str { "{\"__typename\":\"Issue\",\"number\":$number,\"title\":\"$title\",\"state\":\"OPEN\",\"updatedAt\":\"2026-01-02T00:00:00Z\",\"author\":{\"login\":\"bob\"}}" }
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+fn who(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
+fn label(name: str) -> patch.Label { patch.Label { name: name.clone(), color: 0xFF0000, about: "" } }
+fn ticket(number: u64, title: str, is_pull: bool = false) -> patch.TicketRef { patch.TicketRef { number, title: title.clone(), is_pull, state: .Open } }
+/// What is open with something, issues and pull requests alike.
+fn tickets(search: str) -> patch.Page { .Tickets { repo: repo(), pulls: false, mixed: true, search: search.clone(), page: 1 } }
+
+/// An issue of a repository that the person may write to.
+fn issue() -> patch.Thread {
+    let t = patch.Thread { permission: "WRITE", can_assign: true, can_label: true, can_type: true, labels: [label("bug"), label("good first issue")], milestone: "Spring release", milestone_done: 50, ..patch_gui.thread_actions_tests.issue() }
+    t.events = changed(t.events, { c => patch.Comment { can_minimize: true, ..c.clone() } })
+    t
+}
+
+/// The same events, with every comment in them as `to` makes it.
+fn changed(all: Vec<patch.Event>, to: patch.Comment -> patch.Comment) -> Vec<patch.Event> {
+    let out: Vec<patch.Event> = []
+    for e in all {
+        match e {
+            .Comment { comment } => out.push(.Comment { comment: to(comment) })
+            .Review { id, state, comment } => out.push(.Review { id, state, comment: to(comment) })
+            _ => out.push(e.clone())
+        }
+    }
+    out
+}
+
+fn pull() -> patch.Thread { patch.Thread { permission: "WRITE", labels: [label("bug")], ..patch_gui.thread_actions_tests.pull(.Open) } }
+
+/// The whole app, in a window that isn't there.
+struct Win { d: patch_gui.thread_actions_tests.Desk }
+
+fn open(t: patch.Thread, w: f32 = 1280.0, archived: bool = false) -> Win { Win { d: patch_gui.thread_actions_tests.open(t, w, archived) } }
+
+/// Under `page` is the thread, and under `main` its main column. `#2` is the third of some rows, and `|` a slash in a name.
+fn Win.id(x: Win, path: str) -> ui.Id {
+    let id = x.d.a.thread_id()
+    let names = path.split("/")
+    if names[0] == "main" { id = id.child("cols").child("main") }
+    for i in 1..names.len() {
+        let row: Option<u64> = if names[i].starts_with("#") { (try std.num.parse_u64(names[i][1..names[i].len()])).ok() } else { .None }
+        id = if row is .Some(n) { id.index(n) } else { id.child(names[i].replace("|", "/")) }
+    }
+    id
+}
+fn Win.at(x: Win, path: str) -> Option<ui.Rect> { x.d.w.rect_of(x.id(path)) }
+fn Win.has(x: Win, path: str) -> bool { x.at(path) is .Some(_) }
+fn Win.says(x: Win, words: str) -> bool { x.d.says(words) }
+fn Win.texts(x: Win) -> str { std.text.join(patch_gui.pr_parity_tests.texts(x.d.w), "\n") }
+fn Win.click(mut x: Win, path: str) needs { std.r#test.Asserts } {
+    let at = x.at(path)
+    assert at is .Some(_)
+    if at is .Some(r) { x.d.press(r.x + r.w / 2.0, r.y + r.h / 2.0) }
+}
+fn Win.point(mut x: Win, path: str) needs { std.r#test.Asserts } {
+    let at = x.at(path)
+    assert at is .Some(_)
+    if at is .Some(r) { x.d.put(.Move { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) }
+}
+fn Win.thread(x: Win) -> patch.Thread { x.d.thread() }
+
+/// Has GitHub do what is asked of it, and gives back what that was.
+fn Win.serve(mut x: Win, not: str = "") -> Vec<str> {
+    let sent = std.sync.Channel.new<str>(16)
+    let done: Vec<patch_gui.Report> = []
+    for e in std.mem.take(mut x.d.a.errands) { provide { Hub(sent, not), patch_gui.upload_tests.Holding(.Empty) } { done.push(e.run()) } }
+    for r in move done { x.d.a.report(move r) }
+    x.d.show()
+    std.sync.Channel.into_vec(move sent)
+}
+
+fn Win.land(mut x: Win, q: patch.Query, move a: patch.Answer) {
+    x.d.a.land(patch.Landed { key: q.key(), result: .Ok(move a) })
+    x.d.show()
+}
+
+fn Win.meta(mut x: Win) {
+    let meta = patch.IssueMeta { has_issues: true, can_triage: true, labels: [], assignees: [], types: [patch.IssueType { id: "IT_1", name: "Bug", color: "RED" }, patch.IssueType { id: "IT_2", name: "Feature", color: "BLUE" }, patch.IssueType { id: "IT_gone", name: "Gone", color: "GRAY" }] }
+    x.land(.IssueMeta { repo: repo() }, .IssueMeta { meta })
+}
+
+fn Win.latest(mut x: Win) { x.land(.TicketRefs { repo: repo() }, .TicketRefs { items: [ticket(3, "Crash on start"), ticket(4, "Fix the crash", true), ticket(7, "It breaks"), ticket(9, "Typo in the readme")] }) }
+
+// Closing as a duplicate.
+
+const DUPS: str = "$BOX/end/above/duplicates/list"
+
+/// Opens the list of issues to choose from.
+fn Win.start_duplicate(mut x: Win) needs { std.r#test.Asserts } {
+    x.click("$BOX/end/acts/turn/why")
+    x.click("$BOX/end/above/reasons/duplicate")
+}
+
+test "an issue closes as a duplicate of the one that is chosen" {
+    let w = open(issue())
+    let still = w.at("$BOX/end/acts/turn")
+    w.start_duplicate()
+    // The list opens in the menu's place and has the keyboard, and nothing closes yet.
+    assert w.d.a.menu == .Duplicate && w.d.a.is_floating() && w.says("Duplicate of") && w.says("Searching…") && w.at("$BOX/end/acts/turn") == still && w.d.a.errands.len() == 0
+    w.latest()
+    // Neither this issue nor a pull request.
+    assert w.says("Crash on start") && w.says("Typo in the readme") && !w.says("Fix the crash") && !w.says("#7") && !w.says("Searching…")
+    w.d.type_in("crash")
+    assert w.d.a.draft.find == "crash" && w.says("Crash on start") && !w.says("Typo in the readme")
+    w.click("$DUPS/rows/#0")
+    assert w.d.a.menu == .None && w.says("Close as duplicate of #3") && w.d.a.errands.len() == 0
+    w.click("$BOX/end/acts/turn/go")
+    assert w.says("Closing…")
+    let all = w.serve()
+    assert all.len() == 2 && all[0].contains("issue(number:3){id}") && all[1].contains("\"reason\":\"DUPLICATE\",\"duplicateIssueId\":\"I_3\"")
+    let t = w.thread()
+    assert t.state == .Duplicate && t.duplicate_of is .Some(x) && x.number == 3 && x.title == "Crash on start"
+    assert w.says("Reopen issue") && w.d.asks() && w.d.a.compose.reason == .Completed && w.d.a.compose.duplicate is .None
+}
+
+test "a duplicate that isn't known here is looked for on GitHub, by whatever is typed" {
+    let w = open(issue())
+    w.start_duplicate()
+    w.latest()
+    w.d.type_in("zebra")
+    assert w.d.a.search_due() == .Some(w.d.a.now_ms + 250) && !w.d.a.search_tickets() && w.says("Searching…")
+    w.d.a.now_ms += 250
+    assert w.d.a.search_tickets() && !w.d.a.search_tickets() && w.d.a.search_due() is .None
+    let all = w.serve()
+    assert all.len() == 1 && all[0].contains("repo:a/b is:issue in:title \"zebra\"")
+    assert w.says("An ancient zebra") && w.says("#900") && !w.says("Searching…")
+    w.click("$DUPS/rows/#0")
+    assert w.says("Close as duplicate of #900")
+    // There is no such issue after all: nothing is done, also not the comment.
+    w.d.a.write(.Reply, .Insert { text: "Same thing." })
+    w.d.show()
+    // The comment goes along, so the button says that it does.
+    assert w.says("Close as duplicate of #900 with comment") && !w.says("Close as duplicate of #900")
+    w.click("$BOX/end/acts/turn/go")
+    let all = w.serve()
+    assert all.len() == 1 && w.thread().state == .Open && w.says("Couldn't close the issue") && w.says("There is no issue #900 in a/b.") && w.d.reply() == "Same thing."
+    // Another one can be chosen then, and the comment comes before the closing.
+    w.start_duplicate()
+    assert w.d.a.draft.find == "" && w.says("Searching…")
+    w.latest()
+    w.d.type_in("3")
+    w.click("$DUPS/rows/#0")
+    assert w.says("Close as duplicate of #3 with comment") && !w.says("Couldn't close the issue")
+}
+
+test "the button that closes as a duplicate says when it sends a comment too, and fits at every width" {
+    for width in [360.0f32, 420.0, 560.0, 700.0, 1280.0] {
+        for words in ["", "Same thing."] {
+            let w = open(issue(), width)
+            w.start_duplicate()
+            w.latest()
+            w.d.a.act(.PickDuplicate { issue: ticket(15494, "Crash on start") })
+            if !words.is_empty() { w.d.a.write(.Reply, .Insert { text: words.clone() }) }
+            w.d.show()
+            let with_comment = w.says("Close as duplicate of #15494 with comment") || w.says("Duplicate of #15494 with comment") || w.says("Close with comment")
+            let without = w.says("Close as duplicate of #15494") || w.says("Duplicate of #15494")
+            assert with_comment == !words.is_empty() && without == words.is_empty()
+            if width >= 700.0 { assert w.says(if words.is_empty() { "Close as duplicate of #15494" } else { "Close as duplicate of #15494 with comment" }) }
+            let .Some(box) = w.at(BOX) else { assert false; return }
+            let .Some(turn) = w.at("$BOX/end/acts/turn") else { assert false; return }
+            assert turn.x >= box.x - 0.5 && turn.x + turn.w <= box.x + box.w + 0.5
+        }
+    }
+    // What the button says is what it does.
+    let w = open(issue())
+    w.start_duplicate()
+    w.latest()
+    w.d.type_in("3")
+    w.click("$DUPS/rows/#0")
+    w.d.a.write(.Reply, .Insert { text: "Same thing." })
+    w.d.show()
+    w.click("$BOX/end/acts/turn/go")
+    let all = w.serve()
+    assert all.len() == 2 && all[0].contains("{issue(number:") && all[1].contains("addComment(") && all[1].contains("Same thing.")
+}
+
+test "a duplicate can be looked for by its number with the sign before it" {
+    for typed in ["#3", "3", " # 3 "] {
+        let w = open(issue())
+        w.start_duplicate()
+        w.latest()
+        w.d.type_in(typed)
+        assert w.says("Crash on start") && !w.says("Typo in the readme") && w.d.a.dup.words == "3"
+        w.d.a.now_ms += 250
+        let _ = w.d.a.search_tickets()
+        let all = w.serve()
+        assert all.len() == 1 && all[0].contains("exact:issueOrPullRequest(number:3)") && all[0].contains("repo:a/b is:issue 3")
+        w.click("$DUPS/rows/#0")
+        assert w.says("Close as duplicate of #3")
+    }
+    // The sign alone asks for nothing yet.
+    let w = open(issue())
+    w.start_duplicate()
+    w.latest()
+    w.d.type_in("#")
+    assert w.says("Crash on start") && w.says("Typo in the readme") && w.d.a.search_due() is .None
+}
+
+test "a search for duplicates says when it found nothing and when it failed" {
+    let w = open(issue())
+    w.start_duplicate()
+    w.latest()
+    w.d.type_in("qqqq")
+    w.d.a.now_ms += 250
+    let _ = w.d.a.search_tickets()
+    let _ = w.serve("search(")
+    assert w.texts().contains("Couldn't search the issues. Not today.")
+    w.d.a.act(.Type { field: .Pick, text: "qqqq" })
+    w.d.show()
+    assert w.says("Searching…") && !w.texts().contains("Couldn't search the issues.")
+    w.d.a.now_ms += 250
+    let _ = w.d.a.search_tickets()
+    let id = w.d.a.errands[0].id
+    w.d.a.report(patch_gui.Report { id, outcome: .FoundTicketRefs { repo: repo(), query: "qqqq", result: .Ok([]) } })
+    w.d.show()
+    assert w.says("No issues match")
+    w.d.key(.Escape)
+    assert w.d.a.menu == .None && w.says("Close issue") && w.d.a.compose.reason == .Completed
+    // Another reason forgets the one that was chosen.
+    w.start_duplicate()
+    w.click("$DUPS/rows/#0")
+    w.click("$BOX/end/acts/turn/why")
+    w.click("$BOX/end/above/reasons/completed")
+    assert w.says("Close issue") && w.d.a.compose.duplicate is .None
+}
+
+test "the list of duplicates fits every width" {
+    for width in [360.0f32, 700.0, 1280.0] {
+        let w = open(issue(), width)
+        w.start_duplicate()
+        w.latest()
+        let .Some(box) = w.at("$BOX/end/above/duplicates") else { assert false; return }
+        let .Some(list) = w.at(DUPS) else { assert false; return }
+        assert box.x >= 0.0 && box.x + box.w <= width && list.y + list.h <= box.y + box.h + 0.5
+    }
+}
+
+// Beside the conversation.
+
+test "a conversation is locked for a reason, and unlocked" {
+    for t in [issue(), pull()] {
+        let w = open(t)
+        w.click("$SIDE/moderate/lock")
+        assert w.d.a.menu == .Lock && w.d.a.is_floating() && w.d.a.errands.len() == 0
+        for r in patch.LockReason.all() { assert w.says(r.label()) }
+        w.click("$SIDE/moderate/form/reasons/Too heated")
+        w.click("$SIDE/moderate/form/end/go")
+        assert w.d.a.menu == .None && !w.has("$SIDE/moderate/form") && w.says("Unlock conversation") && w.d.a.errands.len() == 1
+        // Once is enough.
+        w.click("$SIDE/moderate/lock")
+        assert w.d.a.errands.len() == 1
+        let all = w.serve()
+        assert all.len() == 1 && all[0].contains("lockLockable(") && all[0].contains("\"id\":\"${t.id}\",\"reason\":\"TOO_HEATED\"")
+        assert w.thread().locked && w.thread().lock_reason == "TOO_HEATED" && w.d.asks()
+        w.click("$SIDE/moderate/lock")
+        assert w.d.a.menu == .None
+        let all = w.serve()
+        assert all.len() == 1 && all[0].contains("unlockLockable(") && !w.thread().locked && w.thread().lock_reason == "" && w.says("Lock conversation")
+        // The reason isn't kept for the next time.
+        w.click("$SIDE/moderate/lock")
+        w.click("$SIDE/moderate/form/end/go")
+        assert w.serve()[0].contains("\"reason\":null")
+    }
+}
+
+test "locking can be left, and says when it failed" {
+    let w = open(issue())
+    w.click("$SIDE/moderate/lock")
+    w.click("$SIDE/moderate/form/end/cancel")
+    assert w.d.a.menu == .None && w.d.a.errands.len() == 0
+    w.click("$SIDE/moderate/lock")
+    w.d.key(.Escape)
+    assert w.d.a.menu == .None && w.d.a.errands.len() == 0
+    w.click("$SIDE/moderate/lock")
+    w.click("$SIDE/moderate/form/end/go")
+    let _ = w.serve("lockLockable")
+    assert w.says("Couldn't lock the conversation. Not today.") && w.says("Lock conversation") && !w.thread().locked
+}
+
+test "an issue is pinned and unpinned, and a pull request can't be" {
+    let w = open(issue())
+    w.click("$SIDE/moderate/pin")
+    assert w.says("Unpin issue (0/3 pinned)") && w.d.a.errands.len() == 1
+    assert w.serve()[0].contains("{pinIssue(") && w.thread().pinned && w.says("Unpin issue (1/3 pinned)")
+    w.click("$SIDE/moderate/pin")
+    assert w.serve()[0].contains("unpinIssue(") && !w.thread().pinned
+    w.click("$SIDE/moderate/pin")
+    let _ = w.serve("pinIssue")
+    assert w.says("Couldn't pin the issue. Not today.") && w.says("Pin issue (0/3 pinned)")
+    // With three there is no room for another one, but one of them can go.
+    let w = open(patch.Thread { pins: 3, ..issue() })
+    assert w.says("Pin issue (3/3 pinned)")
+    w.click("$SIDE/moderate/pin")
+    w.d.a.act(.SetPinned { on: true })
+    assert w.d.a.errands.len() == 0
+    let w = open(patch.Thread { pins: 3, pinned: true, ..issue() })
+    w.click("$SIDE/moderate/pin")
+    assert w.serve()[0].contains("unpinIssue(") && w.says("Pin issue (2/3 pinned)")
+    assert open(pull()).has("$SIDE/moderate/lock") && !open(pull()).has("$SIDE/moderate/pin")
+    // Nor by those who can only triage or read, or in an archived repository.
+    for permission in ["TRIAGE", "READ", ""] { assert !open(patch.Thread { permission: permission.clone(), ..issue() }).has("$SIDE/moderate") }
+    assert !open(issue(), 1280.0, true).has("$SIDE/moderate")
+}
+
+test "who moderates locks issues, and neither pins them nor locks pull requests" {
+    for permission in ["MODERATE", "TRIAGE_PLUS"] {
+        let w = open(patch.Thread { permission: permission.clone(), ..issue() })
+        assert w.has("$SIDE/moderate/lock") && !w.has("$SIDE/moderate/pin")
+        w.click("$SIDE/moderate/lock")
+        w.click("$SIDE/moderate/form/end/go")
+        assert w.serve()[0].contains("lockLockable(") && w.thread().locked
+        w.click("$SIDE/moderate/lock")
+        assert w.serve()[0].contains("unlockLockable(") && !w.thread().locked
+        w.d.a.act(.SetPinned { on: true })
+        assert w.d.a.errands.len() == 0
+        let w = open(patch.Thread { permission: permission.clone(), ..pull() })
+        assert !w.has("$SIDE/moderate")
+        w.d.a.act(.SetLocked { on: true })
+        assert w.d.a.errands.len() == 0
+        assert !open(patch.Thread { permission: permission.clone(), ..issue() }, 1280.0, true).has("$SIDE/moderate")
+    }
+    for permission in ["WRITE", "MAINTAIN", "ADMIN"] {
+        assert open(patch.Thread { permission: permission.clone(), ..issue() }).has("$SIDE/moderate/pin")
+        assert open(patch.Thread { permission: permission.clone(), ..pull() }).has("$SIDE/moderate/lock")
+    }
+}
+
+test "an issue gets another type, and none" {
+    let w = open(issue())
+    assert w.says("No type")
+    w.click("$SIDE/Type/open")
+    w.meta()
+    assert w.says("Bug") && w.says("Feature")
+    w.click("$SIDE/Type/list/rows/#1")
+    assert w.d.a.menu == .None && w.says("Feature") && !w.says("No type")
+    assert w.serve()[0].contains("\"issueId\":\"I_7\",\"issueTypeId\":\"IT_2\"")
+    assert w.thread().issue_type == "Feature" && w.thread().issue_type_color == "BLUE"
+    w.click("$SIDE/Type/open")
+    w.click("$SIDE/Type/list/rows/#1")
+    assert w.serve()[0].contains("\"issueTypeId\":null") && w.thread().issue_type == "" && w.says("No type")
+    w.click("$SIDE/Type/open")
+    w.click("$SIDE/Type/list/rows/#0")
+    let _ = w.serve("updateIssueIssueType")
+    assert w.says("Couldn't change the type. Not today.") && w.says("No type")
+    // A yes that left it as it was is a failure too.
+    w.click("$SIDE/Type/open")
+    w.click("$SIDE/Type/list/rows/#2")
+    let _ = w.serve()
+    assert w.says("Couldn't change the type. GitHub didn't confirm the new issue type.") && w.says("No type") && w.thread().issue_type == ""
+}
+
+test "who can't change the type still sees it, and nobody has an empty part" {
+    let t = issue()
+    t.can_type = false
+    assert !open(t).has("$SIDE/Type")
+    t.issue_type = "Bug"
+    t.issue_type_color = "RED"
+    let w = open(t)
+    assert w.has("$SIDE/Type") && !w.has("$SIDE/Type/open") && w.says("Bug")
+    assert !open(pull()).has("$SIDE/Type")
+}
+
+test "a label and a milestone lead to what is open with them" {
+    for x in [("$SIDE/Labels/#0/bug", "is:open label:bug"), ("$SIDE/Milestone/title", "is:open milestone:\"Spring release\"")] {
+        let w = open(issue())
+        w.click(x.0)
+        assert w.d.a.page == tickets(x.1)
+    }
+    let w = open(issue())
+    let found = false
+    for r in 0..2 { if w.has("$SIDE/Labels/#$r/good first issue") { w.click("$SIDE/Labels/#$r/good first issue"); found = true; break } }
+    assert found && w.d.a.page == tickets("is:open label:\"good first issue\"")
+    let w = open(patch.Thread { milestone: "v1", ..pull() })
+    w.click("$SIDE/Labels/#0/bug")
+    // From a pull request it is the same list.
+    assert w.d.a.page == tickets("is:open label:bug")
+}
+
+test "the other participants show when they are asked for" {
+    let all = [who("p$i") for i in 0u64..45]
+    let w = open(patch.Thread { participants: all.clone(), participant_count: 78, ..issue() })
+    let side = "$SIDE/78 participants"
+    assert w.says("+48") && w.has("$side/#0/p0") && !w.says("Show fewer")
+    w.click("$side/#3/more")
+    // GitHub names no more than these.
+    assert !w.says("+48") && !w.says("+33") && w.says("Showing first 45 of 78 participants") && w.says("Show fewer")
+    w.click("$side/fewer")
+    assert w.says("+48") && !w.says("Show fewer") && !w.texts().contains("Showing first")
+    // All of them are there.
+    let w = open(patch.Thread { participants: all.clone(), participant_count: 45, ..issue() })
+    w.click("$SIDE/45 participants/#3/more")
+    assert w.says("Show fewer") && !w.texts().contains("Showing first")
+    // With nobody else there, the number is all there is.
+    let w = open(patch.Thread { participants: [x.clone() for x in all[0..30]], participant_count: 78, ..issue() })
+    w.click("$side/#3/more")
+    assert w.says("+48") && !w.says("Show fewer")
+}
+
+// Hiding comments.
+
+test "a comment is hidden for a reason, folds up at once, and is shown again" {
+    let w = open(issue())
+    let more = "main/row-e0/box/head/more"
+    w.click("$more/open")
+    w.click("$more/menu/hide")
+    assert w.d.a.menu == .Hide && w.d.a.is_floating() && !w.has("$more/menu")
+    for r in patch.HideReason.all() { assert w.says(r.label()) }
+    w.click("$more/reasons/OFF_TOPIC")
+    assert w.d.a.menu == .None && w.says("Hiding…") && w.d.a.errands.len() == 1 && !w.has(more)
+    w.d.a.act(.HideComment { id: "IC_1", reason: .Spam })
+    assert w.d.a.errands.len() == 1
+    let all = w.serve()
+    assert all.len() == 1 && all[0].contains("\"subjectId\":\"IC_1\",\"classifier\":\"OFF_TOPIC\"")
+    assert w.d.event(0).is_minimized && !w.has("main/row-e0/box/body") && w.texts().contains("Hidden as off-topic") && w.says("Show comment") && w.d.asks()
+    // The other one stays as it is.
+    assert w.has("main/row-e1/box/body")
+    w.click("$more/open")
+    assert !w.has("$more/menu/hide")
+    w.click("$more/menu/unhide")
+    assert w.says("Unhiding…")
+    assert w.serve()[0].contains("unminimizeComment(") && !w.d.event(0).is_minimized && w.has("main/row-e0/box/body")
+}
+
+test "hiding that fails says so below the comment, also below one that is folded up" {
+    let w = open(issue())
+    w.d.a.act(.HideComment { id: "IC_1", reason: .Spam })
+    let _ = w.serve("minimizeComment")
+    assert w.says("Couldn't hide the comment") && !w.d.event(0).is_minimized
+    let t = issue()
+    t.events = changed(t.events, { c => patch.Comment { is_minimized: true, can_minimize: false, can_unminimize: c.id == "IC_1", ..c.clone() } })
+    let w = open(t)
+    assert !w.has("main/row-e0/box/body")
+    w.d.a.act(.UnhideComment { id: "IC_1" })
+    let _ = w.serve("minimizeComment")
+    assert w.says("Couldn't unhide the comment") && w.has("main/row-e0/box/body")
+    // The other one isn't the person's to show.
+    w.click("main/row-e1/box/head/more/open")
+    assert !w.has("main/row-e1/box/head/more/menu/unhide")
+    w.d.a.act(.UnhideComment { id: "IC_2" })
+    assert w.d.a.errands.len() == 0
+}
+
+test "the comments of a review and those on the code can be hidden as well, on both tabs" {
+    let t = pull()
+    t.events = changed(t.events, { c => patch.Comment { can_minimize: true, ..c.clone() } })
+    let w = open(t)
+    for c in mut w.d.talks[0].comments { c.can_minimize = true }
+    w.land(.ReviewThreads { repo: repo(), number: 7 }, .ReviewThreads { threads: w.d.talks.clone() })
+    for id in ["PRR_1", "RC_2"] {
+        w.d.a.act(.HideComment { id: id.clone(), reason: .Outdated })
+        assert w.serve().len() == 1
+    }
+    assert w.d.event(0).is_minimized
+    let .Some(.ReviewThreads { threads, .. }) = w.d.a.store.look(.ReviewThreads { repo: repo(), number: 7 }) else { assert false; return }
+    assert !threads[0].comments[0].is_minimized && threads[0].comments[1].is_minimized
+    w.d.a.act(.Go { page: .Thread { repo: repo(), number: 7, tab: .Files } })
+    w.d.show()
+    w.d.a.act(.UnhideComment { id: "RC_2" })
+    assert w.serve()[0].contains("\"subjectId\":\"RC_2\"")
+}
+
+// Who reacted.
+
+test "pointing at a reaction says who it is from, and a click still reacts" {
+    let t = issue()
+    t.events = changed(t.events, { c => patch.Comment { reactions: [patch.Reaction { emoji: "👍", count: 5, kind: .Some(.ThumbsUp), viewer_reacted: false, who: ["alice", "bob"] }], ..c.clone() } })
+    let w = open(t)
+    let pill = "main/row-e0/box/body/reactions/r0/👍"
+    let still = w.at(BOX)
+    assert !w.texts().contains("alice, bob")
+    w.point(pill)
+    assert w.d.a.react_pointed == "IC_1 👍" && w.has("main/row-e0/box/body/reactions/who/at/tip") && w.at(BOX) == still
+    w.point("main/row-e0/box/head")
+    assert w.d.a.react_pointed == "" && !w.has("main/row-e0/box/body/reactions/who")
+    w.click(pill)
+    assert w.d.a.errands.len() == 1 && w.d.a.errands[0].work is .React { kind: .ThumbsUp, add: true, .. }
+    // The person is among them at once, as the count is one more.
+    let shown = w.d.a.shown_reactions(w.d.event(0))
+    assert shown[0].count == 6 && shown[0].who == ["alice", "bob", "mona"] && patch.reacted_words(shown[0]) == "alice, bob, mona, and 3 others reacted with 👍"
+}
+
+test "who reacted reads well, however many are known" {
+    assert reacted(1, ["alice"]) == "alice reacted with 👍"
+    assert reacted(2, ["alice", "bob"]) == "alice and bob reacted with 👍"
+    assert reacted(3, ["alice", "bob", "carol"]) == "alice, bob, and carol reacted with 👍"
+    assert reacted(2, ["alice"]) == "alice and 1 other reacted with 👍"
+    assert reacted(5, ["alice", "bob"]) == "alice, bob, and 3 others reacted with 👍"
+    assert reacted(1, []) == "1 person reacted with 👍" && reacted(1200, []) == "1,200 people reacted with 👍"
+}
+
+fn reacted(n: u64, move names: Vec<str>) -> str { patch.reacted_words(patch.Reaction { emoji: "👍", count: n, kind: .Some(.ThumbsUp), viewer_reacted: false, who: names }) }
+
+// Events that read as one.
+
+fn added(name: str, at: i64) -> patch.Event {
+    .Note { sign: .Tag, by: who("alice"), at, text: [.Text { text: "added the $name label", marks: 0, link: "" }], tally: .Some(.Label { add: true, name: name.clone(), color: 0xFF0000 }) }
+}
+
+fn note(words: str, at: i64) -> patch.Event { .Note { sign: .Pin, by: who("alice"), at, text: [.Text { text: words.clone(), marks: 0, link: "" }] } }
+
+fn noted(id: str, db: u64) -> patch.Event { .Comment { comment: patch.Comment { database_id: db, ..patch_gui.thread_actions_tests.comment(id, "words of $id") } } }
+
+test "labels that were added in a row are one line, and what follows keeps its place" {
+    provide { ui.WindowHost } {
+        let t = issue()
+        t.events = [noted("IC_1", 11), added("bug", NOW - 7300), added("ui", NOW - 7290), added("docs", NOW - 7200), note("pinned this issue", NOW - 7100), noted("IC_2", 22)]
+        let page = patch.Page.Thread { repo: repo(), number: 7, tab: .Talk, target: .IssueComment { id: 22 } }
+        let d = patch_gui.issue_parity_tests.open_page(page, t)
+        let main_ = "cols/main"
+        // The first has the whole run, and the others have neither a row nor a line before it.
+        assert d.find("$main_/n1") is .Some(_) && d.find("$main_/n2") is .None && d.find("$main_/n3") is .None && d.find("$main_/l2") is .None
+        assert d.a.laid.get_view("e1+3") is .Some(_) && d.a.laid.get_view("e1") is .None && d.a.laid.get_view("e2") is .None
+        let .Some(run) = d.find("$main_/n1") else { assert false; return }
+        let .Some(pinned) = d.find("$main_/n4") else { assert false; return }
+        assert pinned.y == run.y + run.h + 8.0
+        // A comment after it is still found by its link, and lights up.
+        assert d.a.highlighted_comment_id == 22 && d.find("$main_/row-e5/box") is .Some(_) && d.a.spot("IC_2") == .Event { i: 5 }
+        let names: Vec<str> = []
+        for x in d.a.store.tally_runs(repo(), 7)[0].text { if x is .Chip { name, .. } { names.push(name.clone()) } }
+        assert names == ["bug", "ui", "docs"]
+    }
+}
+
+// Formatting.
+
+/// Formats a text in which `«»` are around the selection, or `¦` is the caret, and shows it in the same way.
+fn formatted(s: str, steps: Vec<patch_gui.PadFormat>) -> str needs { std.r#test.Asserts } {
+    let (text, lo, hi): (str, u64, u64) = if (try s.find("¦")).ok() is .Some(i) { (s.replace("¦", ""), i, i) } else {
+        let lo = (try s.find("«")).ok() ?? 0
+        let hi = (try s.find("»")).ok() ?? 0
+        (s.replace("«", "").replace("»", ""), lo, hi - "«".len())
+    }
+    let g = patch_gui.Sheet.of(600.0, 7.2)
+    let w = patch_gui.Writing {}
+    let p = w.body.clone()
+    let _ = p.take(.Insert { text: text.clone() }, g, false)
+    p.anchor = lo
+    p.caret = hi
+    for what in steps { let _ = p.take(.Format { what }, g, false) }
+    let (a, b) = p.selection()
+    let out = if a == b { "${p.text[0..a]}¦${p.text[a..p.text.len()]}" } else { "${p.text[0..a]}«${p.text[a..b]}»${p.text[b..p.text.len()]}" }
+    // Each is one step to take back.
+    for _ in steps { let _ = p.take(.Edit { key: .Undo }, g, false) }
+    assert p.text == text
+    out
+}
+
+test "what is selected is wrapped, and unwrapped again" {
+    let cases: Vec<(str, patch_gui.PadFormat, str)> = [
+        ("say «hi» now", .Bold, "say **«hi»** now"), ("say **«hi»** now", .Bold, "say «hi» now"), ("say «**hi**» now", .Bold, "say «hi» now"),
+        ("say « hi » now", .Italic, "say  _«hi»_  now"), ("**«hi»**", .Italic, "**_«hi»_**"), ("«_hi_»", .Italic, "«hi»"),
+        ("a ¦", .Bold, "a **¦**"), ("a **¦**", .Bold, "a ¦"), ("¦", .Italic, "_¦_"), ("a «  » b", .Bold, "a   **¦** b"),
+        ("«é 😀»!", .Bold, "**«é 😀»**!"),
+        ("run «ls» now", .Code, "run `«ls»` now"), ("run `«ls»` now", .Code, "run «ls» now"), ("¦", .Code, "`¦`"), ("«a`b»", .Code, "``«a`b»``"), ("``«a`b»``", .Code, "«a`b»"), ("`` «a`b» ``", .Code, "«a`b»"),
+        // The marks are longer than what is in it, and apart from it.
+        ("«a``b»", .Code, "```«a``b»```"), ("```«a``b»```", .Code, "«a``b»"), ("«a` ```b»", .Code, "````«a` ```b»````"),
+        ("«`a»", .Code, "`` «`a» ``"), ("`` «`a» ``", .Code, "«`a»"), ("«a``»", .Code, "``` «a``» ```"), ("``` «a``» ```", .Code, "«a``»"), ("«`»", .Code, "`` «`» ``"),
+        ("«`a`»", .Code, "«a»"), ("«`` a` ``»", .Code, "«a`»"), ("«`a` b `c`»", .Code, "`` «`a` b `c`» ``"), ("`a` «b» `c`", .Code, "`a` `«b»` `c`"),
+        ("«a\nb»", .Code, "```\n«a\nb»\n```"), ("```\n«a\nb»\n```", .Code, "«a\nb»"), ("x «a\nb» y", .Code, "x \n```\n«a\nb»\n```\n y"), ("«```\na\n```»", .Code, "````\n«```\na\n```»\n````"),
+        ("see «docs» now", .Link, "see [docs](«url») now"), ("¦", .Link, "[¦](url)"), ("«https://a.b/c»", .Link, "[¦](https://a.b/c)"),
+    ]
+    for c in cases { assert formatted(c.0, [c.1]) == c.2 }
+}
+
+test "whole lines are marked, and one list becomes another" {
+    let cases: Vec<(str, patch_gui.PadFormat, str)> = [
+        ("one¦", .Heading, "### one¦"), ("### one¦", .Heading, "one¦"), ("# o¦ne", .Heading, "### o¦ne"), ("¦", .Heading, "### ¦"), ("#tag¦", .Heading, "### #tag¦"),
+        ("a\nb¦\nc", .Quote, "a\n> b¦\nc"), ("«a\n\nb»", .Quote, "«> a\n> \n> b»"), ("«> a\n> \n> b»", .Quote, "«a\n\nb»"),
+        ("¦", .Bullets, "- ¦"), ("o«n»e", .Bullets, "- o«n»e"), ("«a\n\nb»", .Bullets, "«- a\n\n- b»"), ("«a\n»b", .Bullets, "- «a\n»b"),
+        ("«- a\n- b\n* c»", .Numbers, "«1. a\n2. b\n3. c»"), ("«1. a\n2. b»", .Tasks, "«- [ ] a\n- [ ] b»"), ("«- [ ] a\n- [x] b»", .Tasks, "«a\nb»"),
+        // What is done stays done while the others become tasks.
+        ("«- [x] done\nnext»", .Tasks, "«- [x] done\n- [ ] next»"), ("«next\n  * [X] done\n- [ ] open\n- item\n1. one»", .Tasks, "«- [ ] next\n  * [X] done\n- [ ] open\n- [ ] item\n- [ ] one»"), ("- [x] a¦", .Bullets, "- a¦"),
+        ("  - x¦", .Numbers, "  1. x¦"), ("-x¦", .Bullets, "- -x¦"), ("é¦", .Tasks, "- [ ] é¦"),
+        // Only some are marked, so all will be.
+        ("«- a\nb»", .Bullets, "«- a\n- b»"),
+    ]
+    for c in cases { assert formatted(c.0, [c.1]) == c.2 }
+    assert formatted("«a\nb»", [.Bullets, .Numbers, .Tasks, .Tasks]) == "«a\nb»"
+}
+
+test "a button over the pad formats what is selected, and the pad keeps the keyboard" {
+    for width in [360.0f32, 560.0, 1280.0] {
+        let w = open(issue(), width)
+        w.click("$BOX/write/Comment")
+        w.d.type_in("hi")
+        w.d.key(.Char { ch: 'a' }, CMD)
+        let tools = if w.has("$BOX/write/tabs/tools") { "$BOX/write/tabs/tools" } else { "$BOX/write/tools" }
+        for x in patch_gui.PadFormat.all() {
+            let .Some(at) = w.at("$tools/${x.label()}") else { assert false; return }
+            assert at.x >= 0.0 && at.x + at.w <= width
+        }
+        w.click("$tools/Bold")
+        assert w.d.reply() == "**hi**" && w.d.a.focused_pad() == .Some(.Reply)
+        w.d.type_in("yo")
+        assert w.d.reply() == "**yo**"
+        w.click("$tools/Task list")
+        assert w.d.reply() == "- [ ] **yo**"
+        // Not while it is only looked at, or on its way.
+        w.click("$BOX/write/tabs/Preview")
+        assert !w.has(tools)
+        w.click("$BOX/write/tabs/Write")
+        w.d.a.act(.Comment)
+        w.d.show()
+        w.click("$tools/Bold")
+        assert w.d.reply() == "- [ ] **yo**"
+    }
+}
+
+test "Ctrl with B, I, and K format in every pad for Markdown" {
+    let w = open(issue())
+    w.click("$BOX/write/Comment")
+    w.d.key(.Char { ch: 'b' }, CMD)
+    w.d.type_in("x")
+    w.d.key(.Char { ch: 'I' }, CMD)
+    w.d.type_in("y")
+    assert w.d.reply() == "**x_y_**"
+    w.d.a.write(.Reply, .Edit { key: .SelectAll })
+    w.d.key(.Char { ch: 'k' }, CMD)
+    assert w.d.reply() == "[**x_y_**](url)"
+    w.d.type_in("https://a.b")
+    assert w.d.reply() == "[**x_y_**](https://a.b)"
+    // An editor in a comment has them too.
+    w.d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "first" })
+    w.d.show()
+    w.click("main/row-e0/box/body/edit/write/Edit comment")
+    w.d.a.write(.Edit, .Edit { key: .SelectAll })
+    w.d.key(.Char { ch: 'i' }, CMD)
+    assert w.d.a.edit.text.body.text == "_first_" && w.has("main/row-e0/box/body/edit/write/tabs/tools/Bold")
+    w.d.a.act(.Go { page: .NewIssue { repo: repo() } })
+    w.d.load()
+    w.d.a.write(.NewIssue, .Format { what: .Tasks })
+    assert w.d.a.draft.text.body.text == "- [ ] "
+}
+
+test "an archived repository says since when" {
+    provide { ui.WindowHost } {
+        let d = patch_gui.issue_parity_tests.open_page(.Thread { repo: repo(), number: 7, tab: .Talk }, issue(), 1280.0, 2400.0, true)
+        let info = patch.RepoInfo { id: repo(), is_archived: true, archived_at: patch.epoch("2023-03-03T10:00:00Z"), ..patch_gui.press_tests.about() }
+        d.a.land(patch.Landed { key: patch.Query.Repo { repo: repo() }.key(), result: .Ok(.Repo { info }), gen: d.a.store.account_gen })
+        d.show()
+        assert d.says("This repository was archived by the owner on Mar 3, 2023. It is now read-only.") && !d.says("This repository has been archived by the owner. It is now read-only.")
+    }
+}

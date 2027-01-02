@@ -50,6 +50,9 @@ unless others are chosen:
 | Zoom out | `⌘ -` or `⌃ -` | `Ctrl -` |
 | Back to 100% | `⌘ 0` or `⌃ 0` | `Ctrl 0` |
 
+The network debugger, on the top bar and in the account's menu, disables every cache and slows requests down to 3G, Slow 4G
+or Fast 4G, as Chrome's DevTools do. Patch always starts with the cache on and no throttling.
+
 Patch opens ready to type. On the start page every key press filters your repositories, `↓` and `↑` choose one, and `Enter`
 opens it. With none chosen, `Enter` searches GitHub, or opens what is typed as `owner/name`. The list comes from the disk
 cache at once, and is refreshed in the background.
@@ -63,9 +66,12 @@ Windows and Linux:
 | Go Home | `⌘ ⇧ H` |
 | Back, Forward | `⌘ [` or `⌥ ←`, `⌘ ]` or `⌥ →` |
 | Refresh | `⌘ R` |
+| Code, Issues, Pull requests, Actions, Projects, Settings of a repository | `⌘ 1` to `⌘ 6` |
 | Zoom in, Zoom out, Reset zoom | as above |
 | Submit issue or comment | `⌘ ↩` |
 | Keyboard shortcuts | `⌘ /` |
+
+While ⌘ or Ctrl is held, the tabs of a repository show their shortcuts above them.
 
 Patch remembers them in `patch/shortcuts` in the config folder, a line for each, like `go_home=cmd+shift+h`, `back=alt+b` or
 `refresh=none`. Until that file is there, Go Home has the keys in `patch/home_shortcut`, where older versions kept them.
@@ -90,6 +96,9 @@ Pages can load before you open them. The account's menu has the choice under Pre
 
 Prefetches wait until the open page has loaded, run up to six at a time, and stop for a minute when GitHub's request limit is
 used up. The last two choices make at most 30 requests a visit.
+
+Whatever the choice, when you create or change an issue or a pull request, Patch loads the lists it is in again behind the page
+you are on, so that they have it when you go back.
 
 ## Releases and updates
 

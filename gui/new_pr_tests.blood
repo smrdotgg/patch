@@ -1,0 +1,638 @@
+/// The page that compares two branches and opens a pull request, in a window that isn't there.
+namespace patch_gui.new_pr_tests
+
+const NOW: i64 = 1_800_000_000
+const CMD: ui.Mods = ui.Mods { cmd: true }
+
+layer NoPictures: patch_gui.Pictures {
+    fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+    fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
+}
+
+/// GitHub: writes down what it is sent and does it, but for what has `not` in it.
+layer Hub(sent: std.sync.Channel<str>, not: str): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let to = ""
+        let said = match r {
+            .Graph { query, vars } => { for v in vars { if v.0 == "ho" || v.0 == "hn" { to.push("/${v.1}") } }; query.clone() }
+            .Post { path, body, .. } | .Patch { path, body, .. } => "$path $body"
+            _ => fail .NotFound
+        }
+        let _ = sent.try_send(said.clone())
+        if !not.is_empty() && said.contains(not) { fail .Refused { why: "Not today." } }
+        if said.contains("/requested_reviewers ") { return std.bytes.of_str(patch.thread_actions_tests.asked(["hubot"])) }
+        if said.contains("/assignees ") { return std.bytes.of_str("{\"assignees\":[{\"login\":\"mona\"}]}") }
+        if said.contains("{\"milestone\":4}") { return std.bytes.of_str("{\"milestone\":{\"number\":4}}") }
+        std.bytes.of_str(if said.contains("createPullRequest") { "{\"data\":{\"createPullRequest\":{\"pullRequest\":{\"number\":7}}}}" } else { "{\"data\":{\"repository\":{\"id\":\"R/a/b\",\"base\":{\"name\":\"main\"}},\"head\":{\"id\":\"R$to\",\"nameWithOwner\":\"${if to.is_empty() { "a/b" } else { to[1..to.len()].clone() }}\",\"isFork\":true,\"viewerPermission\":\"WRITE\",\"head\":{\"name\":\"x\"}}}}" })
+    }
+}
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+fn fork() -> patch.RepoId { patch.RepoId { owner: "me", name: "b" } }
+fn who(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
+fn page(base: str, head: str, expand: bool = true) -> patch.Page { .NewPull { repo: repo(), base: base.clone(), head: head.clone(), expand } }
+fn pulls() -> patch.Page { .Tickets { repo: repo(), pulls: true, search: patch.OPEN, page: 1 } }
+
+/// What GitHub has, where that isn't the usual.
+struct Want {
+    w: f32 = 1280.0
+    commits: u64 = 2
+    behind: u64 = 0
+    offer: patch.PullOffer = patch.PullOffer {}
+    can_triage: bool = true
+    archived: bool = false
+    /// The default branch of a repository.
+    branch: str = "main"
+    /// How many more branches there are.
+    more: u64 = 0
+    /// Questions that start with this fail, and those that start with `deaf` get no answer.
+    bad: str = ""
+    deaf: str = ""
+}
+
+struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, t: u64, want: Want, asked: Vec<str> }
+
+fn about(id: patch.RepoId, want: Want) -> patch.RepoInfo {
+    let is_fork = id == fork()
+    patch.RepoInfo {
+        id: id.clone(), owner_avatar: "", about: "", homepage: "", is_private: false, is_archived: want.archived, is_fork, is_template: false, parent: if is_fork { "a/b" } else { "" }, stars: 0, forks: 0, watchers: 0,
+        issues: 1, pulls: 1, license: "", branch: want.branch.clone(), topics: [], languages: [], releases: 0, latest: .None, branches: 4, tags: 1, packages: 0, deployments: 0, conduct: "", security: "",
+        contributing: "https://github.com/a/b/blob/main/CONTRIBUTING.md", starred: false, watching: false,
+    }
+}
+
+fn file(path: str) -> patch.FileDiff {
+    patch.FileDiff { path: path.clone(), old_path: "", status: .Modified, additions: 3, deletions: 1, rows: patch.read_patch("@@ -1,3 +1,3 @@\n-let count = 1\n+let count = 2\n let same = 3\n let last = 4", path), note: "" }
+}
+
+fn comparison(want: Want) -> patch.Comparison {
+    let commits: Vec<patch.Commit> = []
+    for i in 0..want.commits { commits.push(patch.Commit { sha: "${i}111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", title: "Step ${i + 1} of a change with a title that goes on for quite a while", body: "", author: who(if i == 0 { "mona" } else { "hubot" }), at: NOW - 600, check: .None, parents: [], is_verified: i == 0 }) }
+    patch.Comparison { status: if want.commits == 0 { .Behind } else if want.behind > 0 { .Diverged } else { .Ahead }, ahead: want.commits, behind: want.behind, total: want.commits, commits, files: if want.commits == 0 { [] } else { [file("one.rs"), file("a/rather/long/path/to/a/file/that/has/to/fit/in/the/heading/of/its/diff/two.rs")] } }
+}
+
+fn answer(q: patch.Query, want: Want) -> Option<patch.Answer> {
+    .Some(match q {
+        .Me => .Me { me: who("mona") }
+        .Repo { repo: id } => .Repo { info: about(id, want) }
+        .Refs { find: "crash", .. } if want.more > 0 => .Refs { branches: ["z-crash"], tags: [] }
+        .Refs { .. } if want.more > 0 => .Refs { branches: ["b$i" for i in 0..want.more], tags: [] }
+        .Refs { .. } => .Refs { branches: ["dev", "fix-the_crash", "main", "a-branch/with-a-name-that-is-much-longer-than-any-button-has-room-for-in-a-narrow-window"], tags: ["v1.0"] }
+        .Network { .. } => .Network { repos: [patch.NetworkRepo { id: repo(), branch: "main" }, patch.NetworkRepo { id: fork(), branch: "main" }, patch.NetworkRepo { id: patch.RepoId { owner: "zed", name: "b-fork" }, branch: "trunk" }] }
+        .Compare { .. } => .Comparison { comparison: comparison(want) }
+        .PullOffer { .. } => .PullOffer { offer: want.offer.clone() }
+        .IssueMeta { .. } => .IssueMeta { meta: patch.IssueMeta {
+            has_issues: true, can_triage: want.can_triage, labels: [patch.Label { name: "bug", color: 0xd73a4a, about: "" }, patch.Label { name: "docs", color: 0x0075ca, about: "" }], assignees: [who("hubot"), who("mona")],
+            milestones: [patch.MilestoneRef { id: "M_1", number: 4, title: "Spring" }],
+        } }
+        .TicketRefs { .. } => .TicketRefs { items: [patch.TicketRef { number: 12, title: "Crash", is_pull: false, state: .Open }] }
+        .Tickets { .. } => .Tickets { tickets: [], total: 0, open: 0, closed: 0 }
+        .Thread { .. } => .Thread { thread: patch_gui.thread_actions_tests.pull(.Open) }
+        _ => return .None
+    })
+}
+
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
+
+fn open(at: patch.Page, want: Want = Want {}) -> Desk needs { ui.WindowHost } {
+    let a = patch_gui.App.new(at, true, NOW)
+    a.w = want.w
+    a.h = 2400.0
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(8192, want.w, 2400.0), sh: ui.FakeShell {}, t: 1, want: want.clone(), asked: [] }
+    d.w.prefer(.Instant)
+    d.load()
+    d
+}
+
+fn Desk.load(mut d: Desk) needs { ui.WindowHost } {
+    for _ in 0..5 {
+        d.a.ask()
+        for q in d.a.store.take_jobs() {
+            d.asked.push(q.key())
+            if !d.want.deaf.is_empty() && q.key().starts_with(d.want.deaf) { continue }
+            if !d.want.bad.is_empty() && q.key().starts_with(d.want.bad) { d.a.land(patch.Landed { key: q.key(), result: .Err(.NotFound), gen: d.a.store.account_gen }); continue }
+            if answer(q, d.want) is .Some(x) { d.a.land(patch.Landed { key: q.key(), result: .Ok(move x), gen: d.a.store.account_gen }) }
+        }
+    }
+    d.show()
+}
+
+fn Desk.show(mut d: Desk) needs { ui.WindowHost } {
+    let r = patch_gui.Ruler.new()
+    let _ = d.a.prepare(mut r, ui.Window.headless(.Dark))
+    d.w.invalidate()
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
+}
+
+fn step(mut a: patch_gui.App, move act: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.step(move act, mut c); c }
+
+fn Desk.put(mut d: Desk, ev: ui.Input) needs { ui.WindowHost } {
+    d.t += 1_000_000
+    let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut d.w, ev, 0, ui.engine.InputMeta { button: .Left, time_ns: d.t })
+    let pump = first
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { draw(d.a, mut d.w.draft); pump = drv.after_draw(mut d.w) }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut d.w)
+                ui.dispatch_enqueue(mut d.w, step(mut d.a, move msg, move sink))
+                pump = drv.after_on(mut d.w)
+            }
+        }
+    }
+    d.show()
+}
+
+fn Desk.type_in(mut d: Desk, words: str) needs { ui.WindowHost } {
+    for i in 0..words.len() { if words.byte(i) == ' ' { d.put(.Key { key: .Space, mods: ui.Mods {} }) } else { d.put(.Commit { text: words[i..i + 1].clone() }) } }
+}
+
+fn Desk.find(d: Desk, path: str) -> Option<ui.Rect> {
+    let id = d.a.pull_page_id()
+    for n in path.split("/") { id = if n.starts_with("#") { id.index(std.num.parse_u64(n[1..n.len()].clone()) ?? 0) } else { id.child(n) } }
+    d.w.rect_of(id)
+}
+fn Desk.has(d: Desk, path: str) -> bool { d.find(path) is .Some(_) }
+
+fn Desk.click(mut d: Desk, path: str) needs { ui.WindowHost, std.r#test.Asserts } {
+    let at = d.find(path)
+    assert at is .Some(_)
+    let .Some(r) = at else { return }
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    d.t += 1_000_000_000
+    d.put(.Move { x, y })
+    d.put(.Down { x, y })
+    d.put(.Up { x, y })
+    d.load()
+}
+
+fn Desk.act(mut d: Desk, move act: patch_gui.Do) needs { ui.WindowHost } { d.a.act(move act); d.load() }
+fn Desk.pull(mut d: Desk, move act: patch_gui.PullAct) needs { ui.WindowHost } { d.act(.Pull { act }) }
+
+fn Desk.says(d: Desk, words: str) -> bool {
+    for i in 0..d.w.slab.v.decl.len() {
+        let at = d.w.slab.v.decl.text_at[i].to_u64()
+        let n = d.w.slab.v.decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(d.w.slab.v.decl.bytes.slice(at, at + n)) == words { return true }
+    }
+    false
+}
+
+/// Has GitHub do the errands that wait, and gives back what it was sent.
+fn Desk.serve(mut d: Desk, not: str = "") -> Vec<str> needs { ui.WindowHost } {
+    let sent = std.sync.Channel.new<str>(32)
+    let done: Vec<patch_gui.Report> = []
+    for e in d.a.take_errands() { provide { Hub(sent, not.clone()), patch_gui.upload_tests.Holding(.Empty) } { done.push(e.run()) } }
+    for r in move done { d.a.report(move r) }
+    d.load()
+    std.sync.Channel.into_vec(move sent)
+}
+
+const MAIN: str = "cols/main"
+const SIDE: str = "cols/side"
+
+test "New pull request opens the comparison, and from a fork that with its parent" {
+    provide { ui.WindowHost } {
+        let d = open(pulls())
+        assert d.a.pull_start(repo()) == .NewPull { repo: repo() }
+        let id = ui.key("root").child("page${d.a.visit}").child("in").child("tickets").child("find").child("new")
+        let .Some(r) = d.w.rect_of(id) else { assert false; return }
+        for ev in [ui.Input.Move { x: r.x + 5.0, y: r.y + 5.0 }, .Down { x: r.x + 5.0, y: r.y + 5.0 }, .Up { x: r.x + 5.0, y: r.y + 5.0 }] { d.put(ev) }
+        d.load()
+        assert d.a.page == .NewPull { repo: repo() } && d.a.chores.len() == 0 && d.says("Compare changes") && d.says("Open on github.com")
+        // Nothing is chosen yet, so there are branches to start with.
+        assert d.says("Choose a branch to compare with main") && d.says("fix-the_crash") && !d.asked.any { k => k.starts_with("compare") }
+        d.click("starts/#1/n")
+        assert d.a.page == page("main", "fix-the_crash", false) && d.says("Comparing changes") && d.a.back == [pulls(), .NewPull { repo: repo() }]
+        let d = open(.Tickets { repo: fork(), pulls: true, search: patch.OPEN, page: 1 })
+        assert d.a.pull_start(fork()) == .NewPull { repo: repo(), head: "me:main" }
+    }
+}
+
+test "branches that are the same, or have nothing new, leave nothing to compare" {
+    provide { ui.WindowHost } {
+        let d = open(page("dev", "dev"))
+        assert d.a.pull_state() == .Same && d.says("There isn’t anything to compare.") && d.says("dev and dev are identical.") && !d.has(MAIN) && !d.has("summary")
+        let d = open(page("main", "dev"), Want { commits: 0, behind: 3 })
+        assert d.a.pull_state() == .Empty && d.says("main is up to date with all commits from dev.") && !d.says("Able to merge.")
+        d.click("nothing/switch")
+        assert d.a.page == page("dev", "main")
+        // And what GitHub can't compare says so.
+        let d = open(page("main", "gone"), Want { bad: "compare " })
+        assert d.a.pull_state() == .Failed && d.says("GitHub can’t compare these") && !d.has(MAIN)
+    }
+}
+
+test "an open pull request for the same branches takes the place of a new one" {
+    provide { ui.WindowHost } {
+        let d = open(page("main", "dev"), Want { behind: 2, offer: patch.PullOffer { existing: .Some(patch.OpenPull { number: 7, title: "Trim", mergeable: "CONFLICTING" }) } })
+        assert d.a.pull_state() == .Exists && !d.has(MAIN) && !d.has("invite") && d.says("Trim") && d.says("View pull request #7") && d.says("Can’t automatically merge.")
+        // What differs still shows.
+        assert d.has("summary") && d.has("long/one.rs")
+        d.put(.Key { key: .Enter, mods: CMD })
+        assert d.a.errands.len() == 0
+        d.click("existing/view")
+        assert d.a.page == .Thread { repo: repo(), number: 7, tab: .Talk }
+    }
+}
+
+test "how two branches go together is said only as far as it is known" {
+    provide { ui.WindowHost } {
+        let d = open(page("main", "dev"))
+        assert d.says("Able to merge.")
+        // Nobody has checked these for conflicts, which doesn't keep anyone from creating it.
+        let d = open(page("main", "dev"), Want { behind: 2 })
+        assert d.says("Not checked for conflicts yet.") && !d.says("Able to merge.") && d.a.can_create_pull()
+        let d = open(page("main", "v1.0"), Want { offer: patch.PullOffer { has_head: false } })
+        assert d.a.pull_state() == .NoBranch && d.says("These aren’t two branches.") && !d.has(MAIN) && d.has("summary")
+        // Without an answer about that, GitHub has the last word. Until there is one, nothing can be sent.
+        assert open(page("main", "dev"), Want { bad: "pull-offer " }).a.can_create_pull()
+        let d = open(page("main", "dev"), Want { deaf: "pull-offer " })
+        assert d.a.pull_state() == .Loading && !d.a.can_create_pull() && !d.has(MAIN)
+    }
+}
+
+test "the button opens what is to be written, and gives the title the keyboard" {
+    provide { ui.WindowHost } {
+        let d = open(page("main", "dev", false))
+        assert d.says("Comparing changes") && d.has("invite") && !d.has(MAIN)
+        d.click("invite/start")
+        assert d.a.page == page("main", "dev") && d.a.back.len() == 0 && d.says("Open a pull request") && d.has("$MAIN/Title") && !d.has("invite")
+        d.type_in("!")
+        assert d.a.pull.is_titled && d.a.pull.title.contains("!")
+    }
+}
+
+test "the title is that of the only commit or the branch, until somebody writes one" {
+    provide { ui.WindowHost } {
+        let d = open(page("main", "fix-the_crash"), Want { commits: 1 })
+        assert d.a.pull_title().starts_with("Step 1 of a change")
+        let d = open(page("main", "fix-the_crash"))
+        assert d.a.pull_title() == "Fix the crash" && !d.a.pull.is_written()
+        // Other branches bring another title.
+        d.act(.Go { page: page("main", "dev") })
+        assert d.a.pull_title() == "Dev"
+        d.act(.Type { field: .PullTitle, text: "Mine" })
+        d.act(.Write { target: .NewPull, stroke: .Insert { text: "Because." } })
+        d.act(.Go { page: page("dev", "fix-the_crash") })
+        assert d.a.pull_title() == "Mine" && d.a.pull.text.body.text == "Because."
+        d.act(.Back)
+        assert d.a.page == page("main", "dev") && d.a.pull_title() == "Mine"
+        // One that was taken away stays away, and it takes one.
+        d.act(.Type { field: .PullTitle, text: " " })
+        assert d.a.pull_title() == " " && !d.a.can_create_pull()
+        d.click("$MAIN/end/create/both/go")
+        d.put(.Key { key: .Enter, mods: CMD })
+        assert d.a.errands.len() == 0
+        // Coming back to the same branches finds it all, and others start over.
+        d.act(.Type { field: .PullTitle, text: "Mine" })
+        d.act(.Go { page: pulls() })
+        assert d.a.keeps_pull(repo(), "dev") && !d.a.keeps_pull(repo(), "fix-the_crash")
+        d.act(.Go { page: page("main", "dev") })
+        assert d.a.pull_title() == "Mine"
+        d.act(.Go { page: pulls() })
+        d.act(.Go { page: page("main", "fix-the_crash") })
+        assert d.a.pull_title() == "Fix the crash" && d.a.pull.text.body.text.is_empty()
+    }
+}
+
+test "the arrow chooses between a pull request and a draft" {
+    provide { ui.WindowHost } {
+        let d = open(page("main", "dev"))
+        let create = "$MAIN/end/create"
+        assert d.says("Create pull request") && !d.has("$create/kinds")
+        d.click("$create/both/how")
+        assert d.a.menu == .PullKind && d.has("$create/kinds/ready") && d.has("$create/kinds/draft")
+        d.click("$create/kinds/draft")
+        assert d.a.menu == .None && d.a.pull.is_draft && d.says("Create draft pull request") && !d.says("Create pull request")
+        d.click("$create/both/go")
+        assert d.a.pull.sending && d.says("Creating…")
+        let sent = d.serve()
+        assert sent.len() == 2 && sent[1].contains("\"draft\":true") && d.a.page is .Thread { .. }
+        // And back again.
+        let d = open(page("main", "dev"))
+        d.pull(.Kind { is_draft: true })
+        d.pull(.Kind { is_draft: false })
+        d.click("$create/both/go")
+        let sent = d.serve()
+        assert sent.len() == 2 && sent[1].contains("\"draft\":false")
+    }
+}
+
+test "a pull request is created with who and what it is for, and opens" {
+    provide { ui.WindowHost } {
+        let d = open(pulls())
+        d.act(.Go { page: .NewPull { repo: repo() } })
+        d.act(.Go { page: page("main", "dev") })
+        d.click("$SIDE/Reviewers/open")
+        // Nobody reviews their own.
+        assert d.a.menu == .Reviewers && d.has("$SIDE/Reviewers/list/rows/#0") && !d.has("$SIDE/Reviewers/list/rows/#1")
+        d.click("$SIDE/Reviewers/list/rows/#0")
+        // A click beside an open list only closes it.
+        d.click("$SIDE/Assignees/none/self")
+        assert d.a.menu == .None && d.a.pull.assignees.len() == 0
+        d.click("$SIDE/Assignees/none/self")
+        d.click("$SIDE/Labels/open")
+        d.click("$SIDE/Labels/list/rows/#0")
+        d.click("$SIDE/Labels/list/rows/#1")
+        d.click("$SIDE/Milestone/open")
+        d.click("$SIDE/Milestone/list/rows/#0")
+        let f = d.a.pull
+        assert f.reviewers == ["hubot"] && f.assignees == ["mona"] && f.labels == ["bug", "docs"] && f.milestone is .Some(m) && m.number == 4 && d.a.menu == .None && d.says("Spring")
+        d.click("$MAIN/write/Description")
+        d.type_in("Why not")
+        d.put(.Key { key: .Enter, mods: CMD })
+        // Once is enough, and it stays as it is meanwhile.
+        assert d.a.pull.sending && d.a.errands.len() == 1
+        d.click("$MAIN/end/create/both/go")
+        d.act(.Type { field: .PullTitle, text: "Other" })
+        d.pull(.Item { menu: .Labels, name: "bug" })
+        d.act(.Write { target: .NewPull, stroke: .Insert { text: "zzz" } })
+        assert d.a.errands.len() == 1 && d.a.pull.labels.len() == 2 && d.a.pull.text.body.text == "Why not" && !d.a.pull.is_titled
+        let sent = d.serve()
+        assert sent.len() == 6 && sent[1].contains("\"baseRefName\":\"main\",\"headRefName\":\"dev\",\"title\":\"Dev\",\"body\":\"Why not\"")
+        assert sent[2].contains("requested_reviewers {\"reviewers\":[\"hubot\"]}") && sent[3].contains("\"mona\"") && sent[4].contains("[\"bug\",\"docs\"]") && sent[5].contains("\"milestone\":4")
+        // The form is gone from the pages to go back to.
+        assert d.a.page == .Thread { repo: repo(), number: 7, tab: .Talk } && d.a.back == [pulls()] && d.a.pull_notice is .None && !d.a.pull.is_written()
+        assert d.asked.any { k => k == "thread a/b 7" }
+    }
+}
+
+test "what couldn't be set is said on the pull request that was created" {
+    provide { ui.WindowHost } {
+        let d = open(page("main", "dev"))
+        d.pull(.Item { menu: .Labels, name: "bug" })
+        d.pull(.Item { menu: .Assignees, name: "mona" })
+        d.pull(.Create)
+        let _ = d.serve("issues/7/labels")
+        assert d.a.page == .Thread { repo: repo(), number: 7, tab: .Talk } && d.says("The pull request was created, but not everything was set") && d.says("Couldn't add the labels: Not today.")
+        // Only there, until it is put away.
+        d.act(.Go { page: pulls() })
+        assert !d.says("Couldn't add the labels: Not today.")
+        d.act(.Back)
+        assert d.says("Couldn't add the labels: Not today.")
+        d.pull(.Hush)
+        assert !d.says("Couldn't add the labels: Not today.")
+    }
+}
+
+test "a pull request that isn't created keeps what was written" {
+    provide { ui.WindowHost } {
+        let d = open(page("main", "dev"))
+        d.act(.Write { target: .NewPull, stroke: .Insert { text: "Long words" } })
+        d.pull(.Create)
+        let before = d.asked.len()
+        let _ = d.serve("createPullRequest")
+        assert d.a.page == page("main", "dev") && !d.a.pull.sending && d.a.pull.error == "Not today." && d.says("Couldn’t create the pull request") && d.a.pull.text.body.text == "Long words" && d.a.can_create_pull()
+        // There may be one all the same, so that is looked up again.
+        assert d.asked.slice(before, d.asked.len()).contains("pull-offer a/b main...dev")
+        // An answer that comes when somebody has left doesn't take them anywhere.
+        d.pull(.Create)
+        d.act(.Go { page: pulls() })
+        let _ = d.serve()
+        assert d.a.page == pulls() && !d.a.pull.is_written()
+    }
+}
+
+test "branches are compared across forks" {
+    provide { ui.WindowHost } {
+        let d = open(page("main", "dev"))
+        assert !d.a.has_pull_forks() && !d.has("range/both/from/base repository:") && !d.has("$MAIN/modify")
+        d.click("about/forks")
+        assert d.a.has_pull_forks() && d.asked.contains("network a/b") && d.says("a/b")
+        d.act(.Pop { menu: .PullHeadRepo })
+        d.act(.Type { field: .Pick, text: "zed" })
+        d.click("range/both/to/head repository:/menu/list/#0")
+        // A fork with a name of its own is called by it.
+        assert d.a.page == page("main", "zed:b-fork:trunk") && d.says("zed/b-fork") && d.says("trunk")
+        d.act(.Pop { menu: .PullHead })
+        assert d.asked.contains("refs zed/b-fork ")
+        d.click("range/both/to/compare:/menu/list/#0")
+        assert d.a.page == page("main", "zed:b-fork:dev")
+        d.click("$MAIN/modify/box")
+        d.pull(.Create)
+        let sent = d.serve()
+        assert sent[1].contains("\"headRefName\":\"dev\",\"headRepositoryId\":\"R/zed/b-fork\"") && sent[1].contains("\"maintainerCanModify\":false")
+        // An address needn't say a fork's name.
+        let d = open(page("main", "zed:trunk"))
+        let .Some(r) = d.a.pull_range() else { assert false; return }
+        assert d.a.pull_head(r) == (patch.RepoId { owner: "zed", name: "b-fork" }, "trunk")
+        // Another base keeps the words, and none of the people.
+        d.act(.Type { field: .PullTitle, text: "Mine" })
+        d.pull(.Item { menu: .Labels, name: "bug" })
+        d.act(.Pop { menu: .PullBaseRepo })
+        d.click("range/both/from/base repository:/menu/list/#1")
+        assert d.a.page == .NewPull { repo: fork(), head: "zed:b-fork:trunk", expand: true } && d.a.pull_title() == "Mine" && d.a.pull.labels.len() == 0
+    }
+}
+
+test "the description names people and tickets, takes pictures, and shows how it will look" {
+    provide { ui.WindowHost } {
+        let d = open(page("main", "dev"))
+        d.click("$MAIN/write/Description")
+        d.type_in("@hub")
+        assert d.a.mentions() is .Some(m) && m.target == .NewPull && d.w.rect_of(d.a.mention_list_id(.NewPull)) is .Some(_)
+        d.put(.Key { key: .Enter, mods: ui.Mods {} })
+        assert d.a.pull.text.body.text == "@hubot "
+        d.type_in("#12")
+        d.load()
+        assert d.asked.contains("ticket-refs a/b") && d.a.mentions() is .Some(m) && m.tickets.len() == 1 && m.tickets[0].number == 12
+        // A picture that is pasted goes to the repository that the pull request is for.
+        d.act(.Write { target: .NewPull, stroke: .Edit { key: .Paste } })
+        let seq = d.a.pull.text.seq
+        assert seq != 0 && d.a.writing_repo(.NewPull) == .Some(repo()) && d.a.chores.any({ c => c is .Paste { target: .NewPull, .. } }) && d.a.paste(.NewPull, seq, "")
+        assert d.a.errands.any({ e => e.work is .ReadClipboardImage { target: .NewPull, .. } }) && !d.a.can_create_pull()
+        let _ = d.serve()
+        assert d.a.can_create_pull()
+        d.act(.Dismiss)
+        d.click("$MAIN/write/tabs/Preview")
+        assert d.a.pull.text.preview && d.has("$MAIN/write/drawn") && !d.has("$MAIN/write/Description")
+    }
+}
+
+test "what is written goes along to a repository that isn't listed" {
+    provide { ui.WindowHost } {
+        let d = open(page("main", "me:dev"))
+        d.act(.Type { field: .PullTitle, text: "Mine" })
+        d.act(.Write { target: .NewPull, stroke: .Insert { text: "![Image](https://github.com/user-attachments/assets/1)" } })
+        for x in [patch_gui.Menu.Labels, .Reviewers, .Assignees] { d.pull(.Item { menu: x, name: "bug" }) }
+        d.pull(.Milestone { milestone: patch.MilestoneRef { id: "M_1", number: 4, title: "Spring" } })
+        let seq = d.a.pull.text.seq
+        let far = patch.RepoId { owner: "far", name: "away" }
+        d.act(.Pop { menu: .PullBaseRepo })
+        d.act(.Type { field: .Pick, text: "far/away" })
+        assert d.a.store.network(repo()) is .Some(all) && !all.any({ x => x.id == far })
+        let at = if d.has("range/both") { "range/both" } else { "range" }
+        d.click("$at/from/base repository:/menu/list/#0")
+        assert d.a.page == .NewPull { repo: far.clone(), head: "me:b:dev", expand: true } && d.a.pull.repo == .Some(far.clone())
+        assert d.a.pull_title() == "Mine" && d.a.pull.text.body.text.starts_with("![Image]") && d.a.pull.text.seq == seq
+        assert d.a.pull.labels.len() == 0 && d.a.pull.reviewers.len() == 0 && d.a.pull.assignees.len() == 0 && d.a.pull.milestone is .None
+        // Back and forward between the two keep it too.
+        d.act(.Back)
+        assert d.a.page == page("main", "me:dev") && d.a.pull_title() == "Mine" && d.a.pull.text.seq == seq
+        d.act(.Forward)
+        assert d.a.pull.repo == .Some(far) && d.a.pull_title() == "Mine"
+        // An address of some other repository is another pull request.
+        d.act(.Go { page: .NewPull { repo: patch.RepoId { owner: "else", name: "where" }, base: "main", head: "dev", expand: true } })
+        assert d.a.pull_title() != "Mine" && d.a.pull.text.body.text.is_empty()
+    }
+}
+
+test "only who can push to the head can create a pull request" {
+    provide { ui.WindowHost } {
+        for x in [("dev", false), ("me:dev", false), ("dev", true), ("me:dev", true)] {
+            for expand in [false, true] {
+                // None of them can write to the repository that it goes into, but for what the head says.
+                let d = open(page("main", x.0, expand), Want { can_triage: false, behind: 1, offer: patch.PullOffer { can_push: x.1, from: .Some(if x.0 == "dev" { repo() } else { fork() }) } })
+                assert d.a.pull_state() == (if x.1 { patch_gui.PullState.Open } else { .NoAccess }) && d.a.can_create_pull() == (x.1 && expand)
+                assert d.says("Create pull request") == x.1 && d.has("no_access") != x.1
+                // What differs shows either way.
+                assert d.has("summary") && d.has("long/one.rs")
+                if x.1 { continue }
+                assert d.says("Opening a pull request from here takes write access to ${if x.0 == "dev" { "a/b" } else { "me/b" }}.")
+                d.put(.Key { key: .Enter, mods: CMD })
+                d.pull(.Create)
+                assert d.a.errands.len() == 0
+            }
+        }
+        // One that is there already can be seen by everyone.
+        let d = open(page("main", "dev"), Want { offer: patch.PullOffer { can_push: false, existing: .Some(patch.OpenPull { number: 7, title: "Trim" }) } })
+        assert d.a.pull_state() == .Exists && !d.has("no_access") && d.says("View pull request #7")
+    }
+}
+
+test "a repository without branches says so" {
+    provide { ui.WindowHost } {
+        for w in [680.0f32, 1280.0] {
+            let d = open(.NewPull { repo: repo() }, Want { w, branch: "" })
+            assert d.a.pull_state() == .EmptyRepo && d.says("This repository is empty") && !d.has("range") && !d.a.can_create_pull()
+        }
+        // While it loads nobody knows that.
+        let d = open(.NewPull { repo: repo() }, Want { deaf: "repo " })
+        assert d.a.pull_state() == .Loading && !d.says("This repository is empty") && !d.has("bones") && !d.has("range") && !d.has("failed")
+    }
+}
+
+test "the lists of branches are searched, also on GitHub where there are more" {
+    provide { ui.WindowHost } {
+        let d = open(page("main", "dev"))
+        d.click("range/both/from/base:/open")
+        assert d.a.menu == .PullBase && d.has("range/both/from/base:/menu/list/#3")
+        d.act(.Type { field: .Pick, text: "crash" })
+        assert d.has("range/both/from/base:/menu/list/#0") && !d.has("range/both/from/base:/menu/list/#1") && !d.asked.contains("refs a/b crash")
+        d.pull(.Tags { on: true })
+        assert d.says("v1.0") && d.a.draft.find.is_empty()
+        d.act(.Dismiss)
+        assert d.a.menu == .None
+        // With a hundred there may be more, which only GitHub knows.
+        let d = open(page("main", "dev"), Want { more: 100 })
+        d.act(.Pop { menu: .PullHead })
+        d.act(.Type { field: .Pick, text: "crash" })
+        assert d.asked.contains("refs a/b crash") && d.says("z-crash") && d.has("range/both/to/compare:/menu/list/#0") && !d.has("range/both/to/compare:/menu/list/#1")
+    }
+}
+
+test "those who can't say who it is for don't get to choose, and an archive takes none" {
+    provide { ui.WindowHost } {
+        let d = open(page("main", "dev"), Want { can_triage: false })
+        assert d.has("$SIDE/note") && !d.has("$SIDE/Labels") && d.a.can_create_pull()
+        d.a.act(.Pop { menu: .Labels })
+        assert !d.a.menu_visible()
+        let d = open(page("main", "dev"), Want { archived: true })
+        assert d.says("This repository is archived") && !d.has("range") && !d.a.can_create_pull() && !d.a.is_pull_drawn()
+    }
+}
+
+test "the commits and the files that differ come after it" {
+    provide { ui.WindowHost } {
+        let d = open(page("main", "dev"))
+        for words in ["commits", "files changed", "contributors", "2 files changed", "+6", "−2", "Verified", "one.rs", "mona", "hubot"] { assert d.says(words) }
+        assert d.has("long/one.rs") && d.has("list0/#0") && d.has("list0/#1")
+        let .Some(r) = d.find("long/one.rs") else { assert false; return }
+        assert r.w == d.a.full() && r.h > 100.0
+        // Both ways of showing them, and folding one.
+        d.click("changed/Split")
+        assert d.a.split && d.has("long/one.rs/part0")
+        d.click("long/one.rs/head/Hide file")
+        assert !d.has("long/one.rs/part0")
+    }
+}
+
+test "the page fits in the window at every width" {
+    provide { ui.WindowHost } {
+        let long = "a-branch/with-a-name-that-is-much-longer-than-any-button-has-room-for-in-a-narrow-window"
+        for w in [640.0f32, 680.0, 979.0, 980.0, 1280.0, 1800.0] {
+            for head in ["dev", long.clone(), "me:$long", "zed:b-fork:trunk"] {
+                for menu in [patch_gui.Menu.None, .PullBase, .PullHead, .PullBaseRepo, .PullHeadRepo, .PullKind, .Reviewers, .Milestone] {
+                    let d = open(page("main", head), Want { w, behind: 1 })
+                    d.a.pull.labels = ["bug", "docs"]
+                    d.a.pull.error = "GitHub didn't say whether the pull request was created."
+                    if menu != .None { d.a.act(.Pop { menu }) }
+                    d.load()
+                    let (lo, hi) = (24.0f32, w - 24.0)
+                    let wide = w >= 980.0
+                    let (main_, side) = if wide { (MAIN, SIDE) } else { ("main", "side") }
+                    for path in ["top", "about", "range", main_.clone(), side.clone(), "$main_/Title", "$main_/write", "$main_/banner", "$main_/end/create", "$side/Milestone", "summary", "summary/people/w", "changed", "changed/Split", "list0/#0", "long/one.rs"] {
+                        let at = d.find(path)
+                        assert at is .Some(r) && r.x >= lo && r.x + r.w <= hi + 0.5 && r.w > 0.0
+                    }
+                    let (.Some(m), .Some(s)) = (d.find(main_), d.find(side)) else { assert false; return }
+                    if wide { assert s.x == m.x + m.w + 24.0 && s.y == m.y } else { assert s.y >= m.y + m.h && s.w == m.w }
+                    // The buttons of both sides follow each other inside their box, and so does a list that is open.
+                    let forks = head.contains(":")
+                    let row = if d.has("range/both") { "range/both" } else { "range" }
+                    let .Some(box) = d.find("range") else { assert false; return }
+                    for part in [("from", "base repository:", "base:", patch_gui.Menu.PullBaseRepo, patch_gui.Menu.PullBase), ("to", "head repository:", "compare:", .PullHeadRepo, .PullHead)] {
+                        let .Some(b) = d.find("$row/${part.0}/${part.2}") else { assert false; return }
+                        assert b.x + b.w <= box.x + box.w - 15.0 && b.w >= 60.0
+                        if forks { assert d.find("$row/${part.0}/${part.1}") is .Some(a) && a.x + a.w < b.x } else { assert !d.has("$row/${part.0}/${part.1}") }
+                        for x in [(part.1.clone(), part.3), (part.2.clone(), part.4)] {
+                            if menu != x.1 || !d.a.menu_visible() { continue }
+                            assert d.find("$row/${part.0}/${x.0}/menu") is .Some(r) && r.x >= 0.0 && r.x + r.w <= w && r.w >= 200.0
+                        }
+                    }
+                    if menu == .PullKind { assert d.find("$main_/end/create/kinds") is .Some(r) && r.x >= 0.0 && r.x + r.w <= hi + 0.5 }
+                }
+            }
+        }
+    }
+}
+
+test "#105: the list has a new pull request before anybody goes back to it" {
+    provide { ui.WindowHost } {
+        let d = open(pulls())
+        let q = patch.Query.Tickets { repo: repo(), pulls: true, search: patch.OPEN, page: 1 }
+        d.act(.Go { page: page("main", "dev") })
+        d.a.pull.create_id = 5
+        d.a.report_pull(5, "main", "dev", repo(), .Ok(patch.CreatedPull { number: 7 }))
+        // Going to its page doesn't drop that.
+        assert d.a.page == .Thread { repo: repo(), number: 7, tab: .Talk }
+        d.load()
+        // One answer may lead to another question.
+        for _ in 0..3 {
+            for x in d.a.page_wants() { if d.a.store.is_loading(x) { d.a.land(patch.Landed { key: x.key(), result: .Err(.NotFound) }) } }
+            d.load()
+        }
+        let got = [x.key() for x in d.a.store.take_prefetch_jobs(d.a.now_ms)]
+        if got != [q.key()] { std.r#test.fail_msg("${std.text.join(got, ", ")} with ${d.a.store.flying} out: ${std.text.join([x.key() for x in d.a.page_wants() if d.a.store.is_loading(x)], ", ")}") }
+        assert d.a.store.look(q) is .Some(_)
+        d.a.act(.Go { page: pulls() })
+        d.show()
+        assert d.says("No results") && d.a.store.is_loading(q) && !([x.key() for x in d.a.store.take_jobs()].contains(q.key()))
+    }
+}
+
+test "#105: after opening a pull request the list of them is there at once, and loads again behind that" {
+    provide { ui.WindowHost } {
+        let d = open(pulls())
+        let q = patch.Query.Tickets { repo: repo(), pulls: true, search: patch.OPEN, page: 1 }
+        d.act(.Go { page: .Code { repo: repo(), rev: "", path: "" } })
+        d.a.report_pull(0, "main", "dev", repo(), .Ok(patch.CreatedPull { number: 12 }))
+        assert d.a.store.look(q) is .Some(.Tickets { .. }) && !d.a.store.is_settled(q)
+        d.a.act(.Go { page: pulls() })
+        d.show()
+        assert d.says("No results")
+        assert [x.key() for x in d.a.store.take_jobs()].contains(q.key())
+    }
+}

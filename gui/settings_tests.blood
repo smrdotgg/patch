@@ -1,0 +1,1343 @@
+/// A repository's settings: who sees them, how each section looks, and what changes only once it is confirmed.
+namespace patch_gui.settings_tests
+
+const NOW: i64 = 1_800_000_000
+
+layer NoPictures: patch_gui.Pictures {
+    fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+    fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
+}
+
+/// GitHub: writes down what it is asked, and refuses the changes that have `not` in them. Nothing is ever sent anywhere.
+layer Hub(sent: std.sync.Channel<str>, not: str, w: World): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let all = match r {
+            .Graph { query, .. } => "GRAPH $query"
+            .Rest { path, .. } => "GET $path"
+            .Post { path, body, .. } => "POST $path $body"
+            .Patch { path, body, .. } => "PATCH $path $body"
+            .Put { path, body, .. } => "PUT $path $body"
+            .Delete { path, body, .. } => "DELETE $path $body"
+            .Upload { url, .. } => "UPLOAD $url"
+        }
+        let _ = sent.try_send(all.trim())
+        if all.starts_with("GET ") {
+            let p = all.split("/")
+            if p.len() == 3 {
+                let name = if w.named.is_empty() { p[2].clone() } else { w.named.clone() }
+                let is_admin = (if w.permission_now.is_empty() { w.permission } else { w.permission_now }) == "ADMIN"
+                return std.bytes.of_str("{\"name\":\"$name\",\"owner\":{\"login\":\"a\"},\"visibility\":\"public\",\"archived\":${w.is_archived || w.is_archived_now},\"allow_merge_commit\":true,\"allow_squash_merge\":true,\"permissions\":{\"admin\":$is_admin}}")
+            }
+            if p.len() == 5 && p[3] == "collaborators" && w.has.contains(p[4]) { return [] }
+            fail .NotFound
+        }
+        if !not.is_empty() && all.contains(not) { fail .Refused { why: "No $not today." } }
+        // Nothing comes back where someone had access already.
+        if all.starts_with("PUT ") && all.contains("/collaborators/") { return if w.has.any({ x => all.contains("/collaborators/$x ") }) { [] } else { std.bytes.of_str("{\"id\":1}") } }
+        std.bytes.of_str("{\"name\":\"c\",\"full_name\":\"a/c\",\"owner\":{\"login\":\"a\"}}")
+    }
+}
+
+fn need(ok: bool, what: str) needs { std.r#test.Asserts } { if !ok { std.r#test.fail_msg(what) } }
+fn repo(name: str = "b") -> patch.RepoId { patch.RepoId { owner: "a", name: name.clone() } }
+fn who(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
+fn at(tab: patch.SettingsTab, sub: str = "") -> patch.Page { .Settings { repo: repo(), tab, sub: sub.clone() } }
+
+/// What the repository is like for a test.
+struct World {
+    permission: str = "ADMIN"
+    is_archived: bool = false
+    is_org: bool = false
+    /// Nothing is in any list.
+    is_bare: bool = false
+    /// Everything that only admins are told is refused.
+    fails: bool = false
+    /// Nothing of that is there yet.
+    waits: bool = false
+    /// GitHub doesn't number the second environment.
+    is_unnumbered: bool = false
+    /// So many more branches.
+    more_branches: u64 = 0
+    /// So many more people with access.
+    more_people: u64 = 0
+    scopes: Vec<str> = ["repo"]
+    branch: str = "main"
+    /// What became of the repository since Patch asked, which only GitHub knows.
+    named: str = ""
+    is_archived_now: bool = false
+    permission_now: str = ""
+    /// Who has access as far as GitHub knows.
+    has: Vec<str> = ["a", "mona"]
+}
+
+fn settings_of(w: World) -> patch.RepoSettings {
+    patch.RepoSettings {
+        id: repo(), about: "Words", homepage: "https://example.com", topics: if w.is_bare { [] } else { ["blood", "a-rather-long-topic-about-nothing", "native-applications", "github-clients", "user-interfaces", "one-more-topic"] },
+        branch: w.branch.clone(), visibility: "public", is_archived: w.is_archived, is_fork: false, is_org: w.is_org, on: [.Issues, .Merge, .Squash, .SecretScanning], merge_words: "MERGE_MESSAGE PR_TITLE", squash_words: "PR_TITLE BLANK",
+        security: [("secret_scanning", "enabled"), ("secret_scanning_push_protection", "disabled"), ("secret_scanning_validity_checks", "disabled")], scopes: .Some(w.scopes.clone()),
+    }
+}
+
+fn hook(id: u64, active: bool) -> patch.Webhook {
+    patch.Webhook { id, url: "https://hooks.example.com/a/rather/long/address/that/goes/on/$id", is_form: id == 2, is_active: active, events: if id == 2 { ["issues", "pull_request"] } else { ["push"] }, is_insecure: id == 2, has_secret: true, code: if id == 2 { 500 } else { 200 }, status: "" }
+}
+
+fn rules() -> patch.Protection {
+    patch.Protection {
+        reviews: .Some(patch.ReviewRule { count: 2, dismiss_stale: true, code_owners: true, last_push: false }), checks: .Some(patch.CheckRule { is_strict: true, names: ["build", "lint"] }), admins: true, linear: true, signed: true,
+        conversations: true, force_pushes: false, deletions: false, locked: false, block_creations: false, pushers: .None,
+    }
+}
+
+fn ruleset() -> patch.Ruleset { patch.Ruleset { id: 99, name: "Guard main", target: "branch", enforcement: "active", source: "", url: "" } }
+
+fn branches_of(w: World) -> Vec<patch.SettingsBranch> {
+    let all: Vec<patch.SettingsBranch> = []
+    all.push(patch.SettingsBranch { name: "main", is_protected: !w.is_bare })
+    if w.is_bare { return all }
+    all.push(patch.SettingsBranch { name: "dev", is_protected: false })
+    all.push(patch.SettingsBranch { name: "release/1", is_protected: true })
+    for i in 0..w.more_branches { all.push(patch.SettingsBranch { name: "topic/$i", is_protected: false }) }
+    all
+}
+
+fn people_of(w: World) -> Vec<patch.Collaborator> {
+    let all: Vec<patch.Collaborator> = []
+    if w.is_bare { return all }
+    all.push(patch.Collaborator { who: who("a"), role: "admin" })
+    all.push(patch.Collaborator { who: who("mona"), role: "write" })
+    for i in 0..w.more_people { all.push(patch.Collaborator { who: who("person$i"), role: "read" }) }
+    all
+}
+
+fn said(w: World, ask: patch.SettingsAsk) -> patch.SettingsAnswer {
+    let bare = w.is_bare
+    match ask {
+        .Repo => .Repo { repo: settings_of(w) }
+        .Branches => .Branches { branches: branches_of(w), is_cut: false }
+        .ProtectedBranches => .Branches { branches: if bare { [] } else { [patch.SettingsBranch { name: "main", is_protected: true }, patch.SettingsBranch { name: "release/1", is_protected: true }] }, is_cut: false }
+        .Protection { branch } => .Protection { rules: if branch == "main" { .Some(rules()) } else { .None } }
+        .People => .People { people: people_of(w), is_cut: false }
+        .Invitations => .Invitations { all: if bare { [] } else { [patch.Invitation { id: 5, who: who("hubot"), role: "write", at: NOW - 86_400, is_expired: false }] } }
+        .Rulesets => .Rulesets { sets: if bare { [] } else { [ruleset(), patch.Ruleset { id: 100, name: "Try it", enforcement: "evaluate", ..ruleset() }, patch.Ruleset { id: 101, name: "Tags", target: "tag", enforcement: "disabled", source: "a-org", url: "https://github.com/organizations/a-org/settings/rules/101" }] } }
+        .Ruleset { .. } => .Ruleset { detail: patch.RulesetDetail { set: ruleset(), include: ["The default branch"], exclude: ["old/*"], bypass: [("Repository admin", "Always")], rules: ["Restrict deletions", "Require a pull request before merging"] } }
+        .Actions => .Actions { policy: patch.ActionsPolicy { is_on: true, allowed: if bare { "all" } else { "selected" }, is_pinned: false, can_write: false, can_approve: false, github_owned: true, verified: false, patterns: ["a/*"] } }
+        .Hooks => .Hooks { hooks: if bare { [] } else { [hook(1, true), hook(2, false)] } }
+        .Environments => .Environments { all: if bare { [] } else { [patch.Environment { id: 32_513_556_016, name: "production", wait: 30, reviewers: ["mona"], no_self_review: true, admins_bypass: false, branches: "protected", other_rules: 0, updated: NOW }, patch.Environment { id: if w.is_unnumbered { 0 } else { 161_088_068 }, name: "preview", wait: 0, reviewers: [], no_self_review: false, admins_bypass: true, branches: "", other_rules: 0, updated: NOW }] } }
+        .Pages => .Pages { site: if bare { .None } else { .Some(patch.PagesSite { url: "https://a.github.io/b/", status: "built", is_workflow: false, branch: "main", path: "/docs", domain: "docs.example.com", is_https: true, is_public: true }) } }
+        .Alerts => .Alerts { alerts: patch.AlertSettings { is_on: !bare, fixes: .Some(false), is_paused: false } }
+        .Keys => .Keys { keys: if bare { [] } else { [patch.DeployKey { id: 3, title: "CI server", kind: "ssh-ed25519", fingerprint: "SHA256:abcdefghijklmnopqrstuvwxyzabcdefghijklmnopq", is_read_only: true, by: "mona", at: NOW - 86_400, used: 0 }, patch.DeployKey { id: 4, title: "Deployer", kind: "ssh-rsa", fingerprint: "SHA256:zbcdefghijklmnopqrstuvwxyzabcdefghijklmnopq", is_read_only: false, by: "", at: NOW - 86_400, used: NOW - 60 }] } }
+        .Secrets => .Secrets { secrets: if bare { [] } else { [patch.ActionsSecret { name: "API_TOKEN", updated: NOW - 86_400 }, patch.ActionsSecret { name: "ACCOUNT", updated: NOW - 86_400 }] }, is_cut: false }
+        .Variables => .Variables { variables: if bare { [] } else { [patch.ActionsVariable { name: "REGION", value: "eu-west", updated: NOW - 86_400 }, patch.ActionsVariable { name: "STAGE", value: "beta", updated: NOW - 86_400 }] }, is_cut: false }
+        .Autolinks => .Autolinks { links: if bare { [] } else { [patch.Autolink { id: 7, prefix: "TICKET-", url: "https://tickets.example.com/<num>", is_alphanumeric: true }] } }
+    }
+}
+
+/// The whole app in a window that isn't there.
+struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, world: World, wide: f32, asked: Vec<str>, time: u64, sent: Vec<str> = [] }
+
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
+fn step(mut a: patch_gui.App, move act: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.step(move act, mut c); c }
+
+fn open(page: patch.Page, w: f32 = 1280.0, move world: World = World {}) -> Desk {
+    let d = desk(patch_gui.App.new(page, true, NOW), w, move world)
+    d.load()
+    d
+}
+
+/// As high as any section, so that nothing has to be scrolled to.
+const ALL: f32 = 3600.0
+
+fn desk(move a: patch_gui.App, w: f32, move world: World, h: f32 = ALL) -> Desk {
+    a.w = w
+    a.h = h
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(16384, w, h), sh: ui.FakeShell {}, world, wide: w, asked: [], time: 1 }
+    d.w.prefer(.Instant)
+    d
+}
+
+/// Patch as it starts when the disk says of a moment ago that the viewer is an admin. GitHub hasn't said anything yet.
+fn from_disk(page: patch.Page, w: f32, move world: World = World {}) -> Desk {
+    let about = patch.Query.Repo { repo: repo() }
+    let d = desk(patch_gui.App.new_with_disk(page, true, NOW, 1_000, [(about.key(), 1_000_000)], 1_000_500), w, move world)
+    for q in move d.a.store.take_disk_loads() {
+        if q.key() == about.key() { let _ = d.a.store.hydrate(q, .Repo { info: patch.RepoInfo { id: repo(), permission: "ADMIN", ..patch_gui.press_tests.about() } }, d.a.visit_epoch, d.a.now_ms) }
+    }
+    d.a.ask()
+    d.show()
+    d
+}
+
+fn Desk.load(mut d: Desk) {
+    for _ in 0..5 {
+        for q in d.a.store.take_jobs() {
+            d.asked.push(q.key())
+            let got: Option<Result<patch.Answer, patch.ApiError>> = match q {
+                .Me => .Some(.Ok(.Me { me: who("a") }))
+                .Repo { repo: r } => .Some(.Ok(.Repo { info: patch.RepoInfo { id: r.clone(), permission: d.world.permission.clone(), is_archived: d.world.is_archived, ..patch_gui.press_tests.about() } }))
+                .Settings { ask, .. } => if d.world.waits { .None } else if d.world.fails { .Some(.Err(.Refused { why: "GitHub is having a bad day." })) } else { .Some(.Ok(.Settings { answer: said(d.world, ask) })) }
+                _ => .None
+            }
+            if got is .Some(x) { d.a.land(patch.Landed { key: q.key(), result: x, gen: d.a.store.account_gen }) }
+        }
+    }
+    d.show()
+}
+
+/// Draws it as the main loop does, which draws again once it knows where the button of an open menu is.
+fn Desk.show(mut d: Desk) {
+    for _ in 0..3 {
+        d.w.invalidate()
+        let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
+        if !d.a.see_setting(d.w) { break }
+    }
+}
+
+/// Has the app do something that isn't there to be pressed in a test.
+fn Desk.act(mut d: Desk, act: patch_gui.Do) {
+    let sink = ui.dispatch_prepare(mut d.w)
+    ui.dispatch_enqueue(mut d.w, step(mut d.a, act.clone(), move sink))
+    d.show()
+}
+fn Desk.does(mut d: Desk, x: patch_gui.SettingsAct) { d.act(.Settings { act: x.clone() }) }
+fn Desk.write(mut d: Desk, field: patch_gui.SettingField, text: str) { d.act(.Type { field: .Setting { field }, text: text.clone() }) }
+fn Desk.enter(mut d: Desk, field: patch_gui.SettingField) { d.act(.Submit { field: .Setting { field } }) }
+fn Desk.go(mut d: Desk, page: patch.Page) { d.act(.Go { page: page.clone() }); d.load() }
+
+fn Desk.put(mut d: Desk, ev: ui.Input) {
+    d.time += 1_000_000
+    let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut d.w, ev, 0, ui.engine.InputMeta { button: .Left, time_ns: d.time })
+    let pump = first
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { draw(d.a, mut d.w.draft); pump = drv.after_draw(mut d.w) }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut d.w)
+                ui.dispatch_enqueue(mut d.w, step(mut d.a, move msg, move sink))
+                pump = drv.after_on(mut d.w)
+            }
+        }
+    }
+    d.show()
+}
+
+fn Desk.press(mut d: Desk, r: ui.Rect) {
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    d.time += 1_000_000_000
+    for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] { d.put(ev) }
+}
+
+/// A piece of text on the page, and where it is in the window.
+struct Bit { text: str, size: f32, r: ui.Rect }
+
+fn Desk.bits(d: Desk) -> Vec<Bit> {
+    let t = d.w.slab.v.decl
+    let out: Vec<Bit> = []
+    for i in 0..t.len() {
+        if t.text_len[i] == 0 { continue }
+        let from = t.text_at[i].to_u64()
+        out.push(Bit { text: std.text.from_utf8_lossy(t.bytes.slice(from, from + t.text_len[i].to_u64())), size: t.styles[t.style[i].to_u64()].font.size_pt, r: d.w.slab.shown.presented[i] })
+    }
+    out
+}
+
+fn Desk.says(d: Desk, words: str) -> bool { d.bits().any { b => b.text == words } }
+fn Desk.mentions(d: Desk, words: str) -> bool { d.bits().any { b => b.text.contains(words) } }
+fn Desk.count(d: Desk, words: str) -> u64 { let n: u64 = 0; for b in d.bits() { if b.text == words { n += 1 } }; n }
+
+/// Presses what says `words`, the `nth` from the top of the page.
+fn Desk.tap(mut d: Desk, words: str, nth: u64 = 0) needs { std.r#test.Asserts } {
+    let found = [b.r.clone() for b in d.bits() if b.text == words]
+    need(nth < found.len(), "nothing to press says $words")
+    if nth < found.len() { d.press(found[nth]) }
+}
+
+/// Everything written on the page is in the window, whole, and on nothing else.
+fn Desk.fits(d: Desk, what: str) needs { std.r#test.Asserts } {
+    let all = d.bits()
+    for i in 0..all.len() {
+        let b = all[i]
+        need(b.r.x >= 0.0 && b.r.x + b.r.w <= d.wide + 0.5, "${b.text} leaves the window in $what: ${b.r.x} + ${b.r.w} of ${d.wide}")
+        // Every letter is as wide as every other here. What is long may end in an ellipsis.
+        let room: f32 = 0.0
+        for _ in std.text.chars(b.text) { room += b.size * 7.0 / 13.0 }
+        need(b.r.w + 0.5 >= std.num.min(room, 60.0), "${b.text} is crushed in $what: ${b.r.w} of $room")
+        for k in (i + 1)..all.len() {
+            let o = all[k].r
+            let apart = b.r.x + b.r.w <= o.x + 0.5 || o.x + o.w <= b.r.x + 0.5 || b.r.y + b.r.h <= o.y + 0.5 || o.y + o.h <= b.r.y + 0.5
+            need(apart, "${b.text} is on ${all[k].text} in $what")
+        }
+    }
+}
+
+/// Has GitHub make the changes that wait, one after the other, and gives back what it was sent. It is asked about the
+/// repository right before each of them, which isn't given back.
+fn Desk.serve(mut d: Desk, not: str = "") -> Vec<str> needs { std.r#test.Asserts } {
+    let sent = std.sync.Channel.new<str>(64)
+    for _ in 0..20 {
+        let errands = d.a.take_errands()
+        if errands.len() == 0 { break }
+        let done: Vec<patch_gui.Report> = []
+        for e in errands { provide { Hub(sent, not, d.world.clone()), patch_gui.upload_tests.Holding(.Empty) } { done.push(e.run()) } }
+        for r in move done { d.a.report(move r) }
+    }
+    d.show()
+    d.sent = std.sync.Channel.into_vec(move sent)
+    let is_asked = false
+    let out: Vec<str> = []
+    for x in d.sent {
+        if x.starts_with("GET repos/") && x.split("/").len() == 3 { is_asked = true; continue }
+        if x.starts_with("GET repos/") && x.contains("/collaborators/") { continue }
+        need(is_asked, "$x without a look at the repository first")
+        if !x.starts_with("GET ") { is_asked = false }
+        out.push(x.clone())
+    }
+    out
+}
+
+fn Desk.idle(d: Desk) -> bool { d.a.errands.len() == 0 && d.a.settings.queue.len() == 0 }
+/// The settings that were asked for again.
+fn Desk.again(mut d: Desk) -> Vec<str> { [q.key() for q in d.a.store.take_jobs() if q is .Settings { .. }] }
+
+const TABS: [(patch.SettingsTab, str); 13] = [
+    (.General, "Danger Zone"), (.Access, "Manage access"), (.Branches, "Branch protection rules"), (.Rules, "Guard main"), (.Actions, "Workflow permissions"), (.Hooks, "2 webhooks"), (.Environments, "production"),
+    (.Pages, "https://a.github.io/b/"), (.Security, "Dependabot alerts"), (.Keys, "CI server"), (.Secrets, "API_TOKEN"), (.Variables, "REGION"), (.Autolinks, "TICKET-<num>"),
+]
+
+test "only an admin has the Settings tab, and it fits beside the others" {
+    for w in [1280.0f32, 680.0, 659.0, 600.0, 560.0, 520.0, 480.0, 420.0] {
+        for (permission, has) in [("ADMIN", true), ("MAINTAIN", false), ("WRITE", false), ("READ", false), ("", false)] {
+            let d = open(.Code { repo: repo(), rev: "", path: "" }, w, World { permission: permission.clone() })
+            need(d.says("Settings") == has, "$permission at $w")
+            for b in d.bits() { if b.text is "Code" | "Issues" | "Pull requests" | "Actions" | "Settings" { need(b.r.x >= 0.0 && b.r.x + b.r.w <= w, "${b.text} leaves the bar at $w") } }
+            if !has { continue }
+            d.tap("Settings")
+            assert d.a.page == at(.General)
+        }
+    }
+}
+
+test "someone who isn't an admin sees no settings, and GitHub isn't asked for any" {
+    for w in [1280.0f32, 680.0] {
+        for tab in [patch.SettingsTab.General, .Secrets, .Hooks, .Other] {
+            let d = open(at(tab, if tab == .Other { "copilot" } else { "" }), w, World { permission: "READ" })
+            assert d.says("You can’t see these settings") && d.says("Only admins of a/b can.") && d.says("Open on GitHub")
+            assert !d.says("Danger Zone") && !d.asked.any { k => k.starts_with("settings ") }
+            d.fits("the denied page at $w")
+            d.does(.Send { part: .Hooks, change: .DeleteHook { id: 1 } })
+            d.does(.Toggle { part: .Features, field: .Wiki })
+            assert d.idle()
+            d.tap("Go to the code")
+            assert d.a.page is .Code { .. }
+        }
+    }
+}
+
+test "every section is a press away, on the left or in a menu" {
+    let d = open(at(.General))
+    for words in ["Access", "Code and automation", "Security", "Integrations"] { assert d.says(words) }
+    for (tab, name) in [(patch.SettingsTab.Access, "Collaborators"), (.Branches, "Branches"), (.Rules, "Rulesets"), (.Hooks, "Webhooks"), (.Environments, "Environments"), (.Pages, "Pages"), (.Security, "Code security"), (.Keys, "Deploy keys"), (.Secrets, "Secrets and variables"), (.Autolinks, "Autolink references"), (.General, "General")] {
+        d.tap(name)
+        need(d.a.page == at(tab), "$name on the left")
+        d.load()
+    }
+    let n = open(at(.General), 680.0)
+    assert !n.says("Integrations")
+    for (tab, name) in [(patch.SettingsTab.Access, "Collaborators"), (.Keys, "Deploy keys"), (.Autolinks, "Autolink references")] {
+        n.act(.Pop { menu: .Setting { field: .Nav } })
+        assert n.says("Integrations") && n.says("Code and automation")
+        n.tap(name)
+        need(n.a.page == at(tab) && n.a.menu is .None, "$name in the menu")
+        n.load()
+        assert !n.says("Integrations")
+    }
+}
+
+test "every section fits a wide and a narrow window" {
+    for w in [1280.0f32, 980.0, 680.0, 420.0] {
+        for (tab, words) in TABS {
+            for bare in [false, true] {
+                let d = open(at(tab), w, World { is_bare: bare })
+                need(bare || d.says(words), "$words in ${tab.title()} at $w")
+                d.fits("${tab.title()} at $w, bare $bare")
+            }
+        }
+    }
+}
+
+test "a section waits for GitHub and says why it didn't answer" {
+    for w in [1280.0f32, 680.0] {
+        for (tab, words) in TABS {
+            let d = open(at(tab), w, World { waits: true })
+            need(!d.says(words) || tab is .Access | .Branches | .Actions | .Security, "$words of ${tab.title()} before it is there")
+            d.fits("${tab.title()} at $w while it waits")
+            let f = open(at(tab), w, World { fails: true })
+            need(f.mentions("GitHub is having a bad day."), "why ${tab.title()} failed")
+            f.fits("${tab.title()} at $w when it failed")
+        }
+    }
+}
+
+test "what Patch has no section for is a press away on github.com" {
+    for w in [1280.0f32, 680.0] {
+        let d = open(at(.Other, "copilot/code_review"), w)
+        assert d.says("This settings page is on GitHub") && d.says("Patch doesn’t have settings/copilot/code_review.") && d.says("Open on GitHub")
+        assert d.a.page.url() == "https://github.com/a/b/settings/copilot/code_review"
+        d.fits("an unknown section at $w")
+    }
+}
+
+test "a switch changes at once, in the order it was pressed, and goes back when GitHub refuses" {
+    let d = open(at(.General))
+    assert !d.a.is_set(.Repo { field: .Wiki }) && d.a.is_set(.Repo { field: .Issues })
+    d.tap("Wikis")
+    assert d.a.is_set(.Repo { field: .Wiki }) && d.a.errands.len() == 1
+    d.tap("Issues", 1)
+    d.tap("Allow rebase merging")
+    assert d.a.errands.len() == 1 && d.a.settings.queue.len() == 3 && !d.a.is_set(.Repo { field: .Issues })
+    assert d.serve() == ["PATCH repos/a/b {\"has_wiki\":true}", "PATCH repos/a/b {\"has_issues\":false}", "PATCH repos/a/b {\"allow_rebase_merge\":true}"]
+    assert d.idle() && d.a.is_set(.Repo { field: .Wiki }) && !d.a.is_set(.Repo { field: .Issues }) && d.a.is_set(.Repo { field: .Rebase })
+    assert d.again().contains("settings a/b repo")
+    d.tap("Discussions")
+    assert d.a.is_set(.Repo { field: .Discussions })
+    assert d.serve("has_discussions").len() == 1
+    assert !d.a.is_set(.Repo { field: .Discussions }) && d.mentions("No has_discussions today.") && d.a.settings.trouble_in == .Some(.Features)
+    // The next try takes the message away.
+    d.tap("Discussions")
+    assert !d.mentions("No has_discussions today.")
+}
+
+test "how merges are worded is picked from a menu, for the ways that are on" {
+    let d = open(at(.General))
+    assert d.count("Default commit message") == 2
+    d.tap("Default message")
+    assert d.a.menu == .Setting { field: .Repo { field: .MergeWords } } && d.says("Pull request title and description")
+    d.tap("Pull request title and description")
+    assert d.a.menu is .None
+    assert d.serve() == ["PATCH repos/a/b {\"merge_commit_title\":\"PR_TITLE\",\"merge_commit_message\":\"PR_BODY\"}"]
+    assert d.a.setting(.Repo { field: .MergeWords }) == "PR_TITLE PR_BODY"
+    d.tap("Allow merge commits")
+    assert d.count("Default commit message") == 1
+}
+
+test "the description is saved or taken back, and stays when GitHub refuses" {
+    let d = open(at(.General))
+    assert !d.a.is_dirty(.About) && !d.says("Discard")
+    d.write(.Repo { field: .About }, "Other words")
+    assert d.a.is_dirty(.About) && d.says("Discard")
+    d.tap("Discard")
+    assert !d.a.is_dirty(.About) && d.a.setting(.Repo { field: .About }) == "Words"
+    d.write(.Repo { field: .About }, "Other words")
+    d.tap("Save")
+    assert d.says("Saving…") && !d.says("Discard")
+    assert d.serve("Other words") == ["PATCH repos/a/b {\"description\":\"Other words\"}"]
+    assert d.a.setting(.Repo { field: .About }) == "Other words" && d.a.is_dirty(.About) && d.mentions("No Other words today.")
+    // It is still there after a look at another section.
+    d.go(at(.Hooks))
+    d.go(at(.General))
+    assert d.a.setting(.Repo { field: .About }) == "Other words"
+    d.enter(.Repo { field: .About })
+    assert d.serve().len() == 1 && !d.a.is_dirty(.About) && d.says("Saved") && d.a.setting(.Repo { field: .About }) == "Other words"
+}
+
+test "topics are added and taken out" {
+    let d = open(at(.General), 680.0)
+    d.write(.Topic, "Bad!")
+    d.enter(.Topic)
+    assert d.idle() && d.mentions("A topic only has") && d.a.setting(.Topic) == "Bad!"
+    d.write(.Topic, "blood")
+    d.enter(.Topic)
+    assert d.idle() && d.mentions("has the topic blood already")
+    d.write(.Topic, "New One")
+    d.tap("Add")
+    assert d.a.topics_shown().contains("new-one")
+    let sent = d.serve()
+    assert sent.len() == 1 && sent[0].starts_with("PUT repos/a/b/topics ") && sent[0].contains("\"one-more-topic\",\"new-one\"")
+    assert d.says("new-one") && d.a.setting(.Topic) == ""
+    d.does(.DropTopic { name: "blood" })
+    assert !d.says("blood")
+    assert d.serve("topics").len() == 1 && d.says("blood") && d.mentions("No topics today.")
+}
+
+test "a new name is confirmed first, and the page follows it" {
+    let d = open(at(.General))
+    d.tap("Rename")
+    assert d.idle() && d.a.settings.sure is .None
+    d.write(.Name, "my repo")
+    assert d.says("It will be called my-repo.")
+    d.tap("Rename")
+    assert d.idle() && d.says("Rename this repository to my-repo?") && d.says("To confirm, type a/b")
+    d.fits("renaming")
+    for wrong in ["", "b", "my-repo", "a/c"] { d.write(.Sure, wrong); d.enter(.Sure); d.does(.Confirm); need(d.idle(), "renamed with $wrong") }
+    d.tap("Cancel")
+    assert d.a.settings.sure is .None && d.idle()
+    d.tap("Rename")
+    // The box has the keyboard.
+    d.put(.Commit { text: "a/b" })
+    assert d.a.setting(.Sure) == "a/b"
+    d.does(.Confirm)
+    assert d.serve("my-repo") == ["PATCH repos/a/b {\"name\":\"my-repo\"}"]
+    assert d.a.page == at(.General) && d.a.settings.sure is .Some(_) && d.mentions("No my-repo today.") && d.a.setting(.Name) == "my repo"
+    d.does(.Confirm)
+    let _ = d.serve()
+    assert d.a.page == .Settings { repo: repo("c"), tab: .General }
+}
+
+test "the folders that are open beside a file stay open under a new name" {
+    let d = open(.File { repo: repo(), rev: "", path: "core/x.blood" })
+    d.act(.Flip { key: "tree/gui/" })
+    d.go(at(.General))
+    d.write(.Name, "my repo")
+    d.tap("Rename")
+    d.write(.Sure, "a/b")
+    d.does(.Confirm)
+    let _ = d.serve()
+    assert d.a.page == .Settings { repo: repo("c"), tab: .General }
+    d.act(.Back)
+    assert d.a.page == .File { repo: repo("c"), rev: "", path: "core/x.blood" }
+    assert patch_gui.is_unfolded("core/", d.a.open) && patch_gui.is_unfolded("gui/", d.a.open)
+}
+
+test "another default branch is confirmed first" {
+    let d = open(at(.General))
+    d.tap("Switch")
+    assert d.a.menu == .Setting { field: .BranchFind } && d.says("dev") && d.says("release/1")
+    d.write(.BranchFind, "rel")
+    assert !d.says("dev") && d.says("release/1")
+    d.tap("release/1")
+    assert d.idle() && d.a.menu is .None && d.says("Make release/1 the default branch?") && d.mentions("unintended consequences")
+    d.tap("I understand, update the default branch")
+    assert d.serve() == ["PATCH repos/a/b {\"default_branch\":\"release/1\"}"]
+    assert d.a.settings.sure is .None && d.says("release/1") && !d.says("main")
+    let one = open(at(.General), 1280.0, World { is_bare: true })
+    assert one.says("There is no other branch to switch to.")
+    one.tap("Switch")
+    assert one.a.menu is .None
+}
+
+test "nothing in the Danger Zone happens before the repository's name is typed" {
+    for w in [1280.0f32, 680.0] {
+        for (button, go, want) in [("Change to private", "Make this repository private", "PATCH repos/a/b {\"visibility\":\"private\"}"), ("Archive this repository", "Archive this repository", "PATCH repos/a/b {\"archived\":true}"), ("Delete this repository", "Delete this repository", "DELETE repos/a/b")] {
+            let d = open(at(.General), w, World { scopes: ["repo", "delete_repo"] })
+            d.tap(button, if button == go { 1 } else { 0 })
+            need(d.says("To confirm, type a/b"), button)
+            d.fits("$button at $w")
+            // The confirmation is above the list, and its button is the first that says so.
+            d.tap(go)
+            d.does(.Confirm)
+            assert d.idle()
+            for wrong in ["", "b", "a/c", "A/B"] { d.write(.Sure, wrong); d.enter(.Sure); need(d.idle(), "$button with $wrong") }
+            d.tap("Cancel")
+            assert d.a.settings.sure is .None
+            d.tap(button, if button == go { 1 } else { 0 })
+            assert d.a.setting(.Sure) == ""
+            d.write(.Sure, "a/b")
+            let (x, y) = (d.a.is_sure(), d.idle())
+            assert x && y
+            d.tap(go)
+            assert d.a.settings.queue.len() == 1
+            // Twice is once.
+            d.does(.Confirm)
+            assert d.serve("repos/a/b") == [want.clone()]
+            need(d.a.settings.sure is .Some(_) && d.a.setting(.Sure) == "a/b" && d.mentions("No repos/a/b today."), "$button refused")
+            d.does(.Confirm)
+            assert d.serve() == [want.clone()] && d.a.settings.sure is .None
+            if button == "Delete this repository" { assert d.a.page is .Home { .. } }
+        }
+    }
+}
+
+test "a sign-in that may not delete repositories is told how to change that" {
+    let d = open(at(.General), 680.0)
+    d.tap("Delete this repository", 1)
+    d.write(.Sure, "a/b")
+    assert !d.a.is_sure() && d.mentions("gh auth refresh -h github.com -s delete_repo")
+    d.enter(.Sure)
+    d.does(.Confirm)
+    assert d.idle()
+    d.fits("deleting without the scope")
+}
+
+test "a transfer needs the new owner as well" {
+    let d = open(at(.General))
+    d.tap("Transfer")
+    d.write(.Sure, "a/b")
+    d.does(.Confirm)
+    assert d.idle()
+    d.write(.NewOwner, "acme")
+    d.does(.Confirm)
+    assert d.serve() == ["POST repos/a/b/transfer {\"new_owner\":\"acme\"}"]
+    assert d.mentions("GitHub is transferring this repository to acme.")
+}
+
+test "an archived repository can only be let out, moved and deleted" {
+    let d = open(at(.General), 1280.0, World { is_archived: true })
+    assert d.mentions("This repository is archived") && !d.says("Archive this repository")
+    d.tap("Wikis")
+    d.does(.DropTopic { name: "blood" })
+    d.does(.Ask { ask: patch_gui.SettingsConfirm { part: .Danger, key: "danger", title: "", about: "", go: "", change: .Visibility { to: "private" } } })
+    assert d.idle() && d.a.settings.sure is .None
+    d.tap("Unarchive this repository", 1)
+    d.write(.Sure, "a/b")
+    d.does(.Confirm)
+    assert d.serve() == ["PATCH repos/a/b {\"archived\":false}"]
+    for tab in [patch.SettingsTab.Hooks, .Keys, .Variables, .Autolinks, .Environments] {
+        d = open(at(tab), 1280.0, World { is_archived: true })
+        d.tap("Delete")
+        need(d.a.settings.sure is .None && d.mentions("This repository is archived"), tab.title())
+    }
+}
+
+test "everything else that is deleted is confirmed first" {
+    for (tab, button, go, want) in [
+        (patch.SettingsTab.Access, "Remove", "Remove mona", "DELETE repos/a/b/collaborators/mona"), (.Access, "Cancel invitation", "Cancel invitation", "DELETE repos/a/b/invitations/5"), (.Branches, "Delete", "Delete protection", "DELETE repos/a/b/branches/main/protection"),
+        (.Hooks, "Delete", "Delete webhook", "DELETE repos/a/b/hooks/1"), (.Environments, "Delete", "Delete environment", "DELETE repos/a/b/environments/production"), (.Keys, "Delete", "Delete key", "DELETE repos/a/b/keys/3"),
+        (.Secrets, "Delete", "Delete secret", "DELETE repos/a/b/actions/secrets/API_TOKEN"), (.Variables, "Delete", "Delete variable", "DELETE repos/a/b/actions/variables/REGION"), (.Autolinks, "Delete", "Delete autolink reference", "DELETE repos/a/b/autolinks/7"),
+        (.Security, "Disable", "Disable alerts", "DELETE repos/a/b/vulnerability-alerts"),
+    ] {
+        for w in [1280.0f32, 680.0, 420.0] {
+            let what = "$go at $w"
+            let d = open(at(tab), w)
+            d.tap(button)
+            need(d.idle() && d.a.settings.sure is .Some(_), what)
+            d.fits(what)
+            d.tap("Cancel")
+            need(d.idle() && d.a.settings.sure is .None, "$what taken back")
+            d.tap(button)
+            d.tap(go, if button == go { 1 } else { 0 })
+            need(d.serve(want) == [want.clone()] && d.a.settings.sure is .Some(_) && d.mentions("No $want today."), "$what refused")
+            d.does(.Confirm)
+            need(d.serve() == [want.clone()] && d.a.settings.sure is .None && d.again().len() > 0, "$what done")
+        }
+    }
+}
+
+test "people are invited, and only an organization's have a choice of roles" {
+    let d = open(at(.Access))
+    assert d.says("Owner") && d.count("Remove") == 1 && d.says("1 pending invitation")
+    d.tap("Add people")
+    assert d.mentions("They get the Write role.")
+    // The form has the keyboard.
+    d.put(.Commit { text: "octocat" })
+    assert d.a.setting(.Person) == "octocat"
+    d.tap("Invite")
+    assert d.serve("collaborators").len() == 1 && d.a.setting(.Person) == "octocat" && d.a.settings.open == .Some(.People) && d.mentions("No collaborators today.")
+    d.enter(.Person)
+    assert d.serve() == ["PUT repos/a/b/collaborators/octocat {\"permission\":\"push\"}"]
+    assert d.a.settings.open is .None && d.mentions("Invitation sent to @octocat.")
+    let o = open(at(.Access), 1280.0, World { is_org: true })
+    o.tap("Write", 0)
+    assert o.a.menu == .Setting { field: .RoleOf { i: 1 } } && o.says("Triage") && o.says("Maintain")
+    o.tap("Maintain")
+    assert o.idle() && o.says("Change the role of mona to Maintain?")
+    o.tap("Change role")
+    assert o.serve() == ["PUT repos/a/b/collaborators/mona {\"permission\":\"maintain\"}"]
+    o.tap("Add people")
+    o.write(.Person, "octocat")
+    o.does(.Set { field: .Role, value: "admin" })
+    o.tap("Invite")
+    assert o.serve() == ["PUT repos/a/b/collaborators/octocat {\"permission\":\"admin\"}"]
+}
+
+test "a protected branch lists its rules, and one that rulesets protect leads to them" {
+    for w in [1280.0f32, 680.0] {
+        let d = open(at(.Branches), w)
+        for words in ["Require a pull request before merging", "Require 2 approvals", "Dismiss stale approvals when new commits are pushed", "Protected by a ruleset", "Edit on GitHub"] { need(d.says(words), "$words at $w") }
+        assert d.count("Delete") == 1
+        d.tap("See rulesets")
+        assert d.a.page == at(.Rules)
+    }
+}
+
+test "a ruleset opens in its row" {
+    let d = open(at(.Rules))
+    for words in ["Active", "Evaluate", "Disabled", "Branch ruleset", "Tag ruleset from a-org"] { need(d.says(words), words) }
+    assert !d.says("Who can bypass it")
+    d.tap("Guard main")
+    d.load()
+    assert d.a.page == at(.Rules, "99") && d.a.page.url() == "https://github.com/a/b/settings/rules/99"
+    for words in ["The default branch", "old/*", "Repository admin: always", "Restrict deletions", "Open on GitHub"] { need(d.says(words), words) }
+    d.fits("a ruleset")
+    d.tap("Guard main")
+    assert d.a.page == at(.Rules)
+}
+
+test "what Actions may do is saved as one" {
+    let d = open(at(.Actions))
+    assert d.says("Allow actions created by GitHub") && !d.a.is_dirty(.Actions)
+    d.tap("Allow Marketplace actions by verified creators")
+    d.write(.Patterns, "a/*, c/d@v1")
+    d.tap("Require actions to be pinned to a full-length commit SHA")
+    assert d.idle() && d.a.is_dirty(.Actions) && !d.a.is_dirty(.Workflow)
+    d.tap("Save")
+    assert d.serve() == [
+        "PUT repos/a/b/actions/permissions {\"enabled\":true,\"allowed_actions\":\"selected\",\"sha_pinning_required\":true}",
+        "PUT repos/a/b/actions/permissions/selected-actions {\"github_owned_allowed\":true,\"verified_allowed\":true,\"patterns_allowed\":[\"a/*\",\"c/d@v1\"]}",
+    ]
+    assert !d.a.is_dirty(.Actions) && d.says("Saved")
+    d.tap("Disable actions")
+    assert !d.says("Require actions to be pinned to a full-length commit SHA")
+    d.does(.Save { part: .Actions })
+    // What follows a refusal isn't sent, and the choice stays.
+    assert d.serve("permissions").len() == 1 && d.a.setting(.Allowed) == "none" && d.mentions("No permissions today.")
+    d.tap("Read and write permissions")
+    d.tap("Allow GitHub Actions to create and approve pull requests")
+    d.does(.Save { part: .Workflow })
+    assert d.serve() == ["PUT repos/a/b/actions/permissions/workflow {\"default_workflow_permissions\":\"write\",\"can_approve_pull_request_reviews\":true}"]
+}
+
+test "a webhook is added with the events that were picked, and keeps what was written when GitHub refuses" {
+    for w in [1280.0f32, 420.0] {
+        let d = open(at(.Hooks), w)
+        d.tap("Add webhook")
+        d.write(.HookUrl, "nonsense")
+        d.does(.Save { part: .Hooks })
+        assert d.idle() && d.a.settings.trouble_in == .Some(.Hooks)
+        d.write(.HookUrl, "https://x.example.com/in")
+        d.write(.HookSecret, "hush")
+        d.tap("application/x-www-form-urlencoded")
+        d.tap("Individual events")
+        d.fits("the webhook form at $w")
+        d.does(.PickEvent { event: "issues" })
+        d.does(.PickEvent { event: "push" })
+        d.does(.Save { part: .Hooks })
+        let sent = d.serve("hooks")
+        assert sent.len() == 1 && sent[0].starts_with("POST repos/a/b/hooks ") && sent[0].contains("\"events\":[\"issues\"]") && sent[0].contains("\"secret\":\"hush\"") && sent[0].contains("\"content_type\":\"form\"")
+        assert d.a.setting(.HookUrl) == "https://x.example.com/in" && d.a.settings.edit(.HookSecret) is .None && d.a.settings.open == .Some(.Hooks)
+        assert d.mentions("No hooks today. The secret wasn’t kept, so type it again.") && !d.mentions("hush")
+        d.write(.HookSecret, "hush")
+        d.does(.Save { part: .Hooks })
+        // It is gone from the form as soon as it is on its way.
+        assert d.a.settings.edit(.HookSecret) is .None && d.serve().len() == 1 && d.a.settings.open is .None && d.a.setting(.HookSecret) == ""
+    }
+    // A secret doesn't outlive its form.
+    let d = open(at(.Hooks))
+    d.tap("Add webhook")
+    d.write(.HookSecret, "hush")
+    d.go(at(.Keys))
+    assert d.a.settings.edit(.HookSecret) is .None && d.a.settings.open is .None
+}
+
+test "a webhook is switched, pinged and tested" {
+    let d = open(at(.Hooks))
+    // One that isn't sent pushes has none to test.
+    assert d.count("Test push") == 1 && d.count("Ping") == 2 && d.says("Last delivery: 200") && d.says("Last delivery failed: 500")
+    d.tap("Disable")
+    assert d.serve() == ["PATCH repos/a/b/hooks/1 {\"active\":false}"] && d.count("Inactive") == 2
+    d.tap("Ping")
+    assert d.serve() == ["POST repos/a/b/hooks/1/pings {}"] && d.mentions("Sent a ping.")
+    d.tap("Test push")
+    assert d.serve() == ["POST repos/a/b/hooks/1/tests {}"]
+}
+
+test "environments, keys, variables and autolinks are added in a form" {
+    let d = open(at(.Environments))
+    d.tap("New environment")
+    d.write(.EnvName, "staging")
+    d.enter(.EnvName)
+    assert d.serve() == ["GET repos/a/b/environments/staging", "PUT repos/a/b/environments/staging"] && d.a.settings.open is .None
+
+    d = open(at(.Keys))
+    d.tap("Add deploy key")
+    d.write(.KeyTitle, "Box")
+    d.write(.KeyText, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl")
+    d.tap("Allow write access")
+    d.tap("Add key")
+    let sent = d.serve()
+    assert sent.len() == 1 && sent[0].starts_with("POST repos/a/b/keys ") && sent[0].contains("\"read_only\":false")
+
+    d = open(at(.Variables))
+    d.tap("New variable")
+    d.write(.VarName, "NEW")
+    d.write(.VarValue, "1")
+    d.tap("Add variable")
+    assert d.serve() == ["POST repos/a/b/actions/variables {\"name\":\"NEW\",\"value\":\"1\"}"]
+    d.tap("Edit")
+    assert d.a.setting(.VarName) == "REGION" && d.a.setting(.VarValue) == "eu-west" && d.says("Update REGION")
+    d.write(.VarValue, "us-east")
+    d.tap("Update variable")
+    assert d.serve("REGION").len() == 1 && d.a.setting(.VarValue) == "us-east" && d.mentions("No REGION today.")
+    d.does(.Save { part: .Variables })
+    assert d.serve().len() == 1 && d.says("us-east") && !d.says("eu-west")
+
+    d = open(at(.Autolinks), 680.0)
+    d.tap("Add autolink reference")
+    d.write(.LinkPrefix, "BUG-")
+    d.write(.LinkUrl, "https://bugs.example.com/<num>")
+    d.fits("the autolink form")
+    d.does(.Save { part: .Autolinks })
+    assert d.serve() == ["POST repos/a/b/autolinks {\"key_prefix\":\"BUG-\",\"url_template\":\"https://bugs.example.com/<num>\",\"is_alphanumeric\":true}"]
+}
+
+test "secrets can only be written on github.com, which the page says" {
+    let d = open(at(.Secrets), 680.0)
+    assert d.mentions("sealed boxes") && d.says("Add secret on GitHub") && d.count("Update on GitHub") == 2
+    d.tap("Variables")
+    assert d.a.page == at(.Variables)
+    d.load()
+    d.tap("Secrets")
+    assert d.a.page == at(.Secrets)
+}
+
+test "alerts are switched, and scanning that GitHub doesn't offer says so" {
+    let off = open(at(.Security), 1280.0, World { is_bare: true })
+    off.tap("Enable")
+    assert off.serve() == ["PUT repos/a/b/vulnerability-alerts"]
+    let d = open(at(.Security))
+    d.tap("Enable")
+    assert d.serve() == ["PUT repos/a/b/automated-security-fixes"]
+    d.does(.Toggle { part: .Security, field: .PushProtection })
+    assert d.serve() == ["PATCH repos/a/b {\"security_and_analysis\":{\"secret_scanning_push_protection\":{\"status\":\"enabled\"}}}"]
+    assert d.says("Validity checks") && !d.says("Non-provider patterns")
+}
+
+test "what was written is for one repository and one account" {
+    let d = open(at(.General))
+    d.write(.Repo { field: .About }, "Mine")
+    d.tap("Wikis")
+    d.go(.Settings { repo: repo("z") })
+    assert d.a.setting(.Repo { field: .About }) == "Words" && !d.a.is_set(.Repo { field: .Wiki })
+    // What was on its way still arrives, where it was meant for.
+    assert d.serve() == ["PATCH repos/a/b {\"has_wiki\":true}"] && d.idle() && !d.a.is_set(.Repo { field: .Wiki })
+    d.write(.Repo { field: .About }, "Mine")
+    d.tap("Wikis")
+    d.a.reset_for_account_switch(.None)
+    assert d.idle() && d.a.settings.edits.len() == 0
+}
+
+test "what the disk says of an admin shows no settings until GitHub says so too" {
+    for w in [1280.0f32, 680.0] {
+        for (tab, words) in TABS {
+            let d = from_disk(at(tab), w)
+            need(d.a.store.repo(repo()) is .Some(r) && r.permission == "ADMIN", "the disk was read")
+            need(!d.says(words) && !d.says("Settings") && !d.says("Collaborators") && !d.says("You can’t see these settings"), "${tab.title()} from the disk at $w")
+            d.does(.Send { part: .Hooks, change: .DeleteHook { id: 1 } })
+            d.does(.Toggle { part: .Features, field: .Wiki })
+            assert d.idle()
+            let asked = [q.key() for q in d.a.store.take_jobs()]
+            need(asked.contains("repo a/b") && !asked.any({ k => k.starts_with("settings ") }), "${tab.title()} asks first")
+            d.a.land(patch.Landed { key: "repo a/b", result: .Ok(.Repo { info: patch.RepoInfo { id: repo(), permission: "ADMIN", ..patch_gui.press_tests.about() } }), gen: d.a.store.account_gen })
+            d.load()
+            need(d.says(words) && d.asked.any({ k => k.starts_with("settings ") }), "${tab.title()} once GitHub said so")
+        }
+        // They aren't one any more.
+        let d = from_disk(at(.Hooks), w, World { permission: "WRITE" })
+        d.load()
+        assert d.says("You can’t see these settings") && !d.asked.any({ k => k.starts_with("settings ") })
+        // GitHub doesn't say.
+        let d = from_disk(at(.Hooks), w)
+        let _ = d.a.store.take_jobs()
+        d.a.land(patch.Landed { key: "repo a/b", result: .Err(.Refused { why: "Not today." }), gen: d.a.store.account_gen })
+        d.load()
+        assert d.says("Couldn’t check whether you can see these settings") && d.mentions("Not today.") && !d.asked.any({ k => k.starts_with("settings ") })
+        d.fits("the failed check at $w")
+    }
+    // The tab waits for it as well, however new the disk is.
+    let d = from_disk(.Code { repo: repo(), rev: "", path: "" }, 1280.0)
+    assert d.says("Issues") && !d.says("Settings")
+    d.load()
+    assert d.says("Settings") && !d.asked.any({ k => k.starts_with("settings ") })
+}
+
+test "nothing else changes while a repository is renamed, and a deletion isn't for the new name" {
+    let d = open(at(.General), 1280.0, World { scopes: ["repo", "delete_repo"] })
+    d.write(.Name, "c")
+    d.enter(.Name)
+    d.write(.Sure, "a/b")
+    d.does(.Confirm)
+    assert d.a.settings.queue.len() == 1 && d.a.is_settings_locked(repo())
+    d.does(.Ask { ask: patch_gui.SettingsConfirm { part: .Danger, key: "danger", title: "", about: "", go: "", change: .Delete, typed: true } })
+    assert d.a.settings.sure is .Some(c) && c.part == .Name
+    d.does(.Toggle { part: .Features, field: .Wiki })
+    d.does(.Pick { part: .Merging, field: .MergeWords, value: "PR_TITLE PR_BODY" })
+    d.does(.DropTopic { name: "blood" })
+    d.does(.Send { part: .Hooks, change: .DeleteHook { id: 1 } })
+    d.write(.Repo { field: .About }, "Other words")
+    d.does(.Save { part: .About })
+    assert d.a.settings.queue.len() == 1
+    assert d.serve() == ["PATCH repos/a/b {\"name\":\"c\"}"] && d.idle()
+
+    // Someone else renamed it, and there may be another a/b by now.
+    d = open(at(.General), 1280.0, World { scopes: ["repo", "delete_repo"], named: "c" })
+    d.tap("Delete this repository", 1)
+    d.write(.Sure, "a/b")
+    d.does(.Confirm)
+    assert d.serve().len() == 0 && d.sent == ["GET repos/a/b"] && d.mentions("a/b is a/c now. Nothing was changed.") && d.a.page == at(.General)
+
+    // One that waits for others isn't sent until they are done, and can't be confirmed before.
+    d = open(at(.General), 1280.0, World { scopes: ["repo", "delete_repo"] })
+    d.tap("Delete this repository", 1)
+    d.write(.Sure, "a/b")
+    d.tap("Wikis")
+    assert !d.a.is_sure()
+    d.does(.Confirm)
+    assert d.serve() == ["PATCH repos/a/b {\"has_wiki\":true}"] && d.a.is_sure()
+}
+
+test "nothing is edited behind an archiving, or after one" {
+    let d = open(at(.General))
+    d.tap("Archive this repository", 1)
+    d.write(.Sure, "a/b")
+    d.does(.Confirm)
+    d.tap("Wikis")
+    d.does(.DropTopic { name: "blood" })
+    assert d.a.settings.queue.len() == 1
+    assert d.serve() == ["PATCH repos/a/b {\"archived\":true}"] && d.idle()
+    // It is known here at once, before GitHub is asked again.
+    d.tap("Wikis")
+    assert d.idle() && d.mentions("This repository is archived")
+
+    // Someone else archived it, or it isn't the viewer's any more.
+    for (w, why) in [(World { is_archived_now: true }, "a/b is archived, so nothing was changed."), (World { permission_now: "WRITE" }, "You aren’t an admin of a/b any more. Nothing was changed.")] {
+        d = open(at(.General), 1280.0, w.clone())
+        d.tap("Wikis")
+        d.tap("Issues", 1)
+        assert d.serve().len() == 0 && d.sent == ["GET repos/a/b", "GET repos/a/b"] && d.mentions(why) && !d.a.is_set(.Repo { field: .Wiki })
+        // What GitHub says now is asked for right away.
+        assert d.again().contains("settings a/b repo")
+    }
+
+    // It was archived after the question was asked.
+    d = open(at(.General))
+    d.tap("Change to private")
+    d.write(.Sure, "a/b")
+    assert d.a.is_sure()
+    d.a.store.apply_settings(repo(), .Archive { on: true })
+    assert !d.a.is_sure()
+    d.does(.Confirm)
+    assert d.idle()
+    d = open(at(.General))
+    d.go(at(.Hooks))
+    d.tap("Delete")
+    d.a.store.apply_settings(repo(), .Archive { on: true })
+    d.does(.Confirm)
+    assert d.idle()
+    // And so is who is an admin.
+    d = open(at(.Hooks))
+    d.tap("Delete")
+    d.a.store.outdate(.Repo { repo: repo() })
+    d.a.ask()
+    let _ = d.a.store.take_jobs()
+    d.a.land(patch.Landed { key: "repo a/b", result: .Ok(.Repo { info: patch.RepoInfo { id: repo(), permission: "READ", ..patch_gui.press_tests.about() } }), gen: d.a.store.account_gen })
+    d.does(.Confirm)
+    assert d.idle() && d.says("You can’t see these settings")
+}
+
+test "another account starts over on the settings that are open" {
+    for tab in [patch.SettingsTab.Hooks, .General] {
+        let d = open(at(tab))
+        if tab == .Hooks { d.tap("Add webhook"); d.write(.HookUrl, "https://x.example.com/in"); d.write(.HookSecret, "hush") } else { d.write(.Repo { field: .About }, "Mine"); d.tap("Archive this repository", 1); d.write(.Sure, "a/b") }
+        d.a.reset_for_account_switch(.None)
+        assert d.a.settings.edits.len() == 0 && d.a.settings.open is .None && d.a.settings.sure is .None && d.a.settings.queue.len() == 0
+        assert d.a.settings.repo is .Some(r) && r == repo()
+        d.load()
+        // What the other account did before counts for nothing, and all works as it did.
+        if tab == .Hooks {
+            d.tap("Add webhook")
+            d.write(.HookUrl, "https://x.example.com/in")
+            d.write(.HookSecret, "hush")
+            d.does(.Save { part: .Hooks })
+            assert d.serve("hooks").len() == 1 && d.mentions("No hooks today.")
+            d.write(.HookSecret, "hush")
+            d.does(.Save { part: .Hooks })
+            assert d.serve().len() == 1 && d.a.settings.open is .None && d.a.settings.edit(.HookSecret) is .None
+        } else {
+            d.tap("Archive this repository", 1)
+            d.write(.Sure, "a/b")
+            d.does(.Confirm)
+            assert d.serve("archived").len() == 1 && d.mentions("No archived today.")
+            d.does(.Confirm)
+            assert d.serve().len() == 1 && d.a.settings.sure is .None && d.a.settings.edit(.Sure) is .None
+        }
+    }
+}
+
+fn opened() -> Desk needs { std.r#test.Asserts } {
+    let d = open(at(.Hooks))
+    d.tap("Add webhook")
+    d.write(.HookUrl, "https://x.example.com/in")
+    d.write(.HookSecret, "hush")
+    d
+}
+
+test "no secret outlives the form it was written in" {
+    let d = opened()
+    assert d.mentions("Patch can’t mask what you type here")
+    d.does(.Close)
+    assert d.a.settings.edits.len() == 0
+    d = opened()
+    d.go(.Settings { repo: repo("z"), tab: .Hooks })
+    assert d.a.settings.edits.len() == 0 && d.a.settings.open is .None
+    d = opened()
+    d.go(.Code { repo: repo(), rev: "", path: "" })
+    assert d.a.settings.edits.len() == 0
+    d = opened()
+    d.does(.Save { part: .Hooks })
+    assert d.a.settings.edit(.HookSecret) is .None && d.a.setting(.HookUrl) == "https://x.example.com/in"
+}
+
+test "inviting someone who has access asks to change their role instead" {
+    for w in [1280.0f32, 680.0] {
+        let d = open(at(.Access), w, World { is_org: true })
+        d.tap("Add people")
+        d.write(.Person, " @MONA ")
+        d.tap("Invite")
+        assert d.idle() && d.mentions("@MONA has the Write role already.")
+        d.write(.Person, "A")
+        d.tap("Invite")
+        assert d.idle() && d.mentions("@A owns this repository.")
+        d.write(.Person, "Mona")
+        d.does(.Set { field: .Role, value: "admin" })
+        d.tap("Invite")
+        assert d.idle() && d.says("Change the role of Mona to Admin?") && d.mentions("@Mona has access to this repository already.")
+        d.fits("the change of a role at $w")
+        // The first one is that of the form.
+        d.tap("Cancel", 1)
+        assert d.idle() && d.a.settings.sure is .None && d.a.settings.open == .Some(.People)
+        d.tap("Invite")
+        d.world.has = ["Mona"]
+        d.tap("Change role")
+        assert d.serve() == ["PUT repos/a/b/collaborators/Mona {\"permission\":\"admin\"}"]
+        assert d.mentions("Updated access for @Mona.") && !d.mentions("Invitation sent") && d.a.settings.open is .None && d.a.settings.sure is .None
+    }
+    // The list doesn't say so, as with someone who has access from their organization.
+    let d = open(at(.Access), 1280.0, World { is_org: true, has: ["octocat"] })
+    d.tap("Add people")
+    d.write(.Person, "octocat")
+    d.tap("Invite")
+    assert d.serve().len() == 0 && d.sent == ["GET repos/a/b", "GET repos/a/b/collaborators/octocat"]
+    assert d.says("Change the role of octocat to Write?")
+    d.tap("Change role")
+    assert d.serve().len() == 1 && d.mentions("Updated access for @octocat.")
+    // GitHub had to ask them after all.
+    let d = open(at(.Access), 1280.0, World { is_org: true, has: [] })
+    d.tap("Add people")
+    d.write(.Person, "mona")
+    d.does(.Set { field: .Role, value: "read" })
+    d.tap("Invite")
+    d.tap("Change role")
+    assert d.serve().len() == 1 && d.mentions("Invitation sent to @mona.")
+}
+
+test "a sign-in that may not change repositories says so, and changes nothing" {
+    for w in [1280.0f32, 680.0] {
+        let d = open(at(.General), w, World { scopes: ["gist"] })
+        assert d.mentions("gh auth refresh -h github.com -s repo")
+        d.fits("no scope at $w")
+        d.tap("Wikis")
+        d.does(.DropTopic { name: "blood" })
+        d.write(.Name, "c")
+        d.enter(.Name)
+        d.write(.Sure, "a/b")
+        d.does(.Confirm)
+        assert d.idle()
+    }
+}
+
+fn thread(r: patch.RepoId) -> patch.Page { .Thread { repo: r.clone(), number: 7, tab: .Talk } }
+fn found(r: patch.RepoId) -> patch.Page { .Tickets { repo: r.clone(), pulls: false, search: "is:open x", page: 1 } }
+
+/// On the way from a/b to a/c, after a look at some other pages.
+fn renaming() -> Desk {
+    let d = open(.Code { repo: repo(), rev: "", path: "" })
+    d.go(thread(repo("B")))
+    d.go(.Code { repo: repo("z"), rev: "", path: "" })
+    d.go(at(.General))
+    d.write(.Name, "c")
+    d.enter(.Name)
+    d.write(.Sure, "a/b")
+    d.does(.Confirm)
+    d
+}
+
+test "every page that was under the old name goes on under the new one" {
+    let d = renaming()
+    d.go(at(.Hooks))
+    d.act(.Back)
+    assert d.a.page == at(.General) && d.a.forward.len() == 1
+    assert d.serve().len() == 1 && d.a.page == .Settings { repo: repo("c"), tab: .General } && d.a.forward == [patch.Page.Settings { repo: repo("c"), tab: .Hooks }]
+    let code: patch.Page = .Code { repo: repo("c"), rev: "", path: "" }
+    assert d.a.back.contains(code) && d.a.back.contains(thread(repo("c"))) && d.a.back.contains(.Code { repo: repo("z"), rev: "", path: "" })
+    assert !d.a.back.any({ p => p.repo() is .Some(r) && r.is_same(repo()) })
+    // Nothing is left of the old one, and the new one is asked for.
+    assert d.a.store.repo(repo()) is .None && d.a.store.settings(repo(), .Repo) is .None
+    d.asked.clear()
+    d.load()
+    need(d.asked.contains("repo a/c") && !d.asked.any({ k => k.contains(" a/b") }), "the old name is asked for")
+
+    // Someone who went on to another tab of it stays there.
+    d = renaming()
+    d.go(found(repo()))
+    assert d.serve().len() == 1 && d.a.page == found(repo("c"))
+    d.asked.clear()
+    d.load()
+    assert d.asked.any({ k => k.contains(" a/c") }) && !d.asked.any({ k => k.contains(" a/b") })
+    d.act(.Back)
+    assert d.a.page == .Settings { repo: repo("c"), tab: .General }
+
+    // Another repository isn't touched.
+    d = renaming()
+    d.go(.Settings { repo: repo("z") })
+    d.write(.Repo { field: .About }, "Mine")
+    assert d.serve().len() == 1 && d.a.page == .Settings { repo: repo("z") } && d.a.setting(.Repo { field: .About }) == "Mine" && d.a.back.contains(.Settings { repo: repo("c"), tab: .General })
+}
+
+/// How much is drawn that is as wide as a menu of the settings. None of it leaves the window.
+fn Desk.boxes(d: Desk, what: str) -> u64 needs { std.r#test.Asserts } {
+    let n: u64 = 0
+    for i in 0..d.w.slab.v.decl.len() {
+        let r = d.w.slab.laid.target[i]
+        if r.w < 279.5 || r.w > 340.5 || r.h < 60.0 { continue }
+        n += 1
+        need(r.x >= 0.0 && r.x + r.w <= d.wide, "$what leaves the window at ${d.wide}: ${r.x} + ${r.w}")
+    }
+    n
+}
+
+fn Desk.menu_fits(mut d: Desk, field: patch_gui.SettingField, what: str) needs { std.r#test.Asserts } {
+    let closed = d.boxes("the page without $what")
+    d.act(.Pop { menu: .Setting { field } })
+    need(d.a.menu == .Setting { field } && d.a.setting_menu_visible(field), "$what is open")
+    need(d.boxes(what) > closed, "$what at ${d.wide} has a menu")
+    for b in d.bits() { need(b.r.x >= 0.0 && b.r.x + b.r.w <= d.wide + 0.5, "${b.text} leaves the window with $what at ${d.wide}") }
+    d.act(.Pop { menu: .None })
+}
+
+test "no menu of the settings leaves the window" {
+    for w in [1280.0f32, 680.0, 640.0, 420.0, 360.0] {
+        let d = open(at(.Access), w, World { is_org: true })
+        if w < 900.0 {
+            d.act(.Pop { menu: .Setting { field: .Nav } })
+            assert d.says("Integrations")
+            for b in d.bits() { need(b.r.x >= 0.0 && b.r.x + b.r.w <= w + 0.5, "${b.text} leaves the window with the sections at $w") }
+            d.act(.Pop { menu: .None })
+        }
+        d.menu_fits(.RoleOf { i: 1 }, "the role of someone")
+        d.tap("Add people")
+        d.menu_fits(.Role, "the role of someone new")
+        for bare in ["main", "a-very-long-name-for-a-branch/that-goes-on-and-on-until-nothing-else-fits-beside-it"] {
+            let g = open(at(.General), w, World { branch: bare.clone() })
+            g.menu_fits(.BranchFind, "the default branch $bare")
+            g.menu_fits(.Repo { field: .MergeWords }, "the words of a merge")
+            g.menu_fits(.Repo { field: .SquashWords }, "the words of a squash")
+        }
+    }
+}
+
+/// A window as high as a real one.
+fn window(page: patch.Page, w: f32, h: f32, move world: World) -> Desk {
+    let d = desk(patch_gui.App.new(page, true, NOW), w, move world, h)
+    d.load()
+    d
+}
+
+fn Desk.port(d: Desk) -> ui.Rect { d.w.rect_of(patch_gui.pane(d.a.visit)) ?? ui.Rect.zero() }
+
+/// The button that the open menu hangs from, and the menu.
+fn Desk.hung(d: Desk) -> (ui.Rect, ui.Rect) {
+    let at = d.a.setting_at.get()
+    (d.w.rect_of(at) ?? ui.Rect.zero(), d.w.rect_of(at.child("hung").child("by").child("menu")) ?? ui.Rect.zero())
+}
+
+/// Scrolls until the button of `field` starts `y` down the window, or as near to that as the page goes.
+fn Desk.bring(mut d: Desk, field: patch_gui.SettingField, y: f32) needs { std.r#test.Asserts } {
+    d.a.set_menu(.Setting { field })
+    d.w.invalidate()
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
+    let (button, _) = d.hung()
+    need(button.h > 0.0, "the button is there")
+    d.act(.Pop { menu: .None })
+    let most = (d.w.rect_of(patch_gui.pane(d.a.visit).child("in")) ?? ui.Rect.zero()).h - d.port().h
+    let _ = d.w.eph.scroll_by(patch_gui.pane(d.a.visit), button.y - y, std.num.max(most, 0.0), 0)
+    d.show()
+}
+
+/// Opens it where the page is scrolled to now. All of it is in the page's window and off its button, and `rows` of its choices can be seen whole.
+fn Desk.opens_inside(mut d: Desk, field: patch_gui.SettingField, names: Vec<str>, rows: u64, what: str) -> bool needs { std.r#test.Asserts } {
+    d.act(.Pop { menu: .Setting { field } })
+    let (w, h) = (d.a.w, d.a.h)
+    let (b, r) = d.hung()
+    let port = d.port()
+    let where_ = "$what at $w x $h with its button at ${b.y}: ${r.x}, ${r.y}, ${r.w} x ${r.h}"
+    need(r.w > 0.0 && r.h > 0.0, "a menu for $where_")
+    need(r.x >= 0.0 && r.x + r.w <= w && r.y >= 0.0 && r.y + r.h <= h, "inside the window: $where_")
+    need(port.y > 40.0 && r.y >= port.y && r.y + r.h <= port.y + port.h, "clear of the bars: $where_")
+    need(r.y >= b.y + b.h - 0.5 || r.y + r.h <= b.y + 0.5, "off its button: $where_")
+    let seen: u64 = 0
+    let found = field != .BranchFind
+    for x in d.bits() {
+        let whole = x.r.x >= r.x && x.r.x + x.r.w <= r.x + r.w && x.r.y >= r.y && x.r.y + x.r.h <= r.y + r.h
+        if whole && names.contains(x.text) { seen += 1 }
+        if whole && x.text == "Find a branch…" { found = true }
+    }
+    need(found, "the field to search in: $where_")
+    need(seen >= rows, "$seen of $rows choices: $where_")
+    d.act(.Pop { menu: .None })
+    r.y < b.y
+}
+
+const SIZES: [(f32, f32); 6] = [(1280.0, 1000.0), (680.0, 1000.0), (640.0, 1000.0), (1280.0, 720.0), (680.0, 720.0), (640.0, 720.0)]
+
+test "the menus of General open inside a window of a real height, however far it is scrolled" {
+    let names: Vec<str> = [b.name.clone() for b in branches_of(World { more_branches: 80 }) if b.name != "main"]
+    for (w, h) in SIZES {
+        for bare in ["main", "a-very-long-name-for-a-branch/that-goes-on-and-on-until-nothing-else-fits-beside-it"] {
+            let d = window(at(.General), w, h, World { more_branches: 80, branch: bare.clone() })
+            // Where the page is when it opens, if the button is in the window then.
+            d.act(.Pop { menu: .Setting { field: .BranchFind } })
+            let (b, _) = d.hung()
+            d.act(.Pop { menu: .None })
+            if b.h > 0.0 && b.y + b.h <= h { let _ = d.opens_inside(.BranchFind, names, 5, "the branches at the top of the page") }
+            for part in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                let port = d.port()
+                let y = port.y + (port.h - 32.0) * part
+                d.bring(.BranchFind, y)
+                let up = d.opens_inside(.BranchFind, names, 5, "the branches")
+                need(part > 0.0 || !up, "down from the top")
+                for (field, all) in [(patch.RepoField.MergeWords, patch.merge_wordings()), (.SquashWords, patch.squash_wordings())] {
+                    d.bring(.Repo { field }, y)
+                    let up = d.opens_inside(.Repo { field }, [x.1.clone() for x in all], all.len(), field.api())
+                    need(part > 0.0 || !up, "down from the top")
+                }
+            }
+            // As far down as the page goes.
+            d.bring(.Repo { field: .SquashWords }, -10_000.0)
+            d.bring(.Repo { field: .SquashWords }, h - 40.0)
+            need(d.opens_inside(.Repo { field: .SquashWords }, [x.1.clone() for x in patch.squash_wordings()], patch.squash_wordings().len(), "the words of a squash by the edge"), "up from the bottom")
+        }
+    }
+}
+
+test "the roles open inside a window of a real height, however far it is scrolled" {
+    let names = [patch.role_title(x.0) for x in patch.access_roles()]
+    for (w, h) in SIZES {
+        let d = window(at(.Access), w, h, World { is_org: true, more_people: 30 })
+        let port = d.port()
+        for i in [1u64, 15, 31] {
+            for part in [0.0f32, 0.5, 1.0] {
+                d.bring(.RoleOf { i }, port.y + (port.h - 32.0) * part)
+                let _ = d.opens_inside(.RoleOf { i }, names, 4, "the role of person $i")
+            }
+        }
+        d.bring(.RoleOf { i: 15 }, h - 40.0)
+        need(d.opens_inside(.RoleOf { i: 15 }, names, 4, "a role by the edge"), "up from the bottom")
+        d.bring(.RoleOf { i: 1 }, -10_000.0)
+        d.does(.Open { part: .People })
+        for part in [0.0f32, 1.0] {
+            d.bring(.Role, port.y + (port.h - 32.0) * part)
+            let _ = d.opens_inside(.Role, names, 4, "the role of someone new")
+        }
+        if w < 900.0 { let _ = d.opens_inside(.Nav, [], 0, "the sections") }
+    }
+}
+
+test "a menu above its button can be used, and stays where it is while a branch is looked for" {
+    for w in [1280.0f32, 680.0] {
+        let d = window(at(.General), w, 1000.0, World { more_branches: 80 })
+        d.bring(.BranchFind, 940.0)
+        d.tap("Switch")
+        let (b, r) = d.hung()
+        assert d.a.menu == .Setting { field: .BranchFind } && r.h > 200.0 && std.f32.abs(r.y + r.h - b.y) < 0.5
+        d.write(.BranchFind, "pic/79")
+        assert d.hung() == (b.clone(), r.clone()) && d.says("topic/79") && !d.says("dev")
+        d.tap("topic/79")
+        assert d.idle() && d.a.menu is .None && d.says("Make topic/79 the default branch?")
+    }
+}
+
+/// Where the links go that say `words`, from the top of the page.
+fn Desk.goes(d: Desk, words: str) -> Vec<str> needs { std.r#test.Asserts } {
+    let out: Vec<str> = []
+    for i in 0..d.count(words) {
+        let e = open(d.a.page, d.wide, d.world.clone())
+        e.a.chores.clear()
+        e.tap(words, i)
+        for c in e.a.chores { if c is .Browse { url } { out.push(url.clone()) } }
+    }
+    out
+}
+
+test "an environment is configured on its own page" {
+    for w in [1280.0f32, 680.0] {
+        let d = open(at(.Environments), w)
+        assert d.goes("Configure on GitHub") == ["https://github.com/a/b/settings/environments/32513556016/edit", "https://github.com/a/b/settings/environments/161088068/edit"]
+        // The list of them is as near as it gets to one whose number isn't known.
+        let d = open(at(.Environments), w, World { is_unnumbered: true })
+        assert d.goes("Configure on GitHub") == ["https://github.com/a/b/settings/environments/32513556016/edit", "https://github.com/a/b/settings/environments"]
+    }
+}
+
+test "the last way to merge can't be switched off" {
+    let d = open(at(.General))
+    assert d.a.can_switch(.Merge) && d.a.can_switch(.Squash) && d.a.can_switch(.Rebase)
+    d.tap("Allow merge commits")
+    // Also while the other is still on its way.
+    assert !d.a.can_switch(.Squash) && d.a.can_switch(.Merge) && d.a.can_switch(.Rebase)
+    d.tap("Allow squash merging")
+    d.does(.Toggle { part: .Merging, field: .Squash })
+    assert d.a.settings.queue.len() == 1 && d.a.is_set(.Repo { field: .Squash })
+    assert d.serve() == ["PATCH repos/a/b {\"allow_merge_commit\":false}"]
+    d.tap("Allow squash merging")
+    assert d.idle() && d.a.is_set(.Repo { field: .Squash })
+    d.tap("Allow rebase merging")
+    let _ = d.serve()
+    d.tap("Allow squash merging")
+    assert d.serve().len() == 1 && !d.a.is_set(.Repo { field: .Squash }) && !d.a.can_switch(.Rebase)
+}
+
+test "revoked admin access stays hidden while refreshing until GitHub confirms it again" {
+    let d = open(at(.General))
+    let q = patch.Query.Repo { repo: repo() }
+    assert d.a.store.is_confirmed(q) && d.says("Repository name") && d.says("Settings")
+    // GitHub revokes access (403), then the user refreshes while the old ADMIN answer is still cached.
+    d.a.store.refresh([q.clone()], 2, 2_000)
+    let _ = d.a.store.take_jobs()
+    d.a.land(patch.Landed { key: q.key(), result: .Err(.Refused { why: "Must have admin rights" }), gen: d.a.store.account_gen })
+    d.show()
+    assert !d.a.store.is_confirmed(q) && !d.says("Repository name") && !d.says("Settings")
+    // Refresh clears the stored error before the retry finishes, yet Settings must NOT reappear.
+    d.a.store.refresh([q.clone()], 3, 2_020)
+    let _ = d.a.store.take_jobs()
+    d.show()
+    assert !d.a.store.is_confirmed(q) && !d.says("Repository name") && !d.says("Settings")
+    // Only a fresh live ADMIN answer restores Settings.
+    d.a.land(patch.Landed { key: q.key(), result: .Ok(.Repo { info: patch.RepoInfo { id: repo(), permission: "ADMIN", ..patch_gui.press_tests.about() } }), gen: d.a.store.account_gen })
+    d.show()
+    assert d.a.store.is_confirmed(q) && d.says("Repository name") && d.says("Settings")
+}
+
+test "closing Add people clears its pending role-change confirmation" {
+    let d = open(at(.Access), 1280.0, World { is_org: true })
+    d.tap("Add people")
+    d.write(.Person, "mona")
+    d.does(.Set { field: .Role, value: "read" })
+    d.tap("Invite")
+    assert d.a.settings.sure is .Some(c) && c.part == .People && c.key == "add" && d.says("Change role")
+    d.does(.Close)
+    d.show()
+    assert d.a.settings.open is .None && d.a.settings.sure is .None && !d.says("Change role")
+}
+
+test "a settings menu closes when scrolling or resizing moves its button out of view" {
+    let d = window(at(.General), 1280.0, 1000.0, World { more_branches: 80 })
+    d.bring(.BranchFind, 900.0)
+    d.tap("Switch")
+    assert d.a.menu == .Setting { field: .BranchFind } && d.a.setting_room is .Some(_)
+    // Scroll the Switch button above the top of the page viewport.
+    let most = (d.w.rect_of(patch_gui.pane(d.a.visit).child("in")) ?? ui.Rect.zero()).h - d.port().h
+    let _ = d.w.eph.scroll_by(patch_gui.pane(d.a.visit), 1_200.0, std.num.max(most, 0.0), 0)
+    d.show()
+    assert d.a.menu is .None && d.a.setting_room is .None
+
+    // Open again near the bottom, then shrink the window so the button falls below the viewport.
+    let d = window(at(.General), 1280.0, 1000.0, World { more_branches: 80 })
+    d.bring(.BranchFind, 900.0)
+    d.tap("Switch")
+    assert d.a.menu == .Setting { field: .BranchFind } && d.a.setting_room is .Some(_)
+    d.a.h = 500.0
+    d.w = ui.Scene.open<patch_gui.Do>(16384, 1280.0, 500.0)
+    d.w.prefer(.Instant)
+    d.show()
+    assert d.a.menu is .None && d.a.setting_room is .None
+}

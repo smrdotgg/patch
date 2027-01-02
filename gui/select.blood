@@ -228,10 +228,10 @@ priv fn App.source(a: App) -> str {
         .Blob => if a.page is .File { repo, rev, path } && a.store.look(.Blob { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) is .Some(.Blob { blob }) {
             for x in blob.lines { out.push(x.text); out.push("\n") }
         }
-        .Log { .. } => if a.page is .Run { repo, job, .. } && a.store.look(.Log { repo: repo.clone(), job }) is .Some(.Log { lines }) {
+        .Log { .. } => if a.open_job() is .Some((repo, job)) && a.store.look(.Log { repo, job }) is .Some(.Log { lines }) {
             for x in lines { out.push(x.text); out.push("\n") }
         }
-        .Diff { path, .. } => a.store.each_file(a.page) { file =>
+        .Diff { path, .. } => a.each_diff_file { file =>
             // Where a line is depends on what kind it is, too.
             if file.path == path { for x in file.rows { out.push("${x.kind} ${x.old} ${x.new} "); out.push(x.text); out.push("\n") } }
         }
@@ -275,15 +275,15 @@ priv fn App.each_line(a: App, area: Area, from: u64, to: u64, f: (u64, str, f32)
             for i in from..std.num.min(to, blob.lines.len()) { f(i, blob.lines[i].text, 0.0) }
         }
         .Log { .. } => {
-            let .Run { repo, job, .. } = a.page else { return }
-            let .Some(.Log { lines }) = a.store.look(.Log { repo: repo.clone(), job }) else { return }
+            let .Some((repo, job)) = a.open_job() else { return }
+            let .Some(.Log { lines }) = a.store.look(.Log { repo, job }) else { return }
             let .Some(rows) = a.rows.get_view("log") else { return }
             for i in from..std.num.min(to, std.num.min(lines.len(), rows.tops.len() - 1)) {
                 // Not those in a group that is folded.
                 if rows.tops[i + 1] > rows.tops[i] { f(i, lines[i].text, log_indent(lines[i])) }
             }
         }
-        .Diff { path, side } => a.store.each_file(a.page) { file =>
+        .Diff { path, side } => a.each_diff_file { file =>
             if file.path == path {
                 if side == .Whole { for i in from..std.num.min(to, file.rows.len()) { if file.rows[i].is_code() { f(i, file.rows[i].text, 0.0) } } } else {
                     let pairs = patch.side_by_side(file.rows)
@@ -295,6 +295,9 @@ priv fn App.each_line(a: App, area: Area, from: u64, to: u64, f: (u64, str, f32)
         }
     }
 }
+
+/// How tall a row of an area is.
+priv fn App.area_row(a: App, area: Area) -> f32 { if area is .Diff { .. } { a.diff_row() } else { ROW } }
 
 /// The place in an area nearest to a point, and where the character under it starts.
 priv fn App.point_at(a: App, area: Area, x: f32, y: f32, mut r: Ruler, w: ui.Window) -> (Point, Point) needs { ui.WindowHost } {
@@ -308,7 +311,7 @@ priv fn App.point_at(a: App, area: Area, x: f32, y: f32, mut r: Ruler, w: ui.Win
     let .Some(rows) = a.rows.get_view(key) else { return none }
     let (top, end) = (rows.tops[first].to_u64(), rows.tops[last].to_u64())
     if end <= top { return none }
-    let row = std.num.min(top + if y > 0.0 { (y / ROW).to_u64() } else { 0 }, end - 1)
+    let row = std.num.min(top + if y > 0.0 { (y / a.area_row(area)).to_u64() } else { 0 }, end - 1)
     let i = std.num.clamp(rows.at(row), first, last - 1)
     let out = (Point { line: i, at: 0 }, Point { line: i, at: 0 })
     a.each_line(area, i, i + 1) { _, s, dx =>
@@ -412,7 +415,7 @@ priv fn Laid.boxes(d: Laid, lo: u64, hi: u64, w: ui.Window) -> Vec<ui.Rect> need
 }
 
 /// Colours what is selected of line `i` of a file, a diff or a log, which starts at `x` and `y`.
-pub fn tint_selection(a: App, l: Look, mut v: ui.View<Do>, area: Area, i: u64, s: str, x: f32, y: f32, cols: u64) {
+pub fn tint_selection(a: App, l: Look, mut v: ui.View<Do>, area: Area, i: u64, s: str, x: f32, y: f32, cols: u64, row: f32 = ROW) {
     if !a.selection.is_on() || a.selection.area != area { return }
     let (lo, hi) = a.selection.ends()
     if i < lo.line || i > hi.line { return }
@@ -426,7 +429,7 @@ pub fn tint_selection(a: App, l: Look, mut v: ui.View<Do>, area: Area, i: u64, s
         let right = (if q == r.hi { r.cells } else { patch.cells(cut(s, r.lo, q)) }).to_f32()
         // A selected line end shows as well.
         if i < hi.line && k + 1 == rows.len() { right += 0.5 }
-        if right > left { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + left * a.adv, y: y + k.to_f32() * ROW, w: (right - left) * a.adv, h: ROW }, fill: picked(l) }) }
+        if right > left { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + left * a.adv, y: y + k.to_f32() * row, w: (right - left) * a.adv, h: row }, fill: picked(l) }) }
     }
 }
 
@@ -511,25 +514,26 @@ pub fn Hold.answer(h: Hold, e: ui.InputEvent, act: Option<Do>, url: str) -> ui.R
 priv fn Hold.mask(h: Hold, base: ui.InputMask) -> ui.InputMask { if h.pressed { base.with(.Move) } else { base } }
 
 /// Text by itself.
-pub fn text_mask() -> ui.InputMask { ui.InputMask.of(.Down).with(.Up).with(.Cancel).with(.Blur) }
+pub fn text_mask() -> ui.InputMask { ui.InputMask.of(.Down).with(.Up).with(.Cancel).with(.Blur).with(.Mods) }
 /// A link in it, and a button. They only listen for more to be told apart.
 pub fn text_link_mask() -> ui.InputMask { text_mask().with(.KeyUp) }
-pub fn text_button_mask() -> ui.InputMask { text_mask().with(.Mods) }
+pub fn text_button_mask() -> ui.InputMask { text_mask().with(.Key) }
 
 /// Makes the last thing drawn text that can be selected.
-pub fn on_text(mut v: ui.View<Do>, h: Hold) { v.on_input_masked(roll_mask(h.mask(text_mask()), h.rolling)) { move e => h.answer(e, .None, "") } }
+pub fn on_text(mut v: ui.View<Do>, h: Hold) { listen(mut v, roll_mask(h.mask(text_mask()), h.rolling)) { move e => h.answer(e, .None, "") } }
 
 /// Has the last field drawn do `act`, which ends the selection, when it gets the keyboard, also by a key.
-pub fn on_focus(mut v: ui.View<Do>, move act: Do) { v.on_input_masked(ui.InputMask.of(.Focus)) { move e => if e.kind is .Focus { .Send(act.clone()) } else { .Pass } } }
+pub fn on_focus(mut v: ui.View<Do>, move act: Do) { listen(mut v, ui.InputMask.of(.Focus)) { move e => if e.kind is .Focus { .Send(act.clone()) } else { .Pass } } }
 
 /// Tracks when a text input field gains or loses keyboard focus (also clearing any page selection on focus).
-/// Listening for a press keeps the middle button from the page.
+/// The mouse selects in it. Listening for a press keeps the middle button from the page.
 pub fn on_field_focus(mut v: ui.View<Do>, field: Field) {
-    v.on_input_masked(ui.InputMask.of(.Focus).with(.Blur).with(.Down)) { move e =>
+    let id = v.last_id()
+    listen(mut v, line_mask()) { move e =>
         match e.kind {
             .Focus => .Send(.FieldFocus { field, on: true })
             .Blur => .Send(.FieldFocus { field, on: false })
-            _ => .Pass
+            _ => line_answer(id, e)
         }
     }
 }
@@ -538,13 +542,13 @@ pub fn on_field_focus(mut v: ui.View<Do>, field: Field) {
 pub fn on_text_link(mut v: ui.View<Do>, h: Hold, move act: Do, url: str) {
     // For the keyboard and a screen reader. The pointer never gets this far.
     v.on_click(act.clone())
-    v.on_input_masked(h.mask(if url.is_empty() { text_button_mask() } else { text_link_mask() })) { move e => h.answer(e, .Some(act.clone()), url) }
+    listen(mut v, h.mask(if url.is_empty() { text_button_mask() } else { text_link_mask() })) { move e => h.answer(e, .Some(act.clone()), url) }
 }
 
 /// Makes the last thing drawn two texts beside each other, the second from `at` on. A drag stays in
 /// the one where it started.
 pub fn on_text_halves(mut v: ui.View<Do>, left: Hold, right: Hold, at: f32) {
-    v.on_input_masked(roll_mask(if left.pressed { left.mask(text_mask()) } else { right.mask(text_mask()) }, left.rolling)) { move e =>
+    listen(mut v, roll_mask(if left.pressed { left.mask(text_mask()) } else { right.mask(text_mask()) }, left.rolling)) { move e =>
         let is_left = if e.kind is .Down { .. } { e.x < at } else { left.on }
         if is_left { left.answer(e, .None, "") } else { right.answer(e, .None, "") }
     }

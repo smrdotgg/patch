@@ -1,0 +1,469 @@
+/// Where an issue is in its repository's workflow, and the issues around it: what it is a part of, what its parts are, and
+/// what waits for what. `thread_change.blood` has the other things to change about a thread.
+namespace patch_gui
+
+/// Something to do about the issues around the one on this page.
+@derive(Eq)
+pub enum RelateAct {
+    /// Make one that was picked what the open list is for.
+    Add { issue: patch.TicketRef }
+    Remove { kind: patch.RelationKind, issue: patch.Linked }
+    /// Write the title of a new sub-issue, create it, or leave it.
+    StartNew
+    CancelNew
+    CreateNew
+    /// Scroll to the sub-issues.
+    Show
+}
+
+// The workflow.
+
+/// Whether the person may move the issue to another status.
+pub fn App.can_move(a: App, repo: patch.RepoId, t: patch.Thread) -> bool { can_pick(t, .Status) && !t.id.is_empty() && !a.is_archived(repo) }
+
+/// The status as it will be once what was chosen has arrived.
+pub fn App.shown_status(a: App, repo: patch.RepoId, t: patch.Thread) -> Option<patch.IssueStatus> {
+    if a.changing(repo, t.number, .Status) is .Some(.Status { to }) { .Some(to.clone()) } else { t.status.clone() }
+}
+
+/// An issue has one status, so choosing it closes the list.
+pub fn App.pick_status(mut a: App, to: patch.IssueStatus) {
+    if a.picks.menu != .Status { return }
+    let .Some(at) = std.mem.replace(mut a.picks, Picks {}).at else { return }
+    a.set_menu(.None)
+    let .Some(t) = a.store.thread(at.repo, at.number) else { return }
+    if !a.can_move(at.repo, t) || t.status is .Some(s) && s.id == to.id { return }
+    // What it duplicates has to be said too.
+    if to.state == .Duplicate {
+        a.draft.find = ""
+        // Closing it as that gives it this status. Where it can't be closed, as when it is already, the list is right here.
+        if turn_of(t) != .CloseIssue || a.compose_state(at.repo, at.number) != .Open || a.compose.sending != .None || a.turning(at.repo, at.number) != .None {
+            a.form.duplicate_status = .Some(to.clone())
+            a.set_menu(.StatusDuplicate)
+            a.start_duplicate()
+            a.ask()
+            return
+        }
+        a.set_menu(.Duplicate)
+        a.start_duplicate()
+        a.chores.push(.Reveal { id: a.thread_id().child("cols").child("main").child("compose") })
+        a.ask()
+        return
+    }
+    a.change(at, .Status { to: to.clone() })
+}
+
+/// Gives the issue the status that waits for what it duplicates.
+pub fn App.pick_status_duplicate(mut a: App, issue: patch.TicketRef) {
+    if a.menu != .StatusDuplicate || !a.change_menu_visible() { return }
+    let .Some(at) = a.open_thread() else { return }
+    let .Some(to) = a.form.duplicate_status.clone() else { return }
+    a.form.duplicate_status = .None
+    a.set_menu(.None)
+    a.change(at, .Status { to, duplicate: .Some(issue.clone()) })
+}
+
+/// Asks GitHub for a status. Gives back what the issue is then, also when that isn't quite what was expected.
+pub fn run_status(repo: patch.RepoId, subject: str, to: patch.IssueStatus, duplicate: Option<patch.TicketRef>) -> patch.StatusUpdate needs { patch.GitHub } fails { patch.ApiError } {
+    let other = if duplicate is .Some(x) { patch.issue_node_id(patch.RepoId.parse(x.repo) ?? repo.clone(), x.number)? } else { "" }
+    patch.set_issue_status(subject, to, other)?
+}
+
+/// Shows what GitHub made of an issue that got another status.
+pub fn App.show_status(mut a: App, at: Place, now: patch.StatusUpdate, duplicate: Option<patch.TicketRef>) {
+    let _ = a.store.apply_thread_state(at.repo, at.number, now.state.state, now.state.can_close, now.state.can_reopen)
+    let _ = a.store.change_thread(at.repo, at.number, true) { mut t =>
+        t.status = .Some(now.status.clone())
+        t.can_set_status = now.can_set_status ?? t.can_set_status
+        if duplicate is .Some(x) { t.duplicate_of = .Some(as_linked(x)) } else if now.state.state != .Duplicate { t.duplicate_of = .None }
+    }
+}
+
+pub fn as_linked(x: patch.TicketRef) -> patch.Linked { patch.Linked { number: x.number, title: x.title.clone(), state: x.state, is_pull: x.is_pull, repo: x.repo.clone() } }
+
+priv fn status_ink(l: Look, category: str) -> ui.Color {
+    match category {
+        "planned" => l.accent
+        "started" => l.warn
+        "completed" => l.done
+        _ => l.muted
+    }
+}
+
+/// The steps of the workflow that an issue can start in.
+pub fn open_statuses(meta: patch.IssueMeta) -> Vec<patch.IssueStatus> { [s.clone() for s in meta.statuses if s.state == .Open] }
+
+pub fn status_dot(mut v: ui.View<Do>, l: Look, s: patch.IssueStatus) needs { Pictures, Targets } {
+    v.rect("dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { bg: .Some(status_ink(l, s.category)), radius: 5.0 }) })
+}
+
+/// A status beside the state. It opens the list of them for those who may choose another.
+pub fn status_pill(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    if t.pull is .Some(_) { return }
+    let now = a.shown_status(repo, t)
+    let can = a.can_move(repo, t)
+    if now is .None && !can { return }
+    let name = if now is .Some(s) { s.name.clone() } else { "No status" }
+    let on = can && a.changing(repo, t.number, .Status) is .None
+    // A size of its own, so that the list hangs from it and moves nothing.
+    let w = std.f32.ceil(wide(mut v, name, medium(14.0))) + 44.0 + if can { 20.0 } else { 0.0 }
+    v.col("status", ui.Box { w: .Fixed(w), h: .Fixed(32.0), align: .Start }) { mut v =>
+        let st = v.style(ui.Style { border: .Some(l.border), border_w: 1.0, radius: 16.0, bg: .Some(ui.Color.clear()), hover_bg: if on { .Some(l.hover) } else { .None }, opacity: if can && !on { 0.6 } else { 1.0 } })
+        v.row("open", ui.Box { w: .Fixed(w), h: .Fixed(32.0), gap: 8.0, align: .Center, justify: .Center, style: st }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { bg: .Some(if now is .Some(s) { status_ink(l, s.category) } else { l.counter }), radius: 5.0 }) })
+            line(mut v, "n", name, medium(14.0), l.fg, .Hug)
+            if can { icon(mut v, .TriangleDown, 12.0, l.muted) }
+        }
+        if on {
+            on_act(mut v, .Pop { menu: .Status })
+            v.describe_click_label("Change status: $name")
+        } else { v.describe_label("Status: $name") }
+        if a.menu == .StatusDuplicate && a.menu_visible() {
+            // `start_duplicate` looks for its field here.
+            v.col("duplicates", ui.Box { w: .Fixed(if a.full() >= 560.0 { 340.0 } else { 260.0 }), gap: 8.0, pad: ui.Insets.all(8.0), style: menu_style(mut v, l) }) { mut v =>
+                v.row("t", ui.Box { h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => say(mut v, "Duplicate of", bold(14.0), l.fg) }
+                pick_list(a, l, "Search by title or number…", mut v) { mut v => found_issues(a, l, repo, a.duplicates(repo, t.number), .None, mut v) }
+            }
+        }
+        if !(a.menu == .Status && a.menu_visible()) { return }
+        v.col("menu", ui.Box { w: .Fixed(260.0), style: menu_style(mut v, l) }) { mut v =>
+            v.row("t", ui.Box { h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => say(mut v, "Status", bold(12.0), l.muted) }
+            rule(mut v, "r", l.border)
+            v.scroll("rows", ui.Box { pad: ui.Insets.all(6.0), max_h: 420.0 }) { mut v => status_rows(a, l, repo, t, mut v) }
+        }
+    }
+}
+
+priv fn status_rows(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let .Some(meta) = a.store.issue_meta(repo) else {
+        if a.store.error(.IssueMeta { repo: repo.clone() }) is .Some(e) { prose(mut v, "failed", "Couldn't load these. ${e.message()}", regular(12.0), l.muted) }
+        return
+    }
+    if meta.statuses.len() == 0 { v.row("none", ui.Box { pad: ui.Insets.all(8.0) }) { mut v => say(mut v, "This repository has no statuses", regular(12.0), l.muted) }; return }
+    for i in 0..meta.statuses.len() {
+        let s = meta.statuses[i]
+        let on = t.status is .Some(x) && x.id == s.id
+        pick_row(mut v, l, i, on, .PickStatus { status: s.clone() }) { mut v =>
+            status_dot(mut v, l, s)
+            line(mut v, "n", s.name, medium(13.0), l.fg, .Fill)
+            // Whoever picks one of these should know what else it does.
+            if s.state != .Open && t.state == .Open { say(mut v, "Closes issue", regular(12.0), l.muted) }
+            if s.state == .Open && t.state != .Open { say(mut v, "Reopens issue", regular(12.0), l.muted) }
+        }
+        v.describe_label(s.name)
+        v.describe_radio(on)
+    }
+}
+
+// The issues around it.
+
+/// Whether the person may say what the issue has to do with others.
+pub fn App.can_relate(a: App, repo: patch.RepoId, t: patch.Thread) -> bool { t.pull is .None && patch.can_write(t.permission) && !t.id.is_empty() && a.takes_changes(repo) }
+
+/// Where on the page it is changed what an issue is to this one.
+pub fn relation_part(kind: patch.RelationKind) -> ThreadPart { if kind == .SubIssue { .SubIssues } else { .Relations } }
+
+/// The blockers that are still open: one that is closed doesn't hold anything up.
+pub fn open_blockers(t: patch.Thread) -> Vec<patch.Linked> { [x.clone() for x in t.blocked_by if x.state == .Open] }
+
+/// How many open ones there are. Only the first are known by name.
+pub fn blocker_total(t: patch.Thread) -> u64 { std.num.max(t.blocked_by_open, open_blockers(t).len()) }
+
+priv fn sub_total(t: patch.Thread) -> u64 { if t.sub_issues_total > 0 { t.sub_issues_total } else { t.sub_issues.len() } }
+
+/// Whether the title has a line about the issues around it.
+pub fn has_relations(t: patch.Thread) -> bool { t.pull is .None && (t.parent is .Some(_) || sub_total(t) > 0 || blocker_total(t) > 0) }
+
+/// Whether the list of issues to pick from is open and drawn.
+pub fn App.relate_menu_visible(a: App) -> bool {
+    let .Relate { kind } = a.menu else { return false }
+    let .Thread { repo, number, tab: .Talk, .. } = a.page else { return false }
+    a.store.thread(repo, number) is .Some(t) && a.can_relate(repo, t) && a.changing(repo, number, relation_part(kind)) is .None
+}
+
+/// Gives the keyboard to the field that looks for them.
+pub fn App.start_relate(mut a: App, kind: patch.RelationKind) {
+    a.dup = TicketSearch {}
+    if !a.relate_menu_visible() { return }
+    let cols = a.thread_id().child("cols")
+    let at = if kind == .SubIssue { a.form.sub_issue = .None; cols.child("main").child("sub_issues").child("box") } else { cols.child("side").child("Relationships") }
+    a.focus = .At { id: at.child("add").child("list").child("find").child("q").child("f") }
+}
+
+/// Whether an issue can't be that to this one: it is this one, it is that already, or it is just the opposite, which would
+/// lead around in a circle.
+priv fn is_taken(here: patch.RepoId, t: patch.Thread, kind: patch.RelationKind, x: patch.TicketRef) -> bool {
+    let home = patch.RepoId.parse(x.repo) ?? here.clone()
+    if x.number == t.number && home.is_same(here) { return true }
+    let has: Vec<patch.Linked> = match kind {
+        .SubIssue | .Parent => t.sub_issues.clone()
+        .BlockedBy | .Blocking => { let all = t.blocked_by.clone(); for y in t.blocking { all.push(y.clone()) }; all }
+        .RelatesTo => t.related.clone()
+    }
+    if kind is .SubIssue | .Parent && t.parent is .Some(y) { has.push(y.clone()) }
+    has.any { y => y.number == x.number && y.home(here).is_same(home) }
+}
+
+/// The issues to pick from. One of another repository is there once it was typed whole and GitHub has it.
+pub fn App.relatable(a: App, repo: patch.RepoId, t: patch.Thread, kind: patch.RelationKind) -> Vec<patch.TicketRef> {
+    let all: Vec<patch.TicketRef> = if a.sought_elsewhere() is .Some((_, n)) { [x.clone() for x in a.dup.found if x.number == n && !x.is_pull] } else { a.duplicates(repo, t.number) }
+    [x.clone() for x in all if !is_taken(repo, t, kind, x)]
+}
+
+pub fn App.relate(mut a: App, act: RelateAct) {
+    let .Some(at) = a.open_thread() else { return }
+    let .Some(t) = a.store.thread(at.repo, at.number) else { return }
+    if act is .Show { a.chores.push(.Reveal { id: a.thread_id().child("cols").child("main").child("sub_issues") }); return }
+    if !a.can_relate(at.repo, t) { return }
+    match act {
+        .Add { issue } => {
+            let .Relate { kind } = a.menu else { return }
+            a.set_menu(.None)
+            if !is_taken(at.repo, t, kind, issue) { a.change(at, .Relate { kind, issue: as_linked(issue), on: true }) }
+        }
+        .Remove { kind, issue } => a.change(at, .Relate { kind, issue: issue.clone(), on: false })
+        .StartNew => {
+            a.set_menu(.None)
+            if a.form.sub_issue is .None { a.form.sub_issue = .Some("") }
+            a.change_troubles.retain { x => x.part != .SubIssues }
+            a.focus = .At { id: a.thread_id().child("cols").child("main").child("sub_issues").child("box").child("new").child("field") }
+        }
+        .CancelNew => {
+            if a.changing(at.repo, at.number, .SubIssues) is .Some(_) { return }
+            a.form.sub_issue = .None
+            a.change_troubles.retain { x => x.part != .SubIssues }
+        }
+        .CreateNew => {
+            let .Some(typed) = a.form.sub_issue.clone() else { return }
+            if !typed.trim().is_empty() { a.change(at, .NewSubIssue { title: typed.trim().clone() }) }
+        }
+        .Show => {}
+    }
+}
+
+/// Asks GitHub for what `App.change` was told. An issue that was picked from a list is known only by its number.
+pub fn run_relate(repo: patch.RepoId, subject: str, kind: patch.RelationKind, issue: patch.Linked, on: bool) needs { patch.GitHub } fails { patch.ApiError } {
+    let other = if issue.id.is_empty() { patch.issue_node_id(issue.home(repo), issue.number)? } else { issue.id.clone() }
+    patch.set_relation(subject, kind, other, on)?
+}
+
+pub fn run_new_sub_issue(repo: patch.RepoId, subject: str, title: str) needs { patch.GitHub } fails { patch.ApiError } { let _ = patch.create_sub_issue(repo, subject, title)? }
+
+priv fn is_same_issue(x: patch.Linked, y: patch.Linked, here: patch.RepoId) -> bool { x.number == y.number && x.home(here).is_same(y.home(here)) }
+
+pub fn turn_linked(mut list: Vec<patch.Linked>, issue: patch.Linked, here: patch.RepoId, on: bool) {
+    list.retain { x => !is_same_issue(x, issue, here) }
+    if on { list.push(issue.clone()) }
+}
+
+/// Shows a change before GitHub has told the rest.
+pub fn relate_in(mut t: patch.Thread, here: patch.RepoId, kind: patch.RelationKind, issue: patch.Linked, on: bool) {
+    match kind {
+        .Parent => t.parent = if on { .Some(issue.clone()) } else { .None }
+        .BlockedBy => {
+            let n = blocker_total(t)
+            turn_linked(mut t.blocked_by, issue, here, on)
+            if issue.state == .Open { n = if on { n + 1 } else if n > 0 { n - 1 } else { 0 } }
+            t.blocked_by_open = n
+        }
+        .Blocking => turn_linked(mut t.blocking, issue, here, on)
+        .RelatesTo => turn_linked(mut t.related, issue, here, on)
+        .SubIssue => {
+            let all = sub_total(t)
+            let done: u64 = if issue.state == .Open { 0 } else { 1 }
+            turn_linked(mut t.sub_issues, issue, here, on)
+            t.sub_issues_total = if on { all + 1 } else if all > 0 { all - 1 } else { 0 }
+            t.sub_issues_completed = if on { t.sub_issues_completed + done } else if t.sub_issues_completed >= done { t.sub_issues_completed - done } else { 0 }
+        }
+    }
+}
+
+// How it is drawn.
+
+/// What a title says about the issues around it.
+priv struct Relation { key: str, sign: Icon, ink: ui.Color, words: str, to: Option<Link> = .None }
+
+/// How many blockers the title names.
+priv const MOST_BLOCKERS: u64 = 3
+
+/// The line under the title: what the issue is a part of, what it waits for, and how far its own parts are.
+pub fn relations_line(l: Look, room: f32, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    if !has_relations(t) { return }
+    let items: Vec<Relation> = []
+    if t.parent is .Some(x) {
+        let (sign, ink) = ticket_sign(l, x.state, false)
+        items.push(Relation { key: "parent", sign, ink, words: "Parent ${x.name(repo)}", to: .Some(thread_link(repo, x)) })
+    }
+    let blockers = open_blockers(t)
+    for i in 0..std.num.min(blockers.len(), MOST_BLOCKERS) {
+        let x = blockers[i]
+        items.push(Relation { key: "blocker$i", sign: .NoEntry, ink: l.danger, words: "Blocked by ${x.name(repo)}", to: .Some(thread_link(repo, x)) })
+    }
+    let named = std.num.min(blockers.len(), MOST_BLOCKERS)
+    let more = blocker_total(t) - named
+    if more > 0 { items.push(Relation { key: "blockers", sign: .NoEntry, ink: l.danger, words: if named > 0 { "Blocked by $more more" } else { "Blocked by ${patch.plural(more, "issue", "issues")}" } }) }
+    let total = sub_total(t)
+    if total > 0 { items.push(Relation { key: "subs", sign: .Checklist, ink: l.muted, words: "${std.num.min(t.sub_issues_completed, total)}/$total sub-issues" }) }
+    let rows: Vec<Vec<u64>> = [[]]
+    let used: f32 = 0.0
+    for i in 0..items.len() {
+        let w = wide(mut v, items[i].words, medium(12.0)) + 46.0
+        if used + w > room && rows[rows.len() - 1].len() > 0 { rows.push([]); used = 0.0 }
+        let last = rows.len() - 1
+        rows[last].push(i)
+        used += w
+    }
+    v.col("relations", ui.Box { gap: 8.0 }) { mut v =>
+        for r in 0..rows.len() {
+            v.row_ix(r, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                for i in rows[r] {
+                    let x = items[i]
+                    let acts = x.to is .Some(_) || x.key == "subs"
+                    let st = v.style(ui.Style { border: .Some(l.border), border_w: 1.0, radius: 12.0, bg: .Some(ui.Color.clear()), hover_bg: if acts { .Some(l.hover) } else { .None } })
+                    v.row(x.key, ui.Box { w: .Hug, h: .Fixed(24.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+                        icon(mut v, x.sign, 14.0, x.ink)
+                        line(mut v, "n", x.words, medium(12.0), l.fg, .Hug)
+                    }
+                    if x.to is .Some(to) { on_link(mut v, to.clone()) } else if acts { on_act(mut v, .Relate { act: .Show }); v.describe_click_label(x.words) }
+                }
+            }
+        }
+    }
+}
+
+priv fn thread_link(repo: patch.RepoId, x: patch.Linked) -> Link { .Page { page: .Thread { repo: x.home(repo), number: x.number, tab: .Talk, hint: patch.hint_of(x.is_pull) } } }
+
+/// The sub-issues and how many are done. Those who may can add to them and take from them, also when there are none yet.
+pub fn sub_issues_card(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let total = sub_total(t)
+    let done = std.num.min(t.sub_issues_completed, total)
+    let ratio: f32 = if total > 0 { done.to_f32() / total.to_f32() } else { 0.0 }
+    let can = a.can_relate(repo, t)
+    let out = a.changing(repo, t.number, .SubIssues)
+    v.col("sub_issues", ui.Box { pad: ui.Insets { left: 56.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.col("box", ui.Box { pad: ui.Insets.all(1.0), style: loose_frame(mut v, l) }) { mut v =>
+            if total > 0 {
+                v.row("head", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle), radii: .Some(FRAME_TOP) }) }) { mut v =>
+                    icon(mut v, .Checklist, 16.0, l.muted)
+                    say(mut v, "Sub-issues", bold(14.0), l.fg)
+                    counter(mut v, l, "count", "$done / $total")
+                    v.space()
+                    v.stack("bar", ui.Box { w: .Fixed(72.0), h: .Fixed(6.0) }) { mut v =>
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: 72.0, h: 6.0 }, fill: l.counter, radius: 3.0 })
+                        if ratio > 0.0 {
+                            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: 72.0 * ratio, h: 6.0 }, fill: l.done_fill, radius: 3.0 })
+                        }
+                    }
+                }
+            }
+            for i in 0..t.sub_issues.len() {
+                let x = t.sub_issues[i]
+                rule(mut v, "r$i", l.border)
+                let leaves = out is .Some(.Relate { issue, on: false, .. }) && is_same_issue(issue, x, repo)
+                if can {
+                    v.row("row$i", ui.Box { align: .Center, pad: ui.Insets { left: 0.0, right: 8.0, top: 0.0, bottom: 0.0, specified: true }, style: v.style(ui.Style { opacity: if leaves { 0.5 } else { 1.0 } }) }) { mut v =>
+                        sub_issue_row(mut v, l, "sub$i", repo, x)
+                        round_button(mut v, l, "Remove sub-issue ${x.name(repo)}", .X, out is .None, .Plain { act: .Relate { act: .Remove { kind: .SubIssue, issue: x.clone() } } })
+                    }
+                } else { sub_issue_row(mut v, l, "sub$i", repo, x) }
+            }
+            if total > t.sub_issues.len() {
+                rule(mut v, "r-more", l.border)
+                v.row("more", ui.Box { pad: ui.Insets.xy(16.0, 8.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+                    say(mut v, "Showing ${t.sub_issues.len()} of $total sub-issues", regular(12.0), l.muted)
+                }
+            }
+            if !can { return }
+            if total > 0 { rule(mut v, "r-acts", l.border) }
+            if a.form.sub_issue is .Some(typed) { new_sub_issue(mut v, l, typed, out is .Some(_)) } else {
+                v.row("acts", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.all(8.0) }) { mut v =>
+                    act_button(mut v, l, "create", .Some(.Plus), "Create sub-issue", .Small, out is .None, .Relate { act: .StartNew })
+                    act_button(mut v, l, "existing", .None, "Add existing issue", .Small, out is .None, .Pop { menu: .Relate { kind: .SubIssue } })
+                }
+            }
+            if a.menu is .Relate { kind: .SubIssue } && a.menu_visible() { relate_list(a, l, repo, t, .SubIssue, mut v) }
+            if a.change_trouble(repo, t.number, .SubIssues) is .Some(x) { v.col("trouble-box", ui.Box { pad: ui.Insets.all(12.0) }) { mut v => side_trouble(mut v, l, x) } }
+        }
+    }
+}
+
+priv fn sub_issue_row(mut v: ui.View<Do>, l: Look, key: str, repo: patch.RepoId, x: patch.Linked) needs { Pictures, Targets } {
+    v.row(key, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 10.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.subtle) }) }) { mut v =>
+        let (sign, ink) = ticket_sign(l, x.state, x.is_pull)
+        icon(mut v, sign, 16.0, ink)
+        line(mut v, "title", x.title, medium(14.0), l.fg, .Fill)
+        say(mut v, x.name(repo), regular(12.0), l.muted)
+    }
+    on_link(mut v, thread_link(repo, x))
+}
+
+/// The title of one that is about to be created. `start_new` looks for its field here.
+priv fn new_sub_issue(mut v: ui.View<Do>, l: Look, typed: str, is_sent: bool) needs { Pictures, Targets } {
+    v.col("new", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        edit_field(mut v, l, "field", "Sub-issue title", typed, .SubIssueTitle, !is_sent)
+        v.row("end", ui.Box { gap: 8.0 }) { mut v =>
+            act_button(mut v, l, "create", .None, if is_sent { "Creating…" } else { "Create" }, .SmallPrimary, !is_sent && !typed.trim().is_empty(), .Relate { act: .CreateNew })
+            act_button(mut v, l, "cancel", .None, "Cancel", .Small, !is_sent, .Relate { act: .CancelNew })
+        }
+    }
+}
+
+/// The issues to pick from, in the page as the lists beside the conversation are.
+priv fn relate_list(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, kind: patch.RelationKind, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(l.canvas), radius: 6.0, overlay: true })
+    v.col("add", ui.Box { gap: 8.0, pad: if kind == .SubIssue { ui.Insets.all(8.0) } else { ui.Insets.all(0.0) }, style: st }) { mut v =>
+        say(mut v, match kind { .SubIssue => "Add a sub-issue", .Parent => "Parent", .BlockedBy => "Blocked by", .Blocking => "Blocking", .RelatesTo => "Relates to" }, bold(12.0), l.fg)
+        pick_list(a, l, "Title, number or owner/repo#1", mut v) { mut v => found_issues(a, l, repo, a.relatable(repo, t, kind), .Some(kind), mut v) }
+    }
+}
+
+/// What this issue has to do with others, beside the conversation.
+pub fn side_relationships_part(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let can = a.can_relate(repo, t)
+    side_part(mut v, l, "Relationships", true) { mut v =>
+        let has_any = t.parent is .Some(_) || t.duplicate_of is .Some(_) || t.blocked_by.len() > 0 || t.blocked_by_open > 0 || t.blocking.len() > 0 || t.related.len() > 0
+        if !has_any { say(mut v, "None yet", regular(12.0), l.muted) }
+        if t.parent is .Some(x) {
+            say(mut v, "Parent", regular(12.0), l.muted)
+            related_row(a, l, "par", repo, t, .Parent, x, mut v)
+        }
+        if t.duplicate_of is .Some(dup) {
+            say(mut v, "Duplicate of", regular(12.0), l.muted)
+            linked_side_row(mut v, l, "dup-${dup.repo}#${dup.number}", repo, dup)
+        }
+        if t.blocked_by.len() > 0 || t.blocked_by_open > 0 {
+            say(mut v, "Blocked by", regular(12.0), l.muted)
+            for x in t.blocked_by { related_row(a, l, "bb", repo, t, .BlockedBy, x, mut v) }
+            let more = blocker_total(t) - open_blockers(t).len()
+            if more > 0 { say(mut v, if t.blocked_by.len() > 0 { "and $more more" } else { patch.plural(more, "issue", "issues") }, regular(12.0), l.muted) }
+        }
+        if t.blocking.len() > 0 {
+            say(mut v, "Blocking", regular(12.0), l.muted)
+            for x in t.blocking { related_row(a, l, "bg", repo, t, .Blocking, x, mut v) }
+        }
+        if t.related.len() > 0 {
+            say(mut v, "Related issues", regular(12.0), l.muted)
+            for x in t.related { related_row(a, l, "rel", repo, t, .RelatesTo, x, mut v) }
+        }
+        if !can { return }
+        let on = a.changing(repo, t.number, .Relations) is .None
+        // An issue has one parent.
+        if t.parent is .None { act_button(mut v, l, "parent", .None, "Add parent", .Small, on, .Pop { menu: .Relate { kind: .Parent } }, true) }
+        act_button(mut v, l, "blocked-by", .None, "Add blocked by", .Small, on, .Pop { menu: .Relate { kind: .BlockedBy } }, true)
+        act_button(mut v, l, "blocking", .None, "Add blocking", .Small, on, .Pop { menu: .Relate { kind: .Blocking } }, true)
+        act_button(mut v, l, "relates-to", .None, "Add relates to", .Small, on, .Pop { menu: .Relate { kind: .RelatesTo } }, true)
+        if a.menu is .Relate { kind } && kind != .SubIssue && a.menu_visible() { relate_list(a, l, repo, t, kind, mut v) }
+        if a.change_trouble(repo, t.number, .Relations) is .Some(x) { side_trouble(mut v, l, x) }
+    }
+}
+
+/// One of them, and for those who may a button that takes it away.
+priv fn related_row(a: App, l: Look, prefix: str, repo: patch.RepoId, t: patch.Thread, kind: patch.RelationKind, x: patch.Linked, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let key = "$prefix-${x.repo}#${x.number}"
+    if !a.can_relate(repo, t) { linked_side_row(mut v, l, key, repo, x); return }
+    v.row("$key-row", ui.Box { h: .Fixed(24.0), gap: 4.0, align: .Center }) { mut v =>
+        linked_side_row(mut v, l, key, repo, x)
+        let what = match kind { .Parent => "parent", .BlockedBy => "blocked by", .Blocking => "blocking", .SubIssue => "sub-issue", .RelatesTo => "related issue" }
+        round_button(mut v, l, "Remove $what ${x.name(repo)}", .X, a.changing(repo, t.number, .Relations) is .None, .Plain { act: .Relate { act: .Remove { kind, issue: x.clone() } } })
+    }
+}

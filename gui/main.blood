@@ -19,7 +19,7 @@ pub fn read_flags(args: Vec<str>, kept: ThemeMode, scale: Scale = Scale.default(
             "--dark" => f.theme = .Dark
             "--zoom" => { f.scale = Scale.parse(next); i += 1 }
             "--split" => f.split = true
-            "--menu" => { f.menu = if next == "clone" { .Clone } else if next == "app" { .App } else if next == "theme" { .Theme } else if next == "shortcuts" { .Shortcuts } else if next == "labels" { .Labels } else if next == "assignees" { .Assignees } else { .Refs }; i += 1 }
+            "--menu" => { f.menu = if next == "clone" { .Clone } else if next == "app" { .App } else if next == "theme" { .Theme } else if next == "network" { .Network } else if next == "shortcuts" { .Shortcuts } else if next == "labels" { .Labels } else if next == "assignees" { .Assignees } else { .Refs }; i += 1 }
             "--shot" => { f.shot = next; i += 1 }
             "--down" => { f.down = (std.num.parse_u64(next) ?? 0).to_f32(); i += 1 }
             "--flip" => { f.flips.push(next); i += 1 }
@@ -156,17 +156,33 @@ pub fn main() -> u8 {
         let auth = patch.AuthOverride.new()
         defer patch.AuthOverride.release(move auth)
         let access = open_access(gh, env, auth)
-        provide { patch.GitHub.CliWithOverride(gh.clone(), auth, env.clone()) } { run(flags, icons, gh, env, access, auth) }
+        let net = patch.NetworkDebug.new()
+        defer patch.NetworkDebug.release(move net)
+        run(flags, icons, gh, env, access, auth, net)
     }
 }
 
 priv fn now() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
+/// Loads what is asked for in `jobs`, signed in as the account that each of them is for.
+priv fn load_answers(gh: str, env: Vec<(str, str)>, auth: patch.AuthOverride, net: patch.NetworkDebug, cache_dir: str, jobs: std.sync.Channel<(patch.Query, u64)>, landed: std.sync.Channel<patch.Landed>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let own = patch.AuthOverride.new()
+    defer patch.AuthOverride.release(move own)
+    provide { patch.GitHub.CliWithOverride(gh.clone(), own, env.clone()) } { patch.work_cached_debug(cache_dir, net, auth, own, jobs, landed) { => {} } }
+}
+
+/// The same for pictures.
+priv fn load_pictures(gh: str, env: Vec<(str, str)>, auth: patch.AuthOverride, net: patch.NetworkDebug, avatars: str, animate: bool, wanted: std.sync.Channel<Order>, art: std.sync.Channel<Art>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let own = patch.AuthOverride.new()
+    defer patch.AuthOverride.release(move own)
+    provide { patch.GitHub.CliWithOverride(gh.clone(), own, env.clone()) } { paint_worker_debug(avatars, animate, net, auth, own, wanted, art) }
+}
+
 /// How often the window sweeps unused cached entries while any exist.
 priv const GC_SWEEP_EVERY_S: i64 = 15
 
-priv fn run(flags: Flags, icons: str, gh: str, env: Vec<(str, str)>, access: Access, auth: patch.AuthOverride) -> u8 needs { std.os.Libc, patch.GitHub, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+priv fn run(flags: Flags, icons: str, gh: str, env: Vec<(str, str)>, access: Access, auth: patch.AuthOverride, net: patch.NetworkDebug) -> u8 needs { std.os.Libc, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
     let jobs = std.sync.Channel.new<(patch.Query, u64)>(0)
     defer std.sync.Channel.release(move jobs)
     let landed = std.sync.Channel.new<patch.Landed>(0)
@@ -210,20 +226,20 @@ priv fn run(flags: Flags, icons: str, gh: str, env: Vec<(str, str)>, access: Acc
     if !cache_dir.is_empty() { let _ = try patch.ensure_private_cache_dir(cache_dir) }
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..WORKERS { let t = fork { patch.work_cached(cache_dir.clone(), jobs, landed) { => {} } }; tasks.push_linear(move t) }
-        for _ in 0..PAINTERS { let t = fork { paint_worker(avatars, flags.shot.is_empty(), wanted, art) }; tasks.push_linear(move t) }
-        for _ in 0..RUNNERS { let t = fork { run_errands(gh.clone(), env.clone(), auth, errands, reports) }; tasks.push_linear(move t) }
+        for _ in 0..WORKERS { let t = fork { load_answers(gh, env, auth, net, cache_dir, jobs, landed) }; tasks.push_linear(move t) }
+        for _ in 0..PAINTERS { let t = fork { load_pictures(gh, env, auth, net, avatars, flags.shot.is_empty(), wanted, art) }; tasks.push_linear(move t) }
+        for _ in 0..RUNNERS { let t = fork { run_errands(gh.clone(), env.clone(), auth, net, errands, reports) }; tasks.push_linear(move t) }
         let t = fork { auth_worker(gh.clone(), env.clone(), auth_req, auth_res) }
         tasks.push_linear(move t)
         if flags.shot.is_empty() {
-            for _ in 0..PREFETCH_WORKERS { let t = fork { patch.work_cached(cache_dir.clone(), ahead, landed) { => {} } }; tasks.push_linear(move t) }
+            for _ in 0..PREFETCH_WORKERS { let t = fork { load_answers(gh, env, auth, net, cache_dir, ahead, landed) }; tasks.push_linear(move t) }
             let t = fork { patch.keep_updated(site, bucket, ask_update, news) }
             tasks.push_linear(move t)
             let auto = flags.theme == .Auto
             let t = fork { provide { SystemTheme.Tools(config.clone()) } { watch_theme(system, auto, THEME_EVERY_S.to_u64() * 1_000_000_000, watch_themes, themes) } }
             tasks.push_linear(move t)
         }
-        status = window(flags.clone(), system ?? DARK_BY_DEFAULT, icons, kept_prefetch(), cache_dir, jobs, landed, ahead, links, wishes, wanted, art, ask_update, news, errands, reports, themes, watch_themes, access, auth, auth_req, auth_res)
+        status = window(flags.clone(), system ?? DARK_BY_DEFAULT, icons, kept_prefetch(), cache_dir, jobs, landed, ahead, links, wishes, wanted, art, ask_update, news, errands, reports, themes, watch_themes, access, auth, net, auth_req, auth_res)
         // A cancelled task still waits for its `gh`, and nobody is waiting for the answer.
         std.os.exit(status)
         jobs.close()
@@ -259,7 +275,7 @@ pub fn window_spec(macos: bool, w: f32, h: f32, dark: bool, scale: Scale) -> ui.
 /// Lazily hydrates any active queries queued for disk loading, looping so Wave-2 queries
 /// discovered from hydrated Wave-1 answers also hydrate immediately before Frame 1 / navigation.
 priv fn hydrate_disk(mut a: App, disk: patch.DiskCache) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    if disk.dir.is_empty() { return false }
+    if disk.dir.is_empty() || a.cache_disabled { return false }
     let wall_ms = patch.wall_now_ms()
     let any = false
     for _ in 0..4 {
@@ -280,6 +296,8 @@ priv fn hydrate_disk(mut a: App, disk: patch.DiskCache) -> bool needs { std.sys.
             a.laid.clear()
             a.rows.clear()
             a.mark_layout_dirty()
+            a.begin_draft()
+            a.unfold_changed()
             let _ = a.apply_resolved_ref()
             a.ask()
             a.try_reveal_target()
@@ -293,7 +311,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     ahead: std.sync.Channel<(patch.Query, u64)>, links: std.sync.Channel<Targets.Note>, wishes: std.sync.Channel<str>,
     wanted: std.sync.Channel<Order>, art: std.sync.Channel<Art>, ask_update: std.sync.Channel<()>, news: std.sync.Channel<patch.UpdateStatus>,
     errands: std.sync.Channel<Errand>, reports: std.sync.Channel<Report>, themes: std.sync.Channel<bool>, watch_themes: std.sync.Channel<bool>,
-    access: Access, auth: patch.AuthOverride, auth_req: std.sync.Channel<AuthReq>, auth_res: std.sync.Channel<AuthRes>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    access: Access, auth: patch.AuthOverride, net: patch.NetworkDebug, auth_req: std.sync.Channel<AuthReq>, auth_res: std.sync.Channel<AuthRes>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
     // A picture of a page asks for that page and nothing else, without touching the persistent cache.
     let ahead_of_time = flags.shot.is_empty()
     let notif_dir = if ahead_of_time { patch.notif_state_dir() ?? "" } else { "" }
@@ -318,7 +336,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     a.h = flags.h
     a.split = flags.split
     if flags.menu != .None { a.act(.Pop { menu: flags.menu }) }
-    for f in flags.flips { let _ = a.open.insert(f.clone()) }
+    for f in flags.flips { a.act(.Flip { key: f.clone() }) }
     // Hydrate Frame 1 from disk immediately and dispatch initial SWR/miss network jobs up front.
     sync_disk(mut a, mut disk, account)
     let _ = hydrate_disk(mut a, disk)
@@ -337,7 +355,8 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     let anims = Anims.new()
     let restoring = ScrollRestore {}
     let scrolling = false
-    let visit = a.visit
+    // The page of the last turn.
+    let last_visit = a.visit
     let named = false
     let painting: u64 = 0
     let quiet: u64 = 0
@@ -346,6 +365,8 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     let zoom = Zoom.new()
     // When to ask for what is typed after a `#`.
     let search_ns: Option<u64> = .None
+    // When the button that says it copied stops that.
+    let copied_ns: Option<u64> = .None
     if !a.scale.is_default() {
         // Opened ahead of the first frame, so that already that one is zoomed.
         r.sh.window_with(ui.app.MAIN, FIRST_TITLE, window_spec(std.os.macos(), flags.w, flags.h, a.dark, zoom.applied))
@@ -376,8 +397,10 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 if s.theme_mode == .Auto && flags.shot.is_empty() { sh.every("theme", std.time.seconds(THEME_EVERY_S), .Tick) }
                 if anims.wake_ns is .Some(at) { sh.at("anim", at, .Tick) }
                 if scrolling { sh.every("scroll", std.time.millis(16), .Tick) }
+                if s.line.rolls { sh.every("line", std.time.millis(16), .Tick) }
                 if s.roll.moves { sh.every("roll", std.time.millis(16), .Tick) }
                 if search_ns is .Some(at) { sh.at("search", at, .Tick) }
+                if copied_ns is .Some(at) { sh.at("copied", at, .Tick) }
                 if s.is_live() { sh.every("live", std.time.seconds(5), .Poll) }
             },
             { _, s, mut v =>
@@ -395,6 +418,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         a.now_ms = now_ms()
         let changed = !named
         named = true
+        if a.expire_copied() { changed = true }
         // Before anything is measured below.
         zoom.watch(mut r, a.now_ms)
         if zoom.apply(mut r, mut a, mut ruler) { changed = true; caret = .None }
@@ -414,7 +438,15 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 a.auth_pinned = login.clone()
                 keep_account(login)
                 painting -= drop_queued(mut a, jobs, ahead, links, wishes, wanted, errands)
-                change_account(mut r, mut a, mut disk, mut asked, mut anims, mut account, notif_dir, auth, .Some(tok), login, .None)
+                if same_login(login, account) {
+                    // Same account with another token (e.g. after `gh auth refresh -s project`): keep unsent comments, drafts, and project forms.
+                    disk.clear_account()
+                    let _ = disk.set_account(login)
+                    a.reset_for_token_refresh(mut asked)
+                    auth.set_for(.Some(tok), a.store.account_gen)
+                } else {
+                    change_account(mut r, mut a, mut disk, mut asked, mut anims, mut account, notif_dir, auth, .Some(tok), login, .None)
+                }
             }
         }
         while move (landed.try_recv()) is .Ok(x) {
@@ -447,10 +479,14 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                     }
                 }
             }
-            if !a.store.is_prefetching(x.key) { changed = true }
-            a.land(move x)
+            if a.take_landed(move x) { changed = true }
         }
-        while move (reports.try_recv()) is .Ok(x) { a.report(move x); changed = true }
+        while move (reports.try_recv()) is .Ok(x) {
+            // What no worker has started on goes to the new name too: see `App.move_creates`.
+            if x.outcome is .SettingChanged { change: .Rename { .. }, result: .Ok(_), .. } { a.recall(errands) }
+            a.report(move x)
+            changed = true
+        }
         let before_tick = a.store.flying
         a.store.tick(a.now_ms)
         if a.store.flying != before_tick { changed = true }
@@ -459,24 +495,27 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         if hydrate_disk(mut a, disk) { changed = true }
         sync_disk(mut a, mut disk, account)
         disk.flush()
-        while move (wishes.try_recv()) is .Ok(url) {
-            if asked.contains(url) { continue }
-            let .Some(order) = a.order(url) else { continue }
-            if asked.insert(url) { let _ = wanted.try_send(move order); painting += 1 }
-        }
-        // Drop pictures from earlier pages once more than `PICTURES` are loaded (the window holds up to 1,024).
-        if a.visit != visit && painting == 0 && a.pictures.len() > PICTURES {
-            visit = a.visit
+        // Another page lets go of the pictures of those before it once there are many (the window holds up to 1,024), or
+        // with the cache disabled always. Never later, as then they would be those that somebody is looking at.
+        let moved = a.visit != last_visit
+        last_visit = a.visit
+        if moved && (a.cache_disabled || a.pictures.len() > PICTURES) {
+            painting -= drop_orders(wanted)
             drop_pictures(mut r, mut a, mut asked, mut anims)
             changed = true
         }
+        while move (wishes.try_recv()) is .Ok(url) {
+            let .Some(order) = a.want(mut asked, url) else { continue }
+            let _ = wanted.try_send(move order)
+            painting += 1
+        }
         // Before new pictures come, as those may take the room of what isn't on the page.
         look(mut r, mut anims)
+        if hear(mut r, mut a) { changed = true }
         let _ = r.with_window(ui.app.MAIN) { mut w =>
             while move (art.try_recv()) is .Ok(x) {
                 painting -= 1
-                // Asked for as another account, which may see more pictures than this one, or fewer.
-                if x.gen != a.store.account_gen { continue }
+                if !a.takes(asked, x) { continue }
                 hang(mut w, mut a, mut asked, mut anims, move x, ruler.scripts)
                 changed = true
             }
@@ -494,6 +533,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                     if a.paste(target, seq, move text) { changed = true }
                 }
                 .Browse { url } => patch.browse(url)
+                .BrowseSigned { url, gen } => if a.may_open(gen) { patch.browse(url) }
                 .KeepTheme { mode } => {
                     theme_sync_until_ms = if mode == .Auto { a.now_ms + 1_500 } else { 0 }
                     while watch_themes.try_recv() is .Ok(_) {}
@@ -501,6 +541,12 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                     keep(theme_file(), mode.name())
                 }
                 .KeepPrefetch { mode } => keep(prefetch_file(), mode.name())
+                .SyncNetworkDebug { cache_disabled, throttle } => { net.set_cache_disabled(cache_disabled); net.set_throttle(throttle) }
+                .DropPictures => {
+                    painting -= drop_orders(wanted)
+                    drop_pictures(mut r, mut a, mut asked, mut anims)
+                    changed = true
+                }
                 // Not when the window couldn't, or was asked for yet another.
                 .KeepScale { scale } => if scale == a.scale { keep(scale_file(), "${scale.pct}") }
                 .KeepShortcuts { shortcuts } => keep_shortcuts(settings_dir(), shortcuts, std.os.macos())
@@ -509,7 +555,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 .Restart => if going {
                     if patch.relaunch(a.page.url()) { going = false } else { a.restart_failed = true; changed = true }
                 }
-                .AskAgain { url } => { let _ = asked.remove(url); changed = true }
+                .AskAgain { url } => { let _ = asked.remove(patch.picture_key(url)); changed = true }
                 // Done already.
                 .Top { .. } | .RestoreScroll { .. } | .Reveal { .. } | .RevealSpan { .. } | .Hold { .. } => {}
                 .RefreshAuth => {
@@ -548,7 +594,8 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
             a.inbox.ledger.save(notif_dir, account)
         }
         let _ = a.search_tickets()
-        search_ns = if a.ticket_search_due() is .Some(at) { .Some(ui.WindowHost.now_ns() + (std.u64.saturating_sub(at, a.now_ms) + 1) * 1_000_000) } else { .None }
+        search_ns = wake_ns(a.search_due(), a.now_ms)
+        copied_ns = wake_ns(a.copied_due(), a.now_ms)
         // After the chores: one of them may have found another account, which these would be sent as.
         for e in move a.take_errands() { let _ = errands.try_send(move e) }
         let gen = a.store.account_gen
@@ -571,9 +618,9 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         }
         // Nothing moves in a window that somebody works beside.
         if anims.play(mut r, now_ms(), a.window_focused, changed) { changed = true }
-        if changed || restoring.active || a.chores.len() > 0 {
+        if changed || restoring.needs_wake() || a.chores.len() > 0 {
             r.invalidate(ui.app.MAIN)
-            if restoring.active || a.chores.len() > 0 || (changed && (!a.pending_file_jump.is_empty() || a.reveal_pin is .Some(_))) { r.wake_now() }
+            if restoring.needs_wake() || a.chores.len() > 0 || (changed && (!a.pending_file_jump.is_empty() || a.reveal_pin is .Some(_))) { r.wake_now() }
         }
         if !flags.shot.is_empty() {
             quiet = if changed || scrolling || a.chores.len() > 0 || a.store.flying > 0 || a.store.next_retry_ms() is .Some(_) || a.running > 0 || painting > 0 || !a.auth_switching.is_empty() { 0 } else { quiet + 1 }
@@ -588,6 +635,12 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     }
     disk.flush()
     if r.has_open_error(ui.app.MAIN) { 2 } else { 0 }
+}
+
+/// When the window has to wake up for what is due at `due`, by its own clock. A little late, as what comes early wouldn't be due yet.
+pub fn wake_ns(due: Option<u64>, now_ms: u64) -> Option<u64> needs { ui.WindowHost } {
+    let .Some(at) = due else { return .None }
+    .Some(ui.WindowHost.now_ns() + (std.u64.saturating_sub(at, now_ms) + 1) * 1_000_000)
 }
 
 /// Goes over to another account, in the window and on disk. `token` is what it signs in with, or nothing
@@ -610,24 +663,28 @@ priv fn change_account(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut di
 
 /// Shows a picture that has arrived.
 pub fn hang(mut w: ui.Window, mut a: App, mut asked: Set<str>, mut anims: Anims, move x: Art, scripts: Scripts) needs { ui.WindowHost } {
+    let key = patch.picture_key(x.url)
     let Art { url, w: aw, h: ah, pw, ph, rgba, texts, vb_x, vb_y, vb_w, vb_h, gif, .. } = move x
     let id = if aw == 0 { ui.ImageId.none() } else { w.upload_image(rgba, pw.to_u64(), ph.to_u64()) }
     let words = texts.clone()
     measure_texts(mut texts, w, scripts)
     if !id.is_none() && move gif is .Some(g) {
         // Without its picture, the page that such a one is on asks for it again.
-        for old in anims.add(url, Anim.new(id, pw, ph, move g, a.now_ms)) {
+        for old in anims.add(key, Anim.new(id, pw, ph, move g, a.now_ms)) {
             if a.pictures.remove(old) is .Some(p) { w.release_image(p.id) }
             let _ = asked.remove(old)
         }
     }
-    a.show(url, move Picture { id, w: aw.to_f32(), h: ah.to_f32(), texts, words, vb_x, vb_y, vb_w, vb_h })
+    let tried: Vec<str> = if !id.is_none() { [] } else if a.pictures.lookup(key) is .Some(p) { p.tried } else { [] }
+    if id.is_none() && !tried.contains(url) { tried.push(url) }
+    a.show(key, move Picture { id, w: aw.to_f32(), h: ah.to_f32(), texts, words, vb_x, vb_y, vb_w, vb_h, tried })
 }
 
 /// Lets go of all pictures, and of which ones couldn't be shown.
 pub fn drop_pictures(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut asked: Set<str>, mut anims: Anims) needs { ui.WindowHost } {
     let old = std.mem.replace(mut a.pictures, Map.new())
     let _ = r.with_window(ui.app.MAIN) { mut w => old.for_each { _, p => if !p.id.is_none() { w.release_image(p.id) } } }
+    a.pic_gen += 1
     // Their numbers go to other pictures, which no frame may replace.
     anims.clear()
     asked.clear()
@@ -643,9 +700,14 @@ priv fn drop_queued(mut a: App, jobs: std.sync.Channel<(patch.Query, u64)>, ahea
     while move (links.try_recv()) is .Ok(_) {}
     while move (wishes.try_recv()) is .Ok(_) {}
     a.recall(errands)
-    let pictures: u64 = 0
-    while move (wanted.try_recv()) is .Ok(_) { pictures += 1 }
-    pictures
+    drop_orders(wanted)
+}
+
+/// Takes back the pictures that no painter has started on, and returns how many those were.
+priv fn drop_orders(wanted: std.sync.Channel<Order>) -> u64 {
+    let n: u64 = 0
+    while move (wanted.try_recv()) is .Ok(_) { n += 1 }
+    n
 }
 
 /// The scrolling part of the window, on the page that is shown.
@@ -665,6 +727,8 @@ pub fn pane_drawn(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64) -> bool {
 /// Bounded retry controller for restoring saved scroll offsets after a navigated pane finishes laying out.
 pub struct ScrollRestore {
     pub active: bool = false
+    /// Waiting passively for in-flight queries to grow the page enough to reach `offset`.
+    pub waiting: bool = false
     pub visit: u64 = 0
     pub offset: f32 = 0.0
     pub tries: u8 = 0
@@ -673,6 +737,7 @@ pub struct ScrollRestore {
 pub fn ScrollRestore.arm(mut sr: ScrollRestore, visit: u64, offset: f32) {
     if offset <= 0.0 { sr.cancel(); return }
     sr.active = true
+    sr.waiting = false
     sr.visit = visit
     sr.offset = offset
     sr.tries = 8
@@ -680,14 +745,19 @@ pub fn ScrollRestore.arm(mut sr: ScrollRestore, visit: u64, offset: f32) {
 
 pub fn ScrollRestore.cancel(mut sr: ScrollRestore) {
     sr.active = false
+    sr.waiting = false
     sr.tries = 0
 }
 
+/// Whether the main loop should wake immediately for another layout/measure pass.
+pub fn ScrollRestore.needs_wake(sr: ScrollRestore) -> bool { sr.active && !sr.waiting }
+
 /// Attempts to apply a pending scroll restoration once the recreated pane has measured scrollable
-/// height, retrying for a bounded number of frames so short/empty lists never spin forever.
+/// height, waiting passively while queries are in flight and retrying for a bounded number of
+/// frames afterward so short/empty lists never spin forever.
 pub fn ScrollRestore.step(mut sr: ScrollRestore, mut r: ui.app.Runner<ui.app.Main, Do>, a: App) -> bool {
     if !sr.active { return false }
-    if sr.visit != a.visit || sr.offset <= 0.0 {
+    if sr.visit != a.visit || sr.offset <= 0.0 || a.user_scrolled.get() {
         sr.cancel()
         return false
     }
@@ -701,6 +771,7 @@ pub fn ScrollRestore.step(mut sr: ScrollRestore, mut r: ui.app.Runner<ui.app.Mai
         r.restore_slot(ix, move lw)
     }
     let .Some((most, cur)) = ready else {
+        sr.waiting = false
         if sr.tries == 0 { sr.cancel(); return false }
         sr.tries -= 1
         return true
@@ -711,15 +782,33 @@ pub fn ScrollRestore.step(mut sr: ScrollRestore, mut r: ui.app.Runner<ui.app.Mai
         return false
     }
     if most > 0.0 {
-        scroll_to(mut r, sr.visit, sr.offset)
-        if most + 0.5 >= sr.offset || a.store.flying == 0 || sr.tries == 0 {
+        if most + 0.5 >= sr.offset {
+            scroll_to(mut r, sr.visit, sr.offset)
             sr.cancel()
+            return true
+        }
+        if a.store.flying > 0 {
+            if !sr.waiting || std.f32.abs(cur - most) > 1.0 { scroll_to(mut r, sr.visit, sr.offset) }
+            sr.waiting = true
+            return false
+        }
+        let was_waiting = sr.waiting
+        sr.waiting = false
+        scroll_to(mut r, sr.visit, sr.offset)
+        if was_waiting {
+            if sr.tries > 2 { sr.tries = 2 }
+            if sr.tries == 0 { sr.cancel() } else { sr.tries -= 1 }
         } else {
-            sr.tries -= 1
+            sr.cancel()
         }
         return true
     }
-    if a.store.flying == 0 && sr.tries > 2 { sr.tries = 2 }
+    if a.store.flying > 0 {
+        sr.waiting = true
+        return false
+    }
+    sr.waiting = false
+    if sr.tries > 2 { sr.tries = 2 }
     if sr.tries == 0 {
         sr.cancel()
         return false
@@ -749,8 +838,9 @@ pub fn page_chores(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut change
 
 /// Like `page_chores`, while also coordinating deferred `RestoreScroll` retries with `restoring`.
 pub fn page_chores_restoring(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut changed: bool, mut restoring: ScrollRestore) -> Vec<Chore> needs { ui.WindowHost } {
-    let _ = a.consume_user_scroll()
+    if a.consume_user_scroll() { restoring.cancel() }
     if a.heed_press() { changed = true }
+    if pick_in_line(mut r, mut a) { changed = true }
     let stale = changed || !pane_drawn(mut r, a.visit)
     let rest: Vec<Chore> = []
     for c in move a.take_chores(stale) {
@@ -761,12 +851,12 @@ pub fn page_chores_restoring(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, 
                 if a.menu == .Shortcuts {
                     let _ = reveal(mut r, shortcuts_pane(), id, ROW_BESIDE)
                     changed = true
-                } else if reveal(mut r, pane(a.visit), id) {
+                } else if reveal(mut r, pane(a.visit), id, 0.0, a.lid()) {
                     changed = true
                 }
             }
             .RevealSpan { id, end } => {
-                if reveal_span(mut r, pane(a.visit), id, end) { changed = true }
+                if reveal_span(mut r, pane(a.visit), id, end, 0.0, a.lid()) { changed = true }
             }
             // After a scroll the window has to be drawn again before anything there can get the keyboard.
             .Hold { id } => if changed || stale { a.chores.push(.Hold { id }) } else if a.keys_at() == Option.Some(id) {
@@ -781,12 +871,12 @@ pub fn page_chores_restoring(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, 
     if !stale && a.reveal_pin is .Some(pin) {
         if pin.visit != a.visit {
             a.reveal_pin = .None
-        } else if reveal_span(mut r, pane(a.visit), pin.id, pin.end) {
+        } else if reveal_span(mut r, pane(a.visit), pin.id, pin.end, 0.0, a.lid()) {
             changed = true
         }
     }
-    // An answer took the repository away that had the keyboard. The next key may be there already.
-    if a.focus == .HomeSearch { tell(mut r, mut a, .Tick); changed = true }
+    // An answer took the repository away that had the keyboard, or brought a form. The next key may be there already.
+    if a.focus == .HomeSearch || a.focus == .Title { tell(mut r, mut a, .Tick); changed = true }
     // What waits for the window to be drawn does so for no longer than that.
     if a.chores.len() > 0 { r.wake_now() }
     rest
@@ -815,17 +905,18 @@ pub fn scroll_page(mut w: ui.Scene<Do>, visit: u64, y: f32) -> bool { scroll_sce
 
 /// Scrolls to something in the part `port` of the window, unless all of it shows already. With `beside`,
 /// as little as shows that much above and below it too. False when nothing moved.
-pub fn reveal(mut r: ui.app.Runner<ui.app.Main, Do>, port: ui.Id, id: ui.Id, beside: f32 = 0.0) -> bool {
-    reveal_span(mut r, port, id, ui.Id.none(), beside)
+pub fn reveal(mut r: ui.app.Runner<ui.app.Main, Do>, port: ui.Id, id: ui.Id, beside: f32 = 0.0, lid: f32 = 0.0) -> bool {
+    reveal_span(mut r, port, id, ui.Id.none(), beside, lid)
 }
 
 /// Scrolls to the bounding box spanning `id` through `end` (falling back to `id` alone when `end`
-/// is absent or not drawn), unless all of it shows already. False when nothing moved.
-pub fn reveal_span(mut r: ui.app.Runner<ui.app.Main, Do>, port: ui.Id, id: ui.Id, end: ui.Id, beside: f32 = 0.0) -> bool {
+/// is absent or not drawn), unless all of it shows already. `lid` is how much of the top something covers.
+/// False when nothing moved.
+pub fn reveal_span(mut r: ui.app.Runner<ui.app.Main, Do>, port: ui.Id, id: ui.Id, end: ui.Id, beside: f32 = 0.0, lid: f32 = 0.0) -> bool {
     let moved = false
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
     if move (r.take_slot(ix)) is .Some(lw) {
-        moved = reveal_span_in_box(mut lw.session.scene, port, id, end, beside)
+        moved = reveal_span_in_box(mut lw.session.scene, port, id, end, beside, lid)
         r.restore_slot(ix, move lw)
     }
     moved
@@ -845,8 +936,9 @@ priv fn reveal_in_box(mut w: ui.Scene<Do>, port: ui.Id, id: ui.Id, beside: f32) 
     reveal_span_in_box(mut w, port, id, ui.Id.none(), beside)
 }
 
-priv fn reveal_span_in_box(mut w: ui.Scene<Do>, port: ui.Id, id: ui.Id, end: ui.Id, beside: f32) -> bool {
-    let .Some(room) = w.rect_of(port) else { return false }
+priv fn reveal_span_in_box(mut w: ui.Scene<Do>, port: ui.Id, id: ui.Id, end: ui.Id, beside: f32, lid: f32 = 0.0) -> bool {
+    let .Some(port_box) = w.rect_of(port) else { return false }
+    let room = ui.Rect { y: port_box.y + lid, h: port_box.h - lid, ..port_box }
     let .Some(box) = w.rect_of(id) else { return false }
     let top = box.y
     let bottom = box.y + box.h
@@ -901,6 +993,28 @@ priv fn look(mut r: ui.app.Runner<ui.app.Main, Do>, mut anims: Anims) {
         anims.look(lw.session.scene)
         r.restore_slot(ix, move lw)
     }
+}
+
+/// Has the window hear which keys are held: see `hear_mods`.
+pub fn hear(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let changed = false
+    if move (r.take_slot(ix)) is .Some(lw) {
+        changed = hear_mods(mut lw.session.scene, mut a)
+        r.restore_slot(ix, move lw)
+    }
+    changed
+}
+
+/// Has the mouse select in the field with the keyboard: see `select_in_line`.
+priv fn pick_in_line(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let changed = false
+    if move (r.take_slot(ix)) is .Some(lw) {
+        changed = select_in_line(mut lw.session.scene, mut a)
+        r.restore_slot(ix, move lw)
+    }
+    changed
 }
 
 /// Gives the pointer the shape for what is under it.
@@ -962,6 +1076,16 @@ pub fn roll(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
     moved
 }
 
+/// Where the buttons over the files start in Files changed, from the page's top, or 0 where there are none.
+pub fn files_bar_top(w: ui.Scene<Do>, a: App) -> f32 {
+    if !a.is_on_files() { return 0.0 }
+    let .Some(all) = w.slab.v.decl.find(pane(a.visit).child("in")) else { return 0.0 }
+    for id in a.files_bar_ids() {
+        if w.slab.v.decl.find(id) is .Some(bar) { return w.slab.laid.target[bar.to_u64()].y - w.slab.laid.target[all.to_u64()].y }
+    }
+    0.0
+}
+
 /// Learns how far the page is scrolled and where its long text starts. True when it has to be
 /// drawn again for that.
 pub fn measure(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
@@ -970,9 +1094,12 @@ pub fn measure(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
     let top = a.long_top
     let flips = false
     let measured_now = false
+    let end: f32 = 0.0
     if move (r.take_slot(ix)) is .Some(lw) {
         flips = a.see_pad(mut lw.session.scene)
         if a.see_bar(lw.session.scene) { flips = true }
+        if a.see_setting(lw.session.scene) { flips = true }
+        if a.see_hang(lw.session.scene) { flips = true }
         let id = pane(a.visit)
         at = lw.session.scene.eph.scroll_at(id, lw.session.scene.now_ns).x
         let inner = id.child("in")
@@ -980,10 +1107,16 @@ pub fn measure(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
             top = lw.session.scene.slab.laid.target[long.to_u64()].y - lw.session.scene.slab.laid.target[all.to_u64()].y
             measured_now = a.drawn_gen.get() == a.layout_gen
         }
+        end = files_bar_top(lw.session.scene, a)
         r.restore_slot(ix, move lw)
     }
     let _ = a.consume_user_scroll()
+    let (was_stuck, was_pinned) = (a.is_stuck(), a.is_files_pinned())
+    // What a menu hangs from moves with the page.
+    if at != a.scrolled && a.has_hung() { flips = true }
     a.scrolled = at
+    a.files_top = end
+    if a.is_stuck() != was_stuck || a.is_files_pinned() != was_pinned { flips = true }
     if a.reveal_pin is .Some(pin) && pin.visit != a.visit {
         a.reveal_pin = .None
     }
@@ -998,6 +1131,8 @@ pub fn measure(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
         a.try_reveal_target()
         if a.chores.len() > before { moved = true }
     }
+    // Such a menu finds its place once the window has shown it, and doesn't wait for the next input to do so.
+    if moved && a.has_hung() { r.wake_now() }
     moved
 }
 
@@ -1005,7 +1140,8 @@ pub fn App.title(a: App) -> str {
     match a.page.repo() {
         .Some(repo) => "${repo.slug()} · Patch"
         .None => {
-            if a.page is .Notifications { .. } | .Broken { .. } { return "${a.page.title()} · Patch" }
+            if a.page is .Project { .. } && a.open_project() is .Some(p) { return "${p.card.title} · Patch" }
+            if a.page is .Notifications { .. } | .Project { .. } | .Broken { .. } { return "${a.page.title()} · Patch" }
             let .Profile { login, .. } = a.page else { return "Patch" }
             let .Some(p) = a.store.profile(login) else { return "$login · Patch" }
             if p.name.trim().is_empty() { "${p.login} · Patch" } else { "${p.name.trim()} (${p.login}) · Patch" }

@@ -1,0 +1,335 @@
+# Tracks issue lifecycle across the preview -> main release flow:
+# - When a PR merges into `preview`, issues referenced via closing keywords
+#   (`Fixes #N`, `Closes #N`, `Resolves #N`) receive the `in preview` label.
+# - When commits land on `main`, linked issues (from commit messages, merged
+#   PRs associated with those commits, or `in preview` issues referenced by
+#   those PRs) have `in preview` removed and are closed as completed.
+name: Issue lifecycle
+
+on:
+  pull_request_target:
+    types: [closed]
+    branches: [preview]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  mark-in-preview:
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: read
+    steps:
+      - name: Label linked issues as in preview
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            const labelName = 'in preview';
+            const repoEsc = `${owner}/${repo}`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const refPat = `(?:(?:${repoEsc})?#|https://github\\.com/${repoEsc}/issues/)(\\d+)`;
+            const clauseRe = new RegExp(
+              `\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\b\\s*:?\\s*${refPat}(?:\\s*(?:,|&|\\band\\b)\\s*${refPat})*`,
+              'gi',
+            );
+            const numRe = new RegExp(refPat, 'gi');
+
+            function extractClosingIssues(text) {
+              const found = new Set();
+              if (!text) return found;
+              for (const match of text.matchAll(clauseRe)) {
+                for (const m of match[0].matchAll(numRe)) {
+                  const n = Number(m[1]);
+                  if (Number.isInteger(n) && n > 0) found.add(n);
+                }
+              }
+              return found;
+            }
+
+            const issueNumbers = new Set();
+            for (const n of extractClosingIssues(pr.title)) issueNumbers.add(n);
+            for (const n of extractClosingIssues(pr.body)) issueNumbers.add(n);
+
+            // Also inspect commit messages in the PR in case closing keywords were only in commits.
+            const commits = await github.paginate(github.rest.pulls.listCommits, {
+              owner,
+              repo,
+              pull_number: pr.number,
+              per_page: 100,
+            });
+            for (const c of commits) {
+              for (const n of extractClosingIssues(c.commit?.message)) issueNumbers.add(n);
+            }
+
+            // Also include GitHub's own GraphQL closingIssuesReferences if populated.
+            try {
+              const gql = await github.graphql(
+                `query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                      closingIssuesReferences(first: 50) {
+                        nodes { number repository { nameWithOwner } }
+                      }
+                    }
+                  }
+                }`,
+                { owner, repo, number: pr.number },
+              );
+              const nodes = gql?.repository?.pullRequest?.closingIssuesReferences?.nodes || [];
+              for (const node of nodes) {
+                if (
+                  node?.number &&
+                  node?.repository?.nameWithOwner?.toLowerCase() === `${owner}/${repo}`.toLowerCase()
+                ) {
+                  issueNumbers.add(Number(node.number));
+                }
+              }
+            } catch (err) {
+              core.info(`GraphQL closingIssuesReferences skipped: ${err.message}`);
+            }
+
+            if (issueNumbers.size === 0) {
+              core.info(`No closing issue references found on PR #${pr.number}.`);
+              return;
+            }
+
+            // Ensure the `in preview` label exists.
+            try {
+              await github.rest.issues.getLabel({ owner, repo, name: labelName });
+            } catch (err) {
+              if (err.status === 404) {
+                await github.rest.issues.createLabel({
+                  owner,
+                  repo,
+                  name: labelName,
+                  color: '5319e7',
+                  description: 'Fixed in preview branch; will close when promoted to main',
+                });
+              } else {
+                throw err;
+              }
+            }
+
+            for (const number of [...issueNumbers].sort((a, b) => a - b)) {
+              if (number === pr.number) continue;
+              let issue;
+              try {
+                ({ data: issue } = await github.rest.issues.get({ owner, repo, issue_number: number }));
+              } catch (err) {
+                if (err.status === 404) continue;
+                throw err;
+              }
+              if (issue.pull_request || issue.state !== 'open') continue;
+              const hasLabel = (issue.labels || []).some(
+                (l) => (typeof l === 'string' ? l : l.name)?.toLowerCase() === labelName,
+              );
+              if (hasLabel) {
+                core.info(`Issue #${number} already labeled "${labelName}".`);
+                continue;
+              }
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number: number,
+                labels: [labelName],
+              });
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: number,
+                body: `Merged into \`preview\` via #${pr.number} — marked \`in preview\`. This issue will close automatically once promoted to \`main\`.`,
+              });
+              core.info(`Marked issue #${number} as "${labelName}".`);
+            }
+
+  close-on-main:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Close linked issues shipped to main
+        uses: actions/github-script@v7
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        with:
+          script: |
+            const { execFileSync } = require('node:child_process');
+            const { owner, repo } = context.repo;
+            const before = process.env.BEFORE_SHA || '';
+            const after = process.env.AFTER_SHA || '';
+            const labelName = 'in preview';
+
+            if (!/^[0-9a-f]{40}$/i.test(after) || !/^[0-9a-f]{40}$/i.test(before) || /^0+$/.test(before)) {
+              core.info('Initial push or missing SHA range; skipping.');
+              return;
+            }
+
+            const repoEsc = `${owner}/${repo}`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const refPat = `(?:(?:${repoEsc})?#|https://github\\.com/${repoEsc}/issues/)(\\d+)`;
+            const strictClauseRe = new RegExp(
+              `\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\b\\s*:?\\s*${refPat}(?:\\s*(?:,|&|\\band\\b)\\s*${refPat})*`,
+              'gi',
+            );
+            const previewClauseRe = new RegExp(
+              `\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|address(?:e[sd])?)\\b\\s*:?\\s*${refPat}(?:\\s*(?:,|&|\\band\\b)\\s*${refPat})*`,
+              'gi',
+            );
+            const numRe = new RegExp(refPat, 'gi');
+            const bareRefRe = new RegExp(`(?<![\\w/])${refPat}\\b`, 'gi');
+
+            function extractWith(re, text) {
+              const found = new Set();
+              if (!text) return found;
+              for (const match of text.matchAll(re)) {
+                for (const m of match[0].matchAll(numRe)) {
+                  const n = Number(m[1]);
+                  if (Number.isInteger(n) && n > 0) found.add(n);
+                }
+              }
+              return found;
+            }
+
+            function extractBare(text) {
+              const found = new Set();
+              if (!text) return found;
+              for (const m of text.matchAll(bareRefRe)) {
+                const n = Number(m[1]);
+                if (Number.isInteger(n) && n > 0) found.add(n);
+              }
+              return found;
+            }
+
+            const rawShas = execFileSync('git', ['rev-list', `${before}..${after}`, '--'], {
+              encoding: 'utf8',
+            }).trim();
+            const shas = rawShas ? rawShas.split('\n').filter(Boolean) : [];
+            if (shas.length === 0) {
+              core.info('No new commits in range.');
+              return;
+            }
+
+            // `strictIssues` close unconditionally (explicit Fixes/Closes/Resolves).
+            // `previewOnlyIssues` close only if the open issue already carries `in preview`
+            // (covers PRs merged to preview before `Fixes #N` was standardized).
+            const strictIssues = new Set();
+            const previewOnlyIssues = new Set();
+            const seenPrs = new Set();
+
+            for (const sha of shas) {
+              const msg = execFileSync('git', ['show', '-s', '--format=%B', sha], {
+                encoding: 'utf8',
+              });
+              for (const n of extractWith(strictClauseRe, msg)) strictIssues.add(n);
+              for (const n of extractWith(previewClauseRe, msg)) previewOnlyIssues.add(n);
+              const subject = msg.split('\n')[0] || '';
+              for (const n of extractBare(subject)) previewOnlyIssues.add(n);
+
+              let pulls = [];
+              try {
+                ({ data: pulls } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                  owner,
+                  repo,
+                  commit_sha: sha,
+                }));
+              } catch (err) {
+                core.info(`Associated PR lookup failed for ${sha}: ${err.message}`);
+              }
+
+              for (const pr of pulls) {
+                if (!pr.merged_at || seenPrs.has(pr.number)) continue;
+                seenPrs.add(pr.number);
+                for (const n of extractWith(strictClauseRe, pr.title)) strictIssues.add(n);
+                for (const n of extractWith(strictClauseRe, pr.body)) strictIssues.add(n);
+                for (const n of extractWith(previewClauseRe, pr.body)) previewOnlyIssues.add(n);
+                for (const n of extractBare(pr.title)) previewOnlyIssues.add(n);
+              }
+            }
+
+            // Also inspect GraphQL closingIssuesReferences for every associated merged PR.
+            for (const prNum of seenPrs) {
+              try {
+                const gql = await github.graphql(
+                  `query($owner: String!, $repo: String!, $number: Int!) {
+                    repository(owner: $owner, name: $repo) {
+                      pullRequest(number: $number) {
+                        closingIssuesReferences(first: 50) {
+                          nodes { number repository { nameWithOwner } }
+                        }
+                      }
+                    }
+                  }`,
+                  { owner, repo, number: prNum },
+                );
+                const nodes = gql?.repository?.pullRequest?.closingIssuesReferences?.nodes || [];
+                for (const node of nodes) {
+                  if (
+                    node?.number &&
+                    node?.repository?.nameWithOwner?.toLowerCase() === `${owner}/${repo}`.toLowerCase()
+                  ) {
+                    strictIssues.add(Number(node.number));
+                  }
+                }
+              } catch (err) {
+                core.info(`GraphQL closingIssuesReferences skipped for PR #${prNum}: ${err.message}`);
+              }
+            }
+
+            const candidates = new Set([...strictIssues, ...previewOnlyIssues]);
+            const shortSha = after.slice(0, 7);
+
+            for (const number of [...candidates].sort((a, b) => a - b)) {
+              let issue;
+              try {
+                ({ data: issue } = await github.rest.issues.get({ owner, repo, issue_number: number }));
+              } catch (err) {
+                if (err.status === 404) continue;
+                throw err;
+              }
+              if (issue.pull_request || issue.state !== 'open') continue;
+              const hasPreviewLabel = (issue.labels || []).some(
+                (l) => (typeof l === 'string' ? l : l.name)?.toLowerCase() === labelName,
+              );
+              if (!strictIssues.has(number) && !hasPreviewLabel) continue;
+
+              if (hasPreviewLabel) {
+                try {
+                  await github.rest.issues.removeLabel({
+                    owner,
+                    repo,
+                    issue_number: number,
+                    name: labelName,
+                  });
+                } catch (err) {
+                  if (err.status !== 404) throw err;
+                }
+              }
+
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: number,
+                state: 'closed',
+                state_reason: 'completed',
+              });
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: number,
+                body: `Shipped to \`main\` in \`${shortSha}\` — closing as completed.`,
+              });
+              core.info(`Closed issue #${number} as completed.`);
+            }

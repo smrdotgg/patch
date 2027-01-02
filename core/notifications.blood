@@ -128,7 +128,7 @@ pub fn fetch_notification_details(items: Vec<NotificationSubjectRef>) -> Vec<Not
         for r_i in 0..b.refs.len() {
             let r = b.refs[r_i]
             if (r.kind == .Issue || r.kind == .PullRequest) && r.number > 0 {
-                q.push("i$r_i:issueOrPullRequest(number:${r.number}){__typename ...on Issue{state stateReason comments{totalCount} participants(first:4){totalCount nodes{login avatarUrl(size:40)}}} ...on PullRequest{state isDraft totalCommentsCount comments{totalCount} participants(first:4){totalCount nodes{login avatarUrl(size:40)}}}} ")
+                q.push("i$r_i:issueOrPullRequest(number:${r.number}){__typename ...on Issue{state stateReason comments{totalCount} participants(first:4){totalCount nodes{login name avatarUrl(size:40)}}} ...on PullRequest{state isDraft totalCommentsCount comments{totalCount} participants(first:4){totalCount nodes{login name avatarUrl(size:40)}}}} ")
             }
         }
         if b.has_release {
@@ -150,7 +150,7 @@ pub fn fetch_notification_details(items: Vec<NotificationSubjectRef>) -> Vec<Not
                 let state = try_read_ticket_state(node)
                 let comments = if has(node, "totalCommentsCount") { count(node, "totalCommentsCount") } else { count(node, "comments.totalCount") }
                 let participants = each(node, "participants.nodes") { p =>
-                    Actor { login: text(p, "login"), avatar: either(text(p, "avatarUrl"), text(p, "avatar_url")) }
+                    Actor { login: text(p, "login"), avatar: either(text(p, "avatarUrl"), text(p, "avatar_url")), name: text(p, "name").trim() }
                 }
                 let participant_count = count(node, "participants.totalCount")
                 out.push(NotificationDetail {
@@ -205,30 +205,113 @@ pub struct ParsedNotificationQuery {
     pub read: Option<NotificationReadFilter> = .None
     pub reason: Option<NotificationReasonFilter> = .None
     pub repo: Option<str> = .None
+    /// Words, and the qualifiers that no other field has room for: see `NoticeTerm`.
     pub terms: Vec<str> = []
 }
 
-/// Parses GitHub notifications query syntax (`is:unread`, `is:read`, `is:saved`, `is:done`,
-/// `repo:owner/name`, `reason:participating`, `reason:mention`, `reason:assign`,
-/// `reason:review-requested`, `reason:team-mention`) plus free-text search terms.
+/// What one of the terms of a query asks for.
+priv enum NoticeTerm {
+    Text
+    /// As in `reason:state-change`, always with hyphens.
+    Reason { name: str }
+    Owner { login: str }
+    Repo { slug: str }
+    Kinds { kinds: Vec<NotificationSubjectKind> }
+    /// GitHub can filter by it, and what is known of a notification here doesn't say.
+    Unsupported
+}
+
+/// What GitHub's searches have before a colon. Anything else with a colon in it is text, as in `fix: typo`.
+priv const QUALIFIERS: [str; 14] = ["is", "reason", "repo", "org", "user", "author", "assignee", "involves", "mentions", "commenter", "team", "label", "milestone", "state"]
+
+/// The reasons in GitHub's API, with the hyphens that its searches have, and `participating`.
+priv const REASONS: [str; 17] = ["approval-requested", "assign", "author", "ci-activity", "comment", "invitation", "manual", "member-feature-requested", "mention", "participating",
+    "review-requested", "security-advisory-credit", "security-alert", "state-change", "subscribed", "team-mention", "your-activity"]
+
+/// The reason that `low` names after `reason:`, or nothing when it isn't one.
+priv fn reason_named(low: str) -> Option<str> {
+    if !low.starts_with("reason:") { return .None }
+    let name = low[7..low.len()].clone().replace("_", "-")
+    if name == "mentioned" || name == "assigned" || name == "team-mentioned" { name = name[0..name.len() - 2].clone() }
+    if REASONS.any({ r => r == name }) { .Some(name) } else { .None }
+}
+
+/// What a term asks for, and whether that is left out: `-org:acme` is everything that isn't of `acme`. Only a qualifier
+/// has such a minus. Before a word it is part of it.
+priv fn read_notice_term(term: str) -> (bool, NoticeTerm) {
+    let low = std.text.ascii_lower_str(term.trim())
+    if !low.starts_with("-") {
+        let what = read_qualifier(low)
+        // GitHub's inbox takes `is:issue` and `is:pr` for the same: each finds both. Left out, they are told apart here.
+        if what is .Kinds { kinds } && (kinds.contains(.Issue) || kinds.contains(.PullRequest)) { return (false, .Kinds { kinds: [.Issue, .PullRequest] }) }
+        return (false, what)
+    }
+    let what = read_qualifier(low[1..low.len()].clone())
+    (!(what is .Text), what)
+}
+
+priv fn read_qualifier(low: str) -> NoticeTerm {
+    if reason_named(low) is .Some(name) { return .Reason { name } }
+    if low.starts_with("org:") && low.len() > 4 { return .Owner { login: low[4..low.len()].clone() } }
+    if low.starts_with("repo:") && RepoId.parse(low[5..low.len()]) is .Some(r) { return .Repo { slug: r.slug() } }
+    match low {
+        "is:issue" => return .Kinds { kinds: [.Issue] }
+        "is:pr" | "is:pull-request" => return .Kinds { kinds: [.PullRequest] }
+        "is:issue-or-pull-request" => return .Kinds { kinds: [.Issue, .PullRequest] }
+        "is:discussion" => return .Kinds { kinds: [.Discussion] }
+        "is:release" => return .Kinds { kinds: [.Release] }
+        "is:commit" => return .Kinds { kinds: [.Commit] }
+        "is:check-suite" => return .Kinds { kinds: [.CheckSuite] }
+        _ => {}
+    }
+    let colon = low.find(":") catch { _ => return .Text }
+    let name = low[0..colon].clone()
+    if colon + 1 < low.len() && QUALIFIERS.any({ q => q == name }) { .Unsupported } else { .Text }
+}
+
+/// The terms of a query that only GitHub can filter by. Nothing matches those here.
+pub fn unsupported_notification_terms(terms: Vec<str>) -> Vec<str> { [t.clone() for t in terms if read_notice_term(t).1 is .Unsupported] }
+
+/// Whether any of the terms leaves something out, as `-org:acme` does. GitHub may ignore those, and then shows more.
+pub fn has_excluding_terms(terms: Vec<str>) -> bool {
+    terms.any { t =>
+        let (is_not, what) = read_notice_term(t)
+        is_not && !(what is .Unsupported)
+    }
+}
+
+/// The terms without those about a reason, for when another one is chosen.
+pub fn without_reason_terms(terms: Vec<str>) -> Vec<str> { [t.clone() for t in terms if !(read_notice_term(t).1 is .Reason { .. })] }
+
+/// The filter there is for a reason, if there is one.
+priv fn reason_filter(name: str) -> Option<NotificationReasonFilter> {
+    match name {
+        "participating" => .Some(.Participating)
+        "mention" => .Some(.Mentioned)
+        "assign" => .Some(.Assigned)
+        "review-requested" => .Some(.ReviewRequested)
+        "team-mention" => .Some(.TeamMentioned)
+        _ => .None
+    }
+}
+
+/// Parses GitHub notifications query syntax (`is:unread`, `is:read`, `is:saved`, `is:done`, `repo:owner/name`,
+/// `reason:mention`) plus what is left for `notification_matches_terms`: words, and other qualifiers. A reason
+/// that `NotificationReasonFilter` doesn't have, or more than one, is left there too, in place of any filter.
 pub fn parse_notification_query(raw: str) -> ParsedNotificationQuery {
     let out = ParsedNotificationQuery {}
+    let reasons: Vec<str> = []
     for tok in raw.trim().split(" ") {
         let t = tok.trim()
         if t.is_empty() { continue }
         let low = std.text.ascii_lower_str(t)
         match low {
-            "is:unread" => out.read = .Some(.Unread)
-            "is:read" => out.read = .Some(.Read)
+            "is:unread" | "-is:read" => out.read = .Some(.Unread)
+            "is:read" | "-is:unread" => out.read = .Some(.Read)
             "is:all" => out.read = .Some(.All)
             "is:inbox" => out.folder = .Some(.Inbox)
             "is:saved" => out.folder = .Some(.Saved)
             "is:done" => out.folder = .Some(.Done)
-            "reason:participating" => out.reason = .Some(.Participating)
-            "reason:mention" | "reason:mentioned" => out.reason = .Some(.Mentioned)
-            "reason:assign" | "reason:assigned" => out.reason = .Some(.Assigned)
-            "reason:review-requested" | "reason:review_requested" => out.reason = .Some(.ReviewRequested)
-            "reason:team-mention" | "reason:team_mention" | "reason:team-mentioned" => out.reason = .Some(.TeamMentioned)
             _ => {
                 if low.starts_with("repo:") {
                     if RepoId.parse(t[5..t.len()]) is .Some(r) {
@@ -236,14 +319,29 @@ pub fn parse_notification_query(raw: str) -> ParsedNotificationQuery {
                         continue
                     }
                 }
+                if reason_named(low) is .Some(name) {
+                    if !reasons.contains(name) { reasons.push(name) }
+                    continue
+                }
                 out.terms.push(t.clone())
             }
         }
     }
+    if reasons.len() == 1 && reason_filter(reasons[0]) is .Some(f) { out.reason = .Some(f) } else if reasons.len() > 0 {
+        out.reason = .Some(.All)
+        for name in reasons { out.terms.push("reason:$name") }
+    }
     out
 }
 
-/// Whether `n` matches every free-text search term (against title, repo slug, `#number`, commit SHA, or reason).
+priv fn is_for_reason(n: Notification, name: str) -> bool {
+    if reason_filter(name) is .Some(f) { return f.matches(n.reason) }
+    std.text.ascii_lower_str(n.reason.trim()) == name.replace("-", "_")
+}
+
+/// Whether `n` matches every search term: words against its title, repo slug, `#number`, commit SHA, or reason, and
+/// qualifiers against what they are about. Of several that are about the same thing, one is enough, and of those with a
+/// minus none may fit.
 pub fn notification_matches_terms(n: Notification, terms: Vec<str>) -> bool {
     if terms.len() == 0 { return true }
     let title = std.text.ascii_lower_str(n.title)
@@ -252,9 +350,25 @@ pub fn notification_matches_terms(n: Notification, terms: Vec<str>) -> bool {
     let sha = std.text.ascii_lower_str(n.subject_sha)
     let reason = std.text.ascii_lower_str(n.reason)
     let reason_label = std.text.ascii_lower_str(notification_reason_label(n.reason))
+    // By reason, owner, repository and kind: whether that was asked for, and whether any of it fits.
+    let asked = [false, false, false, false]
+    let fits = [false, false, false, false]
     for term in terms {
         let q = std.text.ascii_lower_str(term.trim())
         if q.is_empty() { continue }
+        let (is_not, what) = read_notice_term(q)
+        let qualified: Option<(u64, bool)> = match what {
+            .Reason { name } => .Some((0, is_for_reason(n, name)))
+            .Owner { login } => .Some((1, std.text.ascii_lower_str(n.repo.owner) == login))
+            .Repo { slug: want } => .Some((2, slug == want))
+            .Kinds { kinds } => .Some((3, kinds.contains(n.subject_kind)))
+            .Unsupported => return false
+            .Text => .None
+        }
+        if qualified is .Some((i, fit)) {
+            if is_not { if fit { return false } } else { asked[i] = true; fits[i] = fits[i] || fit }
+            continue
+        }
         let matched = title.contains(q)
             || slug.contains(q)
             || (!num.is_empty() && (num.contains(q) || "${n.subject_number}" == q))
@@ -263,6 +377,7 @@ pub fn notification_matches_terms(n: Notification, terms: Vec<str>) -> bool {
             || reason_label.contains(q)
         if !matched { return false }
     }
+    for i in 0..4u64 { if asked[i] && !fits[i] { return false } }
     true
 }
 

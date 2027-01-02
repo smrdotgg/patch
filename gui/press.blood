@@ -14,7 +14,10 @@ pub enum Link {
 }
 
 /// The page of a person or an organization.
-pub fn profile_page(login: str) -> patch.Page { .Profile { login: login.clone(), tab: .Overview, search: "", page: 1 } }
+pub fn profile_page(login: str) -> patch.Page { overview_page(login, false) }
+
+/// The same where it is known to be an organization's, which then shows before GitHub answers.
+pub fn overview_page(login: str, is_org: bool) -> patch.Page { .Profile { login: login.clone(), tab: .Overview, search: "", page: 1, org_hint: is_org } }
 
 /// Where a name leads: to the profile of whoever has one, and to the browser for a bot or a name that
 /// can't be an account's. A name that belongs to no account at all leads nowhere.
@@ -36,6 +39,64 @@ pub fn avatar_link(mut v: ui.View<Do>, l: Look, key: str, who: patch.Actor, size
     if to is .Web { url: "" } { return }
     on_link(mut v, move to)
     v.describe_click_label(who.login)
+}
+
+/// Room for a label on both sides of a picture.
+@derive(Copy)
+pub struct Beside { pub left: f32, pub right: f32 }
+
+/// The same with a label that says who it is while the pointer is on it or it has the keyboard, which `a.tip` then
+/// knows by `tip`. The label is above the picture, over its middle as far as there is `room` for that.
+pub fn avatar_tip_link(a: App, mut v: ui.View<Do>, l: Look, key: str, who: patch.Actor, size: f32, tip: str, room: Beside) needs { Pictures, Targets } {
+    let id = v.scope_id().child(key)
+    let shown = !v.is_probe && (v.is_hovered(id) || a.tip == tip)
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        avatar(mut v, l, "pic", who, size)
+        if shown { who_tip(mut v, l, who, size, room) }
+    }
+    let to = person_link(who)
+    let (act, page): (Do, Option<patch.Page>) = match to {
+        .Page { page, .. } => (.Go { page: page.clone() }, .Some(page.clone()))
+        .Web { url } => if url.is_empty() { return } else { (.Browse { url: url.clone() }, .None) }
+        .Both { act, .. } => (act.clone(), .None)
+    }
+    let before = v.msgs.len()
+    v.on_click(move act)
+    let url = who.url()
+    listen(mut v, tip_mask()) { move e =>
+        match e.kind {
+            .Focus => .Send(.ShowTip { key: tip.clone(), on: true })
+            .Blur => .Send(.ShowTip { key: tip.clone(), on: false })
+            _ => middle_press(e) { url.clone() }
+        }
+    }
+    v.describe_click_label(who.login)
+    if !v.is_probe && page is .Some(p) && node_of(v, before) is .Some(at) { Targets.found(at, .Page { page: p }, .Pointed) }
+}
+
+/// Who someone is: `Mona Lisa @mona`, or `@mona` alone.
+pub fn who_words(who: patch.Actor) -> str {
+    let name = who.name.trim()
+    if name.is_empty() || std.text.ascii_lower_str(name) == std.text.ascii_lower_str(who.login) { "@${who.login}" } else { "$name @${who.login}" }
+}
+
+priv const TIP_H: f32 = 18.0
+
+priv fn who_tip(mut v: ui.View<Do>, l: Look, who: patch.Actor, size: f32, room: Beside) needs { Pictures, Targets } {
+    let words = who_words(who)
+    let w = std.num.min(std.f32.ceil(wide(mut v, words, medium(12.0))) + 17.0, room.left + size + room.right)
+    // Over the middle, but for what there is no room for on a side.
+    let past = std.num.clamp((w - size) / 2.0, std.num.max(w - size - room.left, 0.0), std.num.max(room.right, 0.0))
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    // A row without height whose content ends where it does, so above it, and a column likewise for the right side.
+    v.row("up", ui.Box { w: .Fixed(size + past), h: .Fixed(0.0), align: .End, style: over }) { mut v =>
+        v.col("by", ui.Box { w: .Fixed(size + past), h: .Fixed(TIP_H + 2.0), align: .End, style: over }) { mut v =>
+            // Clicks go to what is under it.
+            let st = v.style(ui.Style { bg: .Some(l.fg), radius: 4.0, overlay: true, blocks_input: false })
+            v.row("tip", ui.Box { w: .Fixed(w), h: .Fixed(TIP_H), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v => line(mut v, "who", words, medium(12.0), l.canvas, .Fixed(w - 16.0)) }
+            v.decorative()
+        }
+    }
 }
 
 /// What a button loads ahead of time before it is clicked.
@@ -67,6 +128,40 @@ pub layer NoTargets: Targets {
     fn found(_id: ui.Id, _target: PrefetchTarget, _rule: PrefetchRule) {}
 }
 
+/// Has the last thing drawn listen for input, like `v.on_input_masked`, and also for the keys that are held with others.
+/// The toolkit only tells whatever has the keyboard about those, so everything that can have it listens through this.
+@inline
+pub fn listen(mut v: ui.View<Do>, mask: ui.InputMask, answer: (move ui.InputEvent) -> ui.Reply<Do>) {
+    v.on_input_masked(mask.with(.Mods)) { move e => if e.kind is .Mods { .Send(.HoldMods { mods: e.mods }) } else { answer(move e) } }
+}
+
+/// Whether the keyboard is on something that listens through `listen`.
+priv fn is_listening(w: ui.Scene<Do>, id: ui.Id) -> bool {
+    let .Some(node) = w.slab.v.decl.find(id) else { return false }
+    for m in w.slab.v.decl.marks {
+        if m.node == node && ui.InputMask.from_bits(m.input_mask) is .Some(mask) && mask == mask.with(.Mods) { return true }
+    }
+    false
+}
+
+/// Gives the keyboard to the window itself while nothing else on a repository's page has it: otherwise the toolkit
+/// would tell nobody which keys are held. True when what the window shows changed.
+pub fn hear_mods(mut w: ui.Scene<Do>, mut a: App) -> bool {
+    if a.page.repo() is .None { return a.hold_mods(ui.Mods {}) }
+    let at = w.eph.focus
+    if is_listening(w, at) { return false }
+    // What had it may have gone with its page. A text that is written in comes back where it was.
+    let is_gone = at.is_none() || w.slab.v.decl.find(at) is .None
+    if is_gone && a.focused_field is .None && a.focused_pad() is .None {
+        let _ = w.eph.focus_to(ui.key("root"))
+        // Nobody went there with a key, so nothing shows that it is there.
+        w.eph.pointer_focus = true
+        return false
+    }
+    // Nothing would say when they are let go.
+    a.hold_mods(ui.Mods {})
+}
+
 /// Makes the last thing drawn a button or a link.
 pub fn on_press(mut v: ui.View<Do>, move press: Press) needs { Targets } {
     match move press {
@@ -80,7 +175,7 @@ pub fn on_act(mut v: ui.View<Do>, move act: Do) {
     v.on_click(move act)
     // The middle button goes to the nearest control that listens for it, and no further. Listening
     // keeps it from a link that this button is in.
-    v.on_input_masked(ui.InputMask.of(.Down)) { move _e => .Pass }
+    listen(mut v, ui.InputMask.of(.Down)) { move _e => .Pass }
 }
 
 /// Makes the last thing drawn a button that acts as soon as it is pressed, for what may be gone before the
@@ -88,7 +183,7 @@ pub fn on_act(mut v: ui.View<Do>, move act: Do) {
 pub fn on_down(mut v: ui.View<Do>, move act: Do, move other: Do) {
     // For a screen reader, which presses without a pointer.
     v.on_click(act.clone())
-    v.on_input_masked(ui.InputMask.of(.Down)) { move e => if e.kind is .Down { button: .Left, .. } { .Send(act.clone()) } else { .Send(other.clone()) } }
+    listen(mut v, ui.InputMask.of(.Down)) { move e => if e.kind is .Down { button: .Left, .. } { .Send(act.clone()) } else { .Send(other.clone()) } }
 }
 
 /// Makes the last thing drawn a button, and tells `Targets` what it loads ahead of time if any.
@@ -173,7 +268,7 @@ priv fn node_of(v: ui.View<Do>, msg: u64) -> Option<ui.Id> {
 @inline
 pub fn on_link_fn(mut v: ui.View<Do>, move act: Do, url: () -> str) {
     v.on_click(move act)
-    v.on_input_masked(link_mask()) { move e => middle_press(e, url) }
+    listen(mut v, link_mask()) { move e => middle_press(e, url) }
 }
 
 /// What the middle button does on a link.
@@ -191,14 +286,16 @@ priv fn middle_press(e: ui.InputEvent, url: () -> str) -> ui.Reply<Do> {
     }
 }
 
-/// Has the search field on the start page say when it gets the keyboard. A press in it moves the caret or
-/// selects, so it is passed on; what is passed on can't send anything, so it is noted in `pressed_search`.
+/// Has the search field on the start page say when it gets the keyboard. The mouse selects in it as in every other
+/// one. Any button calls off what the keys chose below it, and as only the left one sends anything, a press is noted
+/// in `pressed_search`.
 pub fn on_search(a: App, mut v: ui.View<Do>) {
-    v.on_input_masked(ui.InputMask.of(.Focus).with(.Down)) { move e =>
+    let id = v.last_id()
+    listen(mut v, line_mask()) { move e =>
         match e.kind {
             .Focus => .Send(.FindRepo)
-            .Down { .. } => { a.pressed_search.set(true); .Pass }
-            _ => .Pass
+            .Down { .. } => { a.pressed_search.set(true); line_answer(id, e) }
+            _ => line_answer(id, e)
         }
     }
 }
@@ -209,7 +306,7 @@ pub fn on_repo(mut v: ui.View<Do>, repo: patch.RepoId) needs { Targets } {
     let page = patch.Page.Code { repo: repo.clone(), rev: "", path: "" }
     let before = v.msgs.len()
     v.on_click(.Go { page: page.clone() })
-    v.on_input_masked(repo_mask()) { move e =>
+    listen(mut v, repo_mask()) { move e =>
         match e.kind {
             .Focus => .Send(.HoldRepo { repo: repo.clone() })
             .Blur => .Send(.LeaveRepo { repo: repo.clone() })
@@ -236,14 +333,17 @@ priv fn repo_key(key: ui.KeyIn, mods: ui.Mods, repo: patch.RepoId) -> Option<Do>
 }
 
 /// What a link listens for. A button never waits for the release, so this also tells them apart.
-pub fn link_mask() -> ui.InputMask { ui.InputMask.of(.Down).with(.Up) }
+pub fn link_mask() -> ui.InputMask { ui.InputMask.of(.Down).with(.Up).with(.Mods) }
 
 /// The same for one of your repositories on the start page.
 pub fn repo_mask() -> ui.InputMask { link_mask().with(.Key).with(.Text).with(.Focus).with(.Blur) }
 
-/// Whether what listens for this is a link, by itself, in a text that can be selected, or in the list of
-/// your repositories.
-pub fn is_link_mask(bits: u16) -> bool { bits == link_mask().bits() || bits == text_link_mask().bits() || bits == repo_mask().bits() }
+/// The same for a picture that says who it is of.
+pub fn tip_mask() -> ui.InputMask { link_mask().with(.Focus).with(.Blur) }
+
+/// Whether what listens for this is a link, by itself, in a text that can be selected, in the list of
+/// your repositories, or with a label.
+pub fn is_link_mask(bits: u16) -> bool { bits == tip_mask().bits() || bits == link_mask().bits() || bits == text_link_mask().bits() || bits == repo_mask().bits() }
 
 /// The pointer's shape for what is under it. It is read from the window's own record of what was
 /// drawn, which the extra draws that find a click's handler leave alone.

@@ -60,6 +60,8 @@ pub struct Inbox {
     /// Remembered grouping and sort order across navigation.
     pub preferred_group: patch.NotificationGroupBy = .Date
     pub preferred_sort: patch.NotificationSort = .Newest
+    /// The page that was asked for when it is past the last one Patch can load, which shows in its place. 0 when it isn't.
+    pub lost_page: u64 = 0
     /// What went wrong the last time, and why.
     pub error: str = ""
     pub why: str = ""
@@ -152,6 +154,37 @@ pub fn App.load_more_notifications(mut a: App) {
     if a.inbox.extra_pages >= max_extra { return }
     a.inbox.extra_pages = std.num.min(a.inbox.extra_pages + patch.MAX_NOTIFICATION_PAGES, max_extra)
     a.ask()
+}
+
+/// The same view at another page.
+pub fn at_notif_page(p: patch.Page, n: u64) -> patch.Page {
+    let .Notifications { folder, read, reason, repo, search, group, sort, .. } = p else { return p.clone() }
+    .Notifications { folder, read, reason, repo: repo.clone(), search: search.clone(), group, sort, page: n }
+}
+
+/// Whether more of the inbox is on its way, or about to be.
+pub fn App.awaits_notifications(a: App) -> bool {
+    a.page_wants().any({ q => q is .Notifications { .. } && (a.store.is_loading(q) || a.store.look(q) is .None && a.store.error(q) is .None) })
+}
+
+/// Sees to it that the page of the inbox is one that shows. As much is asked for as it takes, and when there is no such
+/// page after all, this becomes the last one, so that its address is that of what shows.
+pub fn App.settle_notif_page(mut a: App) {
+    let .Notifications { page, .. } = a.page else { return }
+    if page <= 1 { return }
+    let batch = patch.MAX_NOTIFICATION_PAGES
+    let most = patch.MAX_NOTIFICATION_PAGES_EXTENDED - batch
+    // Whole batches, as "Load more" has.
+    let takes = (page * patch.NOTIFICATIONS_PAGE_SIZE + batch * patch.NOTIFICATIONS_PER_PAGE - 1) / (batch * patch.NOTIFICATIONS_PER_PAGE) * batch
+    a.inbox.extra_pages = std.num.max(a.inbox.extra_pages, std.num.min(takes - batch, most))
+    if patch.unsupported_notification_terms(a.notif_effective().terms).len() > 0 { return }
+    let .Some(slice) = a.visible_notifications_page() else { return }
+    if page <= slice.total_pages || a.awaits_notifications() || a.store.error(a.notif_base_query()) is .Some(_) { return }
+    let is_capped = a.notif_is_capped()
+    // A filter finds fewer than there are, and nobody knows how many it takes.
+    if is_capped && a.can_load_more_notifications() { a.inbox.extra_pages = most; return }
+    a.inbox.lost_page = if is_capped { page } else { 0 }
+    a.page = at_notif_page(a.page, slice.total_pages)
 }
 
 /// Reads the deepest loaded notification answer up to `a.notif_page_limit()`, falling back to
@@ -643,6 +676,16 @@ pub fn App.try_reveal_target(mut a: App) {
             a.pending_talk_ix = .None
             let target_id = ui.key("root").child("page${a.visit}").child("in").child("thread").child("cols").child("main").child("t$k")
             a.chores.push(.Reveal { id: target_id })
+        }
+    }
+    if a.pending_merge is .Some(stack) && a.page is .Thread { repo, number, tab: .Talk, .. } && a.store.thread(repo, number) is .Some(t) {
+        a.pending_merge = .None
+        if t.pull is .Some(p) {
+            let id = a.merge_id(t.state, stack && p.stack is .Some(_))
+            a.user_scrolled.set(false)
+            // What loads above it later doesn't push it out of sight.
+            a.reveal_pin = .Some(RevealPin { visit: a.visit, id })
+            a.chores.push(.Reveal { id })
         }
     }
     if !a.pending_file_jump.is_empty() && a.page is .Thread { tab: .Files, .. } | .Commit { .. } {

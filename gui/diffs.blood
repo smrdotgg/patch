@@ -5,31 +5,38 @@ namespace patch_gui
 priv const HEAD: f32 = 44.0
 priv const GAP: f32 = 16.0
 
-/// Where the conversations on a file belong: the line each comes after, and which one it is.
-priv fn App.spots(a: App, f: patch.FileDiff) -> Vec<(u64, u64)> {
+/// Where the conversations on a file belong: how many lines are before each, and which one it is. Those on the whole file
+/// come before all of them.
+pub fn App.spots(a: App, f: patch.FileDiff) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
-    let .Thread { repo, number, .. } = a.page else { return out }
-    let .Some(answer) = a.store.look(.ReviewThreads { repo: repo.clone(), number }) else { return out }
-    let .ReviewThreads { threads, .. } = answer else { return out }
-    for i in 0..threads.len() {
-        let t = threads[i]
-        if t.is_outdated || t.path != f.path { continue }
-        for k in 0..f.rows.len() {
-            let r = f.rows[k]
-            let here = if t.is_old { r.old == t.line && r.kind != .Added } else { r.new == t.line && r.kind != .Removed }
-            if here && t.line != 0 { out.push((k, i)); break }
+    // The lines of one commit aren't those of the whole change, which the conversations are on.
+    let .Thread { repo, number, commit: "", .. } = a.page else { return out }
+    if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads, .. }) {
+        for i in 0..threads.len() {
+            let t = threads[i]
+            if t.is_outdated || t.path != f.path || a.hides_talks() { continue }
+            if t.is_file { out.push((0, i)); continue }
+            for k in 0..f.rows.len() { if is_line(f.rows[k], t.line, t.is_old) { out.push((k + 1, i)); break } }
         }
+    }
+    let note = a.notes.line.line
+    if !a.notes.line.key.is_empty() && note.path == f.path && !a.line_oid().is_empty() {
+        if note.line == 0 { out.push((0, LINE_NOTE)) }
+        for k in 0..f.rows.len() { if is_line(f.rows[k], note.line, note.is_old) { out.push((k + 1, LINE_NOTE)); break } }
     }
     if out.len() == 0 { return out }
     if a.split {
         let pairs = patch.side_by_side(f.rows)
         for i in 0..out.len() {
+            if out[i].0 == 0 { continue }
+            let row = out[i].0 - 1
             for p in 0..pairs.len() {
-                if pairs[p] is .Both { left, right } && (left == Option.Some(out[i].0) || right == Option.Some(out[i].0)) { out[i] = (p, out[i].1); break }
+                if pairs[p] is .Both { left, right } && (left == Option.Some(row) || right == Option.Some(row)) { out[i] = (p + 1, out[i].1); break }
             }
         }
     }
-    out.sort_by { x, y => x.0.cmp(y.0) }
+    // What is being written comes after the conversations on its line.
+    out.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }
     out
 }
 
@@ -45,16 +52,14 @@ pub struct ReviewThreadStats {
     pub hidden_truncated_replies: u64 = 0
 }
 
-/// Whether review thread `t` attaches to a displayed line in the currently loaded diff files.
+/// Whether review thread `t` attaches to a displayed line, or to a file as a whole, in the currently loaded diff files.
 pub fn App.is_thread_attached(a: App, t: patch.ReviewThread) -> bool {
-    if t.is_outdated || t.line == 0 { return false }
+    if t.is_outdated || t.line == 0 && !t.is_file { return false }
     let found = false
-    a.store.each_file(a.page) { f =>
+    a.each_diff_file { f =>
         if found || f.path != t.path { return }
-        for r in f.rows {
-            let here = if t.is_old { r.old == t.line && r.kind != .Added } else { r.new == t.line && r.kind != .Removed }
-            if here { found = true; break }
-        }
+        if t.is_file { found = true; return }
+        for r in f.rows { if is_line(r, t.line, t.is_old) { found = true; break } }
     }
     found
 }
@@ -115,33 +120,45 @@ priv fn App.talk_h(a: App, i: u64, t: patch.ReviewThread) -> f32 {
         h += said_h(c, a.inline_w())
         if a.is_tucked(c, "t$i/$k") { continue }
         if !c.id.is_empty() && a.edit.id == c.id {
-            h += 41.0 + a.sheet(.Edit).min_h + 42.0 + if !a.edit.error.is_empty() { 64.0 } else { 0.0 }
+            h += a.write_h(.Edit) + 40.0 + if !a.edit.error.is_empty() { 64.0 } else { 0.0 }
         } else if c.body.is_empty() {
             h += 21.0
         } else {
             h += if a.laid.get_view("t$i/$k") is .Some(d) { d.h } else { 40.0 }
         }
-        h += reactions_h(a, c, body_w)
+        h += reactions_h(a, c, body_w) + a.suggest_h(t, c, body_w)
         if !c.id.is_empty() && a.trouble.id == c.id { h += 68.0 }
         h += 12.0
     }
     if t.has_more_comments { h += 36.0 }
-    h
+    h + a.talk_end_h(i, t, .Inline, body_w)
 }
 
-priv fn App.is_shut(a: App, f: patch.FileDiff) -> bool { a.open.contains("file/${f.path}") }
+/// The same for what hangs from a line as `App.spots` says.
+pub fn App.spot_h(a: App, i: u64) -> f32 {
+    if i == LINE_NOTE { return a.line_note_h() }
+    if a.page is .Thread { repo, number, .. } && a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads, .. }) && i < threads.len() { a.talk_h(i, threads[i]) } else { 0.0 }
+}
 
-priv fn App.file_h(a: App, f: patch.FileDiff, spots: Vec<(u64, u64)>) -> f32 {
-    let h = HEAD + 2.0 + GAP
+pub fn App.is_shut(a: App, f: patch.FileDiff) -> bool {
+    let (key, starts_shut) = a.file_fold(f.path)
+    a.open.contains(key) != starts_shut
+}
+
+/// How far under the top of a file its first line is.
+pub fn App.lines_from(a: App, f: patch.FileDiff) -> f32 { HEAD + 2.0 + a.file_trouble_h(f.path) }
+
+pub fn App.file_h(a: App, f: patch.FileDiff, spots: Vec<(u64, u64)>) -> f32 {
+    let h = HEAD + 2.0 + GAP + a.file_trouble_h(f.path)
     if a.is_shut(f) { return h }
-    if f.rows.len() == 0 { return h + if f.is_large { 96.0 } else { 72.0 } }
-    let .Some(rows) = a.rows.get_view("d/${f.path}") else { return h + 200.0 }
-    h += rows.total().to_f32() * ROW
-    if spots.len() > 0 && a.page is .Thread { repo, number, .. } {
-        if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads, .. }) {
-            for s in spots { h += a.talk_h(s.1, threads[s.1]) }
-        }
+    if f.rows.len() == 0 {
+        h += if f.is_large { 96.0 } else { 72.0 }
+        for s in spots { h += a.spot_h(s.1) }
+        return h
     }
+    let .Some(rows) = a.rows.get_view("d/${f.path}") else { return h + 200.0 }
+    h += rows.total().to_f32() * a.diff_row()
+    for s in spots { h += a.spot_h(s.1) }
     h
 }
 
@@ -155,7 +172,7 @@ priv fn App.diff_cols(a: App) -> u64 {
 pub fn App.file_top(a: App, path: str) -> Option<f32> {
     let y = a.long_top
     let found = false
-    a.store.each_file(a.page) { f =>
+    a.each_shown_file { f =>
         if f.path == path { found = true }
         if !found { y += a.file_h(f, a.spots(f)) }
     }
@@ -167,7 +184,7 @@ pub fn App.file_top(a: App, path: str) -> Option<f32> {
 pub fn App.file_top_ready(a: App, path: str) -> Option<f32> {
     if !a.long_measured || a.drawn_gen.get() != a.layout_gen { return .None }
     let threads_opt: Option<Vec<patch.ReviewThread>> = .None
-    if a.page is .Thread { repo, number, tab: .Files } {
+    if a.page is .Thread { repo, number, tab: .Files, commit: "", .. } {
         let rt_q = patch.Query.ReviewThreads { repo: repo.clone(), number }
         match a.store.look(rt_q) {
             .Some(.ReviewThreads { threads, .. }) => threads_opt = .Some(threads.clone())
@@ -178,7 +195,7 @@ pub fn App.file_top_ready(a: App, path: str) -> Option<f32> {
     let y = a.long_top
     let found = false
     let ready = true
-    a.store.each_file(a.page) { f =>
+    a.each_shown_file { f =>
         if !ready || found { return }
         if !a.is_shut(f) && f.rows.len() > 0 {
             let .Some(rows) = a.rows.get_view("d/${f.path}") else { ready = false; return }
@@ -189,6 +206,7 @@ pub fn App.file_top_ready(a: App, path: str) -> Option<f32> {
         if spots.len() > 0 && threads_opt is .Some(threads) {
             for s in spots {
                 let ti = s.1
+                if ti == LINE_NOTE { continue }
                 let t = threads[ti]
                 if !a.talk_open(ti, t) { continue }
                 for k in 0..t.comments.len() {
@@ -200,12 +218,19 @@ pub fn App.file_top_ready(a: App, path: str) -> Option<f32> {
         }
         y += a.file_h(f, spots)
     }
-    if found && ready { .Some(y) } else { .None }
+    // Below the bar that covers the top by then.
+    if found && ready { .Some(if y - a.lid() > (if a.is_on_files() { a.files_from() } else { a.sticky_from() }) { y - a.lid() } else { y }) } else { .None }
 }
 
 /// All the files. It has to be the one called `long` on its page: see `App.long_id`.
 pub fn diffs(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    v.col("long", ui.Box { w: .Fixed(a.diff_w()) }) { mut v => near_files(a, l, mut v) }
+    v.col("long", ui.Box { w: .Fixed(a.diff_w()), min_h: if a.is_files_cut() { a.h } else { 0.0 } }) { mut v =>
+        if a.is_on_files() && a.file_spot().1 == 0 && !a.diff_filter.trim().is_empty() {
+            v.col("none", ui.Box { h: .Fixed(72.0), gap: 8.0, align: .Center, justify: .Center, style: frame(mut v, l) }) { mut v => say(mut v, "No files match “${a.diff_filter.trim()}”", regular(14.0), l.muted) }
+            return
+        }
+        near_files(a, l, mut v)
+    }
 }
 
 priv fn near_files(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
@@ -214,7 +239,7 @@ priv fn near_files(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Target
     let y: f32 = 0.0
     let skipped: f32 = 0.0
     let n: u64 = 0
-    a.store.each_file(a.page) { f =>
+    a.each_shown_file { f =>
         let spots = a.spots(f)
         let h = a.file_h(f, spots)
         if y + h < top || y > end { skipped += h } else {
@@ -234,53 +259,66 @@ priv fn diff_file(a: App, l: Look, f: patch.FileDiff, spots: Vec<(u64, u64)>, y0
     let box_pad = if spots.len() > 0 { ui.Insets.all(1.0) } else { ui.Insets.all(0.0) }
     v.col(f.path, ui.Box { h: .Fixed(h), pad: box_pad, style: box_st }) { mut v =>
         file_head(a, l, f, shut, spots.len() > 0, mut v)
+        file_trouble(a, l, f.path, mut v)
         if shut { return }
         rule(mut v, "r", l.border)
         if f.rows.len() == 0 {
             v.col("note", ui.Box { h: .Fixed(if f.is_large { 95.0 } else { 71.0 }), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
-                say(mut v, if f.note.is_empty() { "Nothing to show" } else { f.note }, regular(14.0), l.muted)
+                say(mut v, a.file_note(f), regular(14.0), l.muted)
                 if f.is_large {
                     let url = if !f.blob_url.is_empty() { f.blob_url.clone() } else { a.page.url() }
                     button(mut v, l, "view-gh", .Some(.LinkExternal), "View on GitHub", .None, .Small, .Link { to: .Web { url } })
                 }
             }
+            let y = y0 + a.lines_from(f) + if f.is_large { 96.0 } else { 72.0 }
+            for s in spots { spot(a, l, s.1, top, end, mut y, mut v) }
             return
         }
-        let .Some(rows) = a.rows.get_view("d/${f.path}") else { bones(mut v, l, "bones", 5); return }
+        let .Some(rows) = a.rows.get_view("d/${f.path}") else { return }
         let pairs: Vec<patch.Pair> = if a.split { patch.side_by_side(f.rows) } else { [] }
         let count = rows.tops.len() - 1
-        let y = y0 + HEAD + 2.0
+        let under = a.lines_from(f)
+        let row_h = a.diff_row()
+        let y = y0 + under
+        let can_add = !a.line_oid().is_empty()
         let start: u64 = 0
         // The conversations are between the lines, and no part of what is selected.
         let gaps: Vec<(f32, f32)> = []
         let over = false
-        if a.page is .Thread { repo, number, .. } && a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads, .. }) {
-            for s in spots { gaps.push((rows.tops[s.0 + 1].to_f32() * ROW, a.talk_h(s.1, threads[s.1]))) }
-        }
+        for s in spots { gaps.push((rows.tops[s.0].to_f32() * row_h, a.spot_h(s.1))) }
         if v.is_probe {
             let id = v.scope_id()
             over = is_over(mut v, id.child("part0"))
-            for s in spots { if is_over(mut v, id.child("part${s.0 + 1}")) { over = true } }
+            for s in spots { if is_over(mut v, id.child("part${s.0}")) { over = true } }
         }
+        let (in_from, in_to) = a.note_rows(f)
         for k in 0..=spots.len() {
-            let stop = if k < spots.len() { spots[k].0 + 1 } else { count }
+            let stop = if k < spots.len() { spots[k].0 } else { count }
             if stop > start {
                 let base = rows.tops[start].to_u64()
-                let tall = (rows.tops[stop].to_u64() - base).to_f32() * ROW
+                let tall = (rows.tops[stop].to_u64() - base).to_f32() * row_h
                 v.stack("part$start", ui.Box { h: .Fixed(tall) }) { mut v =>
                     // The first line near the window, and on until past it.
-                    let skip = (top - y) / ROW
+                    let skip = (top - y) / row_h
                     let i = if skip > 0.0 { rows.at(base + skip.to_u64()) } else { start }
                     if i < start { i = start }
+                    let first = i
                     while i < stop {
-                        let ly = (rows.tops[i].to_u64() - base).to_f32() * ROW
+                        let ly = (rows.tops[i].to_u64() - base).to_f32() * row_h
                         if y + ly > end { break }
-                        let lh = (rows.tops[i + 1] - rows.tops[i]).to_f32() * ROW
-                        if a.split { split_line(a, l, f, i, pairs[i], ly, lh, rows.cols, mut v) } else { whole_line(a, l, f.rows[i], ly, lh, rows.cols, a.diff_w() - 2.0, mut v, .Diff { path: f.path.clone(), side: .Whole }, i) }
+                        let lh = (rows.tops[i + 1] - rows.tops[i]).to_f32() * row_h
+                        if a.split { split_line(a, l, f, i, pairs[i], ly, lh, rows.cols, mut v) } else { whole_line(a, l, f.rows[i], ly, lh, rows.cols, a.diff_w() - 2.0, mut v, .Diff { path: f.path.clone(), side: .Whole }, i, row_h) }
+                        if in_to > 0 {
+                            // The lines that the comment which is being written is on.
+                            let old = a.notes.line.line.is_old
+                            let row: Option<u64> = if !a.split { .Some(i) } else if pairs[i] is .Both { left, right } { if old { left } else { right } } else { .None }
+                            if row is .Some(r) && r >= in_from && r < in_to { fill(mut v, if a.split && !old { (a.diff_w() - 2.0) / 2.0 } else { 0.0 }, ly, 3.0, lh, l.accent) }
+                        }
                         i += 1
                     }
+                    if can_add && i > first { line_adds(a, l, f, pairs, rows.tops, first, i, (rows.tops[first].to_u64() - base).to_f32() * row_h, mut v) }
                 }
-                let dy = y - y0 - HEAD - 2.0
+                let dy = y - y0 - under
                 if a.split {
                     let half = (a.diff_w() - 2.0) / 2.0
                     on_text_halves(mut v, a.hold(.Diff { path: f.path.clone(), side: .Old }, 0.0 - HALF_GUTTER, dy, over, gaps), a.hold(.Diff { path: f.path.clone(), side: .New }, 0.0 - half - HALF_GUTTER, dy, over, gaps), half)
@@ -288,19 +326,30 @@ priv fn diff_file(a: App, l: Look, f: patch.FileDiff, spots: Vec<(u64, u64)>, y0
                 y += tall
                 start = stop
             }
-            if k < spots.len() && a.page is .Thread { repo, number, .. } {
-                if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads, .. }) {
-                    let i = spots[k].1
-                    let th = a.talk_h(i, threads[i])
-                    if y + th > top && y < end {
-                        v.col("talk$i", ui.Box { h: .Fixed(th), pad: ui.Insets.all(8.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
-                            v.col("w", ui.Box { max_w: INLINE_W }) { mut v => talk(a, l, i, threads[i], mut v) }
-                        }
-                    } else { v.spacer("talk$i", .Fill, .Fixed(th)) }
-                    y += th
-                }
-            }
+            if k < spots.len() { spot(a, l, spots[k].1, top, end, mut y, mut v) }
         }
+    }
+}
+
+/// How far in the conversation on a line of a split diff starts: under the side that it is on.
+priv fn App.talk_x(a: App, is_old: bool, is_file: bool) -> f32 { if a.is_talk_halved() && !is_old && !is_file { (a.diff_w() - 2.0) / 2.0 } else { 0.0 } }
+
+/// What hangs from a line, as `App.spots` says, where that is near the window. `y` goes on past it.
+priv fn spot(a: App, l: Look, i: u64, top: f32, end: f32, mut y: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let th = a.spot_h(i)
+    let near = y + th > top && y < end
+    y += th
+    if i == LINE_NOTE {
+        let at = a.notes.line.line
+        if near { line_note(a, l, a.talk_x(at.is_old, at.line == 0), mut v) } else { v.spacer("note", .Fill, .Fixed(th)) }
+        return
+    }
+    if !near { v.spacer("talk$i", .Fill, .Fixed(th)); return }
+    let .Thread { repo, number, .. } = a.page else { return }
+    let .Some(.ReviewThreads { threads, .. }) = a.store.look(.ReviewThreads { repo: repo.clone(), number }) else { return }
+    let x = a.talk_x(threads[i].is_old, threads[i].is_file)
+    v.col("talk$i", ui.Box { h: .Fixed(th), pad: ui.Insets { left: 8.0 + x, right: 8.0, top: 8.0, bottom: 8.0, specified: true }, style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+        v.col("w", ui.Box { w: .Fixed(a.inline_w()) }) { mut v => talk(a, l, i, threads[i], mut v) }
     }
 }
 
@@ -308,6 +357,13 @@ priv fn diff_file(a: App, l: Look, f: patch.FileDiff, spots: Vec<(u64, u64)>, y0
 /// files, or base blob for deletions.
 pub fn file_view_link(a: App, f: patch.FileDiff) -> Option<Link> {
     match a.page {
+        .Thread { repo, number, commit, .. } if !commit.is_empty() => {
+            if patch.commit_range(commit) is .None { return commit_file_link(a, repo, commit, f) }
+            let .Some((_, to)) = a.store.range_ends(repo, number, commit) else { return .None }
+            let is_gone = f.status == .Removed
+            let path = if is_gone && !f.old_path.is_empty() { f.old_path.clone() } else { f.path.clone() }
+            return .Some(.Page { page: .File { repo: repo.clone(), rev: if is_gone { a.store.range_start(repo, number, commit) } else { to }, path } })
+        }
         .Thread { repo, number, .. } => {
             if a.store.thread(repo, number) is .Some(t) && t.pull is .Some(p) {
                 if f.status == .Removed {
@@ -325,18 +381,26 @@ pub fn file_view_link(a: App, f: patch.FileDiff) -> Option<Link> {
                 }
             }
         }
-        .Commit { repo, sha } => {
-            if f.status == .Removed {
-                if a.store.look(.Commit { repo: repo.clone(), sha: sha.clone() }) is .Some(.Commit { commit: c, .. }) && c.parents.len() > 0 {
-                    let path = if !f.old_path.is_empty() { f.old_path.clone() } else { f.path.clone() }
-                    return .Some(.Page { page: .File { repo: repo.clone(), rev: c.parents[0].clone(), path } })
-                }
-            } else if !sha.is_empty() {
-                return .Some(.Page { page: .File { repo: repo.clone(), rev: sha.clone(), path: f.path.clone() } })
-            }
-        }
+        .Commit { repo, sha } => return commit_file_link(a, repo, sha, f)
         _ => {}
     }
+    blob_link(f)
+}
+
+/// The same for a file of one commit.
+priv fn commit_file_link(a: App, repo: patch.RepoId, sha: str, f: patch.FileDiff) -> Option<Link> {
+    if f.status == .Removed {
+        if a.store.look(.Commit { repo: repo.clone(), sha: sha.clone() }) is .Some(.Commit { commit: c, .. }) && c.parents.len() > 0 {
+            let path = if !f.old_path.is_empty() { f.old_path.clone() } else { f.path.clone() }
+            return .Some(.Page { page: .File { repo: repo.clone(), rev: c.parents[0].clone(), path } })
+        }
+    } else if !sha.is_empty() {
+        return .Some(.Page { page: .File { repo: repo.clone(), rev: sha.clone(), path: f.path.clone() } })
+    }
+    blob_link(f)
+}
+
+priv fn blob_link(f: patch.FileDiff) -> Option<Link> {
     if !f.blob_url.is_empty() {
         if patch.Page.parse(f.blob_url) is .Some(pg) { return .Some(.Page { page: pg }) }
         return .Some(.Web { url: f.blob_url.clone() })
@@ -349,11 +413,12 @@ priv fn file_head(a: App, l: Look, f: patch.FileDiff, shut: bool, loose: bool, m
         if shut { .Some(ui.CornerRadii.new(5.0, 5.0, 5.0, 5.0)) } else { .Some(FRAME_TOP) }
     } else { .None }
     v.row("head", ui.Box { h: .Fixed(HEAD - 1.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle), radii: head_radii }) }) { mut v =>
-        round_button(mut v, l, if shut { "Show file" } else { "Hide file" }, if shut { .ChevronRight } else { .ChevronDown }, true, .Plain { act: .Flip { key: "file/${f.path}" } })
+        round_button(mut v, l, if shut { "Show file" } else { "Hide file" }, if shut { .ChevronRight } else { .ChevronDown }, true, .Plain { act: .Flip { key: a.file_fold(f.path).0 } })
         let name = if (f.status == .Renamed || f.status == .Copied) && !f.old_path.is_empty() { "${f.old_path} → ${f.path}" } else { f.path.clone() }
         // Text that hugs its box has the bottom of its underscores cut off, so this isn't `say`.
         line(mut v, "path", name, mono(12.0), l.fg, .Hug)
-        round_button(mut v, l, "Copy path", .Copy, true, .Plain { act: .Copy { text: f.path.clone() } })
+        round_button(mut v, l, "Copy path", if a.is_copied(f.path) { .Check } else { .Copy }, true, .Plain { act: .Copy { text: f.path.clone() } })
+        if !a.line_oid().is_empty() { round_button(mut v, l, "Comment on this file", .Comment, true, .Plain { act: .CommentOn { line: LineAt { path: f.path.clone() } } }) }
         v.space()
         if f.status != .Modified {
             outline_pill(mut v, "st", match f.status { .Added => "Added", .Removed => "Deleted", .Renamed => "Renamed", .Copied => "Copied", .Modified => "" }, l.muted, l.border)
@@ -361,7 +426,8 @@ priv fn file_head(a: App, l: Look, f: patch.FileDiff, shut: bool, loose: bool, m
         if file_view_link(a, f) is .Some(to) {
             button(mut v, l, "view-file", .None, "View file", .None, .Ghost, .Link { to })
         }
-        stat(l, f.additions, f.deletions, true, mut v)
+        stat(l, f.additions, f.deletions, a.diff_w() >= 480.0, mut v)
+        viewed_pill(a, l, f.path, mut v)
         v.spacer("end", .Fixed(4.0), .Hug)
     }
 }
@@ -386,9 +452,12 @@ pub fn stat(l: Look, added: u64, removed: u64, squares: bool, mut v: ui.View<Do>
 
 priv fn fill(mut v: ui.View<Do>, x: f32, y: f32, w: f32, h: f32, c: ui.Color) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: c }) }
 
-priv fn number(mut v: ui.View<Do>, l: Look, n: u64, x: f32, y: f32) needs { Pictures, Targets } {
+/// How far under the top of a row its text starts, in rows that are `row` tall.
+pub fn text_drop(row: f32) -> f32 { 2.0 + (row - ROW) / 2.0 }
+
+priv fn number(mut v: ui.View<Do>, l: Look, n: u64, x: f32, y: f32, row: f32) needs { Pictures, Targets } {
     if n == 0 { return }
-    let _ = v.paint_text("$n", ui.PaintText { at: ui.Rect { x, y: y + 2.0, w: 40.0, h: 18.0 }, color: l.muted, font: ui.Font { align: .Right, ..mono(12.0) } })
+    let _ = v.paint_text("$n", ui.PaintText { at: ui.Rect { x, y: y + text_drop(row), w: 40.0, h: 18.0 }, color: l.muted, font: ui.Font { align: .Right, ..mono(12.0) } })
 }
 
 /// The colours of a line: the line, its number, and the words that changed.
@@ -402,35 +471,35 @@ priv fn shades(l: Look, k: patch.RowKind) -> (ui.Color, ui.Color, ui.Color) {
 }
 
 /// The text of a line from `x`, with what changed in it stressed.
-priv fn line_text(a: App, l: Look, r: patch.DiffRow, x: f32, y: f32, cols: u64, area: Area, i: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn line_text(a: App, l: Look, r: patch.DiffRow, x: f32, y: f32, cols: u64, area: Area, i: u64, row: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
     if r.kind == .Hunk || r.kind == .NoNewline {
-        paint_words(mut v, r.text, ui.Rect { x, y: y + 2.0, w: cols.to_f32() * a.adv, h: 18.0 }, l.muted, mono(12.0))
+        paint_words(mut v, r.text, ui.Rect { x, y: y + text_drop(row), w: cols.to_f32() * a.adv, h: 18.0 }, l.muted, mono(12.0))
         return
     }
     if r.to > r.from {
         let (_, _, word) = shades(l, r.kind)
         for part in patch.code_spans(r.text, r.from, r.to, cols) {
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect { x: x + part.0.to_f32() * a.adv, y: y + part.1.to_f32() * ROW + 1.0, w: part.2.to_f32() * a.adv, h: ROW - 2.0 }, fill: word, radius: 3.0,
+                at: ui.Rect { x: x + part.0.to_f32() * a.adv, y: y + part.1.to_f32() * row + 1.0, w: part.2.to_f32() * a.adv, h: row - 2.0 }, fill: word, radius: 3.0,
             })
         }
     }
-    tint_selection(a, l, mut v, area, i, r.text, x, y, cols)
+    tint_selection(a, l, mut v, area, i, r.text, x, y, cols, row)
     let sign = match r.kind { .Added => "+", .Removed => "-", _ => "" }
-    if !sign.is_empty() { let _ = v.paint_text(sign, ui.PaintText { at: ui.Rect { x: x - 15.0, y: y + 2.0, w: 12.0, h: 18.0 }, color: l.fg, font: mono(12.0) }) }
-    paint_code(mut v, l, r.text, r.tones, x, y, cols, a.adv)
+    if !sign.is_empty() { let _ = v.paint_text(sign, ui.PaintText { at: ui.Rect { x: x - 15.0, y: y + text_drop(row), w: 12.0, h: 18.0 }, color: l.fg, font: mono(12.0) }) }
+    paint_code(mut v, l, r.text, r.tones, x, y, cols, a.adv, row)
 }
 
 /// A line in one column, `w` wide. It is line `i` of `area`, where it can be selected.
-pub fn whole_line(a: App, l: Look, r: patch.DiffRow, y: f32, h: f32, cols: u64, w: f32, mut v: ui.View<Do>, area: Area = .None, i: u64 = 0) needs { Pictures, Targets } {
+pub fn whole_line(a: App, l: Look, r: patch.DiffRow, y: f32, h: f32, cols: u64, w: f32, mut v: ui.View<Do>, area: Area = .None, i: u64 = 0, row: f32 = ROW) needs { Pictures, Targets } {
     let (line_, num, _) = shades(l, r.kind)
     if r.kind != .Same && r.kind != .NoNewline {
         fill(mut v, 0.0, y, 100.0, h, num)
         fill(mut v, 100.0, y, w - 100.0, h, line_)
     }
-    number(mut v, l, r.old, 0.0, y)
-    number(mut v, l, r.new, 50.0, y)
-    line_text(a, l, r, DIFF_GUTTER, y, cols, area, i, mut v)
+    number(mut v, l, r.old, 0.0, y, row)
+    number(mut v, l, r.new, 50.0, y, row)
+    line_text(a, l, r, DIFF_GUTTER, y, cols, area, i, row, mut v)
 }
 
 priv fn split_line(a: App, l: Look, f: patch.FileDiff, i: u64, p: patch.Pair, y: f32, h: f32, cols: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
@@ -444,7 +513,7 @@ priv fn split_line(a: App, l: Look, f: patch.FileDiff, i: u64, p: patch.Pair, y:
                 fill(mut v, 0.0, y, 50.0, h, num)
                 fill(mut v, 50.0, y, w - 50.0, h, line_)
             }
-            line_text(a, l, rows[row], HALF_GUTTER, y, cols * 2, .None, i, mut v)
+            line_text(a, l, rows[row], HALF_GUTTER, y, cols * 2, .None, i, a.diff_row(), mut v)
         }
         .Both { left, right } => {
             half_line(a, l, f, i, left, true, 0.0, half, y, h, cols, mut v)
@@ -462,8 +531,8 @@ priv fn half_line(a: App, l: Look, f: patch.FileDiff, line: u64, which: Option<u
         fill(mut v, x, y, 50.0, h, num)
         fill(mut v, x + 50.0, y, w - 50.0, h, line_)
     }
-    number(mut v, l, if is_old { r.old } else { r.new }, x, y)
-    line_text(a, l, r, x + HALF_GUTTER, y, cols, .Diff { path: f.path.clone(), side: if is_old { .Old } else { .New } }, line, mut v)
+    number(mut v, l, if is_old { r.old } else { r.new }, x, y, a.diff_row())
+    line_text(a, l, r, x + HALF_GUTTER, y, cols, .Diff { path: f.path.clone(), side: if is_old { .Old } else { .New } }, line, a.diff_row(), mut v)
 }
 
 /// A conversation on a line: every comment, or one row that opens it.
@@ -502,6 +571,7 @@ pub fn talk(a: App, l: Look, i: u64, t: patch.ReviewThread, mut v: ui.View<Do>) 
                 let body_st = if is_highlighted { v.style(ui.Style { bg: .Some(l.accent_tint) }) } else { ui.StyleId.none() }
                 v.col("b$k", ui.Box { gap: 12.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 12.0, specified: true }, style: body_st }) { mut v =>
                     comment_body(a, l, "t$i/$k", c, mut v, body_w)
+                    suggestions(a, l, t, c, body_w, mut v)
                 }
             }
             if t.has_more_comments && !thread_url.is_empty() {
@@ -510,6 +580,7 @@ pub fn talk(a: App, l: Look, i: u64, t: patch.ReviewThread, mut v: ui.View<Do>) 
                     link(mut v, "gh", "View full thread on GitHub", medium(12.0), l.accent, l.accent, .Hug, .Web { url: thread_url })
                 }
             }
+            talk_end(a, l, i, t, .Inline, body_w, mut v)
             rule(mut v, "r", l.soft)
         }
         let ghost = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover) })
@@ -527,34 +598,55 @@ pub fn talk(a: App, l: Look, i: u64, t: patch.ReviewThread, mut v: ui.View<Do>) 
     }
 }
 
+/// Which of the conversations are listed.
+priv fn talk_filters(l: Look, filters: [(str, str, TalkFilter); 3], only: TalkFilter, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    for (key, name, x) in filters {
+        button(mut v, l, key, .None, name, .None, if only == x { .Small } else { .Ghost }, .Plain { act: .FilterTalks { only: x } })
+    }
+}
+
 /// Expandable index of all review conversations on Files changed (including outdated and file-level threads).
 pub fn files_conversations_panel(a: App, l: Look, repo: patch.RepoId, number: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let .Some(answer) = a.store.look(.ReviewThreads { repo: repo.clone(), number }) else { return }
     let .ReviewThreads { threads, is_cut, total } = answer else { return }
     let panel_key = "files-talks/${repo.slug()}/$number"
-    let filter_key = "files-talks-open-only/${repo.slug()}/$number"
-    let only_unresolved = a.open.contains(filter_key)
+    let only = a.talk_filter()
     let stats = a.review_thread_stats(repo, number)
     let quotes = a.compose_state(repo, number) == .Open
     let author_login = if a.store.thread(repo, number) is .Some(th) { th.opening.by.login.clone() } else { "" }
     let body_w = std.num.max(80.0, a.inline_w() - 34.0)
     let cols = columns(std.num.max(120.0, a.diff_w() - DIFF_GUTTER - 36.0), a.adv)
     v.col("talks-panel", ui.Box { style: loose_frame(mut v, l), pad: ui.Insets.all(1.0) }) { mut v =>
+        let mine: u64 = 0
+        for t in threads { if is_talk_mine(t) { mine += 1 } }
+        let filters: [(str, str, TalkFilter); 3] = [("all-btn", "All", .All), ("open-btn", "Unresolved (${stats.unresolved})", .Open), ("mine-btn", "Mine ($mine)", .Mine)]
+        let (unresolved, outdated) = ("${stats.unresolved} unresolved", "${stats.outdated} outdated")
+        // The edges, the sign, the title with its number, and the button that closes it.
+        let named = 26.0 + 24.0 + wide(mut v, "Conversations", bold(14.0)) + 8.0 + std.num.max(20.0, wide(mut v, "${stats.total}", medium(12.0)) + 12.0) + 8.0 + 32.0
+        if stats.outdated > 0 { named += 8.0 + wide(mut v, outdated, medium(12.0)) + 14.0 }
+        let all_named = named + if stats.unresolved > 0 { 8.0 + wide(mut v, unresolved, medium(12.0)) + 14.0 } else { 0.0 }
+        let filters_w: f32 = 0.0
+        for x in filters { filters_w += 8.0 + button_w(mut v, .None, x.1, .None, if only == x.2 { .Small } else { .Ghost }) }
+        // Where they have no room beside that, what is listed is chosen in a row of its own, and no word is cut.
+        let is_beside = all_named + filters_w + 8.0 <= a.diff_w()
         v.row("head", ui.Box { h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle), radii: .Some(FRAME_TOP) }) }) { mut v =>
             icon(mut v, .CommentDiscussion, 16.0, l.muted)
             say(mut v, "Conversations", bold(14.0), l.fg)
             counter(mut v, l, "cnt", "${stats.total}")
-            if stats.unresolved > 0 { outline_pill(mut v, "unres", "${stats.unresolved} unresolved", l.warn, l.warn) }
-            if stats.outdated > 0 { outline_pill(mut v, "outd", "${stats.outdated} outdated", l.muted, l.border) }
+            // The button under it says the same number.
+            if stats.unresolved > 0 && all_named <= a.diff_w() { outline_pill(mut v, "unres", unresolved, l.warn, l.warn) }
+            if stats.outdated > 0 { outline_pill(mut v, "outd", outdated, l.muted, l.border) }
             v.space()
-            button(mut v, l, "all-btn", .None, "All", .None, if only_unresolved { .Ghost } else { .Small }, .Plain { act: if only_unresolved { .Flip { key: filter_key.clone() } } else { .Tick } })
-            button(mut v, l, "open-btn", .None, "Unresolved (${stats.unresolved})", .None, if only_unresolved { .Small } else { .Ghost }, .Plain { act: if only_unresolved { .Tick } else { .Flip { key: filter_key.clone() } } })
+            if is_beside { talk_filters(l, filters, only, mut v) }
             round_button(mut v, l, "Close conversations", .X, true, .Plain { act: .Flip { key: panel_key.clone() } })
+        }
+        if !is_beside {
+            v.row("filters", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v => talk_filters(l, filters, only, mut v) }
         }
         let shown: u64 = 0
         for k in 0..threads.len() {
             let rt = threads[k]
-            if only_unresolved && rt.is_resolved { continue }
+            if !only.takes(rt) { continue }
             shown += 1
             rule(mut v, "r$k", l.border)
             let attached = a.is_thread_attached(rt)
@@ -591,7 +683,7 @@ pub fn files_conversations_panel(a: App, l: Look, repo: patch.RepoId, number: u6
                                     let hy: f32 = 0.0
                                     for hi in first..rt.hunk.len() {
                                         let lh = patch.rows_for(rt.hunk[hi].text, cols).to_f32() * ROW
-                                        whole_line(a, l, rt.hunk[hi], hy, lh, cols, hw, mut v)
+                                        whole_line(a, l, rt.hunk[hi], hy, lh, cols, hw, mut v, .None, 0, ROW)
                                         hy += lh
                                     }
                                 }
@@ -606,6 +698,7 @@ pub fn files_conversations_panel(a: App, l: Look, repo: patch.RepoId, number: u6
                                 if tucked { continue }
                                 v.col("b$ci", ui.Box { gap: 12.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 12.0, specified: true } }) { mut v =>
                                     comment_body(a, l, "t$k/$ci", c, mut v, body_w)
+                                    suggestions(a, l, rt, c, body_w, mut v)
                                 }
                             }
                             if rt.has_more_comments {
@@ -616,6 +709,7 @@ pub fn files_conversations_panel(a: App, l: Look, repo: patch.RepoId, number: u6
                                     link(mut v, "gh", "View all on GitHub", medium(12.0), l.accent, l.accent, .Hug, .Web { url })
                                 }
                             }
+                            talk_end(a, l, k, rt, .Panel, body_w, mut v)
                         }
                     }
                 }
@@ -624,7 +718,7 @@ pub fn files_conversations_panel(a: App, l: Look, repo: patch.RepoId, number: u6
         if shown == 0 {
             rule(mut v, "re", l.border)
             v.row("empty", ui.Box { h: .Fixed(48.0), align: .Center, justify: .Center }) { mut v =>
-                say(mut v, if only_unresolved { "No unresolved conversations." } else { "No review conversations." }, regular(13.0), l.muted)
+                say(mut v, match only { .Open => "No unresolved conversations.", .Mine => "You aren’t in any conversation here.", .All => "No review conversations." }, regular(13.0), l.muted)
             }
         }
         if is_cut || total > threads.len() {
@@ -639,14 +733,40 @@ pub fn files_conversations_panel(a: App, l: Look, repo: patch.RepoId, number: u6
     }
 }
 
-/// The changed files as folders, with a text filter box. A folder that only holds one other folder shares its row.
-pub fn diff_tree(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    let all_count: u64 = 0
+/// The files that the tree has: those that the filter leaves, and how many there are in all.
+priv fn App.tree_files(a: App) -> (Vec<(str, patch.FileStatus)>, u64) {
+    let all: u64 = 0
     let files: Vec<(str, patch.FileStatus)> = []
     a.store.each_file(a.page) { f =>
-        all_count += 1
+        all += 1
         if a.matches_diff_filter(f) { files.push((f.path.clone(), f.status)) }
     }
+    (move files, all)
+}
+
+/// The most rows of the tree that are drawn.
+priv const TREE_ROWS: u64 = 1_200
+
+/// The changed files as folders, with a text filter box. A folder that only holds one other folder shares its row. One that
+/// is `hidden` under what is pinned to the top of the window only takes the same room.
+pub fn diff_tree(a: App, l: Look, mut v: ui.View<Do>, hidden: bool = false) needs { Pictures, Targets } {
+    let (files, all) = a.tree_files()
+    tree_filter(a, l, files.len(), all, mut v)
+    if files.len() == 0 { return }
+    let leaves = patch.diff_leaves(files, a.open)
+    if hidden { v.spacer("tree", .Fill, .Fixed(std.num.min(leaves.len(), TREE_ROWS).to_f32() * 32.0)); return }
+    tree_rows(a, l, leaves, mut v)
+}
+
+/// The same where it has a height of its own, and scrolls.
+pub fn diff_tree_in(a: App, l: Look, h: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let (files, all) = a.tree_files()
+    tree_filter(a, l, files.len(), all, mut v)
+    if files.len() == 0 { return }
+    v.scroll("rows", ui.Box { h: .Hug, max_h: h }) { mut v => tree_rows(a, l, patch.diff_leaves(files, a.open), mut v) }
+}
+
+priv fn tree_filter(a: App, l: Look, n: u64, all: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let filtering = !a.diff_filter.trim().is_empty()
     v.row("filter-row", ui.Box { gap: 4.0, align: .Center }) { mut v =>
         search_field(mut v, l, "diff-filter", "Filter files…", a.diff_filter, 0.0, .DiffFilter)
@@ -654,20 +774,17 @@ pub fn diff_tree(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets 
             round_button(mut v, l, "Clear filter", .X, true, .Plain { act: .Type { field: .DiffFilter, text: "" } })
         }
     }
-    if filtering {
-        say(mut v, "Showing ${files.len()} of $all_count files", regular(12.0), l.muted)
-    }
-    if filtering && files.len() == 0 {
-        say(mut v, "No files match filter.", regular(13.0), l.muted)
-        return
-    }
-    let leaves = patch.diff_leaves(files, a.open)
+    if filtering { say(mut v, if n == 0 { "No files match filter." } else { "Showing $n of $all files" }, regular(12.0), l.muted) }
+}
+
+priv fn tree_rows(a: App, l: Look, leaves: Vec<patch.Leaf>, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let here = a.file_here() ?? ""
     let row = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+    let on = v.style(ui.Style { bg: .Some(l.accent_tint), radius: 6.0 })
     v.col("tree", ui.Box {}) { mut v =>
-        for i in 0..leaves.len() {
-            if i > 1200 { break }
+        for i in 0..std.num.min(leaves.len(), TREE_ROWS) {
             let x = leaves[i]
-            v.row_ix(i, ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0 + x.depth.to_f32() * 12.0, right: 8.0, top: 0.0, bottom: 0.0, specified: true }, style: row }) { mut v =>
+            v.row_ix(i, ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0 + x.depth.to_f32() * 12.0, right: 8.0, top: 0.0, bottom: 0.0, specified: true }, style: if !x.is_dir && x.path == here { on } else { row } }) { mut v =>
                 if x.is_dir {
                     let shut = a.open.contains("dtree/${x.path}")
                     icon(mut v, if shut { .ChevronRight } else { .ChevronDown }, 12.0, l.muted)

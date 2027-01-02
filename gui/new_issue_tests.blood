@@ -7,7 +7,7 @@ layer NoPictures: patch_gui.Pictures {
     fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
 }
 
-/// GitHub, when it says `answer` to everything.
+/// GitHub, when it says `answer` to everything. An issue takes two requests: what its names are, and to make it.
 layer Saying(move answer: Result<str, patch.ApiError>): patch.GitHub {
     fn send(_r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
         match answer { .Ok(body) => std.bytes.of_str(body), .Err(e) => fail e.clone() }
@@ -36,6 +36,7 @@ fn answer(q: patch.Query, kind: Kind) -> Option<patch.Answer> {
     .Some(match q {
         .Me => .Me { me: person("mona") }
         .Repo { .. } => .Repo { info: about(kind) }
+        .IssueSetup { .. } => .IssueSetup { setup: patch.IssueSetup {} }
         .IssueMeta { .. } => .IssueMeta { meta: patch.IssueMeta {
             has_issues: kind != .Off, can_triage: kind == .Mine, labels: [label("bug", "Something is broken"), label("docs", ""), label("a rather long label to wrap", "")], assignees: [person("hubot"), person("mona")],
         } }
@@ -45,15 +46,15 @@ fn answer(q: patch.Query, kind: Kind) -> Option<patch.Answer> {
 }
 
 /// The whole app in a window that isn't there.
-struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, kind: Kind, t: u64 }
+struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, kind: Kind, t: u64, setup: patch.IssueSetup = patch.IssueSetup {}, meta: Option<patch.IssueMeta> = .None }
 
 fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
 
-fn open_on(page: patch.Page, w: f32, kind: Kind) -> Desk {
+fn open_on(page: patch.Page, w: f32, kind: Kind, setup: patch.IssueSetup = patch.IssueSetup {}, meta: Option<patch.IssueMeta> = .None, h: f32 = 1600.0) -> Desk {
     let a = patch_gui.App.new(page, true, NOW)
     a.w = w
-    a.h = 1600.0
-    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(4096, w, 1600.0), sh: ui.FakeShell {}, kind, t: 1 }
+    a.h = h
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(4096, w, h), sh: ui.FakeShell {}, kind, t: 1, setup: setup.clone(), meta: meta.clone() }
     d.w.prefer(.Instant)
     d.load()
     d
@@ -68,8 +69,16 @@ fn open_form(w: f32) -> Desk {
     d
 }
 
+fn Desk.said(d: Desk, q: patch.Query) -> Option<patch.Answer> {
+    if q is .IssueSetup { .. } { return .Some(.IssueSetup { setup: d.setup.clone() }) }
+    if q is .IssueMeta { .. } && d.meta is .Some(m) { return .Some(.IssueMeta { meta: m.clone() }) }
+    answer(q, d.kind)
+}
+
 fn Desk.load(mut d: Desk) {
-    for _ in 0..4 { for q in d.a.store.take_jobs() { if answer(q, d.kind) is .Some(x) { d.a.land(patch.Landed { key: q.key(), result: .Ok(x) }) } } }
+    for _ in 0..4 { for q in d.a.store.take_jobs() { if d.said(q) is .Some(x) { d.a.land(patch.Landed { key: q.key(), result: .Ok(x) }) } } }
+    // As the window's loop does.
+    if d.a.focus == .Title { ui.dispatch_with(mut d.w, mut d.a, .Tick, draw, step) }
     d.show()
 }
 
@@ -140,7 +149,19 @@ fn Desk.click(mut d: Desk, part: str, names: Vec<str>) needs { std.r#test.Assert
     if at is .Some(r) { let (x, y) = middle(r); d.press(x, y, .Left) }
 }
 
-fn Desk.end(d: Desk) -> str { if d.a.is_wide() { "main" } else { "end" } }
+/// The same with what is at the end of the form. In a narrow window that is at the bottom, whatever the page is scrolled to.
+fn Desk.end(d: Desk, names: Vec<str>) -> Option<ui.Rect> {
+    if d.a.is_wide() { return d.find("main", names) }
+    let id = ui.key("root").child("issue_bar").child("in")
+    for n in names { id = id.child(n) }
+    d.w.rect_of(id)
+}
+
+fn Desk.click_end(mut d: Desk, names: Vec<str>) needs { std.r#test.Asserts } {
+    let at = d.end(names)
+    assert at is .Some(_)
+    if at is .Some(r) { let (x, y) = middle(r); d.press(x, y, .Left) }
+}
 
 /// Whether something on the screen reads `words`.
 fn Desk.says(d: Desk, words: str) -> bool {
@@ -162,6 +183,9 @@ fn Desk.answer(mut d: Desk, said: Result<str, patch.ApiError>) {
     d.load()
 }
 
+/// What GitHub says about a repository and an issue that was just made there.
+fn made(number: u64) -> str { "{\"data\":{\"repository\":{\"id\":\"R_1\"},\"createIssue\":{\"issue\":{\"number\":$number}}}}" }
+
 const CMD: ui.Mods = ui.Mods { cmd: true }
 const SHIFT: ui.Mods = ui.Mods { shift: true }
 
@@ -176,13 +200,13 @@ test "New issue is a link to the form" {
     d.press(x, y, .Middle)
     assert d.a.page == list()
     let chores = std.mem.take(mut d.a.chores)
-    assert chores.len() == 1 && chores[0] is .Browse { url } && url == "https://github.com/a/b/issues/new"
+    assert chores.len() == 1 && chores[0] is .Browse { url } && url == "https://github.com/a/b/issues/new/choose"
     d.press(x, y, .Left)
-    assert d.a.page == form() && d.a.chores.len() == 0
-    // New pull request still goes to the website.
+    assert d.a.page == .NewIssue { repo: repo(), choose: true } && d.a.chores.len() == 0
+    // New pull request has a page too.
     let d = open_on(.Tickets { repo: repo(), pulls: true, search: patch.OPEN, page: 1 }, 1280.0, .Mine)
     d.press(x, y, .Left)
-    assert d.a.chores.len() == 1 && d.a.chores[0] is .Browse { url } && url == "https://github.com/a/b/compare"
+    assert d.a.page == .NewPull { repo: repo() } && d.a.chores.len() == 0
 }
 
 test "the form fits in the window at every width" {
@@ -198,9 +222,9 @@ test "the form fits in the window at every width" {
             if w >= 980.0 { assert side.x == main_.x + main_.w + 24.0 && side.w == patch_gui.SIDE && side.y == main_.y } else { assert side.y >= main_.y + main_.h && side.w == main_.w }
             for name in ["Title", "write"] { assert d.find("main", [name.clone()]) is .Some(r) && r.x == main_.x && r.w == main_.w }
             assert d.find("main", ["write", "Description"]) is .Some(r) && r.h >= 220.0
-            let (.Some(cancel), .Some(create), .Some(banner)) = (d.find(d.end(), ["end", "Cancel"]), d.find(d.end(), ["end", "Create"]), d.find(d.end(), ["banner"])) else { assert false; return }
+            let (.Some(cancel), .Some(create), .Some(banner)) = (d.end(["end", "Cancel"]), d.end(["end", "Create"]), d.end(["banner"])) else { assert false; return }
             assert cancel.x + cancel.w <= create.x && create.x + create.w == main_.x + main_.w && banner.y + banner.h <= create.y
-            if w < 980.0 { assert banner.y >= side.y + side.h }
+            if w < 980.0 { assert create.y + create.h <= 1600.0 && create.y > 1500.0 }
             // Nothing in the sidebar sticks out of it.
             for name in ["Assignees", "Labels"] { assert d.find("side", [name.clone()]) is .Some(r) && r.x == side.x && r.w <= side.w }
         }
@@ -215,7 +239,7 @@ test "it takes a title to create an issue" {
     d.key(.Backspace, ui.Mods {})
     d.click("main", ["end", "Create"])
     d.key(.Enter, CMD)
-    assert !d.a.draft.sending && d.a.errands.len() == 0
+    assert d.a.creates.len() == 0 && d.a.errands.len() == 0
     d.click("main", ["Title"])
     d.type_in("   ")
     d.click("main", ["end", "Create"])
@@ -227,7 +251,7 @@ test "it takes a title to create an issue" {
     d.type_in("krs[]")
     assert d.a.draft.title.trim() == "Crashkrs[]" && d.a.page == form()
     d.click("main", ["end", "Create"])
-    assert d.a.draft.sending && d.a.errands.len() == 1
+    assert d.a.creates.len() == 1 && d.a.errands.len() == 1
 }
 
 test "the description is written on several lines, with a keyboard" {
@@ -469,7 +493,7 @@ test "labels and assignees are ticked in their lists" {
 
 test "only those who may set labels are asked for them" {
     let d = open_on(form(), 1280.0, .Theirs)
-    assert d.find("side", ["note"]) is .Some(_) && d.find("side", ["Labels"]) is .None && d.find("main", ["end", "Create"]) is .Some(_)
+    assert d.find("side", ["note"]) is .Some(_) && d.find("side", ["Labels", "open"]) is .None && d.says("None yet") && d.find("main", ["end", "Create"]) is .Some(_)
 }
 
 test "a repository that takes no issues says so" {
@@ -495,30 +519,31 @@ test "from writing an issue to reading it" {
     d.a.act(.Label { name: "bug" })
     d.a.act(.Assign { login: "mona" })
     d.key(.Enter, CMD)
-    assert d.a.draft.sending && d.a.running == 1 && d.says("Creating…")
+    // Its page is there before GitHub has it.
+    let page = d.a.page.clone()
+    assert page is .Creating { repo: r, .. } && r == repo() && d.a.running == 1 && d.says("Creating issue…") && d.says("It breaks")
     // Once is enough, and what is on its way stays as it is.
     d.key(.Enter, CMD)
-    d.click("main", ["end", "Create"])
-    d.click("main", ["end", "Cancel"])
+    d.a.act(.Create)
+    d.a.act(.Discard)
     d.a.act(.Label { name: "docs" })
     d.a.act(.Assign { login: "hubot" })
     d.a.act(.Pop { menu: .Labels })
     d.type_in("zzz")
-    assert d.a.page == form() && d.a.draft.sending && d.a.menu == .None
-    assert d.a.errands.len() == 1 && d.body() == "a\nb" && d.a.draft.labels == ["bug"] && d.a.draft.assignees == ["mona"]
+    assert d.a.page == page && !d.a.menu_visible() && d.a.errands.len() == 1
     assert d.a.errands[0].work is .Create { issue } && issue == patch.IssueDraft { repo: repo(), title: "It breaks", body: "a\nb", labels: ["bug"], assignees: ["mona"] }
 
     d.answer(.Err(.Offline))
-    assert d.a.page == form() && !d.a.draft.sending && d.says(patch.ApiError.Offline.message())
+    assert d.a.page == form() && d.a.creates.len() == 0 && d.says(patch.ApiError.Offline.message())
     assert d.a.draft.title == "It breaks" && d.body() == "a\nb" && d.a.draft.labels == ["bug"] && d.a.draft.assignees == ["mona"]
 
     d.click("main", ["end", "Create"])
-    assert d.a.draft.sending && !d.says(patch.ApiError.Offline.message())
+    assert d.a.creates.len() == 1 && !d.says(patch.ApiError.Offline.message())
     let q = patch.Query.Tickets { repo: repo(), pulls: false, search: patch.OPEN, page: 1 }
     assert d.a.store.look(q) is .Some(_)
-    d.answer(.Ok("{\"number\":12}"))
+    d.answer(.Ok(made(12)))
     assert d.a.page == .Thread { repo: repo(), number: 12, tab: .Talk }
-    assert d.a.store.look(q) is .None && d.a.draft.title == "" && d.body() == "" && d.a.running == 0
+    assert d.a.store.look(q) is .Some(_) && !d.a.store.is_settled(q) && d.a.draft.title == "" && d.body() == "" && d.a.running == 0
     d.a.act(.Back)
     assert d.a.page == list()
     // It is asked for again, with the new issue in it.
@@ -531,7 +556,7 @@ test "Back leads to the issues also when the form was opened from elsewhere" {
     let d = open_on(form(), 1280.0, .Mine)
     d.a.draft.title = "x"
     d.a.act(.Create)
-    d.answer(.Ok("{\"number\":3}"))
+    d.answer(.Ok(made(3)))
     d.a.act(.Back)
     assert d.a.page == list() && d.a.back.len() == 0
 }
@@ -542,7 +567,7 @@ test "cancelling goes back and forgets what was written" {
     d.click("main", ["end", "Cancel"])
     assert d.a.page == list() && d.a.back.len() == 0 && d.a.forward.len() == 0 && d.a.draft.title == ""
     let d = open_on(form(), 640.0, .Mine)
-    d.click("end", ["end", "Cancel"])
+    d.click_end(["end", "Cancel"])
     assert d.a.page == list() && d.a.back.len() == 0
 }
 
@@ -561,16 +586,18 @@ test "an issue that is created after the person left doesn't bring them back" {
     d.a.draft.title = "x"
     d.a.act(.Create)
     d.a.act(.Back)
-    d.answer(.Ok("{\"number\":4}"))
-    assert d.a.page == list() && d.a.draft.title == "" && d.a.forward.len() == 0
+    d.answer(.Ok(made(4)))
+    // The way forward leads to the issue.
+    assert d.a.page == list() && d.a.draft.title == "" && d.a.forward == [patch.Page.Thread { repo: repo(), number: 4, tab: .Talk }]
     // And one for a draft from another repository leaves the next one alone.
     d.a.act(.Go { page: form() })
     d.a.draft.title = "one"
     d.a.act(.Create)
     d.a.act(.Go { page: .NewIssue { repo: patch.RepoId { owner: "a", name: "c" } } })
+    d.load()
     d.a.draft.title = "two"
-    d.answer(.Ok("{\"number\":5}"))
-    assert d.a.page == .NewIssue { repo: patch.RepoId { owner: "a", name: "c" } } && d.a.draft.title == "two" && !d.a.draft.sending
+    d.answer(.Ok(made(5)))
+    assert d.a.page == .NewIssue { repo: patch.RepoId { owner: "a", name: "c" } } && d.a.draft.title == "two" && d.a.creates.len() == 0 && d.a.draft.created.len() == 0
 }
 
 test "editing during a drag cancels the drag safely on multibyte text" {
@@ -627,9 +654,11 @@ test "submission waits until repository eligibility is known" {
     a.draft.title = "Early"
     assert a.form_state(repo()) == .Loading
     a.act(.Create)
-    assert !a.draft.sending && a.errands.len() == 0
+    assert a.creates.len() == 0 && a.errands.len() == 0
     // Once repo loads and IssueMeta fails (after retries exhaust on transient errors), the form is still usable.
-    a.store.land(patch.Landed { key: patch.Query.Repo { repo: repo() }.key(), result: .Ok(.Repo { info: about(.Mine) }) }, 10)
+    a.land(patch.Landed { key: patch.Query.Repo { repo: repo() }.key(), result: .Ok(.Repo { info: about(.Mine) }), gen: a.store.account_gen })
+    a.land(patch.Landed { key: patch.Query.IssueSetup { repo: repo() }.key(), result: .Ok(.IssueSetup { setup: patch.IssueSetup {} }), gen: a.store.account_gen })
+    a.draft.title = "Early"
     assert a.form_state(repo()) == .Loading
     let meta_key = patch.Query.IssueMeta { repo: repo() }.key()
     a.store.land(patch.Landed { key: meta_key.clone(), result: .Err(.Offline) }, 20)
@@ -639,13 +668,14 @@ test "submission waits until repository eligibility is known" {
     for delay in [1_000u64, 2_000, 4_000] {
         t += delay
         a.store.tick(t)
-        let jobs = a.store.take_jobs()
+        // Whether there are projects is asked apart from this.
+        let jobs = [q.clone() for q in a.store.take_jobs() if !(q is .ProjectsEnabled { .. })]
         assert jobs.len() == 1 && jobs[0].key() == meta_key
         a.store.land(patch.Landed { key: meta_key.clone(), result: .Err(.Offline) }, t)
     }
     assert a.form_state(repo()) == .Open
     a.act(.Create)
-    assert a.draft.sending && a.errands.len() == 1
+    assert a.creates.len() == 1 && a.errands.len() == 1
 }
 
 test "the zoom keys work while the description is written, and write nothing" {
@@ -660,4 +690,117 @@ test "the zoom keys work while the description is written, and write nothing" {
     assert d.a.scale.pct == 110
     d.key(letter('0'), ui.Mods { cmd: true })
     assert d.a.scale.pct == 100 && d.a.draft.text.body.focused && d.a.draft.text.body.shown().is_empty()
+}
+
+fn listed(i: u64) -> patch.Ticket {
+    patch.Ticket { number: i, title: "Issue $i", is_pull: false, state: .Open, author: person("mona"), created: NOW - 60, closed: 0, labels: [], assignees: [], comments: 0, milestone: "", check: .None, review: "", linked: 0 }
+}
+
+/// What the list says when `n` are open, each with its own title.
+fn listing(n: u64) -> patch.Answer {
+    .Tickets { tickets: [listed(i) for i in 1..=n], total: n, open: n, closed: 0 }
+}
+
+test "#105: after creating an issue the list is there at once, and the new one joins it" {
+    let d = open_on(list(), 1280.0, .Mine)
+    let q = patch.Query.Tickets { repo: repo(), pulls: false, search: patch.OPEN, page: 1 }
+    d.a.land(patch.Landed { key: q.key(), result: .Ok(listing(2)) })
+    d.a.act(.Go { page: form() })
+    d.load()
+    d.a.draft.title = "x"
+    d.a.act(.Create)
+    d.answer(.Ok(made(3)))
+    assert d.a.page == .Thread { repo: repo(), number: 3, tab: .Talk }
+
+    d.a.act(.Go { page: list() })
+    d.show()
+    assert d.says("Issue 1") && d.says("Issue 2") && !d.says("Issue 3")
+    assert [x.key() for x in d.a.store.take_jobs()].contains(q.key())
+    d.a.land(patch.Landed { key: q.key(), result: .Ok(listing(3)) })
+    d.show()
+    assert d.says("Issue 1") && d.says("Issue 2") && d.says("Issue 3")
+    assert !([x.key() for x in d.a.store.take_jobs()].contains(q.key()))
+}
+
+/// Turns down what the page still waits for, as nothing loads behind it before that, and gives back what does then.
+fn Desk.behind(mut d: Desk) -> Vec<str> {
+    // One answer may lead to another question.
+    for _ in 0..3 {
+        d.load()
+        for q in d.a.page_wants() { if d.a.store.is_loading(q) { d.a.land(patch.Landed { key: q.key(), result: .Err(.NotFound) }) } }
+    }
+    [q.key() for q in d.a.store.take_prefetch_jobs(d.a.now_ms)]
+}
+
+test "#105: the list has a new issue before anybody goes back to it" {
+    let q = patch.Query.Tickets { repo: repo(), pulls: false, search: patch.OPEN, page: 1 }
+    for is_early in [false, true] {
+        let d = open_on(list(), 1280.0, .Mine)
+        d.a.land(patch.Landed { key: q.key(), result: .Ok(listing(2)) })
+        d.a.act(.Go { page: form() })
+        d.load()
+        d.a.draft.title = "x"
+        d.a.act(.Create)
+        d.answer(.Ok(made(3)))
+        // First the issue itself.
+        assert d.a.store.flying > 0 && d.a.store.take_prefetch_jobs(d.a.now_ms).len() == 0
+        land_thread(mut d, there(3, "x"))
+        let got = d.behind()
+        if got != [q.key()] { std.r#test.fail_msg(std.text.join(got, ", ")) }
+        assert d.a.store.look(q) is .Some(.Tickets { total: 2, .. })
+        if !is_early { let _ = d.a.take_landed(patch.Landed { key: q.key(), result: .Ok(listing(3)) }) }
+
+        d.a.now_ms += 10_000
+        d.a.act(.Go { page: list() })
+        d.show()
+        assert d.says("Issue 1") && d.says("Issue 2") && d.says("Issue 3") == !is_early && patch_gui.loading_tests.stand_ins(d.w, d.a.look()).is_empty()
+        // What is on its way already isn't asked twice. What came is looked at once more behind the list, as at every visit.
+        assert [x.key() for x in d.a.store.take_jobs()].contains(q.key()) == !is_early && d.a.store.is_loading(q)
+        d.a.land(patch.Landed { key: q.key(), result: .Ok(listing(3)) })
+        d.show()
+        assert d.says("Issue 3") && !([x.key() for x in d.a.store.take_jobs()].contains(q.key())) && d.a.store.take_prefetch_jobs(d.a.now_ms).len() == 0
+    }
+}
+
+test "#105: with Create more the list loads behind the next form" {
+    let q = patch.Query.Tickets { repo: repo(), pulls: false, search: patch.OPEN, page: 1 }
+    let d = open_form(1280.0)
+    d.click_end(["end", "more"])
+    d.a.draft.title = "x"
+    d.a.act(.Create)
+    d.answer(.Ok(made(3)))
+    assert d.a.page is .NewIssue { .. } && d.behind() == [q.key()]
+}
+
+test "a new issue takes a video, and waits for it" {
+    for w in [400.0f32, 680.0, 1280.0] {
+        let d = open_form(w)
+        d.type_in("Crash")
+        d.click("main", ["write", "Description"])
+        d.type_in("It looks like this:")
+        d.click("main", ["write", "attach"])
+        assert d.says("Choose an image or video in the file dialog")
+        // It waits for the file to be picked too, as it would be left out otherwise.
+        d.click_end(["end", "Create"])
+        d.key(.Enter, patch_gui.upload_tests.CMD)
+        assert d.a.creates.len() == 0 && d.a.errands.len() == 1
+        patch_gui.upload_tests.pick(mut d.a, .Video { video: patch_gui.upload_tests.video() })
+        let up = d.a.take_errands()
+        d.show()
+        assert d.body() == "It looks like this:\n\n${patch_gui.upload_tests.FILM}\n\n" && up.len() == 1 && d.says("Uploading video…")
+        d.click_end(["end", "Create"])
+        d.key(.Enter, patch_gui.upload_tests.CMD)
+        assert d.a.creates.len() == 0 && d.a.errands.len() == 0
+        patch_gui.upload_tests.work(mut d.a, up[0])
+        d.show()
+        assert d.body() == "It looks like this:\n\n${patch_gui.upload_tests.URL}\n\n" && !d.says("Uploading video…") && d.a.draft.error == ""
+        // Another one fails, which leaves the first.
+        d.a.act(.Attach { target: .NewIssue })
+        patch_gui.upload_tests.pick(mut d.a, .Video { video: patch_gui.upload_tests.video() })
+        for e in d.a.take_errands() { patch_gui.upload_tests.work(mut d.a, e, .Empty, .Some(.Refused { why: "HTTP 413" })) }
+        d.show()
+        assert d.body() == "It looks like this:\n\n${patch_gui.upload_tests.URL}\n\n" && d.says(patch_gui.VIDEO_UPLOAD_FAILED) && !d.says(patch_gui.UPLOAD_FAILED) && !d.says("Couldn't create the issue")
+        d.click_end(["end", "Create"])
+        assert d.a.creates.len() == 1 && d.a.page is .Creating { .. } && d.a.draft.error == "" && d.a.draft.upload_error == ""
+    }
 }

@@ -43,6 +43,8 @@ fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
 fn person(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
 fn reaction(kind: patch.ReactionKind, count: u64, viewer_reacted: bool) -> patch.Reaction { patch.Reaction { emoji: kind.emoji(), count, kind: .Some(kind), viewer_reacted } }
 
+fn by_mona(r: patch.Reaction) -> patch.Reaction { patch.Reaction { who: ["mona"], ..r.clone() } }
+
 fn comment(id: str, raw: str) -> patch.Comment {
     patch.Comment {
         by: person("hubot"), role: "Collaborator", at: NOW - 120, body: patch.Doc.from_html("<p>$raw</p>"), reactions: [], id: id.clone(), raw: raw.clone(),
@@ -91,17 +93,19 @@ fn talk() -> patch.ReviewThread {
 }
 
 /// The whole app in a window that isn't there. Its GitHub always has `t` as every thread.
-struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, t: patch.Thread, talks: Vec<patch.ReviewThread>, archived: bool, time: u64 }
+struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, t: patch.Thread, talks: Vec<patch.ReviewThread>, archived: bool, knows: bool = true, time: u64 }
 
 fn page(number: u64, tab: patch.ThreadTab = .Talk) -> patch.Page { .Thread { repo: repo(), number, tab } }
 
 fn Desk.answer(d: Desk, q: patch.Query) -> Option<patch.Answer> {
     .Some(match q {
         .Me => .Me { me: person("mona") }
-        .Repo { .. } => .Repo { info: patch.RepoInfo { id: repo(), is_archived: d.archived, ..patch_gui.press_tests.about() } }
+        .Repo { .. } => if !d.knows { return .None } else { .Repo { info: patch.RepoInfo { id: repo(), is_archived: d.archived, ..patch_gui.press_tests.about() } } }
         .Thread { number, .. } => .Thread { thread: patch.Thread { number, ..d.t.clone() } }
         .ReviewThreads { .. } => .ReviewThreads { threads: d.talks.clone() }
         .PullChecks { .. } => .Checks { checks: [] }
+        .OwnReview { .. } => .OwnReview { review: patch.OwnReview {} }
+        .IssueSetup { .. } => .IssueSetup { setup: patch.IssueSetup {} }
         _ => return .None
     })
 }
@@ -109,11 +113,12 @@ fn Desk.answer(d: Desk, q: patch.Query) -> Option<patch.Answer> {
 fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
 fn step(mut a: patch_gui.App, move act: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.step(move act, mut c); c }
 
-fn open(t: patch.Thread, w: f32 = 1280.0, archived: bool = false) -> Desk {
+/// `knows` is whether the repository itself is loaded too.
+fn open(t: patch.Thread, w: f32 = 1280.0, archived: bool = false, knows: bool = true) -> Desk {
     let a = patch_gui.App.new(page(7), true, NOW)
     a.w = w
     a.h = 2400.0
-    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(8192, w, 2400.0), sh: ui.FakeShell {}, t: t.clone(), talks: [talk()], archived, time: 1 }
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(8192, w, 2400.0), sh: ui.FakeShell {}, t: t.clone(), talks: [talk()], archived, knows, time: 1 }
     d.w.prefer(.Instant)
     d.load()
     d
@@ -666,7 +671,8 @@ test "a click on a reaction adds it at once, and again takes it back" {
     assert d.pill("main/row-e1/box", "add") is .Some(_)
     d.click_pill(box, "👍")
     let shown = d.a.shown_reactions(d.event(0))
-    assert shown == [reaction(.ThumbsUp, 3, true), reaction(.Heart, 1, true)] && d.a.errands.len() == 1
+    // The person is named among them.
+    assert shown == [by_mona(reaction(.ThumbsUp, 3, true)), reaction(.Heart, 1, true)] && d.a.errands.len() == 1
     // While it is on its way, more clicks on it do nothing.
     d.click_pill(box, "👍")
     assert d.a.errands.len() == 1 && d.a.toggles.len() == 1
@@ -697,7 +703,7 @@ test "two reactions at once both stay, whichever answer comes last" {
         d.a.act(.React { id: "IC_2", kind: .ThumbsUp })
         d.a.act(.React { id: "IC_2", kind: .Eyes })
         assert d.a.errands.len() == 2
-        assert d.a.shown_reactions(d.event(1)) == [reaction(.ThumbsUp, 1, true), reaction(.Eyes, 1, true)]
+        assert d.a.shown_reactions(d.event(1)) == [by_mona(reaction(.ThumbsUp, 1, true)), by_mona(reaction(.Eyes, 1, true))]
         // Neither answer knows of the other's reaction.
         let at = patch_gui.Place { repo: repo(), number: 7 }
         let one = patch_gui.Report { id: d.a.errands[0].id, outcome: .Reacted { at: at.clone(), subject: "IC_2", kind: .ThumbsUp, add: true, result: .Ok([reaction(.ThumbsUp, 1, true)]) } }
@@ -790,7 +796,7 @@ fn open_pad(target: patch_gui.PadTarget, text: str) -> Desk {
     match target {
         .NewIssue => { d.a.act(.Go { page: .NewIssue { repo: repo() } }); d.load() }
         .Edit => d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "" })
-        .Reply => {}
+        _ => {}
     }
     d.a.write(target, .Insert { text: text.clone() })
     d
@@ -1103,12 +1109,11 @@ test "a new issue starts over with another account" {
     d.a.draft.title = "secret"
     d.a.write(.NewIssue, .Focus { on: true })
     d.a.write(.NewIssue, .Edit { key: .Paste })
-    d.a.draft.sending = true
     let was = d.a.draft.text.seq
     let old = d.a.store.account_gen
     d.a.reset_for_account_switch(.None)
     // It still belongs to the repository on the page, which its preview needs.
-    assert d.a.draft.title == "" && !d.a.draft.sending && d.a.draft.repo == Option.Some(repo()) && !d.a.draft.text.body.focused && d.a.focus == .None
+    assert d.a.draft.title == "" && d.a.draft.repo == Option.Some(repo()) && !d.a.draft.text.body.focused && d.a.focus == .None
     assert !d.a.paste(.NewIssue, was, "secret") && d.a.draft.text.body.text == ""
     d.a.report(patch_gui.Report { id: 0, gen: old, outcome: .Created { repo: repo(), result: .Ok(42) } })
     assert d.a.page is .NewIssue { .. }

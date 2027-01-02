@@ -14,7 +14,7 @@ pub fn commits(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, page: u
             }
         }
         let q = patch.Query.Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page }
-        let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q, 12); return }
+        let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q); return }
         let .Commits { commits: list, more } = answer else { return }
         commit_list(a, l, repo, list, mut v)
         pager(mut v, l, page, more, "Newer", "Older", { n => commits_link(a, repo, rev, path, n) })
@@ -42,8 +42,8 @@ pub fn pager(mut v: ui.View<Do>, l: Look, page: u64, more: bool, back: str, on: 
     }
 }
 
-/// Commits under the day they were made.
-pub fn commit_list(a: App, l: Look, repo: patch.RepoId, list: Vec<patch.Commit>, mut v: ui.View<Do>) needs { Pictures, Targets } {
+/// Commits under the day they were made. With `has_checks`, how a commit's checks stand opens the list of them.
+pub fn commit_list(a: App, l: Look, repo: patch.RepoId, list: Vec<patch.Commit>, mut v: ui.View<Do>, has_checks: bool = false) needs { Pictures, Targets } {
     let i: u64 = 0
     while i < list.len() {
         let day = patch.full_day(list[i].at)
@@ -56,7 +56,8 @@ pub fn commit_list(a: App, l: Look, repo: patch.RepoId, list: Vec<patch.Commit>,
         v.col("list$i", ui.Box { style: frame(mut v, l) }) { mut v =>
             for k in i..end {
                 if k > i { rule(mut v, "r$k", l.border) }
-                commit_row(a, l, repo, k, list[k], mut v)
+                commit_row(a, l, repo, k, list[k], has_checks, mut v)
+                if has_checks && a.menu_on == list[k].sha { checks_of_commit(a, l, repo, list[k].sha, mut v) }
             }
         }
         i = end
@@ -65,7 +66,7 @@ pub fn commit_list(a: App, l: Look, repo: patch.RepoId, list: Vec<patch.Commit>,
 
 /// A commit in the history. Several authors who don't fit beside the time get a line to themselves,
 /// or more, and the row grows with them; a narrow one then leaves out which commit it is.
-priv fn commit_row(a: App, l: Look, repo: patch.RepoId, k: u64, c: patch.Commit, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn commit_row(a: App, l: Look, repo: patch.RepoId, k: u64, c: patch.Commit, has_checks: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let to = patch.Page.Commit { repo: repo.clone(), sha: c.sha.clone() }
     let people = c.all_authors().len()
     let names = c.authors_words()
@@ -73,7 +74,7 @@ priv fn commit_row(a: App, l: Look, repo: patch.RepoId, k: u64, c: patch.Commit,
     let sha_w = std.f32.ceil(wide(mut v, patch.short_sha(c.sha), mono(12.0))) + 8.0
     // What the padding, the border and the two buttons leave.
     let room = a.full() - 34.0 - 80.0
-    let line_w = faces + wide(mut v, names, bold(12.0)) + wide(mut v, committed(l, c), regular(12.0)) + 14.0 + if c.check != .None { 20.0 } else { 0.0 }
+    let line_w = faces + wide(mut v, names, bold(12.0)) + wide(mut v, committed(l, c), regular(12.0)) + 14.0 + check_w(c, has_checks, mut v)
     let has_body = !c.body.trim().is_empty()
     let body_key = "cbody/${c.sha}"
     let body_open = has_body && a.open.contains(body_key)
@@ -120,23 +121,93 @@ priv fn commit_row(a: App, l: Look, repo: patch.RepoId, k: u64, c: patch.Commit,
                 say(mut v, committed(l, c), regular(12.0), l.muted)
                 if c.check != .None {
                     let (sign, ink) = check_sign(l, c.check)
-                    icon(mut v, sign, 14.0, ink)
+                    let ratio = check_ratio(c)
+                    if has_checks {
+                        v.row("check", ui.Box { w: .Hug, h: .Fixed(20.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(3.0, 0.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 4.0 }) }) { mut v =>
+                            icon(mut v, sign, 14.0, ink)
+                            if !ratio.is_empty() { line(mut v, "ratio", ratio, regular(12.0), l.muted, .Hug) }
+                        }
+                        on_act(mut v, .PopOn { menu: .CommitChecks, mark: c.sha.clone() })
+                        v.describe_click_label(if ratio.is_empty() { "Checks: ${c.check.word()}" } else { "Checks: ${c.check.word()}, $ratio passed" })
+                    } else { icon(mut v, sign, 14.0, ink) }
                 }
             }
         }
+        if !a.is_narrow() { signature_pill(mut v, l, c) }
         if has_sha { link(mut v, "sha", patch.short_sha(c.sha), mono(12.0), l.muted, l.accent, .Hug, .Page { page: to }) }
-        round_button(mut v, l, "Copy full SHA", .Copy, true, .Plain { act: .Copy { text: c.sha.clone() } })
+        round_button(mut v, l, "Copy full SHA", if a.is_copied(c.sha) { .Check } else { .Copy }, true, .Plain { act: .Copy { text: c.sha.clone() } })
         round_button(mut v, l, "Browse the files at this commit", .Code, true, .Link { to: .Page { page: .Code { repo: repo.clone(), rev: c.sha.clone(), path: "" } } })
     }
 }
 
-priv fn committed(l: Look, c: patch.Commit) -> str { "committed ${patch.when(c.at, l.now)}" }
+/// What GitHub says of a commit's signature. One without any says nothing, as on GitHub's pages.
+pub fn signature_pill(mut v: ui.View<Do>, l: Look, c: patch.Commit) needs { Pictures, Targets } {
+    if c.is_verified { outline_pill(mut v, "verified", "Verified", l.success, l.border) }
+    else if c.is_signed { outline_pill(mut v, "unverified", "Unverified", l.warn, l.border) }
+}
+
+/// How many of a commit's checks passed, like `11 / 16`, where GitHub counted them.
+pub fn check_ratio(c: patch.Commit) -> str { if c.rollup.total() == 0 { "" } else { "${patch.commas(c.rollup.good)} / ${patch.commas(c.rollup.total())}" } }
+
+/// How much room the checks of a commit take beside when it was made.
+priv fn check_w(c: patch.Commit, has_checks: bool, mut v: ui.View<Do>) -> f32 needs { Pictures } {
+    if c.check == .None { return 0.0 }
+    let ratio = if has_checks { check_ratio(c) } else { "" }
+    26.0 + if ratio.is_empty() { 0.0 } else { 4.0 + std.f32.ceil(wide(mut v, ratio, regular(12.0))) }
+}
+
+/// What its authors did when. Somebody else may have committed it, or GitHub, which isn't named.
+pub fn committed(l: Look, c: patch.Commit) -> str {
+    let when = patch.when(c.at, l.now)
+    if c.is_own { "committed $when" } else if c.committer.is_empty() { "authored $when" } else { "authored and ${c.committer} committed $when" }
+}
+
+/// What checked one commit of a pull request, under it in the list: how each went, what started it, and how long it took.
+priv fn checks_of_commit(a: App, l: Look, repo: patch.RepoId, sha: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    if a.menu != .CommitChecks || a.menu_on != sha || !a.menu_visible() { return }
+    let number = if a.page is .Thread { number, .. } { number } else { 0 }
+    let w = std.num.min(640.0, a.full() - 34.0)
+    v.col("checks", ui.Box { pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 12.0, specified: true } }) { mut v =>
+        v.col("menu", ui.Box { w: .Fixed(w), style: v.style(ui.Style { bg: .Some(l.canvas), border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true, overlay: true }) }) { mut v =>
+            let q = patch.Query.CommitStatus { repo: repo.clone(), sha: sha.clone() }
+            let .Some(all) = a.store.check_list(number, q) else {
+                v.row("wait", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => say(mut v, if a.store.error(q) is .Some(e) { e.message() } else { "Loading checks…" }, regular(14.0), l.muted) }
+                return
+            }
+            let (good, bad, live, other) = patch.tally_checks(all.checks)
+            v.row("head", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+                line(mut v, "n", if all.is_cut { "First ${all.checks.len()} checks: ${patch.checks_words(good, bad, live, other)}" } else { patch.checks_words(good, bad, live, other) }, bold(14.0), l.fg, .Fill)
+                if number != 0 { link(mut v, "all", "View all", medium(12.0), l.accent, l.fg, .Hug, .Page { page: .Thread { repo: repo.clone(), number, tab: .Checks, commit: sha.clone() } }) }
+            }
+            v.scroll("list", ui.Box { h: .Hug, max_h: 320.0 }) { mut v =>
+                for i in 0..all.checks.len() { commit_check(l, repo, number, sha, i, all.checks[i], w, mut v) }
+            }
+        }
+    }
+}
+
+priv fn commit_check(l: Look, repo: patch.RepoId, number: u64, sha: str, i: u64, c: patch.CheckRun, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let (sign, ink) = check_sign(l, c.check)
+    rule(mut v, "r$i", l.soft)
+    v.row("c$i", ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        icon(mut v, sign, 16.0, ink)
+        let name = if c.group.is_empty() { c.name.clone() } else { "${c.group} / ${c.name}" }
+        line(mut v, "n", name, medium(14.0), l.fg, .Fixed(std.num.min(std.f32.ceil(wide(mut v, name, medium(14.0))) + 2.0, w * 0.5)))
+        line(mut v, "a", check_about(c), regular(12.0), l.muted, .Fill)
+        if !c.event.is_empty() { line(mut v, "event", c.event, mono(12.0), l.muted, .Hug) }
+        // What a check says of itself often has how long it took already.
+        let took = if c.started > 0 && c.ended > c.started { patch.duration(c.ended - c.started) } else { "" }
+        if !took.is_empty() && !check_about(c).contains(took) { line(mut v, "took", took, regular(12.0), l.muted, .Hug) }
+        if c.job != 0 && number != 0 { link(mut v, "details", "Details", medium(12.0), l.accent, l.fg, .Hug, check_link(repo, number, sha, c)) }
+        else if !c.url.is_empty() { link(mut v, "details", "Details", medium(12.0), l.accent, l.fg, .Hug, .Web { url: c.url.clone() }) }
+    }
+}
 
 pub fn commit(a: App, l: Look, repo: patch.RepoId, sha: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.col("commit", ui.Box { w: .Fixed(a.full()), gap: 16.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
         let q = patch.Query.Commit { repo: repo.clone(), sha: sha.clone() }
-        let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q, 12); return }
-        let .Commit { commit: c, files, additions, deletions } = answer else { return }
+        let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q); return }
+        let .Commit { commit: c, additions, deletions, .. } = answer else { return }
         v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             say(mut v, "Commit ${patch.short_sha(c.sha)}", bold(20.0), l.fg)
             v.space()
@@ -158,7 +229,8 @@ pub fn commit(a: App, l: Look, repo: patch.RepoId, sha: str, mut v: ui.View<Do>)
             rule(mut v, "r", l.border)
             made_by(a, l, repo, c, mut v)
         }
-        changed_bar(a, l, files.len(), additions, deletions, mut v)
+        changed_bar(a, l, a.store.commit_files(repo, sha).n, additions, deletions, mut v)
+        commit_coverage(a, l, repo, sha, mut v)
         diffs(a, l, mut v)
     }
 }
@@ -209,7 +281,7 @@ priv fn commit_ids(a: App, l: Look, repo: patch.RepoId, c: patch.Commit, own: bo
         say(mut v, "commit", regular(12.0), l.muted)
         say(mut v, patch.short_sha(c.sha), mono(12.0), l.fg)
     }
-    round_button(mut v, l, "Copy full SHA", if a.copied == c.sha { .Check } else { .Copy }, true, .Plain { act: .Copy { text: c.sha.clone() } })
+    round_button(mut v, l, "Copy full SHA", if a.is_copied(c.sha) { .Check } else { .Copy }, true, .Plain { act: .Copy { text: c.sha.clone() } })
 }
 
 /// How wide `commit_ids` is.
@@ -236,7 +308,7 @@ pub fn releases(a: App, l: Look, repo: patch.RepoId, page: u64, mut v: ui.View<D
     v.col("releases", ui.Box { w: .Fixed(a.full()), gap: 24.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
         say(mut v, "Releases", bold(24.0), l.fg)
         let q = patch.Query.Releases { repo: repo.clone(), page }
-        let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q, 12); return }
+        let .Some(answer) = a.store.look(q) else { waiting(a, l, mut v, q); return }
         let .Releases { releases: list, more } = answer else { return }
         if a.missing_release_target(repo, list) is .Some((tag_label, web_url)) {
             let note_st = v.style(ui.Style { bg: .Some(l.accent_tint), border: .Some(l.accent), border_w: 1.0, radius: 6.0 })

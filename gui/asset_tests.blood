@@ -1,0 +1,401 @@
+/// Pictures of documents that GitHub signs anew in every answer: they stay as they are while a page is asked for again,
+/// and pads show theirs before GitHub has drawn them.
+namespace patch_gui.asset_tests
+
+const HOST: str = "https://private-user-images.githubusercontent.com/1"
+const LASTING: str = "https://github.com/user-attachments/assets/3333ff22-de39-4a29-b6ab-e1e5543f5cde"
+const PASTED: str = "<img width=\"320\" height=\"200\" alt=\"Image\" src=\"https://github.com/user-attachments/assets/3333ff22-de39-4a29-b6ab-e1e5543f5cde\" />"
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+
+/// One of each kind, as signed with `jwt`. Nothing says how large they are, so that only the pictures can.
+fn body(jwt: str) -> str {
+    let all = ""
+    for name in ["11-3333ff22-de39-4a29-b6ab-e1e5543f5cde.png", "12-drawn.svg", "13-moves.gif"] { all.push("<p><img src=\"$HOST/$name?jwt=$jwt\" alt=\"Image\"></p>") }
+    "$all<video src=\"$HOST/14-film.mp4?jwt=$jwt\" poster=\"$HOST/15-film.png?jwt=$jwt\"></video><p>after</p>"
+}
+
+/// A PNG of one colour, as a file.
+fn png(w: u32, h: u32) -> Vec<u8> needs { std.r#test.Asserts } {
+    let pixels = [if i % 4 == 3 { 255u8 } else { 200u8 } for i in 0..(w.to_u64() * h.to_u64() * 4)]
+    let .Ok(bytes) = try image.png_encode(image.Image { w, h, pixels }) else { assert false; return [] }
+    bytes
+}
+
+/// What a painter makes of an order. An address that is `OLD` no longer works, and any other has a file that can be read.
+fn paint(o: patch_gui.Order) -> patch_gui.Art needs { std.r#test.Asserts } {
+    let numbers = patch_gui.Art { url: o.url.clone(), gen: o.gen, pic_gen: o.pic_gen }
+    if o.url.contains("jwt=OLD") { return numbers }
+    let bytes = if o.url.contains(".svg") { std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"40\"><rect width=\"120\" height=\"40\" fill=\"red\"/></svg>") }
+        else if o.url.contains(".gif") { patch_gui.anim_tests.gif(40, 30, .Some(0), [(0, 5), (1, 5)]) } else { png(300, 180) }
+    let .Some(art) = patch_gui.decode(bytes) else { assert false; return numbers }
+    assert art.w > 0 && art.h > 0 && art.rgba.len() == art.pw.to_u64() * art.ph.to_u64() * 4
+    patch_gui.Art { url: o.url.clone(), gen: o.gen, pic_gen: o.pic_gen, ..art }
+}
+
+/// The app with its pictures, which goes round as the main loop does.
+struct Bench { a: patch_gui.App, asked: Set<str>, anims: patch_gui.Anims, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, ruler: patch_gui.Ruler }
+
+fn bench(move a: patch_gui.App) -> Bench {
+    let b = Bench { a, asked: Set.new(), anims: patch_gui.Anims.new(), w: ui.Scene.new<patch_gui.Do>(1280.0, 4000.0), sh: ui.FakeShell {}, ruler: patch_gui.Ruler.new() }
+    b.w.prefer(.Instant)
+    b
+}
+
+/// Draws every document of the page, and notes the pictures it lacks.
+fn Bench.frame(mut b: Bench) -> Vec<str> {
+    let wishes = std.sync.Channel.new<str>(0)
+    let scripts = patch_gui.Scripts.none()
+    b.w.invalidate()
+    let _ = b.w.step_with(b.a, mut b.sh, ui.OutlineText {}, { a, mut v =>
+        provide { patch_gui.Pictures.Loaded(a.pictures, wishes, scripts), patch_gui.NoTargets } {
+            v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v => for key in a.laid.keys_view() { patch_gui.paper(a, a.look(), mut v, key) } }
+        }
+    })
+    std.sync.Channel.into_vec(move wishes)
+}
+
+/// Draws a frame, and answers what painters are to fetch for it.
+fn Bench.orders(mut b: Bench, mut r: ui.app.Runner<ui.app.Main, patch_gui.Do>) -> Vec<patch_gui.Order> needs { ui.WindowHost } {
+    let _ = r.with_window(ui.app.MAIN) { mut win => let _ = b.a.prepare(mut b.ruler, win) }
+    let orders: Vec<patch_gui.Order> = []
+    for url in b.frame() { if b.a.want(mut b.asked, url) is .Some(o) { orders.push(o) } }
+    orders
+}
+
+/// A painter is done with an order. Answers whether its picture was of any use.
+fn Bench.finish(mut b: Bench, mut r: ui.app.Runner<ui.app.Main, patch_gui.Do>, o: patch_gui.Order) -> bool needs { ui.WindowHost, std.r#test.Asserts } {
+    let art = paint(o)
+    if !b.a.takes(b.asked, art) { return false }
+    let scripts = patch_gui.Scripts.none()
+    let _ = r.with_window(ui.app.MAIN) { mut win => patch_gui.hang(mut win, mut b.a, mut b.asked, mut b.anims, art, scripts) }
+    true
+}
+
+/// Turns until nothing is missing, and answers which addresses were fetched.
+fn Bench.turn(mut b: Bench, mut r: ui.app.Runner<ui.app.Main, patch_gui.Do>) -> Vec<str> needs { ui.WindowHost, std.r#test.Asserts } {
+    let fetched: Vec<str> = []
+    for _ in 0..5 {
+        let orders = b.orders(mut r)
+        if orders.len() == 0 { break }
+        for o in orders { fetched.push(o.url.clone()); let _ = b.finish(mut r, o) }
+    }
+    fetched
+}
+
+/// Where every picture and video is, and how many pictures the last frame had.
+fn Bench.places(b: Bench) -> Vec<str> {
+    let out: Vec<str> = ["${b.w.slab.v.decl.images.len()} drawn"]
+    for key in b.a.laid.keys_view() {
+        let .Some(d) = b.a.laid.get_view(key) else { continue }
+        for m in d.marks { match m {
+            .Image { x, y, w, h, .. } => out.push("$key image $x $y $w $h")
+            .Video { x, y, w, h, .. } => out.push("$key video $x $y $w $h")
+            _ => {}
+        } }
+        out.push("$key ${d.h}")
+    }
+    out.sort()
+    out
+}
+
+/// How large every picture is drawn. As numbers, since how those are written isn't what is tested.
+fn Bench.sizes(b: Bench) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for key in b.a.laid.keys_view() { if b.a.laid.get_view(key) is .Some(d) { for m in d.marks { if m is .Image { w, h, .. } { out.push((w, h)) } } } }
+    out
+}
+
+fn Bench.shown(b: Bench) -> Vec<str> {
+    let out: Vec<str> = []
+    b.a.pictures.for_each { key, p => out.push("$key ${p.id.raw}") }
+    out.sort()
+    out
+}
+
+fn said(id: str, jwt: str) -> patch.Comment { patch.Comment { body: patch.Doc.from_html(body(jwt)), ..patch_gui.thread_actions_tests.comment(id, "x") } }
+
+/// Every page's answers, with what is signed by `jwt` in them.
+fn answer(q: patch.Query, jwt: str) -> Option<patch.Answer> {
+    let doc = patch.Doc.from_html(body(jwt))
+    .Some(match q {
+        .Me => .Me { me: patch_gui.thread_actions_tests.person("mona") }
+        .Repo { .. } => .Repo { info: patch.RepoInfo { id: repo(), ..patch_gui.press_tests.about() } }
+        .Thread { .. } => .Thread { thread: patch.Thread { opening: said("PR_7", jwt), events: [.Review { id: 5, state: .Commented, comment: said("PRR_1", jwt) }, .Comment { comment: said("IC_1", jwt) }], ..patch_gui.thread_actions_tests.pull(.Open) } }
+        .ReviewThreads { .. } => .ReviewThreads { threads: [patch.ReviewThread { comments: [said("RC_1", jwt)], ..patch_gui.thread_actions_tests.talk() }] }
+        .Readme { .. } | .Page { .. } => .Page { doc }
+        .Dir { .. } => .Dir { entries: [patch.TreeEntry { name: "README.md", path: "README.md", kind: .File, size: 1 }], newest: .None, all: 1 }
+        .Releases { .. } => .Releases { releases: [patch.Release { name: "v1", tag: "v1", at: 0, author: patch_gui.thread_actions_tests.person("mona"), body: doc, assets: [], is_pre: false, is_draft: false }], more: false }
+        _ => return .None
+    })
+}
+
+/// Lands what the page asks for, and answers how many of those have pictures.
+fn Bench.land(mut b: Bench, jwt: str) -> u64 {
+    let n: u64 = 0
+    for _ in 0..4 { for q in b.a.store.take_jobs() {
+        if answer(q, jwt) is .Some(x) {
+            if q is .Thread { .. } | .ReviewThreads { .. } | .Readme { .. } | .Page { .. } | .Releases { .. } { n += 1 }
+            b.a.land(patch.Landed { key: q.key(), result: .Ok(x), gen: b.a.store.account_gen })
+        }
+    } }
+    n
+}
+
+fn Bench.leave_and_return(mut b: Bench) {
+    b.a.act(.Window { w: b.a.w, h: b.a.h, focused: false })
+    b.a.now_ms += 60_000
+    b.a.act(.Window { w: b.a.w, h: b.a.h, focused: true })
+}
+
+fn pages() -> Vec<patch.Page> {
+    [
+        .Thread { repo: repo(), number: 7, tab: .Talk }, .Thread { repo: repo(), number: 7, tab: .Files }, .Code { repo: repo(), rev: "", path: "" },
+        .File { repo: repo(), rev: "", path: "doc.md" }, .Releases { repo: repo(), page: 1 },
+    ]
+}
+
+fn window(mut r: ui.app.Runner<ui.app.Main, patch_gui.Do>) -> bool needs { ui.WindowHost } {
+    let n: u64 = 0
+    let _ = r.next(mut n,
+        { _, mut sh => sh.window_with(ui.app.MAIN, "Patch", patch_gui.window_spec(false, 800.0, 600.0, true, patch_gui.Scale.default())) },
+        { _, _, mut v => v.rect("x", ui.Box {}) },
+        { mut _n, move _act, mut _c => {} })
+    r.is_open(ui.app.MAIN)
+}
+
+test "coming back to the window leaves every picture where it was, though GitHub has signed them anew" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        if !window(mut r) { return }
+        for page in pages() {
+            let b = bench(patch_gui.App.new(page, true, 1_800_000_000))
+            b.a.act(.Window { w: 1280.0, h: 860.0, focused: true })
+            assert b.land("ONE") > 0
+            // The PNG, the SVG, the GIF and the video's poster, once each however many comments have them.
+            let fetched = b.turn(mut r)
+            assert fetched.len() == 4 && fetched.all({ url => url.ends_with("?jwt=ONE") })
+            let (places, shown) = (b.places(), b.shown())
+            assert shown.len() == 4 && !shown.any({ x => x.contains("jwt") || x.ends_with(" 0") })
+            assert b.anims.len() == 1
+            assert b.sizes().contains((300.0, 180.0))
+            for jwt in ["TWO", "THREE"] {
+                b.leave_and_return()
+                assert b.land(jwt) > 0
+                // The very next frame has all of them.
+                let _ = r.with_window(ui.app.MAIN) { mut win => let _ = b.a.prepare(mut b.ruler, win) }
+                assert b.frame().len() == 0 && b.places() == places && b.shown() == shown && b.asked.len() == 4 && b.anims.len() == 1
+                assert b.turn(mut r).len() == 0
+            }
+            // The page has the new addresses, for whatever is still to come from them.
+            let urls: Vec<str> = []
+            for key in b.a.laid.keys_view() { if b.a.laid.get_view(key) is .Some(d) { for m in d.marks { if m is .Image { url, .. } { urls.push(url.clone()) } } } }
+            assert urls.len() > 0 && urls.all({ url => url.ends_with("?jwt=THREE") })
+        }
+    }
+}
+
+test "a picture whose address was too old comes from the new one, and a broken one isn't asked for for ever" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        if !window(mut r) { return }
+        let b = bench(patch_gui.App.new(pages()[0], true, 1_800_000_000))
+        b.a.act(.Window { w: 1280.0, h: 860.0, focused: true })
+        // As it is on the disk from yesterday. Two answers can have an address each.
+        let _ = b.land("OLD1")
+        assert b.turn(mut r).len() == 4 && b.a.is_broken("$HOST/15-film.png?jwt=OLD1")
+        assert b.turn(mut r).len() == 0
+        b.leave_and_return()
+        let _ = b.land("OLD2")
+        assert b.turn(mut r).len() == 4
+        // Neither is tried twice, whichever shows.
+        for jwt in ["OLD1", "OLD2", "OLD1"] { b.a.act(.Refresh); let _ = b.land(jwt); assert b.turn(mut r).len() == 0 }
+        b.leave_and_return()
+        let _ = b.land("NEW")
+        let fetched = b.turn(mut r)
+        assert fetched.len() == 4 && fetched.all({ url => url.ends_with("?jwt=NEW") }) && !b.a.is_broken("$HOST/15-film.png?jwt=NEW") && b.a.pictures.len() == 4
+        // Trying again forgets what failed.
+        b.a.show("$HOST/16.png?jwt=OLD1", patch_gui.Picture { id: ui.ImageId.none(), w: 0.0, h: 0.0, tried: ["$HOST/16.png?jwt=OLD1"] })
+        b.a.chores.clear()
+        b.a.act(.Redraw { url: "$HOST/16.png?jwt=OLD1" })
+        assert b.a.pictures.len() == 4 && b.a.chores.any({ c => c is .AskAgain { .. } })
+    }
+}
+
+fn on_thread(tab: patch.ThreadTab) -> patch_gui.App { patch_gui.App.new(.Thread { repo: repo(), number: 7, tab }, true, 0) }
+
+/// The app with what was pasted in a pad that is turned over.
+fn open_pad(target: patch_gui.PadTarget, text: str) -> patch_gui.App {
+    let a: patch_gui.App = match target {
+        .NewIssue => patch_gui.App.new(.NewIssue { repo: repo() }, true, 0)
+        .NewPull => patch_gui.App.new(.NewPull { repo: repo(), base: "main", head: "twice" }, true, 0)
+        .Area { .. } => { let d = patch_gui.new_issue_tests.open_at(patch_gui.new_issue_tests.start("display.yml"), patch_gui.new_issue_tests.cli()); move d.a }
+        .DraftBody | .StatusBody => patch_gui.App.new(.Project { owner: "mona", is_org: false, number: 4, view: 1 }, true, 0)
+        .LineNote | .Review => on_thread(.Files)
+        _ => on_thread(.Talk)
+    }
+    a.w = 1280.0
+    for q in a.store.take_jobs() { if answer(q, "ONE") is .Some(x) && q is .Me | .Repo { .. } | .Thread { .. } { a.land(patch.Landed { key: q.key(), result: .Ok(x) }) } }
+    match target {
+        .Edit => a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "" })
+        .TalkReply => { a.notes.repo = .Some(repo()); a.notes.number = 7; a.notes.reply.key = "RT_1" }
+        .LineNote => { a.notes.repo = .Some(repo()); a.notes.number = 7; a.notes.line.key = "L" }
+        .Review => { a.notes.repo = .Some(repo()); a.notes.number = 7; a.notes.review.key = "R" }
+        _ => {}
+    }
+    a.write(target, .Insert { text: text.clone() })
+    let _ = a.take_errands()
+    a.act(.Preview { target, on: true })
+    a
+}
+
+/// What the picture of a preview is called, and how large it is.
+fn pasted(a: patch_gui.App, target: patch_gui.PadTarget) -> (str, f32, f32) {
+    if a.laid.get_view(target.paper()) is .Some(d) { for m in d.marks { if m is .Image { w, h, alt, .. } { return (alt.clone(), w, h) } } }
+    ("", 0.0, 0.0)
+}
+
+const PADS: [patch_gui.PadTarget; 10] = [patch_gui.PadTarget.NewIssue, .NewPull, .Reply, .Edit, .TalkReply, .LineNote, .Review, .DraftBody, .StatusBody, .Area { i: 3 }]
+
+test "every preview shows its pictures before GitHub has drawn it, and keeps them when it has or can't" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        if !window(mut r) { return }
+        let texts: Vec<(str, (str, f32, f32))> = [(PASTED, ("Image", 320.0, 200.0)), ("![Shot]($LASTING)", ("Shot", 300.0, 180.0))]
+        for target in PADS {
+            for x in texts {
+                let b = bench(open_pad(target, x.0))
+                assert b.a.writing(target).drawn is .Ready { doc } && doc.images() == [LASTING.clone()]
+                // Once, also where a comment on the page has it at a signed address.
+                let fetched = [url.clone() for url in b.turn(mut r) if patch.picture_key(url) == LASTING]
+                assert (if fetched.len() == 1 { "" } else { target.paper() }) == "" && pasted(b.a, target) == x.1
+                let places = b.places()
+                let errands = [e for e in move b.a.take_errands() if e.work is .Draw { .. }]
+                // Nothing of a project goes to a repository's GitHub.
+                if target is .DraftBody | .StatusBody { assert errands.len() == 0; continue }
+                assert errands.len() == 1
+                let (id, gen) = (errands[0].id, errands[0].gen)
+                let signed = "$HOST/11-3333ff22-de39-4a29-b6ab-e1e5543f5cde.png?jwt=ONE"
+                let html = x.0.replace(LASTING, signed)
+                if x.1.0 == "Shot" { html = "<p><a href=\"$signed\"><img src=\"$signed\" alt=\"Shot\"></a></p>" }
+                b.a.report(patch_gui.Report { id, gen, outcome: .Drawn { target, result: if x.1.0 == "Shot" || target is .Reply { .Ok(patch.Doc.from_html(html)) } else { .Err(.Offline) } } })
+                assert b.turn(mut r).len() == 0 && b.places() == places && pasted(b.a, target) == x.1
+            }
+        }
+    }
+}
+
+const SIGNED: str = "https://private-user-images.githubusercontent.com/1/11-3333ff22-de39-4a29-b6ab-e1e5543f5cde.png"
+
+/// GitHub has drawn what is in the pad, with the picture at an address that it signed.
+fn Bench.drawn(mut b: Bench, target: patch_gui.PadTarget, jwt: str) {
+    for e in b.a.take_errands() { if e.work is .Draw { .. } { b.a.report(patch_gui.Report { id: e.id, gen: e.gen, outcome: .Drawn { target, result: .Ok(patch.Doc.from_html(PASTED.replace(LASTING, "$SIGNED?jwt=$jwt"))) } }) } }
+}
+
+fn Bench.known(b: Bench) -> Vec<(str, bool)> { [(key.clone(), !p.id.is_none()) for (key, p) in b.a.pictures.entries()] }
+
+test "a preview's picture is fetched once, whether its own file or GitHub's drawing comes first" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        if !window(mut r) { return }
+        for is_file_first in [true, false] {
+            let b = bench(open_pad(.NewIssue, PASTED))
+            let orders = b.orders(mut r)
+            assert [o.url.clone() for o in orders] == [LASTING]
+            if is_file_first { assert b.finish(mut r, orders[0]); b.drawn(.NewIssue, "ONE"); assert b.orders(mut r).len() == 0 }
+            else { b.drawn(.NewIssue, "ONE"); assert b.orders(mut r).len() == 0 && b.finish(mut r, orders[0]) }
+            assert b.turn(mut r).len() == 0 && b.known() == [(LASTING.clone(), true)] && b.asked.len() == 1 && pasted(b.a, .NewIssue) == ("Image", 320.0, 200.0)
+        }
+    }
+}
+
+test "a picture of a comment shows at once when that is edited" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        if !window(mut r) { return }
+        for is_loaded in [true, false] {
+            let b = bench(on_thread(.Talk))
+            b.a.w = 1280.0
+            let _ = b.land("ONE")
+            let orders = b.orders(mut r)
+            assert orders.any({ o => o.url == "$SIGNED?jwt=ONE" }) && !orders.any({ o => o.url == LASTING })
+            if is_loaded { for o in orders { assert b.finish(mut r, o) } }
+            b.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "" })
+            b.a.write(.Edit, .Insert { text: PASTED })
+            b.a.act(.Preview { target: .Edit, on: true })
+            assert b.a.writing(.Edit).drawn is .Ready { doc } && doc.images() == [LASTING]
+            assert b.orders(mut r).len() == 0
+            if !is_loaded { for o in orders { assert b.finish(mut r, o) } }
+            assert b.turn(mut r).len() == 0 && pasted(b.a, .Edit) == ("Image", 320.0, 200.0) && b.a.pictures.len() == 4 && b.asked.len() == 4
+            assert !b.a.is_broken(LASTING) && !b.a.is_broken("$SIGNED?jwt=TWO")
+        }
+    }
+}
+
+test "of two addresses that are fetched at once the one that works shows, in whatever order they finish" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        if !window(mut r) { return }
+        for urls in [[LASTING, "$SIGNED?jwt=NEW"], ["$SIGNED?jwt=NEW", LASTING], [LASTING, "$SIGNED?jwt=OLD2"], ["$SIGNED?jwt=OLD2", LASTING]] {
+            let b = bench(patch_gui.App.new(.Home { search: "" }, true, 0))
+            // The address on the disk was too old, which makes each of the others worth a try. Until then they wait for it.
+            let .Some(old) = b.a.want(mut b.asked, "$SIGNED?jwt=OLD1") else { assert false; return }
+            for url in urls { assert b.a.want(mut b.asked, url) is .None }
+            assert b.finish(mut r, old) && b.known() == [(LASTING.clone(), false)]
+            let orders: Vec<patch_gui.Order> = []
+            for url in urls { let .Some(o) = b.a.want(mut b.asked, url) else { assert false; return }; orders.push(o) }
+            for url in urls { assert b.a.want(mut b.asked, url) is .None }
+            let first_works = !urls[0].contains("OLD")
+            assert b.finish(mut r, orders[0]) && b.known() == [(LASTING.clone(), first_works)]
+            let shown = b.shown()
+            // Another that comes after a picture is there changes nothing.
+            assert b.finish(mut r, orders[1]) != first_works && b.known() == [(LASTING.clone(), true)] && (!first_works || b.shown() == shown)
+            for url in urls { assert b.a.want(mut b.asked, url) is .None }
+        }
+    }
+}
+
+test "another token for the same account asks again for what was on its way, and keeps what is there" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        if !window(mut r) { return }
+        for done in 0..=4u64 {
+            let b = bench(patch_gui.App.new(pages()[0], true, 1_800_000_000))
+            b.a.act(.Window { w: 1280.0, h: 860.0, focused: true })
+            let _ = b.land("ONE")
+            let orders = b.orders(mut r)
+            assert orders.len() == 4
+            for i in 0..done { assert b.finish(mut r, orders[i]) }
+            let shown = b.shown()
+            b.a.reset_for_token_refresh(mut b.asked)
+            assert b.asked.len() == done && b.a.pictures.keys_view().all({ key => b.asked.contains(key) })
+            // What a painter still had comes as the token before, and too late.
+            for i in done..4 { assert !b.finish(mut r, orders[i]) }
+            let _ = b.land("TWO")
+            let fetched = b.turn(mut r)
+            assert fetched.len() == 4 - done && fetched.all({ url => url.ends_with("?jwt=TWO") })
+            assert b.a.pictures.len() == 4 && b.known().all({ x => x.1 }) && shown.all({ x => b.shown().contains(x) })
+        }
+        // One that couldn't be shown, and one that was tried anew when the token changed, get another chance at the same address.
+        let b = bench(patch_gui.App.new(.Home { search: "" }, true, 0))
+        let .Some(old) = b.a.want(mut b.asked, "$SIGNED?jwt=OLD") else { assert false; return }
+        assert b.finish(mut r, old) && b.a.want(mut b.asked, "$SIGNED?jwt=NEW") is .Some(_)
+        b.a.reset_for_token_refresh(mut b.asked)
+        let .Some(new) = b.a.want(mut b.asked, "$SIGNED?jwt=NEW") else { assert false; return }
+        assert b.finish(mut r, new) && b.known() == [(LASTING.clone(), true)]
+    }
+}

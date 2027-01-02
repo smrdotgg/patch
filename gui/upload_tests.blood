@@ -1,4 +1,4 @@
-/// Pasting pictures into the three pads, with stand-ins for the clipboard and for GitHub.
+/// Pasting pictures into the three pads, and picking them or videos from files, with stand-ins for the clipboard and for GitHub.
 namespace patch_gui.upload_tests
 
 const CMD: ui.Mods = ui.Mods { cmd: true }
@@ -10,6 +10,13 @@ const MARK: str = "![Uploading image.png…]()"
 /// A clipboard with this on it.
 layer Holding(move image: patch.ClipboardRead): patch_gui.Clipboard {
     fn image() -> patch.ClipboardRead { image.clone() }
+    fn pick() -> patch.FilePick { .Cancelled }
+}
+
+/// A file dialog that this is picked in.
+layer Picking(move picked: patch.FilePick): patch_gui.Clipboard {
+    fn image() -> patch.ClipboardRead { .Empty }
+    fn pick() -> patch.FilePick { picked.clone() }
 }
 
 /// GitHub, when it takes every picture, or fails with `why`.
@@ -44,10 +51,14 @@ fn open(target: patch_gui.PadTarget) -> patch_gui.App {
 
 fn text(a: patch_gui.App, target: patch_gui.PadTarget) -> str { a.writing(target).body.text.clone() }
 fn seq(a: patch_gui.App, target: patch_gui.PadTarget) -> u64 { a.writing(target).seq }
-fn is_ready(a: patch_gui.App, target: patch_gui.PadTarget) -> bool { match target { .NewIssue => a.draft.is_ready(), .Reply => a.compose.is_ready(), .Edit => a.edit.is_ready() } }
-fn error(a: patch_gui.App, target: patch_gui.PadTarget) -> str { match target { .NewIssue => a.draft.error.clone(), .Reply => a.compose.why.clone(), .Edit => a.edit.error.clone() } }
+fn is_ready(a: patch_gui.App, target: patch_gui.PadTarget) -> bool { match target { .NewIssue => a.draft.is_ready(), .Reply => a.compose.is_ready(), .Edit => a.edit.is_ready(), _ => false } }
+fn error(a: patch_gui.App, target: patch_gui.PadTarget) -> str { match target { .NewIssue => a.draft.error.clone(), .Reply => a.compose.why.clone(), .Edit => a.edit.error.clone(), _ => "" } }
 /// Presses the button that sends a pad's text.
-fn send(mut a: patch_gui.App, target: patch_gui.PadTarget) { a.act(match target { .NewIssue => .Create, .Reply => .Comment, .Edit => .SaveEdit }) }
+fn send(mut a: patch_gui.App, target: patch_gui.PadTarget) { a.act(match target { .NewIssue => .Create, .NewPull => .Pull { act: .Create }, .Reply => .Comment, .Edit => .SaveEdit, .Merge => .ConfirmMerge, .Review => .SubmitReview, .TalkReply | .LineNote => .SendNote { target }, .Area { .. } => .Create, .DraftBody => .Project { act: .SaveDraft }, .StatusBody => .Project { act: .PostStatus } }) }
+/// If a pad's text is on its way, with this in it. An issue's is out of its form by then.
+fn is_sent(a: patch_gui.App, target: patch_gui.PadTarget, words: str) -> bool {
+    if target == .NewIssue { a.creates.len() == 1 && a.creates[0].issue.body == words } else { a.is_locked(target) && text(a, target) == words }
+}
 fn insert(mut a: patch_gui.App, target: patch_gui.PadTarget, words: str) { a.write(target, .Insert { text: words.clone() }) }
 fn undo(mut a: patch_gui.App, target: patch_gui.PadTarget) { a.write(target, .Edit { key: .Undo }) }
 
@@ -173,7 +184,7 @@ test "a picture whose bytes come as text is pasted as a picture" {
             assert !a.is_locked(t) && a.errands.len() == 0
             work(mut a, look, some_picture())
             let up = a.take_errands()
-            assert text(a, t) == "words $MARK" && up.len() == 1 && up[0].work is .UploadImage { target, name: "image.png", .. } && target == t
+            assert text(a, t) == "words $MARK" && up.len() == 1 && up[0].work is .UploadMedia { target, name: "image.png", .. } && target == t
             work(mut a, up[0])
             assert text(a, t) == "words $TAG" && is_ready(a, t) && error(a, t) == "" && a.running == 0
             // Nor do undo and redo have any of the bytes.
@@ -302,7 +313,7 @@ test "a picture has a place in the text until GitHub has it" {
         let up = paste(mut a, t, some_picture())
         // It takes the place of what is selected.
         assert text(a, t) == "one $MARK" && up.len() == 1 && a.running == 1 && a.writing(t).upload_note() == "Uploading image…"
-        assert up[0].work is .UploadImage { target, name: "image.png", repo, .. } && target == t && repo == patch.RepoId { owner: "a", name: "b" }
+        assert up[0].work is .UploadMedia { target, name: "image.png", repo, .. } && target == t && repo == patch.RepoId { owner: "a", name: "b" }
         // Nothing sends it like that.
         send(mut a, t)
         if t == .Reply { a.act(.TurnThread) }
@@ -317,7 +328,7 @@ test "a picture has a place in the text until GitHub has it" {
         insert(mut a, t, "|")
         assert text(a, t) == "zéro |one $TAG après" && is_ready(a, t)
         send(mut a, t)
-        assert a.is_locked(t) && a.errands.len() == 1
+        assert is_sent(a, t, "zéro |one $TAG après") && a.errands.len() == 1
     }
 }
 
@@ -362,7 +373,7 @@ test "a picture that fails goes away and says why" {
         assert error(a, t) == "" && a.compose.error == ""
         work(mut a, up[0])
         assert text(a, t) == TAG
-        match t { .NewIssue => a.draft.error = "x", .Reply => { a.compose.error = "y"; a.compose.why = "x" }, .Edit => a.edit.error = "x" }
+        match t { .NewIssue => a.draft.error = "x", .Reply => { a.compose.error = "y"; a.compose.why = "x" }, .Edit => a.edit.error = "x", _ => {} }
         let _ = paste(mut a, t, some_picture())
         assert error(a, t) == "x"
     }
@@ -425,12 +436,15 @@ fn leave(mut a: patch_gui.App, target: patch_gui.PadTarget, how: u64) {
         .NewIssue => a.act(if how == 1 { .Discard } else { .Go { page: .NewIssue { repo: other } } })
         .Reply => a.act(.Go { page: .Thread { repo: other, number: if how == 1 { 7 } else { 8 }, tab: .Talk } })
         .Edit => a.act(if how == 1 { .CancelEdit } else { .EditComment { target: .Issue, id: "I_7", raw: "" } })
+        _ => {}
     }
 }
 
 test "what comes too late touches nothing" {
     for t in PADS {
         for how in 0..3 {
+            // An issue for another repository waits, and takes its picture.
+            if t == .NewIssue && how == 2 { continue }
             // While the picture is on its way, and what comes of that.
             for why in [Option<patch.ApiError>.None, .Some(.Offline)] {
                 let a = open(t)
@@ -500,7 +514,7 @@ test "nothing sends the text while somebody looks for a picture" {
         assert text(a, t) == "words $MARK" && up.len() == 1 && !is_ready(a, t) && !a.is_locked(t) && a.errands.len() == 0
         work(mut a, up[0])
         send(mut a, t)
-        assert text(a, t) == "words $TAG" && a.is_locked(t) && a.errands.len() == 1 && !a.paste(t, n, "") && !a.writing(t).is_waiting()
+        assert is_sent(a, t, "words $TAG") && a.errands.len() == 1 && !a.paste(t, n, "") && !a.writing(t).is_waiting()
         // There is none, or none that can be sent.
         for read in [patch.ClipboardRead.Empty, .TooLarge { name: "huge.png", size: patch.MAX_UPLOAD_IMAGE_BYTES + 1 }] {
             let a = open(t)
@@ -510,7 +524,7 @@ test "nothing sends the text while somebody looks for a picture" {
             work(mut a, look, read)
             assert is_ready(a, t) && error(a, t) == (if read is .Empty { "" } else { "Image is larger than 10 MB." })
             send(mut a, t)
-            assert a.is_locked(t) && text(a, t) == "words" && error(a, t) == ""
+            assert is_sent(a, t, "words") && error(a, t) == ""
         }
         // Text was there all along.
         let a = open(t)
@@ -698,7 +712,7 @@ test "a preview shows the picture once it is there" {
         a.act(.Preview { target: t, on: true })
         for e in a.take_errands() { if e.work is .ReadClipboardImage { .. } { work(mut a, e, some_picture()) } }
         assert a.writing(t).drawn_of == "$TAG$MARK"
-        for e in a.take_errands() { if e.work is .UploadImage { .. } { work(mut a, e, .Empty, .Some(.Offline)) } }
+        for e in a.take_errands() { if e.work is .UploadMedia { .. } { work(mut a, e, .Empty, .Some(.Offline)) } }
         assert a.writing(t).drawn_of == TAG && a.writing(t).drawn is .Ready { .. }
     }
 }
@@ -891,24 +905,23 @@ test "a new issue waits for its pictures, at every width" {
             d.a.dark = dark
             d.type_in("Crash")
             d.click("main", ["write", "Description"])
-            let end = d.end()
-            let (.Some(cancel), .Some(create)) = (d.find(end, ["end", "Cancel"]), d.find(end, ["end", "Create"])) else { assert false; return }
+            let (.Some(cancel), .Some(create)) = (d.end(["end", "Cancel"]), d.end(["end", "Create"])) else { assert false; return }
             let one = paste(mut d.a, .NewIssue, some_picture())
             let two = paste(mut d.a, .NewIssue, some_picture())
             d.show()
             assert d.says("Uploading 2 images…")
-            let (.Some(note), .Some(row), .Some(c), .Some(b)) = (d.find(end, ["end", "uploads"]), d.find(end, ["end"]), d.find(end, ["end", "Cancel"]), d.find(end, ["end", "Create"])) else { assert false; return }
+            let (.Some(note), .Some(row), .Some(c), .Some(b)) = (d.end(["end", "uploads"]), d.end(["end"]), d.end(["end", "Cancel"]), d.end(["end", "Create"])) else { assert false; return }
             // Nothing moves sideways, and the pad has room for both.
             assert is_in(note, row) && note.x + note.w <= c.x && c.x == cancel.x && b.x == create.x && b.w == create.w && note.y >= c.y && note.y + note.h <= c.y + c.h
-            d.click(end, ["end", "Create"])
+            d.click_end(["end", "Create"])
             d.key(.Enter, CMD)
-            assert !d.a.draft.sending && d.a.errands.len() == 0
+            assert d.a.creates.len() == 0 && d.a.errands.len() == 0
             work(mut d.a, one[0])
             work(mut d.a, two[0], .Empty, .Some(.Offline))
             d.show()
-            assert d.body() == TAG && d.says(patch_gui.UPLOAD_FAILED) && !d.says("Couldn't create the issue") && d.find(end, ["end", "uploads"]) is .None
-            d.click(end, ["end", "Create"])
-            assert d.a.draft.sending && d.a.draft.error == ""
+            assert d.body() == TAG && d.says(patch_gui.UPLOAD_FAILED) && !d.says("Couldn't create the issue") && d.end(["end", "uploads"]) is .None
+            d.click_end(["end", "Create"])
+            assert d.a.creates.len() == 1 && d.a.draft.error == ""
             d.answer(.Err(.Offline))
             assert d.says("Couldn't create the issue") && !d.says(patch_gui.UPLOAD_FAILED)
         }
@@ -987,3 +1000,314 @@ test "an edited comment waits for its pictures, at every width" {
 
 /// The same box further down.
 fn lower(r: ui.Rect, y: f32) -> ui.Rect { ui.Rect { y, ..r } }
+
+/// Has the person pick `what` in the dialog that is open.
+fn pick(mut a: patch_gui.App, what: patch.FilePick) {
+    for e in a.take_errands() {
+        let r = provide { Picking(what.clone()), Host(.None) } { e.run() }
+        a.report(move r)
+    }
+}
+
+test "an image from a file goes where the caret is, in any pad" {
+    for t in PADS {
+        let a = open(t)
+        insert(mut a, t, "ab")
+        a.write(t, .Edit { key: .Move { unit: .Grapheme, right: false, extend: false } })
+        a.act(.Attach { target: t })
+        assert a.picking != 0 && a.errands.len() == 1 && a.errands[0].work is .PickFile { target, .. } && target == t
+        // There is one dialog at a time, and writing goes on meanwhile.
+        a.act(.Attach { target: t })
+        assert a.errands.len() == 1
+        insert(mut a, t, "-")
+        pick(mut a, .Image { image: picture("shot.png") })
+        assert a.picking == 0 && text(a, t) == "a-![Uploading shot.png…]()b" && a.errands.len() == 1
+        for e in a.take_errands() { work(mut a, e) }
+        assert text(a, t) == "a-${TAG}b" && !a.writing(t).is_waiting() && error(a, t) == ""
+    }
+}
+
+test "a file that can't be used says why, and cancelling says nothing" {
+    for t in PADS {
+        for x in [
+            (patch.FilePick.Cancelled, ""),
+            (.Unsupported { name: "notes.txt" }, "notes.txt isn't an image or video that GitHub takes, which are PNG, JPEG, GIF, WebP, MP4, MOV, and WebM."),
+            (.TooLarge { name: "big.png", is_video: false }, "Image is larger than 10 MB."),
+            (.TooLarge { name: "big.mp4", is_video: true }, "Video is larger than 100 MB."),
+            (.NoDialog, "paste an image instead"),
+        ] {
+            let a = open(t)
+            insert(mut a, t, "ab")
+            a.act(.Attach { target: t })
+            pick(mut a, x.0)
+            assert text(a, t) == "ab" && a.picking == 0 && a.errands.len() == 0 && !a.writing(t).is_waiting()
+            assert if x.1.is_empty() { error(a, t) == "" } else { error(a, t).contains(x.1) }
+        }
+    }
+}
+
+test "the message of a commit takes no image, nor does anything that was sent" {
+    let a = open(.NewIssue)
+    a.act(.Attach { target: .Merge })
+    assert a.picking == 0 && a.errands.len() == 0 && !a.can_attach(.Merge)
+    a.act(.Attach { target: .NewIssue })
+    // The draft that asked is gone once the image comes.
+    a.act(.Discard)
+    pick(mut a, .Image { image: picture() })
+    assert a.picking == 0 && a.errands.len() == 0
+    let a = open(.NewIssue)
+    send(mut a, .NewIssue)
+    let n = a.errands.len()
+    a.act(.Attach { target: .NewIssue })
+    assert a.errands.len() == n
+}
+
+// Videos.
+
+const FILM: str = "![Uploading clip.mp4…]()"
+
+/// A video that was picked: the start of an MP4, which is all that anybody looks at.
+fn video(name: str = "clip.mp4") -> patch.PickedVideo {
+    patch.PickedVideo { name: name.clone(), bytes: [0, 0, 0, 16, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 2, 0], info: patch.VideoInfo { mime: "video/mp4", ext: "mp4" } }
+}
+
+/// Picks a video in a pad. What is left to do is the upload.
+fn pick_video(mut a: patch_gui.App, target: patch_gui.PadTarget) -> Vec<patch_gui.Errand> {
+    a.act(.Attach { target })
+    pick(mut a, .Video { video: video() })
+    a.take_errands()
+}
+
+/// What the banner over a pad's trouble says.
+fn title(a: patch_gui.App, target: patch_gui.PadTarget) -> str { match target { .NewIssue => a.draft.upload_error.clone(), .Reply => a.compose.error.clone(), .Edit => a.edit.upload_error.clone(), _ => "" } }
+
+test "a video is in the text as nothing but its address, and nothing sends the text before" {
+    for t in PADS {
+        let a = open(t)
+        let up = pick_video(mut a, t)
+        assert text(a, t) == "$FILM\n\n" && up.len() == 1 && up[0].work is .UploadMedia { target, name: "clip.mp4", .. } && target == t
+        assert a.writing(t).upload_note() == "Uploading video…"
+        send_all(mut a, t)
+        assert !is_ready(a, t) && !a.is_locked(t) && a.errands.len() == 0
+        // What is written meanwhile is another paragraph.
+        insert(mut a, t, "See above")
+        work(mut a, up[0])
+        assert text(a, t) == "$URL\n\nSee above" && is_ready(a, t) && error(a, t) == "" && a.writing(t).upload_note() == "" && a.running == 0
+        undo(mut a, t)
+        undo(mut a, t)
+        assert text(a, t) == ""
+        for _ in 0..2 { a.write(t, .Edit { key: .Redo }) }
+        assert text(a, t) == "$URL\n\nSee above"
+    }
+}
+
+test "a video is a paragraph of its own, with no more empty lines than that takes" {
+    for x in [("", "", "", "\n\n"), ("one", "", "\n\n", "\n\n"), ("one\n", "", "\n", "\n\n"), ("one\n\n", "", "", "\n\n"), ("one \n \n", "", "", "\n\n"), ("one ", " two", "\n\n", "\n\n"), ("one", "\ntwo", "\n\n", "\n"), ("one\n\n", "\n\ntwo", "", ""), ("", "two", "", "\n\n"), ("\n", "", "", "\n\n")] {
+        let a = open(.Reply)
+        insert(mut a, .Reply, "${x.0}|${x.1}")
+        // The bar is selected, and the video takes its place.
+        let w = a.swap_writing(.Reply, patch_gui.Writing {})
+        w.body.anchor = x.0.len()
+        w.body.caret = x.0.len() + 1
+        let _ = a.swap_writing(.Reply, move w)
+        let up = pick_video(mut a, .Reply)
+        assert text(a, .Reply) == "${x.0}${x.2}$FILM${x.3}${x.1}"
+        work(mut a, up[0])
+        assert text(a, .Reply) == "${x.0}${x.2}$URL${x.3}${x.1}"
+    }
+}
+
+test "a video that fails goes away with its empty lines, and says that it was a video" {
+    for t in PADS {
+        let a = open(t)
+        insert(mut a, t, "before")
+        let up = pick_video(mut a, t)
+        work(mut a, up[0], .Empty, .Some(.Offline))
+        assert text(a, t) == "before" && title(a, t) == patch_gui.VIDEO_UPLOAD_FAILED && error(a, t) == patch.ApiError.Offline.message() && is_ready(a, t) && a.running == 0
+        // What was written after it doesn't join what was before it.
+        let up = pick_video(mut a, t)
+        assert title(a, t) == "" && error(a, t) == ""
+        insert(mut a, t, "after")
+        work(mut a, up[0], .Empty, .Some(.Refused { why: "HTTP 500" }))
+        assert text(a, t) == "before\n\nafter" && error(a, t) == "HTTP 500"
+        for _ in 0..8 { undo(mut a, t); assert !text(a, t).contains("Uploading") }
+        assert text(a, t) == ""
+        // An image that fails then is an image.
+        let up = paste(mut a, t, some_picture())
+        assert error(a, t) == ""
+        work(mut a, up[0], .Empty, .Some(.Offline))
+        assert title(a, t) == patch_gui.UPLOAD_FAILED
+        // Nobody knows what another file is.
+        a.act(.Attach { target: t })
+        pick(mut a, .Unsupported { name: "x.mkv" })
+        assert title(a, t) == patch_gui.ATTACH_FAILED
+        a.act(.Attach { target: t })
+        pick(mut a, .TooLarge { name: "x.mp4", is_video: true })
+        assert title(a, t) == patch_gui.VIDEO_UPLOAD_FAILED && error(a, t) == "Video is larger than 100 MB."
+    }
+}
+
+test "a video that was deleted meanwhile doesn't come back" {
+    for why in [Option<patch.ApiError>.None, .Some(.Offline)] {
+        let a = open(.Reply)
+        insert(mut a, .Reply, "words")
+        let up = pick_video(mut a, .Reply)
+        select_all(mut a, .Reply)
+        insert(mut a, .Reply, "other")
+        work(mut a, up[0], .Empty, why)
+        assert text(a, .Reply) == "other" && is_ready(a, .Reply)
+        undo(mut a, .Reply)
+        assert !text(a, .Reply).contains("Uploading") && text(a, .Reply).contains(URL) == (why is .None)
+    }
+}
+
+/// A pad with `before` and `after` in it, and the caret between them.
+fn between(target: patch_gui.PadTarget, before: str, after: str) -> patch_gui.App {
+    let a = open(target)
+    insert(mut a, target, "$before$after")
+    let w = a.swap_writing(target, patch_gui.Writing {})
+    w.body.anchor = before.len()
+    w.body.caret = before.len()
+    let _ = a.swap_writing(target, move w)
+    move a
+}
+
+test "what is typed right after a video is another paragraph, also when the empty line was there" {
+    // What there was after the caret, and what there is between the video and what is typed, and after that.
+    for x in [("", "\n\n", ""), ("\n", "\n\n", ""), ("\n\n", "\n\n", ""), ("\n\ntwo", "\n\n", "two"), ("\ntwo", "\n\n", "two"), (" \n\t\n\ntwo", " \n\t\n", "\ntwo"), ("\n\n    two", "\n\n", "    two"), (" two", "\n\n", " two")] {
+        for t in PADS {
+            for is_late in [false, true] {
+                let a = between(t, "one", x.0)
+                let up = pick_video(mut a, t)
+                if is_late { work(mut a, up[0]) }
+                insert(mut a, t, "more")
+                if !is_late { assert text(a, t) == "one\n\n$FILM${x.1}more${x.2}"; work(mut a, up[0]) }
+                assert text(a, t) == "one\n\n$URL${x.1}more${x.2}" && is_ready(a, t)
+                // Nothing but the typing is undone by the first step.
+                undo(mut a, t)
+                assert text(a, t) == "one\n\n$URL${x.1}${x.2}"
+                undo(mut a, t)
+                assert text(a, t) == "one${x.0}"
+            }
+        }
+    }
+}
+
+test "videos that follow each other are a paragraph each" {
+    for after in ["", "\n\ntwo"] {
+        for first in 0..2u64 {
+            let a = between(.Reply, "one", after)
+            let up = [pick_video(mut a, .Reply)[0].clone(), pick_video(mut a, .Reply)[0].clone()]
+            let second = "![Uploading clip.mp4 (2)…]()"
+            let end = if after.is_empty() { "" } else { "two" }
+            assert text(a, .Reply) == "one\n\n$FILM\n\n$second\n\n$end"
+            work(mut a, up[first])
+            assert !is_ready(a, .Reply)
+            work(mut a, up[1 - first])
+            insert(mut a, .Reply, "more")
+            assert text(a, .Reply) == "one\n\n$URL\n\n$URL\n\nmore$end" && is_ready(a, .Reply)
+        }
+    }
+}
+
+test "nothing sends a text while a file is being picked for it" {
+    for t in PADS {
+        for x in [patch.FilePick.Cancelled, .NoDialog, .BadName, .Unsupported { name: "x.txt" }, .TooLarge { name: "x.mp4", is_video: true }, .Video { video: video() }, .Image { image: picture() }] {
+            let a = open(t)
+            insert(mut a, t, "words")
+            assert is_ready(a, t)
+            a.act(.Attach { target: t })
+            assert a.writing(t).is_waiting() && !is_ready(a, t) && a.writing(t).upload_note() == ""
+            send_all(mut a, t)
+            assert !a.is_locked(t) && a.errands.len() == 1 && a.errands[0].work is .PickFile { .. }
+            // Only the text that it is for waits.
+            if t == .Edit { insert(mut a, .Reply, "another"); assert is_ready(a, .Reply) }
+            pick(mut a, x)
+            let is_media = x is .Video { .. } | .Image { .. }
+            assert a.writing(t).picking == 0 && is_ready(a, t) != is_media && a.errands.len() == (if is_media { 1 } else { 0 })
+            for e in a.take_errands() { work(mut a, e) }
+            assert is_ready(a, t) && text(a, t).contains(URL) == is_media
+            let words = text(a, t)
+            send(mut a, t)
+            assert is_sent(a, t, words)
+        }
+    }
+}
+
+test "a file that is picked for a note that was put aside goes there, and the open one doesn't wait" {
+    for x in [patch.FilePick.Cancelled, .Unsupported { name: "x.txt" }, .Video { video: video() }] {
+        let a = open(.Reply)
+        a.notes.line = patch_gui.Note { key: "first", text: a.new_writing() }
+        insert(mut a, .LineNote, "words")
+        a.act(.Attach { target: .LineNote })
+        assert a.picking != 0 && !a.notes.line.is_ready()
+        // Another one is opened, as `open_note` does it.
+        let was = std.mem.replace(mut a.notes.line, patch_gui.Note { key: "second", text: a.new_writing() })
+        a.notes.kept.push(move was)
+        insert(mut a, .LineNote, "other")
+        assert a.notes.line.is_ready() && !a.notes.kept[0].is_ready()
+        pick(mut a, x)
+        for e in a.take_errands() { work(mut a, e) }
+        let kept = a.notes.kept[0]
+        let here = a.notes.line
+        assert a.picking == 0 && here.key == "second" && here.text.body.text == "other" && here.error == "" && here.is_ready()
+        assert a.notes.kept.len() == 1 && kept.key == "first" && kept.is_ready() && kept.text.body.text == (if x is .Video { .. } { "words\n\n$URL\n\n" } else { "words" })
+        assert kept.error == (if x is .Unsupported { .. } { patch_gui.ATTACH_FAILED } else { "" })
+    }
+}
+
+test "a file goes to GitHub the same way when its errand gives it up" {
+    for why in [Option<patch.ApiError>.None, .Some(.Offline)] {
+        let a = open(.Reply)
+        let up = pick_video(mut a, .Reply)
+        let (one, two) = provide { Holding(.Empty), Host(why.clone()) } { (up[0].run(), up[0].clone().run_once()) }
+        assert one.id == two.id && one.gen == two.gen && two.outcome is .MediaUploaded { target: .Reply, seq: n, result } && n == seq(a, .Reply) && (result is .Ok(_)) == (why is .None)
+        a.report(move two)
+        assert text(a, .Reply).contains(URL) == (why is .None) && is_ready(a, .Reply) == (why is .None)
+    }
+}
+
+test "what is on its way is called what it is" {
+    for x in [(0u64, 0u64, ""), (1, 0, "Uploading image…"), (2, 0, "Uploading 2 images…"), (1, 1, "Uploading video…"), (3, 3, "Uploading 3 videos…"), (2, 1, "Uploading 2 files…")] { assert patch_gui.uploads_note(x.0, x.1) == x.2 }
+    let a = open(.Reply)
+    let one = pick_video(mut a, .Reply)
+    let two = paste(mut a, .Reply, some_picture())
+    assert a.writing(.Reply).upload_note() == "Uploading 2 files…" && text(a, .Reply) == "$FILM\n\n$MARK"
+    work(mut a, one[0])
+    assert a.writing(.Reply).upload_note() == "Uploading image…"
+    work(mut a, two[0])
+    assert text(a, .Reply) == "$URL\n\n$TAG" && is_ready(a, .Reply)
+}
+
+test "a preview with a video in it has GitHub draw the player" {
+    for t in PADS {
+        let a = open(t)
+        let up = pick_video(mut a, t)
+        a.act(.Preview { target: t, on: true })
+        assert a.writing(t).drawn_of == "$FILM\n\n"
+        let _ = a.take_errands()
+        work(mut a, up[0])
+        assert a.writing(t).preview && a.writing(t).drawn_of == "$URL\n\n"
+        let draws = a.take_errands()
+        assert draws.len() == 1 && draws[0].work is .Draw { text: words, .. } && words == "$URL\n\n"
+        let html = "<details open><summary>clip.mp4</summary><video src=\"https://private-user-images.githubusercontent.com/1/x.mp4?jwt=1\"></video></details>"
+        a.report(patch_gui.Report { id: draws[0].id, gen: draws[0].gen, outcome: .Drawn { target: t, result: .Ok(patch.Doc.from_html(html)) } })
+        assert a.writing(t).drawn is .Ready { doc } && doc.blocks[0] is .Details { blocks, .. } && blocks[0] is .Video { .. }
+    }
+}
+
+test "a note that is put aside gets its video, or says why not" {
+    for why in [Option<patch.ApiError>.None, .Some(.Offline)] {
+        let a = open(.Reply)
+        let text = a.new_writing()
+        let n = text.seq
+        let _ = text.body.take(.Insert { text: "words\n\n$FILM\n\n" }, SHEET, false)
+        text.uploads.push(patch_gui.Upload { errand: 7, placeholder: FILM, is_video: true, before: "\n\n", after: "\n\n" })
+        a.notes.kept.push(patch_gui.Note { text })
+        let info = patch.MediaInfo.Video { video: video().info }
+        a.end_upload(.LineNote, n, 7, if why is .Some(e) { .Err(e.clone()) } else { .Ok((URL, info)) })
+        let note = a.notes.kept[0]
+        assert note.text.body.text == (if why is .None { "words\n\n$URL\n\n" } else { "words" }) && note.text.uploads.len() == 0
+        assert note.error == (if why is .None { "" } else { patch_gui.VIDEO_UPLOAD_FAILED }) && note.why == (if why is .Some(e) { e.message() } else { "" })
+    }
+}

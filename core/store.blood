@@ -17,6 +17,16 @@
 /// is zero unexpired cache (neither in memory nor on disk). They only go out while the active view
 /// waits for nothing, and nobody hears of them: not in `flying`, not when they fail. When the view
 /// turns out to want a question that is already out, it takes that one over.
+///
+/// What the person changes puts lists out of date that are not on screen. Those don't wait for somebody to come back to them:
+/// `renew_lists` has them asked for again in the same quiet way, before anything else that is prefetched.
+///
+/// A repository's answer and its whole lists both say how many issues and pull requests are open. `agree` keeps them
+/// saying the same.
+///
+/// With the cache disabled (`set_cache_disabled`) an answer lasts only for as long as the view uses it:
+/// every new `epoch` asks GitHub again, and so does a menu that opens again. Nothing is read from disk,
+/// written there, or prefetched. `is_kept` has the few answers that outlast their use.
 namespace patch
 
 /// How long an unused cached entry stays cached before garbage collection (24 hours).
@@ -37,6 +47,9 @@ pub const PREFETCH_BACKOFF_MS: u64 = 60_000
 pub const MAX_PREFETCH_INFLIGHT: u64 = 6
 pub const MAX_PREFETCH_QUEUE: u64 = 24
 
+/// How many lists of one kind load again behind the page after one change in their repository.
+pub const MAX_RENEWED_LISTS: u64 = 3
+
 pub struct Store {
     priv answers: Map<str, Answer>
     /// Why the last request for a question failed. An older answer stays.
@@ -54,6 +67,8 @@ pub struct Store {
     pub flying: u64
     /// What to ask ahead of time, once nothing else is going on.
     priv prefetch_queue: Vec<Query>
+    /// What a change put out of date, to ask again at the same time. Unlike `prefetch_queue` it outlasts the page.
+    priv renewals: Vec<Query>
     /// Keys of prefetches that are out. None of them is in `inflight` or `active`.
     priv prefetch_inflight: Set<str>
     /// Those among them whose answer will be out of date when it lands.
@@ -69,6 +84,8 @@ pub struct Store {
     priv disk: Map<str, DiskMeta>
     /// Keys whose current in-memory answer came from disk and hasn't been replaced by network yet.
     priv hydrated: Set<str>
+    /// Keys of threads that were put there by `seed_thread`. It only counts while there is an answer, and GitHub's ends it.
+    priv seeded: Set<str>
     /// Active queries awaiting lazy hydration from disk.
     priv disk_loads: Vec<Query>
     /// Worker disk writes accepted by `land`, waiting to be committed in `DiskCache`.
@@ -80,6 +97,16 @@ pub struct Store {
     /// Newly added comments awaiting reconciliation while a paginated thread's tail isn't cached yet,
     /// keyed by `"${repo.slug()}#$number"`.
     priv pending_comments: Map<str, Vec<Comment>>
+    /// Whether nothing that was loaded before counts. Changed by `set_cache_disabled`.
+    pub cache_disabled: bool
+    /// The visit epoch of the last `sync` or `refresh`.
+    priv epoch: u64
+    /// Counts the questions sent and the answers filed, to tell which of two came first.
+    priv clock: u64
+    /// When each question that is out was sent, by `clock`.
+    priv sent: Map<str, u64>
+    /// Counts how often an answer to one question changed what the view has of another one, or has that load again.
+    pub touched: u64
 }
 
 /// Monotonic deadlines for an unhydrated disk cache entry (avoids `u64` underflow across reboots).
@@ -99,6 +126,11 @@ priv struct DiskMeta {
 /// - `unused_since`: monotonic ms when this key stopped being in `active`, or `.None` while active.
 /// - `retries`: number of retries already scheduled in the current failure streak (`0..=MAX_RETRIES`).
 /// - `on_disk`: whether a corresponding entry is known to exist on disk.
+/// - `awaited`: asked again by a `refresh` without a cache, and not wanted since. The view wants it once
+///   it has the answers that lead to it.
+/// - `landed`: when GitHub's answer that is there was filed, by `Store.clock`. 0 for one from disk. It stays while the
+///   question is asked again, and when that fails.
+/// - `settling`: asked again only because another answer has another count. What comes of it has no other list load again.
 @derive(Copy)
 priv struct Asked {
     loading: bool
@@ -111,6 +143,20 @@ priv struct Asked {
     unused_since: Option<u64> = .None
     retries: u64 = 0
     on_disk: bool = false
+    awaited: bool = false
+    landed: u64 = 0
+    settling: bool = false
+}
+
+/// The entry of an answer that is out of date and shows until the next `sync` has asked for it anew.
+priv fn Asked.outdated(a: Asked, unused_since: Option<u64>) -> Asked {
+    Asked { loading: false, used: a.used, invalidated: true, unused_since, landed: a.landed }
+}
+
+/// The entry of a question that is asked again in `turn`. What is known of its old answer stays.
+priv fn Asked.again(a: Option<Asked>, turn: u64, epoch: u64) -> Asked {
+    let base = a ?? Asked { loading: true, used: turn }
+    Asked { loading: true, used: turn, validated_epoch: epoch, retries: 0, awaited: false, ..base }
 }
 
 priv struct PendingRetry {
@@ -132,10 +178,22 @@ priv fn is_notification_details_key(key: str) -> bool {
     key.starts_with("notif-details ")
 }
 
+/// What a key of notifications lists, and how many pages of that. None for any other key.
+priv fn notification_list(key: str) -> Option<(str, u64)> {
+    if !is_notifications_key(key) { return .None }
+    let words = key.split(" ")
+    let last = words[words.len() - 1].clone()
+    // A repository has a slash in it.
+    let pages: Option<u64> = if last.starts_with("p") { try std.num.parse_u64(last[1..last.len()]) } else { .None }
+    if pages is .Some(pages) { return .Some((key[0..key.len() - last.len() - 1].clone(), pages)) }
+    .Some((key.clone(), MAX_NOTIFICATION_PAGES))
+}
+
 priv fn stale_time_for_key(key: str) -> u64 {
     if key == "me" || key.starts_with("repo ") || key.starts_with("profile ") || key.starts_with("resolve-ref ") || is_notifications_key(key) || is_notification_details_key(key) { APP_STALE_MS }
-    else if key == "all-my-repos" { ALL_REPOS_STALE_MS }
+    else if key == "all-my-repos" || key.starts_with("profile-stars") || key.starts_with("org-people") || key.starts_with("profile-contributions") || key.starts_with("profile-day") { ALL_REPOS_STALE_MS }
     else if key.starts_with("ticket-refs ") { TICKET_REFS_STALE_MS }
+    else if key.starts_with("projects-enabled ") { PROJECTS_ENABLED_STALE_MS }
     else { 0 }
 }
 
@@ -143,9 +201,9 @@ pub fn Store.new() -> Store {
     Store {
         answers: Map.new(), errors: Map.new(), asked: Map.new(), active: Set.new(),
         inflight: Map.new(), retrying: Map.new(), jobs: [], turn: 0, flying: 0,
-        prefetch_queue: [], prefetch_inflight: Set.new(), prefetch_stale: Set.new(), prefetch_failed: Map.new(), prefetch_paused_until_ms: 0, prefetch_flying: 0,
-        account_gen: 0, disk: Map.new(), hydrated: Set.new(), disk_loads: [], disk_saves: [], disk_deletes: [], disk_delete_files: [],
-        pending_comments: Map.new(),
+        prefetch_queue: [], renewals: [], prefetch_inflight: Set.new(), prefetch_stale: Set.new(), prefetch_failed: Map.new(), prefetch_paused_until_ms: 0, prefetch_flying: 0,
+        account_gen: 0, disk: Map.new(), hydrated: Set.new(), seeded: Set.new(), disk_loads: [], disk_saves: [], disk_deletes: [], disk_delete_files: [],
+        pending_comments: Map.new(), cache_disabled: false, epoch: 0, clock: 0, sent: Map.new(), touched: 0,
     }
 }
 
@@ -194,6 +252,87 @@ pub fn Store.forget_disk(mut s: Store, keys: Vec<str>) {
     }
 }
 
+/// Disables the cache, or enables it again. Disabling lets go at once of what the view doesn't use, and of
+/// what was about to be read from disk, written there, or prefetched. What is on screen stays until the
+/// next visit or refresh, also where it stands in for what is loading. Entries already on disk stay there,
+/// unused, for when the cache is back.
+pub fn Store.set_cache_disabled(mut s: Store, disabled: bool) {
+    if s.cache_disabled == disabled { return }
+    s.cache_disabled = disabled
+    if !disabled { return }
+    s.disk_loads.clear()
+    s.prefetch_queue.clear()
+    s.renewals.clear()
+    for item in move std.mem.take(mut s.disk_saves) {
+        let (key, saved) = move item
+        s.disk_delete_files.push(move saved.file)
+        // An older file under that key would be out of date.
+        if s.asked.lookup(key) is .Some(a) { s.asked.insert(key.clone(), Asked { on_disk: false, ..a }) }
+        s.disk_deletes.push(move key)
+    }
+    let waiting = s.waiting_lists(s.active)
+    let unused: Vec<str> = []
+    s.asked.for_each { key, a => if !s.active.contains(key) && !s.retrying.contains(key) && !is_kept(key, a, waiting, s.epoch) { unused.push(key.clone()) } }
+    for key in unused { s.forget(key) }
+}
+
+/// Those of `active` without an answer that the view shows another one for meanwhile.
+priv fn Store.waiting_lists(s: Store, active: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    active.for_each { key => if (is_notifications_key(key) || is_notification_details_key(key)) && !s.answers.contains(key) { out.push(key.clone()) } }
+    out
+}
+
+/// Whether an answer that the view doesn't ask for stays although the cache is disabled: one that a
+/// refresh asked for, until the view gets to it, and one that shows in the place of one of `waiting`. That
+/// is a shorter list of the same notifications, and what this visit knows about some of them.
+priv fn is_kept(key: str, a: Asked, waiting: Vec<str>, epoch: u64) -> bool {
+    if a.validated_epoch >= epoch && (a.awaited || is_notification_details_key(key) && waiting.any({ w => is_notification_details_key(w) })) { return true }
+    let .Some((list, pages)) = notification_list(key) else { return false }
+    for w in waiting { if notification_list(w) is .Some((longer, more)) && longer == list && pages < more { return true } }
+    false
+}
+
+/// With the cache disabled: forgets what the view has stopped using, before it uses `next` at `epoch`.
+/// What it comes back to is asked for again, unless it was there all along.
+priv fn Store.drop_unused(mut s: Store, next: Set<str>, epoch: u64) {
+    let waiting = s.waiting_lists(s.active)
+    let old: Vec<str> = []
+    let found: Vec<str> = []
+    s.asked.for_each { key, a =>
+        if !next.contains(key) { return }
+        if !s.active.contains(key) && !is_kept(key, a, waiting, epoch) { old.push(key.clone()) }
+        if a.awaited { found.push(key.clone()) }
+    }
+    for key in found { if s.asked.lookup(key) is .Some(a) { s.asked.insert(key.clone(), Asked { awaited: false, ..a }) } }
+    for key in old { s.forget(key) }
+    // Only now is it known what `next` has to wait for.
+    let waiting = s.waiting_lists(next)
+    let left: Vec<str> = []
+    s.asked.for_each { key, a => if !next.contains(key) && !is_kept(key, a, waiting, epoch) { left.push(key.clone()) } }
+    for key in left { s.forget(key) }
+}
+
+/// Takes an answer out of memory. Where it is on disk too, it can still be loaded from there.
+priv fn Store.unload(mut s: Store, key: str) {
+    if s.asked.lookup(key) is .Some(a) && a.on_disk && s.answers.contains(key) {
+        let expires_at_ms = if a.unused_since is .Some(t) { t + GC_TIME_MS } else { a.fetched_at_ms + GC_TIME_MS }
+        s.disk.insert(key.clone(), DiskMeta { expires_at_ms, fresh_until_ms: a.fresh_until_ms })
+        s.asked.insert(key.clone(), Asked { on_disk: false, ..a })
+    }
+    let _ = s.answers.remove(key)
+    let _ = s.errors.remove(key)
+    let _ = s.hydrated.remove(key)
+}
+
+/// The same with all that is known about the question, unless it is on its way: then `land` has to hear of it.
+priv fn Store.forget(mut s: Store, key: str) {
+    s.unload(key)
+    if s.asked.lookup(key) is .Some(a) && a.loading { return }
+    let _ = s.asked.remove(key)
+    s.drop_pending_for_thread_key(key)
+}
+
 priv fn Store.cancel_disk_save(mut s: Store, key: str) {
     let kept: Vec<(str, DiskSaved)> = []
     for item in move std.mem.take(mut s.disk_saves) {
@@ -208,7 +347,7 @@ priv fn Store.cancel_disk_save(mut s: Store, key: str) {
 /// network answer had already landed).
 pub fn Store.hydrate(mut s: Store, q: Query, move answer: Answer, epoch: u64, now_ms: u64) -> bool {
     let key = q.key()
-    if !s.has_disk(key, now_ms) { return false }
+    if s.cache_disabled || !s.has_disk(key, now_ms) { return false }
     let meta = s.disk.remove(key)
     if s.answers.contains(key) { return false }
     let is_active = s.active.contains(key)
@@ -223,6 +362,7 @@ pub fn Store.hydrate(mut s: Store, q: Query, move answer: Answer, epoch: u64, no
                 validated_epoch,
                 unused_since: if is_active { .None } else if a.unused_since is .Some(t) { .Some(t) } else { .Some(now_ms) },
                 on_disk: true,
+                landed: 0,
                 ..a
             })
         }
@@ -233,7 +373,9 @@ pub fn Store.hydrate(mut s: Store, q: Query, move answer: Answer, epoch: u64, no
         }
     }
     let _ = s.hydrated.insert(key.clone())
-    s.answers.insert(key, move answer)
+    let _ = s.seeded.remove(key)
+    s.answers.insert(key.clone(), move answer)
+    s.agree(key, 0, false)
     s.make_room()
     true
 }
@@ -265,6 +407,7 @@ pub fn Store.reset_for_account_switch(mut s: Store, keep_me: Option<Answer>, now
     s.jobs.clear()
     s.flying = 0
     s.prefetch_queue.clear()
+    s.renewals.clear()
     s.prefetch_inflight.clear()
     s.prefetch_stale.clear()
     s.prefetch_failed.clear()
@@ -272,6 +415,8 @@ pub fn Store.reset_for_account_switch(mut s: Store, keep_me: Option<Answer>, now
     s.prefetch_flying = 0
     s.disk.clear()
     s.hydrated.clear()
+    s.seeded.clear()
+    s.sent.clear()
     s.disk_loads.clear()
     s.disk_saves.clear()
     s.disk_deletes.clear()
@@ -314,8 +459,14 @@ priv fn Store.start(mut s: Store, key: str, move q: Query, entry: Asked) {
     s.inflight.insert(key.clone(), q.clone())
     s.flying += 1
     if is_out { s.prefetch_flying -= 1; return }
+    s.note_sent(key)
     s.unqueue(key)
     s.jobs.push(move q)
+}
+
+priv fn Store.note_sent(mut s: Store, key: str) {
+    s.clock += 1
+    s.sent.insert(key.clone(), s.clock)
 }
 
 /// Takes a question off the prefetch queue.
@@ -330,6 +481,7 @@ priv fn Store.unqueue(mut s: Store, key: str) {
 /// - Deduplicates queries already in-flight or waiting on retry, and takes over prefetches that are out.
 /// - Serves strictly fresh cached answers (`now_ms < fetched_at_ms + q.stale_time_ms()`) without fetching.
 /// - Revalidates stale or missing queries at most once per `epoch`, keeping cached answers visible.
+/// - With the cache disabled, forgets what the view doesn't use any more, and takes nothing for fresh.
 pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
     s.sweep(now_ms)
     s.turn += 1
@@ -357,6 +509,8 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
             }
         }
     }
+    if s.cache_disabled { s.drop_unused(next_active, epoch) }
+    s.epoch = epoch
     s.active = move next_active
     for item in move unique {
         let (key, q) = move item
@@ -370,7 +524,7 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
         // A prefetch that is out is newer than anything cached, so there is nothing to compare.
         if old is .Some(a) && !a.invalidated && !s.prefetch_inflight.contains(key) {
             let stale_ms = q.stale_time_ms()
-            if s.answers.contains(key) && stale_ms > 0 && now_ms < a.fresh_until_ms {
+            if !s.cache_disabled && s.answers.contains(key) && stale_ms > 0 && now_ms < a.fresh_until_ms {
                 s.asked.insert(key, Asked { used: s.turn, validated_epoch: epoch, unused_since: .None, ..a })
                 continue
             }
@@ -381,42 +535,53 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
         }
         // Unhydrated disk entry: schedule lazy hydration; if still within staleTime, skip network
         // unless hydration fails (`hydrate_miss`).
-        if !s.answers.contains(key) && s.disk.lookup(key) is .Some(meta) && now_ms < meta.expires_at_ms {
+        if !s.cache_disabled && !s.answers.contains(key) && s.disk.lookup(key) is .Some(meta) && now_ms < meta.expires_at_ms {
             if !s.disk_loads.any({ x => x.key() == key }) { s.disk_loads.push(q.clone()) }
             if q.stale_time_ms() > 0 && now_ms < meta.fresh_until_ms && !s.prefetch_inflight.contains(key) {
                 continue
             }
         }
-        let fetched_at_ms = if old is .Some(a) { a.fetched_at_ms } else { 0 }
-        let fresh_until_ms = if old is .Some(a) { a.fresh_until_ms } else { 0 }
-        let on_disk = if old is .Some(a) { a.on_disk } else { false }
         let _ = s.errors.remove(key)
-        s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, fresh_until_ms, validated_epoch: epoch, on_disk })
+        s.start(key, move q, Asked.again(old, s.turn, epoch))
     }
     s.make_room()
 }
 
 /// Forces immediate re-fetch of `qs` (ignoring `staleTime`, cancelling any backoff wait, and
-/// resetting retries), keeping existing cached answers visible until the new answers land.
+/// resetting retries), keeping existing cached answers visible until the new answers land. With the
+/// cache disabled only `.Me` stays, so that the top bar keeps saying who is signed in, and what `seed_thread` put there. That also goes for
+/// what isn't in `qs`, or a shorter list would show in the place of the one that loads.
 pub fn Store.refresh(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
     let _ = now_ms
     s.turn += 1
+    s.epoch = epoch
     let seen: Set<str> = Set.new()
     for q in move qs {
         let key = q.key()
         if !seen.insert(key.clone()) { continue }
         let _ = s.active.insert(key.clone())
         let _ = s.retrying.remove(key)
+        let awaited = s.cache_disabled
+        // GitHub may not have the thread to show yet, so what was sent stays until it does.
+        if s.cache_disabled && !(q is .Me) && !s.is_seeded(q) { s.unload(key) }
         let old = s.asked.lookup(key)
         if old is .Some(a) && a.loading {
-            s.asked.insert(key, Asked { used: s.turn, validated_epoch: epoch, unused_since: .None, retries: 0, ..a })
+            s.asked.insert(key, Asked { used: s.turn, validated_epoch: epoch, unused_since: .None, retries: 0, awaited, ..a })
             continue
         }
-        let fetched_at_ms = if old is .Some(a) { a.fetched_at_ms } else { 0 }
-        let fresh_until_ms = if old is .Some(a) { a.fresh_until_ms } else { 0 }
-        let on_disk = if old is .Some(a) { a.on_disk } else { false }
         let _ = s.errors.remove(key)
-        s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, fresh_until_ms, validated_epoch: epoch, on_disk })
+        s.start(key, move q, Asked { awaited, ..Asked.again(old, s.turn, epoch) })
+    }
+    if !s.cache_disabled { return }
+    let rest: Vec<(str, Asked)> = []
+    s.asked.for_each { key, a => if key != "me" && !seen.contains(key) { rest.push((key.clone(), a)) } }
+    for item in move rest {
+        let (key, a) = move item
+        // What the last refresh asked for is as new as this one needs. Anything else on its way is from before it.
+        if a.loading && a.awaited { s.asked.insert(key.clone(), Asked { validated_epoch: epoch, ..a }) }
+        else if a.loading { s.asked.insert(key.clone(), Asked { stale: true, ..a }) }
+        let _ = s.retrying.remove(key)
+        s.forget(key)
     }
 }
 
@@ -430,11 +595,8 @@ pub fn Store.poll(mut s: Store, move q: Query, now_ms: u64) {
     if old is .Some(a) && a.loading { return }
     s.turn += 1
     let _ = s.active.insert(key.clone())
-    let fetched_at_ms = if old is .Some(a) { a.fetched_at_ms } else { 0 }
-    let fresh_until_ms = if old is .Some(a) { a.fresh_until_ms } else { 0 }
     let validated_epoch = if old is .Some(a) { a.validated_epoch } else { 0 }
-    let on_disk = if old is .Some(a) { a.on_disk } else { false }
-    s.start(key, move q, Asked { loading: true, used: s.turn, fetched_at_ms, fresh_until_ms, validated_epoch, on_disk })
+    s.start(key, move q, Asked.again(old, s.turn, validated_epoch))
 }
 
 /// The questions to hand to the workers.
@@ -443,7 +605,7 @@ pub fn Store.take_jobs(mut s: Store) -> Vec<Query> { std.mem.take(mut s.jobs) }
 /// Queues what the person may want next. What is on its way, waiting, already cached (in memory or
 /// on disk), or failed a moment ago is left out, and so is whatever doesn't fit.
 pub fn Store.prefetch(mut s: Store, move qs: Vec<Query>, now_ms: u64) {
-    if s.is_prefetch_paused(now_ms) { return }
+    if s.cache_disabled || s.is_prefetch_paused(now_ms) { return }
     for q in move qs {
         if s.prefetch_queue.len() >= MAX_PREFETCH_QUEUE { return }
         let key = q.key()
@@ -455,7 +617,7 @@ pub fn Store.prefetch(mut s: Store, move qs: Vec<Query>, now_ms: u64) {
 /// The unique queries in `qs` that `prefetch` would actually queue right now.
 pub fn Store.prefetch_eligible(s: Store, qs: Vec<Query>, now_ms: u64) -> Vec<Query> {
     let out: Vec<Query> = []
-    if s.is_prefetch_paused(now_ms) { return out }
+    if s.cache_disabled || s.is_prefetch_paused(now_ms) { return out }
     let seen: Set<str> = Set.new()
     for q in qs {
         let key = q.key()
@@ -479,16 +641,66 @@ pub fn Store.prefetch_room(s: Store) -> u64 { MAX_PREFETCH_QUEUE - s.prefetch_qu
 /// Whether asking ahead of time would bring anything new: only when there is zero unexpired cache
 /// (neither in memory nor on disk) and nothing is already in flight or cooling off.
 priv fn Store.may_prefetch(s: Store, key: str, now_ms: u64) -> bool {
+    // What only admins may see is never asked for before they want to see it.
+    if key.starts_with("settings ") { return false }
     // Every job is in `inflight` from the moment it is queued.
     if s.active.contains(key) || s.inflight.contains(key) || s.retrying.contains(key) || s.prefetch_inflight.contains(key) { return false }
     if s.prefetch_failed.lookup(key) is .Some(until) && now_ms < until { return false }
     !s.has_cached(key, now_ms)
 }
 
-/// The prefetches to hand to their workers: none while the view waits for anything, a retry included.
+/// Queues the lists of a kind that a change in `repo` put out of date: that of everything open, whether or not it was there,
+/// and those used last. `pulls` is the kind, and `.None` is both. With `counts`, how many are open changed too.
+priv fn Store.renew_lists(mut s: Store, repo: RepoId, pulls: Option<bool>, counts: bool) {
+    if s.cache_disabled { return }
+    let slug = repo.slug()
+    let old: Vec<(u64, Query)> = []
+    s.asked.for_each { key, a =>
+        if a.invalidated && s.answers.contains(key) && ticket_list_of(key) is .Some(q) && q is .Tickets { repo: of, .. } && is_same_key(of.slug(), slug) { old.push((a.used, q)) }
+    }
+    old.sort_by { a, b => b.0.cmp(a.0) }
+    for kind in [false, true] {
+        if pulls is .Some(only) && only != kind { continue }
+        let first = Query.Tickets { repo: repo.clone(), pulls: kind, search: OPEN, page: 1 }
+        let lists: Vec<Query> = []
+        for o in old {
+            if is_same_key(o.1.key(), first.key()) { first = o.1.clone() }
+            else if lists.len() + 1 < MAX_RENEWED_LISTS && o.1 is .Tickets { pulls: p, mixed, .. } && (mixed || p == kind) { lists.push(o.1.clone()) }
+        }
+        s.renew(first)
+        for q in lists { s.renew(q) }
+    }
+    if counts { s.renew(.Repo { repo: repo.clone() }) }
+}
+
+priv fn Store.renew(mut s: Store, q: Query) {
+    let key = q.key()
+    if !s.renewals.any({ x => x.key() == key }) { s.renewals.push(q.clone()) }
+}
+
+/// Hands out a question that the view doesn't wait for.
+priv fn Store.send_ahead(mut s: Store, move q: Query, mut out: Vec<Query>) {
+    let key = q.key()
+    s.note_sent(key)
+    let _ = s.prefetch_inflight.insert(key)
+    s.prefetch_flying += 1
+    out.push(move q)
+}
+
+/// The prefetches to hand to their workers: none while the view waits for anything, a retry included. What a change put out
+/// of date goes first.
 pub fn Store.take_prefetch_jobs(mut s: Store, now_ms: u64) -> Vec<Query> {
     let out: Vec<Query> = []
-    if s.flying > 0 || s.jobs.len() > 0 || s.retrying.len() > 0 || s.is_prefetch_paused(now_ms) { return out }
+    if s.cache_disabled || s.flying > 0 || s.jobs.len() > 0 || s.retrying.len() > 0 || s.is_prefetch_paused(now_ms) { return out }
+    for q in move std.mem.take(mut s.renewals) {
+        let key = q.key()
+        // The view has asked for it itself, or it came anew in another way.
+        if s.active.contains(key) || s.has_cached(key, now_ms) && !(s.asked.lookup(key) is .Some(a) && a.invalidated) { continue }
+        // One that is out from before the change has to come back first.
+        if s.prefetch_inflight.contains(key) { if s.prefetch_stale.contains(key) { s.renewals.push(move q) }; continue }
+        if s.prefetch_flying >= MAX_PREFETCH_INFLIGHT { s.renewals.push(move q); continue }
+        s.send_ahead(move q, mut out)
+    }
     let taken: u64 = 0
     while s.prefetch_flying < MAX_PREFETCH_INFLIGHT && taken < s.prefetch_queue.len() {
         let q = s.prefetch_queue[taken].clone()
@@ -496,9 +708,7 @@ pub fn Store.take_prefetch_jobs(mut s: Store, now_ms: u64) -> Vec<Query> {
         let key = q.key()
         // It may have been asked, or answered, since it was queued.
         if !s.may_prefetch(key, now_ms) { continue }
-        let _ = s.prefetch_inflight.insert(key)
-        s.prefetch_flying += 1
-        out.push(move q)
+        s.send_ahead(move q, mut out)
     }
     if taken > 0 { s.prefetch_queue = s.prefetch_queue.slice(taken, s.prefetch_queue.len()) }
     out
@@ -517,9 +727,12 @@ priv fn Store.land_prefetch(mut s: Store, move l: Landed, now_ms: u64) {
     let _ = s.prefetch_inflight.remove(key)
     if s.prefetch_flying > 0 { s.prefetch_flying -= 1 }
     let stale = s.prefetch_stale.remove(key)
+    let sent = s.sent.remove(key) ?? s.clock
+    s.clock += 1
     match move result {
         .Ok(answer) => {
-            if stale {
+            // With the cache disabled there is nowhere to keep it.
+            if stale || s.cache_disabled {
                 if move disk is .Some(saved) { s.disk_delete_files.push(move saved.file) }
                 return
             }
@@ -529,6 +742,7 @@ priv fn Store.land_prefetch(mut s: Store, move l: Landed, now_ms: u64) {
             let _ = s.prefetch_failed.remove(key)
             let _ = s.disk.remove(key)
             let _ = s.hydrated.remove(key)
+            let _ = s.seeded.remove(key)
             s.disk_loads = [q.clone() for q in s.disk_loads if q.key() != key]
             let on_disk = disk is .Some(_)
             if move disk is .Some(saved) {
@@ -540,12 +754,14 @@ priv fn Store.land_prefetch(mut s: Store, move l: Landed, now_ms: u64) {
             let stale_ms = stale_time_for_key(key)
             let fresh_until_ms: u64 = if stale_ms > 0 { now_ms + stale_ms } else { 0 }
             s.reconcile_pending(key, answer)
-            s.asked.insert(key.clone(), Asked { loading: false, used: s.turn, fetched_at_ms: now_ms, fresh_until_ms, unused_since: .Some(now_ms), on_disk })
-            s.answers.insert(key, move answer)
+            s.asked.insert(key.clone(), Asked { loading: false, used: s.turn, fetched_at_ms: now_ms, fresh_until_ms, validated_epoch: s.epoch, unused_since: .Some(now_ms), on_disk, landed: s.clock })
+            s.answers.insert(key.clone(), move answer)
+            s.agree(key, sent, false)
             s.make_room()
         }
-        .Err(_) => {
+        .Err(why) => {
             if move disk is .Some(saved) { s.disk_delete_files.push(move saved.file) }
+            if why is .NotFound | .Refused { .. } | .MissingScope { .. } | .SignedOut && s.answers.contains(key) { let _ = s.hydrated.insert(key.clone()) }
             s.prefetch_failed.insert(key, now_ms + PREFETCH_FAIL_MS)
         }
     }
@@ -579,15 +795,22 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
     if l.result is .Err(why) { s.note_global_error(why, now_ms) }
     if s.prefetch_inflight.contains(l.key) { s.land_prefetch(move l, now_ms); return }
     let Landed { key, result, disk, .. } = move l
+    // A worker may have begun before the cache was disabled.
+    if s.cache_disabled && move (std.mem.take(mut disk)) is .Some(saved) { s.disk_delete_files.push(move saved.file) }
     let old = s.asked.lookup(key)
     if old is .Some(a) && a.loading && s.flying > 0 { s.flying -= 1 }
     let query = s.inflight.remove(key)
+    let sent = s.sent.remove(key) ?? s.clock
+    s.clock += 1
     if old is .Some(a) && a.stale {
         // Invalidated while in-flight: discard so the next `sync` asks again, and delete only this staged file.
         let _ = s.retrying.remove(key)
         if move disk is .Some(saved) { s.disk_delete_files.push(move saved.file) }
-        if s.answers.contains(key) && s.active.contains(key) {
-            s.asked.insert(key, Asked { loading: false, used: a.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since: .None, retries: 0, on_disk: false })
+        let is_active = s.active.contains(key)
+        // A list that the person left while it loaded still shows once they come back.
+        if s.answers.contains(key) && (is_active || key.starts_with("tickets") && !s.cache_disabled) {
+            let unused_since: Option<u64> = if is_active { .None } else { .Some(a.unused_since ?? now_ms) }
+            s.asked.insert(key, a.outdated(unused_since))
         } else {
             let _ = s.answers.remove(key)
             let _ = s.errors.remove(key)
@@ -598,12 +821,21 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
         return
     }
     let is_active = s.active.contains(key)
+    if s.cache_disabled && !is_active && !(old is .Some(a) && is_kept(key, a, s.waiting_lists(s.active), s.epoch)) {
+        // For a page that the person has left, or a menu that has closed.
+        if old is .Some(a) { s.asked.insert(key.clone(), Asked { loading: false, ..a }) }
+        s.forget(key)
+        return
+    }
     let used = if old is .Some(a) { a.used } else { s.turn }
     let validated_epoch = if old is .Some(a) { a.validated_epoch } else { 0 }
     let prev_fetched = if old is .Some(a) { a.fetched_at_ms } else { 0 }
     let prev_fresh = if old is .Some(a) { a.fresh_until_ms } else { 0 }
     let prev_on_disk = if old is .Some(a) { a.on_disk } else { false }
     let prev_retries = if old is .Some(a) { a.retries } else { 0 }
+    let prev_landed = if old is .Some(a) { a.landed } else { 0 }
+    let settling = old is .Some(a) && a.settling
+    let awaited = !is_active && old is .Some(a) && a.awaited
     let unused_since: Option<u64> = if is_active { .None } else if old is .Some(a) && a.unused_since is .Some(t) { .Some(t) } else { .Some(now_ms) }
     match move result {
         .Ok(answer) => {
@@ -612,6 +844,7 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
             let _ = s.errors.remove(key)
             let _ = s.disk.remove(key)
             let _ = s.hydrated.remove(key)
+            let _ = s.seeded.remove(key)
             s.disk_loads = [q.clone() for q in s.disk_loads if q.key() != key]
             let on_disk = disk is .Some(_)
             if move disk is .Some(saved) {
@@ -623,15 +856,16 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
             let stale_ms = stale_time_for_key(key)
             let fresh_until_ms: u64 = if stale_ms > 0 { now_ms + stale_ms } else { 0 }
             s.reconcile_pending(key, answer)
-            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: now_ms, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk })
-            s.answers.insert(key, move answer)
+            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: now_ms, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk, awaited, landed: s.clock })
+            s.answers.insert(key.clone(), move answer)
+            s.agree(key, sent, settling)
             s.make_room()
         }
         .Err(why) => {
             if move disk is .Some(saved) { s.disk_delete_files.push(move saved.file) }
             if why.is_transient() && prev_retries < MAX_RETRIES && is_active && query is .Some(q) {
                 let delay_ms = RETRY_BASE_MS << prev_retries
-                s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, fresh_until_ms: prev_fresh, validated_epoch, unused_since: .None, retries: prev_retries + 1, on_disk: prev_on_disk })
+                s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, fresh_until_ms: prev_fresh, validated_epoch, unused_since: .None, retries: prev_retries + 1, on_disk: prev_on_disk, landed: prev_landed, settling })
                 s.retrying.insert(key, PendingRetry { query: move q, due_ms: now_ms + delay_ms })
                 return
             }
@@ -641,7 +875,10 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
                 let _ = s.asked.remove(key)
                 return
             }
-            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, fresh_until_ms: prev_fresh, validated_epoch, unused_since, retries: 0, on_disk: prev_on_disk })
+            let denied = why is .NotFound | .Refused { .. } | .MissingScope { .. } | .SignedOut
+            if denied && s.answers.contains(key) { let _ = s.hydrated.insert(key.clone()) }
+            let fresh_until_ms: u64 = if denied { 0 } else { prev_fresh }
+            s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, fresh_until_ms, validated_epoch, unused_since, retries: 0, on_disk: prev_on_disk, landed: prev_landed })
             s.errors.insert(key, move why)
             s.make_room()
         }
@@ -747,17 +984,50 @@ pub fn Store.next_gc_ms(s: Store) -> Option<u64> {
 }
 
 /// After an issue was made in `repo`: its lists of issues are out of date, and so is its count of
-/// open ones. The next `sync` asks for them again. While active, the repository's old answer stays
-/// on screen until refreshed; inactive repository answers are removed so they cannot be orphaned.
+/// open ones. They load again behind the page, or with the next `sync` that wants them. Until then the lists show what they
+/// did, also to whoever comes back to one. So does the repository's old answer while active; inactive repository answers are removed
+/// so they cannot be orphaned. Nothing of either stays on disk.
 /// Prefetches of either are dropped, or their answers are once they land.
 pub fn Store.drop_issues(mut s: Store, repo: RepoId) {
-    s.drop_tickets(repo, false, true)
+    s.drop_tickets(repo, .Some(false), true)
+    s.renew_lists(repo, .Some(false), true)
 }
 
-/// Invalidates cached `Thread`, `Events`, and `ReviewThreads` entries for `repo#number` (and
-/// ticket lists for `repo`; when `state_changed` is true, also invalidates `Repo` open counts).
-/// Active answers stay visible on screen while marked invalidated until the background refresh lands.
+/// Has an issue that was just made here show as it was sent, until GitHub says how it is. The next `sync` that wants it asks.
+/// What is already known of it stays. Nothing of it goes to disk, and without a cache it is there for this visit only.
+pub fn Store.seed_thread(mut s: Store, repo: RepoId, move thread: Thread, now_ms: u64) {
+    let key = Query.Thread { repo: repo.clone(), number: thread.number }.key()
+    if s.answers.contains(key) { return }
+    let base = s.asked.lookup(key) ?? Asked { loading: false, used: s.turn }
+    let unused_since: Option<u64> = if s.active.contains(key) { .None } else { .Some(now_ms) }
+    let _ = s.errors.remove(key)
+    s.asked.insert(key.clone(), Asked { used: s.turn, invalidated: true, unused_since, awaited: s.cache_disabled, validated_epoch: s.epoch, ..base })
+    let _ = s.seeded.insert(key.clone())
+    s.answers.insert(key, .Thread { thread: move thread })
+    s.make_room()
+}
+
+/// Whether a thread only shows as it was sent: GitHub hasn't said how it is.
+pub fn Store.is_seeded(s: Store, q: Query) -> bool {
+    let key = q.key()
+    s.seeded.contains(key) && s.answers.contains(key)
+}
+
+/// What `drop_issues` does, for pull requests, after one from `head` into `base` was opened. What was known of that comparison is
+/// out of date too.
+pub fn Store.drop_pulls(mut s: Store, repo: RepoId, base: str, head: str) {
+    s.drop_tickets(repo, .Some(true), true)
+    s.renew_lists(repo, .Some(true), true)
+    s.outdate(.PullOffer { repo: repo.clone(), base: base.clone(), head: head.clone() })
+}
+
+/// Invalidates cached `Thread`, `Events`, `ReviewThreads`, and `OwnReview` entries for `repo#number` (and
+/// ticket lists for `repo` that may have it; when `state_changed` is true, also invalidates `Repo` open counts).
+/// Active answers, and all lists, stay visible while marked invalidated until the background refresh lands. The lists
+/// load again even when nobody comes back to them.
 pub fn Store.invalidate_thread(mut s: Store, repo: RepoId, number: u64, state_changed: bool) {
+    // Before what says so is gone.
+    let is_pull = s.is_pull(.Thread { repo: repo.clone(), number, tab: .Talk })
     let slug = repo.slug()
     s.cancel_disk_saves_if { key => is_thread_key(key, slug, number) }
     let old: Vec<(str, Asked)> = []
@@ -783,7 +1053,7 @@ pub fn Store.invalidate_thread(mut s: Store, repo: RepoId, number: u64, state_ch
         if o.1.loading {
             s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..o.1 })
         } else if s.active.contains(o.0) && s.answers.contains(o.0) {
-            s.asked.insert(o.0.clone(), Asked { loading: false, used: o.1.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since: .None, retries: 0, on_disk: false })
+            s.asked.insert(o.0.clone(), o.1.outdated(.None))
         } else {
             let _ = s.answers.remove(o.0)
             let _ = s.errors.remove(o.0)
@@ -792,7 +1062,8 @@ pub fn Store.invalidate_thread(mut s: Store, repo: RepoId, number: u64, state_ch
             s.drop_pending_for_thread_key(o.0)
         }
     }
-    s.drop_tickets(repo, true, state_changed)
+    s.drop_tickets(repo, is_pull, state_changed)
+    s.renew_lists(repo, is_pull, state_changed)
 }
 
 /// Immediately updates `reactions` on the matching `Thread.opening`, timeline `Event.Comment` /
@@ -846,6 +1117,131 @@ pub fn Store.apply_reaction(mut s: Store, repo: RepoId, number: u64, subject_id:
     }
     if updated { s.invalidate_thread(repo, number, false) }
     updated
+}
+
+/// Hides a comment in memory, or shows it again, wherever it is in a loaded thread, and has the thread load again. False
+/// when it isn't loaded.
+pub fn Store.apply_hidden(mut s: Store, repo: RepoId, number: u64, comment_id: str, to: HiddenState) -> bool {
+    if comment_id.is_empty() { return false }
+    let slug = repo.slug()
+    let keys: Vec<str> = []
+    s.answers.for_each { key, _ => if is_thread_key(key, slug, number) { keys.push(key.clone()) } }
+    let updated = false
+    for key in move keys {
+        let .Some(ans) = s.answers.remove(key) else { continue }
+        let (next, hit): (Answer, bool) = match move ans {
+            .Thread { thread } => {
+                let (events, h) = hide_in_events(move thread.events, comment_id, to)
+                thread.events = move events
+                (.Thread { thread: move thread }, h)
+            }
+            .Events { events, more } => {
+                let (next, h) = hide_in_events(move events, comment_id, to)
+                (.Events { events: move next, more }, h)
+            }
+            .ReviewThreads { threads, is_cut, total } => {
+                let h = false
+                for t in mut threads { for c in mut t.comments { if c.id == comment_id { c.hide(to); h = true } } }
+                (.ReviewThreads { threads: move threads, is_cut, total }, h)
+            }
+            other => (move other, false)
+        }
+        s.answers.insert(move key, move next)
+        if hit { updated = true }
+    }
+    let pkey = thread_pending_key(repo, number)
+    if s.pending_comments.remove(pkey) is .Some(list) {
+        for c in mut list { if c.id == comment_id { c.hide(to); updated = true } }
+        s.pending_comments.insert(pkey, move list)
+    }
+    if updated { s.invalidate_thread(repo, number, false) }
+    updated
+}
+
+/// Pins a comment in memory, or takes it from there, wherever it is in a loaded issue, and has the issue load again. Only one
+/// is pinned at a time, so the others aren't anymore. False when it isn't loaded.
+pub fn Store.apply_pinned(mut s: Store, repo: RepoId, number: u64, comment_id: str, to: PinState) -> bool {
+    if comment_id.is_empty() { return false }
+    let slug = repo.slug()
+    let keys: Vec<str> = []
+    s.answers.for_each { key, _ => if is_thread_key(key, slug, number) { keys.push(key.clone()) } }
+    let found: Option<PinnedComment> = .None
+    for key in keys {
+        let .Some(ans) = s.answers.remove(key) else { continue }
+        let next: Answer = match move ans {
+            .Thread { thread } => {
+                thread.events = pin_in_events(move thread.events, comment_id, to, mut found)
+                .Thread { thread: move thread }
+            }
+            .Events { events, more } => {
+                let next = pin_in_events(move events, comment_id, to, mut found)
+                .Events { events: move next, more }
+            }
+            other => move other
+        }
+        s.answers.insert(key.clone(), move next)
+    }
+    let pkey = thread_pending_key(repo, number)
+    if s.pending_comments.remove(pkey) is .Some(list) {
+        for c in mut list { if c.pin(comment_id, to) is .Some(p) { found = .Some(move p) } }
+        s.pending_comments.insert(pkey, move list)
+    }
+    let .Some(now) = move found else { return false }
+    s.change_thread(repo, number, false) { mut t =>
+        if to.is_pinned { t.pinned_comment = .Some(now.clone()) } else if t.pinned_comment is .Some(p) && p.id == comment_id { t.pinned_comment = .None }
+    }
+}
+
+priv fn pin_in_events(move events: Vec<Event>, comment_id: str, to: PinState, mut found: Option<PinnedComment>) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for e in move events {
+        match move e {
+            .Comment { comment } => {
+                if comment.pin(comment_id, to) is .Some(p) { found = .Some(move p) }
+                out.push(.Comment { comment: move comment })
+            }
+            other => out.push(move other)
+        }
+    }
+    out
+}
+
+/// Says what it is called when it is the one that `to` is about. Another one makes place for that.
+priv fn Comment.pin(mut c: Comment, id: str, to: PinState) -> Option<PinnedComment> {
+    if c.id != id {
+        if to.is_pinned { c.is_pinned = false }
+        return .None
+    }
+    c.is_pinned = to.is_pinned
+    c.can_pin = to.can_pin
+    c.can_unpin = to.can_unpin
+    .Some(PinnedComment { id: c.id.clone(), database_id: c.database_id, by: c.by.login.clone() })
+}
+
+priv fn Comment.hide(mut c: Comment, to: HiddenState) {
+    c.is_minimized = to.is_minimized
+    c.minimized_reason = to.reason.clone()
+    c.can_minimize = to.can_minimize
+    c.can_unminimize = to.can_unminimize
+}
+
+priv fn hide_in_events(move events: Vec<Event>, comment_id: str, to: HiddenState) -> (Vec<Event>, bool) {
+    let out: Vec<Event> = []
+    let hit = false
+    for e in move events {
+        match move e {
+            .Comment { comment } => {
+                if comment.id == comment_id { comment.hide(to); hit = true }
+                out.push(.Comment { comment: move comment })
+            }
+            .Review { id, state, comment } => {
+                if comment.id == comment_id { comment.hide(to); hit = true }
+                out.push(.Review { id, state, comment: move comment })
+            }
+            other => out.push(move other)
+        }
+    }
+    (move out, hit)
 }
 
 /// Immediately updates `raw` and rendered `body` on the matching opening/comment/review/review-comment
@@ -1076,6 +1472,204 @@ pub fn Store.apply_thread_state(
     hit
 }
 
+/// Changes the loaded thread in memory with `f`, and has it and the lists it is in load again. False when it isn't loaded.
+pub fn Store.change_thread(mut s: Store, repo: RepoId, number: u64, state_changed: bool, f: (mut Thread) -> ()) -> bool {
+    let tkey = Query.Thread { repo: repo.clone(), number }.key()
+    let .Some(ans) = s.answers.remove(tkey) else { return false }
+    let (next, hit): (Answer, bool) = match move ans {
+        .Thread { thread } => { f(mut thread); (.Thread { thread: move thread }, true) }
+        other => (move other, false)
+    }
+    s.answers.insert(tkey, move next)
+    if hit { s.invalidate_thread(repo, number, state_changed) }
+    hit
+}
+
+/// Changes the conversation `id` on the diff of a loaded pull request with `f`, and keeps the count of those that aren't
+/// resolved. False when it isn't loaded.
+priv fn Store.change_review_thread(mut s: Store, repo: RepoId, number: u64, id: str, f: (mut ReviewThread) -> ()) -> bool {
+    if id.is_empty() { return false }
+    let key = Query.ReviewThreads { repo: repo.clone(), number }.key()
+    let .Some(ans) = s.answers.remove(key) else { return false }
+    let hit = false
+    let open: u64 = 0
+    let next: Answer = match move ans {
+        .ReviewThreads { threads, is_cut, total } => {
+            for t in mut threads {
+                if t.id == id { f(mut t); hit = true }
+                if !t.is_resolved { open += 1 }
+            }
+            .ReviewThreads { threads: move threads, is_cut, total }
+        }
+        other => move other
+    }
+    s.answers.insert(key, move next)
+    if !hit { return false }
+    // Counted anew, as the thread may have loaded again since the last change, and have it in its count already.
+    let tkey = Query.Thread { repo: repo.clone(), number }.key()
+    let .Some(tans) = s.answers.remove(tkey) else { return hit }
+    let changed: Answer = match move tans {
+        .Thread { thread } => {
+            if thread.pull is .Some(p) { thread.pull = .Some(Pull { unresolved_threads: open, ..p.clone() }) }
+            .Thread { thread: move thread }
+        }
+        other => move other
+    }
+    s.answers.insert(tkey, move changed)
+    hit
+}
+
+/// Puts a new reply at the end of its conversation, and has the pull request load again.
+pub fn Store.apply_review_reply(mut s: Store, repo: RepoId, number: u64, thread_id: str, comment: Comment) -> bool {
+    let hit = s.change_review_thread(repo, number, thread_id) { mut t =>
+        let known = false
+        for c in t.comments { if c.id == comment.id { known = true } }
+        // One that isn't at the end of what is loaded would be out of place.
+        if !known && !t.has_more_comments { t.comments.push(comment.clone()) }
+    }
+    s.invalidate_thread(repo, number, false)
+    hit
+}
+
+/// Shows a conversation as resolved by `by`, or as open again. Nothing loads.
+pub fn Store.show_resolved(mut s: Store, repo: RepoId, number: u64, thread_id: str, resolved: bool, by: str) -> bool {
+    s.change_review_thread(repo, number, thread_id) { mut t =>
+        if t.is_resolved == resolved { return }
+        t.is_resolved = resolved
+        t.resolved_by = if resolved { by.clone() } else { "" }
+        // Who can do one can do the other.
+        t.can_resolve = !resolved
+        t.can_unresolve = resolved
+    }
+}
+
+/// Whether it is known which files of a pull request the person has seen.
+pub fn Store.knows_viewed(s: Store, repo: RepoId, number: u64) -> bool { s.look(.PullViewed { repo: repo.clone(), number }) is .Some(.Viewed { .. }) }
+
+/// Whether the person has seen a file of a pull request. Until that is known they haven't.
+pub fn Store.viewed_state(s: Store, repo: RepoId, number: u64, path: str) -> ViewedState {
+    if s.look(.PullViewed { repo: repo.clone(), number }) is .Some(.Viewed { files }) { files.lookup(path) ?? .Unviewed } else { .Unviewed }
+}
+
+/// Whether a file is among those of the whole pull request, as far as is known.
+pub fn Store.is_in_pull(s: Store, repo: RepoId, number: u64, path: str) -> bool { s.look(.PullViewed { repo: repo.clone(), number }) is .Some(.Viewed { files }) && files.contains(path) }
+
+/// Goes over the files of a pull request and whether the person has seen them, as far as that is known.
+pub fn Store.each_viewed(s: Store, repo: RepoId, number: u64, f: (str, ViewedState) -> () from { f }) {
+    if s.look(.PullViewed { repo: repo.clone(), number }) is .Some(.Viewed { files }) { files.for_each { path, x => f(path.clone(), x) } }
+}
+
+/// How many files of a pull request the person has seen.
+pub fn Store.viewed_count(s: Store, repo: RepoId, number: u64) -> u64 {
+    let n: u64 = 0
+    if s.look(.PullViewed { repo: repo.clone(), number }) is .Some(.Viewed { files }) { files.for_each { _, x => if x == .Viewed { n += 1 } } }
+    n
+}
+
+/// Keeps what GitHub confirmed about one file. An answer that is on its way may be from before that, so it is asked for again.
+pub fn Store.apply_viewed(mut s: Store, repo: RepoId, number: u64, path: str, viewed: bool) {
+    let q = Query.PullViewed { repo: repo.clone(), number }
+    let key = q.key()
+    if s.asked.lookup(key) is .Some(a) && a.loading { s.outdate(q) }
+    // What is on the disk, or about to be, says otherwise.
+    s.cancel_disk_saves_if { k => k == key }
+    if s.disk.remove(key) is .Some(_) { s.disk_deletes.push(key.clone()) }
+    let .Some(ans) = s.answers.remove(key) else { return }
+    let next: Answer = match move ans {
+        .Viewed { files } => { files.insert(path.clone(), if viewed { .Viewed } else { .Unviewed }); .Viewed { files: move files } }
+        other => move other
+    }
+    s.answers.insert(key, move next)
+}
+
+/// Has an answer load again with the next `sync`. What is there stays until then, and an answer that is on its way was
+/// asked for too early to count.
+pub fn Store.outdate(mut s: Store, q: Query) { s.outdate_key(q.key()) }
+
+/// The same with every list of a repository's branches and tags, whatever was looked for in it: it has another one now.
+pub fn Store.outdate_refs(mut s: Store, repo: RepoId) { s.outdate_all(refs_head(repo)) }
+
+/// The same with every question whose key starts with `head`.
+fn Store.outdate_all(mut s: Store, head: str) {
+    let keys: Vec<str> = []
+    s.asked.for_each { key, _ => if key.starts_with(head) { keys.push(key.clone()) } }
+    s.disk.for_each { key, _ => if key.starts_with(head) && !keys.contains(key) { keys.push(key.clone()) } }
+    for key in keys { s.outdate_key(key) }
+    s.disk_loads = [q.clone() for q in s.disk_loads if !q.key().starts_with(head)]
+    s.prefetch_queue = [q.clone() for q in s.prefetch_queue if !q.key().starts_with(head)]
+    for key in s.prefetch_inflight.items_view() { if key.starts_with(head) { let _ = s.prefetch_stale.insert(key.clone()) } }
+}
+
+/// What the keys of all `Query.Refs` of a repository start with.
+priv fn refs_head(repo: RepoId) -> str { "refs ${repo.slug()} " }
+
+/// The same with what else is known of a pull request that only its answers lead to: the checks after the first, and the
+/// stacks it is or was in.
+pub fn Store.outdate_later(mut s: Store, repo: RepoId, number: u64) {
+    let keys: Vec<str> = []
+    s.asked.for_each { key, _ => if key.starts_with(more_checks_head(repo, number)) || key.starts_with("stack ${repo.slug()} $number ") { keys.push(key.clone()) } }
+    s.disk.for_each { key, _ => if (key.starts_with(more_checks_head(repo, number)) || key.starts_with("stack ${repo.slug()} $number ")) && !keys.contains(key) { keys.push(key.clone()) } }
+    for key in keys { s.outdate_key(key) }
+}
+
+/// What the keys of all `Query.MoreChecks` of a pull request start with.
+priv fn more_checks_head(repo: RepoId, number: u64) -> str { "more-checks ${repo.slug()} $number " }
+
+fn Store.outdate_key(mut s: Store, key: str) {
+    s.cancel_disk_saves_if { k => k == key }
+    let had_disk = s.disk.remove(key) is .Some(_)
+    if had_disk { s.disk_deletes.push(key.clone()) }
+    let .Some(a) = s.asked.lookup(key) else { return }
+    if a.on_disk && !had_disk { s.disk_deletes.push(key.clone()) }
+    if a.loading { s.asked.insert(key.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..a }) }
+    else { s.asked.insert(key.clone(), a.outdated(a.unused_since)) }
+}
+
+/// Shows the checks of a workflow run as waiting to run again: all of them, or only those that failed. They stay so until
+/// GitHub is asked again, which is soon, as such checks are live. The run may also be among those after the first checks.
+pub fn Store.requeue_checks(mut s: Store, repo: RepoId, number: u64, run: u64, failed_only: bool) {
+    let keys: Vec<str> = [Query.PullChecks { repo: repo.clone(), number }.key()]
+    s.answers.for_each { key, _ => if key.starts_with(more_checks_head(repo, number)) { keys.push(key.clone()) } }
+    let n: u64 = 0
+    // What they were counted as.
+    let was = Rollup {}
+    for key in keys {
+        let .Some(ans) = s.answers.remove(key) else { continue }
+        let next: Answer = match move ans {
+            .Checks { checks, is_cut } => {
+                for c in mut checks {
+                    if c.run != run || c.check.is_live() || failed_only && !(c.check is .Failed | .Cancelled) { continue }
+                    n += 1
+                    match c.check { .Passed => was.good += 1, .Failed => was.bad += 1, _ => was.other += 1 }
+                    c.check = .Queued; c.about = ""; c.started = 0; c.ended = 0
+                }
+                .Checks { checks: move checks, is_cut }
+            }
+            other => move other
+        }
+        s.answers.insert(key.clone(), move next)
+    }
+    // None of it is here anymore, so GitHub has to say what came of it.
+    if n == 0 { for key in keys { s.outdate_key(key) }; return }
+    // What GitHub counted is from before that. It can't say that something failed which waits now.
+    for key in keys {
+        let .Some(ans) = s.answers.remove(key) else { continue }
+        let next: Answer = match move ans {
+            .Checks { checks, is_cut } => {
+                for c in mut checks {
+                    let .Some(o) = std.mem.replace(mut c.onward, .None) else { continue }
+                    let (good, bad, other) = (o.rollup.good - std.num.min(o.rollup.good, was.good), o.rollup.bad - std.num.min(o.rollup.bad, was.bad), o.rollup.other - std.num.min(o.rollup.other, was.other))
+                    let rollup = Rollup { good, bad, live: o.rollup.total() - good - bad - other, other }
+                    c.onward = .Some(Onward { sha: o.sha.clone(), after: o.after.clone(), rollup, state: if bad > 0 { .Failed } else { .Queued } })
+                }
+                .Checks { checks: move checks, is_cut }
+            }
+            other => move other
+        }
+        s.answers.insert(key.clone(), move next)
+    }
+}
+
 /// Invalidates all cached `Notifications` queries (disk, prefetch, in-flight, and in-memory
 /// freshness) while keeping existing in-memory answers visible until the next background refresh.
 pub fn Store.invalidate_notifications(mut s: Store) {
@@ -1104,7 +1698,7 @@ pub fn Store.invalidate_notifications(mut s: Store) {
             s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..o.1 })
         } else if s.answers.contains(o.0) {
             let unused_since: Option<u64> = if s.active.contains(o.0) { .None } else { o.1.unused_since }
-            s.asked.insert(o.0.clone(), Asked { loading: false, used: o.1.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since, retries: 0, on_disk: false })
+            s.asked.insert(o.0.clone(), o.1.outdated(unused_since))
         } else {
             let _ = s.errors.remove(o.0)
             let _ = s.asked.remove(o.0)
@@ -1383,36 +1977,38 @@ priv fn Store.cancel_disk_saves_if(mut s: Store, pred: str -> bool from { pred }
     s.disk_saves = move kept
 }
 
-priv fn Store.drop_tickets(mut s: Store, repo: RepoId, pulls_too: bool, drop_repo: bool) {
+/// Puts the lists of a kind in `repo` out of date, and with `drop_repo` how many are open. `pulls` is the kind, and `.None` is
+/// both, as in `renew_lists`: what is on its way for the other kind isn't thrown away, as nothing would ask for it again.
+priv fn Store.drop_tickets(mut s: Store, repo: RepoId, pulls: Option<bool>, drop_repo: bool) {
     let slug = repo.slug()
     let about = Query.Repo { repo: repo.clone() }.key()
     let refs_key = Query.TicketRefs { repo: repo.clone() }.key()
-    s.cancel_disk_saves_if { key => is_ticket_list(key, slug, pulls_too) || key == refs_key || (drop_repo && key == about) }
+    s.cancel_disk_saves_if { key => is_ticket_list(key, slug, pulls) || is_same_key(key, refs_key) || (drop_repo && is_same_key(key, about)) }
     let old: Vec<(str, Asked)> = []
     s.asked.for_each { key, a =>
-        if is_ticket_list(key, slug, pulls_too) || key == refs_key || (drop_repo && key == about) { old.push((key.clone(), a)) }
+        if is_ticket_list(key, slug, pulls) || is_same_key(key, refs_key) || (drop_repo && is_same_key(key, about)) { old.push((key.clone(), a)) }
     }
     let old_disk: Vec<str> = []
     s.disk.for_each { key, _ =>
-        if is_ticket_list(key, slug, pulls_too) || key == refs_key || (drop_repo && key == about) { old_disk.push(key.clone()) }
+        if is_ticket_list(key, slug, pulls) || is_same_key(key, refs_key) || (drop_repo && is_same_key(key, about)) { old_disk.push(key.clone()) }
     }
     for key in old_disk {
         let _ = s.disk.remove(key)
         s.disk_deletes.push(key.clone())
     }
-    s.disk_loads = [q.clone() for q in s.disk_loads if !is_ticket_list(q.key(), slug, pulls_too) && q.key() != refs_key && !(drop_repo && q.key() == about)]
-    s.prefetch_queue = [q.clone() for q in s.prefetch_queue if !is_ticket_list(q.key(), slug, pulls_too) && q.key() != refs_key && !(drop_repo && q.key() == about)]
+    s.disk_loads = [q.clone() for q in s.disk_loads if !is_ticket_list(q.key(), slug, pulls) && !is_same_key(q.key(), refs_key) && !(drop_repo && is_same_key(q.key(), about))]
+    s.prefetch_queue = [q.clone() for q in s.prefetch_queue if !is_ticket_list(q.key(), slug, pulls) && !is_same_key(q.key(), refs_key) && !(drop_repo && is_same_key(q.key(), about))]
     for key in s.prefetch_inflight.items_view() {
-        if is_ticket_list(key, slug, pulls_too) || key == refs_key || (drop_repo && key == about) { let _ = s.prefetch_stale.insert(key.clone()) }
+        if is_ticket_list(key, slug, pulls) || is_same_key(key, refs_key) || (drop_repo && is_same_key(key, about)) { let _ = s.prefetch_stale.insert(key.clone()) }
     }
     for o in old {
         let _ = s.retrying.remove(o.0)
         if o.1.on_disk { s.disk_deletes.push(o.0.clone()) }
-        if (drop_repo && o.0 == about) || o.0 == refs_key {
+        if (drop_repo && is_same_key(o.0, about)) || is_same_key(o.0, refs_key) {
             if o.1.loading {
                 s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..o.1 })
             } else if s.active.contains(o.0) && s.answers.contains(o.0) {
-                s.asked.insert(o.0.clone(), Asked { loading: false, used: o.1.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since: .None, retries: 0, on_disk: false })
+                s.asked.insert(o.0.clone(), o.1.outdated(.None))
             } else {
                 let _ = s.answers.remove(o.0)
                 let _ = s.errors.remove(o.0)
@@ -1421,27 +2017,173 @@ priv fn Store.drop_tickets(mut s: Store, repo: RepoId, pulls_too: bool, drop_rep
             }
             continue
         }
-        let _ = s.answers.remove(o.0)
+        // What a list had stays to show until the next `sync` that wants it has it anew. One that nobody looks at goes
+        // when it would have anyway.
+        let is_active = s.active.contains(o.0)
+        let is_kept = s.answers.contains(o.0) && (is_active || !s.cache_disabled)
         let _ = s.errors.remove(o.0)
-        let _ = s.hydrated.remove(o.0)
-        if o.1.loading { s.asked.insert(o.0.clone(), Asked { stale: true, on_disk: false, ..o.1 }) } else { let _ = s.asked.remove(o.0) }
+        if !is_kept {
+            let _ = s.answers.remove(o.0)
+            let _ = s.hydrated.remove(o.0)
+        }
+        if o.1.loading {
+            s.asked.insert(o.0.clone(), Asked { stale: true, invalidated: true, on_disk: false, ..o.1 })
+        } else if is_kept {
+            let unused_since: Option<u64> = if is_active { .None } else { .Some(o.1.unused_since ?? o.1.fetched_at_ms) }
+            s.asked.insert(o.0.clone(), o.1.outdated(unused_since))
+        } else {
+            let _ = s.asked.remove(o.0)
+        }
     }
 }
 
-/// Whether a key is that of a list of issues (or pull requests too) in the repository `slug`.
-priv fn is_ticket_list(key: str, slug: str, pulls_too: bool) -> bool {
+/// The question for a list of issues or pull requests, by its key. None for any other key.
+priv fn ticket_list_of(key: str) -> Option<Query> {
     let p = key.split(" ")
-    p.len() > 2 && p[0].starts_with("tickets") && p[1] == slug && (pulls_too || p[2] == "false")
+    if p.len() < 3 || !p[0].starts_with("tickets") { return .None }
+    let page: Option<u64> = try std.num.parse_u64(p[0]["tickets".len()..p[0].len()])
+    let .Some(page) = page else { return .None }
+    let .Some(repo) = RepoId.parse(p[1]) else { return .None }
+    let from = std.num.min(p[0].len() + p[1].len() + p[2].len() + 3, key.len())
+    let q = Query.Tickets { repo, pulls: p[2] == "true", mixed: p[2] == "mixed", search: key[from..key.len()].clone(), page }
+    if q.key() == key { .Some(q) } else { .None }
 }
 
-/// Whether a key is `Thread`, `Events`, or `ReviewThreads` for `(slug, number)`.
+/// The repository and the kind (pull requests or issues) whose open ones a list counts, by its key. None for a list of
+/// both kinds or of only some, and for any other key.
+priv fn counted_by(key: str) -> Option<(str, bool)> {
+    let p = key.split(" ")
+    if p.len() < 3 || !p[0].starts_with("tickets") || p[2] != "true" && p[2] != "false" { return .None }
+    let from = p[0].len() + p[1].len() + p[2].len() + 3
+    if from < key.len() && !counts_all(key[from..key.len()].clone()) { return .None }
+    .Some((p[1].clone(), p[2] == "true"))
+}
+
+/// After an answer was filed under `key`, has the repository and its lists say the same about how many are open.
+///
+/// - A list that GitHub answered gives the repository its count, and has those lists with another one load again that
+///   landed before it was asked for. They show meanwhile.
+/// - When another list landed while it was on its way, nothing says which of the two is newer. So the repository keeps what
+///   it has, and the list that came last loads again if it says something else.
+/// - A repository takes the count of a list that landed after it was asked about, as nothing says that its own is newer.
+///   Lists from before that are asked for again in the same way.
+/// - What comes from disk never changes what GitHub said since.
+///
+/// A list never has the repository asked for again, and a repository only lists from before it was. A list that was itself
+/// asked for only to settle this (`settling`) has no other one load again. So where GitHub's counts keep differing, each
+/// answer that the view wants or that was prefetched costs one more request for another list at most.
+///
+/// `sent` is when the question was asked, by `Store.clock`, and 0 for an answer from disk.
+priv fn Store.agree(mut s: Store, key: str, sent: u64, settling: bool) {
+    let is_live = !s.hydrated.contains(key)
+    if counted_by(key) is .Some((slug, pulls)) {
+        let .Some(open) = s.open_count(key, pulls) else { return }
+        let others: Vec<str> = []
+        let abouts: Vec<str> = []
+        s.answers.for_each { k, _ =>
+            if k.starts_with("repo ") && is_key_of(k, slug) { abouts.push(k.clone()) }
+            else if k != key && counted_by(k) is .Some((other, p)) && p == pulls && is_same_key(other, slug) { others.push(k.clone()) }
+        }
+        if is_live {
+            let newest = sent
+            let count = open
+            for other in others {
+                let .Some(a) = s.asked.lookup(other) else { continue }
+                if a.landed <= newest || a.invalidated { continue }
+                if s.open_count(other, pulls) is .Some(n) { newest = a.landed; count = n }
+            }
+            if newest > sent {
+                if count != open && !settling { s.ask_list_again(key) }
+                return
+            }
+        }
+        for about in abouts {
+            if is_live { s.set_open_count(about, pulls, open) }
+            else if !s.hydrated.contains(about) && s.open_count(about, pulls) != .Some(open) { s.ask_list_again(key) }
+        }
+        if !is_live || settling { return }
+        for other in others {
+            if s.asked.lookup(other) is .Some(a) && a.landed <= sent && s.open_count(other, pulls) != .Some(open) { s.ask_list_again(other) }
+        }
+        return
+    }
+    if !key.starts_with("repo ") { return }
+    for pulls in [false, true] {
+        let .Some(said) = s.open_count(key, pulls) else { return }
+        let lists: Vec<str> = []
+        s.answers.for_each { k, _ => if counted_by(k) is .Some((slug, p)) && p == pulls && is_key_of(key, slug) { lists.push(k.clone()) } }
+        let count = said
+        let newest = sent
+        for list in lists {
+            let .Some(a) = s.asked.lookup(list) else { continue }
+            // One that is to load again is still newer than the disk.
+            if a.landed <= newest || a.invalidated && is_live { continue }
+            if s.open_count(list, pulls) is .Some(open) { newest = a.landed; count = open }
+        }
+        if count != said { s.set_open_count(key, pulls, count) }
+        if !is_live { continue }
+        for list in lists { if s.open_count(list, pulls) != .Some(count) { s.ask_list_again(list) } }
+    }
+}
+
+/// How many issues or pull requests are open, as the answer under `key` has it: that about a repository or a list.
+priv fn Store.open_count(s: Store, key: str, pulls: bool) -> Option<u64> {
+    match s.answers.get_view(key) {
+        .Some(.Repo { info }) => .Some(if pulls { info.pulls } else { info.issues })
+        .Some(.Tickets { open, .. }) => .Some(open)
+        _ => .None
+    }
+}
+
+/// Corrects how many are open in what is known of a repository. The disk would still have the old number, so it lets go
+/// of the answer.
+priv fn Store.set_open_count(mut s: Store, key: str, pulls: bool, count: u64) {
+    if s.open_count(key, pulls) == .Some(count) { return }
+    let .Some(ans) = s.answers.remove(key) else { return }
+    let next: Answer = match move ans {
+        .Repo { info } => {
+            if pulls { info.pulls = count } else { info.issues = count }
+            .Repo { info: move info }
+        }
+        other => move other
+    }
+    s.answers.insert(key.clone(), move next)
+    if s.active.contains(key) { s.touched += 1 }
+    s.cancel_disk_save(key)
+    if s.asked.lookup(key) is .Some(a) && a.on_disk {
+        s.disk_deletes.push(key.clone())
+        s.asked.insert(key.clone(), Asked { on_disk: false, ..a })
+    }
+}
+
+/// Has the next `sync` that wants a list ask for it to settle how many are open, and shows what it had until then. Nothing
+/// to do for one that is on its way or about to be.
+priv fn Store.ask_list_again(mut s: Store, key: str) {
+    if s.retrying.contains(key) { return }
+    let .Some(a) = s.asked.lookup(key) else { return }
+    if a.loading || a.invalidated { return }
+    s.asked.insert(key.clone(), Asked { invalidated: true, settling: true, ..a })
+    if s.active.contains(key) { s.touched += 1 }
+}
+
+/// Whether a key is that of a list in the repository `slug` that has issues or pull requests in it, by `pulls`. `.None` is either.
+priv fn is_ticket_list(key: str, slug: str, pulls: Option<bool>) -> bool {
+    let p = key.split(" ")
+    if p.len() < 3 || !p[0].starts_with("tickets") || !is_same_key(p[1], slug) { return false }
+    if pulls is .Some(only) { p[2] == "mixed" || p[2] == "$only" } else { true }
+}
+
+/// Whether two keys are about the same repository and ask the same, however its name is written.
+priv fn is_same_key(a: str, b: str) -> bool { a.len() == b.len() && std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+/// Whether a key is `Thread`, `Events`, `ReviewThreads`, or `OwnReview` for `(slug, number)`.
 priv fn is_thread_key(key: str, slug: str, number: u64) -> bool {
     let p = key.split(" ")
     let n = "$number"
     if p.len() == 3 && p[1] == slug && p[2] == n {
         return p[0] == "thread" || p[0] == "review-threads"
     }
-    p.len() >= 4 && p[0] == "events" && p[1] == slug && p[2] == n
+    p.len() >= 4 && (p[0] == "events" || p[0] == "own-review") && p[1] == slug && p[2] == n
 }
 
 priv fn thread_pending_key(repo: RepoId, number: u64) -> str { "${repo.slug()}#$number" }
@@ -1511,15 +2253,7 @@ priv fn Store.make_room(mut s: Store) {
     old.sort_by { a, b => a.0.cmp(b.0) }
     for o in old {
         if s.asked.len() <= ROOM * 3 / 4 { break }
-        if s.asked.lookup(o.1) is .Some(a) && a.on_disk && s.answers.contains(o.1) {
-            let expires_at_ms = if a.unused_since is .Some(t) { t + GC_TIME_MS } else { a.fetched_at_ms + GC_TIME_MS }
-            s.disk.insert(o.1.clone(), DiskMeta { expires_at_ms, fresh_until_ms: a.fresh_until_ms })
-        }
-        let _ = s.answers.remove(o.1)
-        let _ = s.errors.remove(o.1)
-        let _ = s.asked.remove(o.1)
-        let _ = s.hydrated.remove(o.1)
-        s.drop_pending_for_thread_key(o.1)
+        s.forget(o.1)
     }
 }
 
@@ -1541,8 +2275,64 @@ pub fn Store.error(s: Store, q: Query) -> Option<view ApiError> {
     s.errors.get_view(key)
 }
 
+/// Whether GitHub itself said so since Patch was opened with this account, rather than the disk, and hasn't refused to since.
+pub fn Store.is_confirmed(s: Store, q: Query) -> bool {
+    let key = q.key()
+    s.answers.contains(key) && !s.hydrated.contains(key) && !(s.errors.get_view(key) is .Some(e) && e is .NotFound | .Refused { .. } | .MissingScope { .. } | .SignedOut)
+}
+
+/// Has the next `sync` ask GitHub for what only the disk says, however new that is. Once for each visit if that fails.
+pub fn Store.distrust(mut s: Store, q: Query) {
+    let key = q.key()
+    if !s.hydrated.contains(key) || s.errors.contains(key) || s.retrying.contains(key) { return }
+    if s.asked.lookup(key) is .Some(a) && !a.loading { s.asked.insert(key, Asked { fresh_until_ms: 0, validated_epoch: 0, ..a }) }
+}
+
+/// Forgets all that is known of a repository under this name: it has another one now, or is gone.
+pub fn Store.forget_repo(mut s: Store, repo: RepoId) {
+    let slug = repo.slug()
+    // What no worker has taken yet isn't asked at all.
+    for q in s.jobs {
+        let key = q.key()
+        if !is_key_of(key, slug) { continue }
+        let _ = s.inflight.remove(key)
+        let _ = s.sent.remove(key)
+        let _ = s.asked.remove(key)
+        if s.flying > 0 { s.flying -= 1 }
+    }
+    s.jobs = [q.clone() for q in s.jobs if !is_key_of(q.key(), slug)]
+    let keys: Vec<str> = []
+    s.asked.for_each { key, _ => if is_key_of(key, slug) { keys.push(key.clone()) } }
+    s.answers.for_each { key, _ => if is_key_of(key, slug) && !keys.contains(key) { keys.push(key.clone()) } }
+    s.disk.for_each { key, _ => if is_key_of(key, slug) && !keys.contains(key) { keys.push(key.clone()) } }
+    for key in keys {
+        // First, as it has what is on disk deleted.
+        s.outdate_key(key)
+        let _ = s.retrying.remove(key)
+        let _ = s.active.remove(key)
+        s.forget(key)
+    }
+    s.disk_loads = [q.clone() for q in s.disk_loads if !is_key_of(q.key(), slug)]
+    s.prefetch_queue = [q.clone() for q in s.prefetch_queue if !is_key_of(q.key(), slug)]
+    s.renewals = [q.clone() for q in s.renewals if !is_key_of(q.key(), slug)]
+    for key in s.prefetch_inflight.items_view() { if is_key_of(key, slug) { let _ = s.prefetch_stale.insert(key.clone()) } }
+}
+
+/// Whether a key is of a question about a repository. They all have its name second.
+priv fn is_key_of(key: str, slug: str) -> bool {
+    let p = key.split(" ")
+    p.len() > 1 && is_same_key(p[1], slug)
+}
+
 /// Why a question's latest fetch failed, even while a cached answer is still held.
 pub fn Store.refresh_error(s: Store, q: Query) -> Option<view ApiError> { s.errors.get_view(q.key()) }
+
+/// Whether the answer to a question is as new as GitHub's: it is there, isn't asked for again or about to be, and the last
+/// time that it was, it came. Otherwise what is there is only what was so once.
+pub fn Store.is_settled(s: Store, q: Query) -> bool {
+    let key = q.key()
+    s.answers.contains(key) && !s.errors.contains(key) && !s.is_loading(q) && !(s.asked.lookup(key) is .Some(a) && a.invalidated)
+}
 
 /// Invalidates a cached `Profile` entry for `login` (case-insensitively). Active answers remain
 /// visible on screen while marked invalidated until the next `sync` reconciles with GitHub.
@@ -1559,7 +2349,7 @@ pub fn Store.invalidate_profile(mut s: Store, login: str) {
         if a.loading {
             s.asked.insert(key, Asked { stale: true, invalidated: true, on_disk: false, ..a })
         } else if s.active.contains(key) && s.answers.contains(key) {
-            s.asked.insert(key, Asked { loading: false, used: a.used, stale: false, invalidated: true, fetched_at_ms: 0, fresh_until_ms: 0, validated_epoch: 0, unused_since: .None, retries: 0, on_disk: false })
+            s.asked.insert(key, a.outdated(.None))
         } else {
             let _ = s.answers.remove(key)
             let _ = s.errors.remove(key)
@@ -1569,11 +2359,46 @@ pub fn Store.invalidate_profile(mut s: Store, login: str) {
     }
 }
 
-/// Immediately updates `viewer_is_following` and `followers` on the cached `Profile` for `login`,
-/// cancels pending disk saves, and invalidates the profile entry so the next `sync` reconciles.
+/// Shows whether someone is followed wherever they are listed as a member of an organization. Those lists may have
+/// taken many requests, so they aren't asked for again, but one that is on its way may be from before this.
+priv fn Store.apply_follow_to_members(mut s: Store, login: str, following: bool) -> bool {
+    let low = std.text.ascii_lower_str(login)
+    let keys: Vec<str> = []
+    s.asked.for_each { key, _ => if key.starts_with("org-people") { keys.push(key.clone()) } }
+    for key in s.prefetch_inflight.items_view() { if key.starts_with("org-people") { let _ = s.prefetch_stale.insert(key.clone()) } }
+    let hit = false
+    for key in keys {
+        if s.asked.lookup(key) is .Some(a) && a.loading { s.asked.insert(key.clone(), Asked { stale: true, invalidated: true, ..a }) }
+        let .Some(ans) = s.answers.remove(key) else { continue }
+        let (next, found): (Answer, bool) = match move ans {
+            .OrgPeople { members, total, has_more, is_capped, is_private, is_complete } => {
+                let found = false
+                for m in mut members { if std.text.ascii_lower_str(m.login) == low { m.viewer_is_following = following; found = true } }
+                (.OrgPeople { members: move members, total, has_more, is_capped, is_private, is_complete }, found)
+            }
+            other => (move other, false)
+        }
+        s.answers.insert(key.clone(), move next)
+        if !found { continue }
+        hit = true
+        // What is on disk says otherwise.
+        s.cancel_disk_save(key)
+        if s.disk.remove(key) is .Some(_) { s.disk_deletes.push(key.clone()) }
+        if s.asked.lookup(key) is .Some(a) && a.on_disk { s.disk_deletes.push(key.clone()); s.asked.insert(key.clone(), Asked { on_disk: false, ..a }) }
+    }
+    hit
+}
+
+/// Immediately updates `viewer_is_following` and `followers` on the cached `Profile` for `login`, and on the lists
+/// of people they are in, cancels pending disk saves, and invalidates the profile entry so the next `sync` reconciles.
 pub fn Store.apply_follow(mut s: Store, login: str, following: bool) -> bool {
+    let listed = s.apply_follow_to_members(login, following)
     let key = Query.Profile { login: login.clone() }.key()
-    let .Some(ans) = s.answers.remove(key) else { return false }
+    let .Some(ans) = s.answers.remove(key) else {
+        // What is on disk or on its way may be from before this.
+        s.invalidate_profile(login)
+        return listed
+    }
     let (next, hit): (Answer, bool) = match move ans {
         .Profile { profile } => {
             if profile.viewer_is_following != following {
@@ -1590,7 +2415,20 @@ pub fn Store.apply_follow(mut s: Store, login: str, following: bool) -> bool {
     }
     s.answers.insert(key, move next)
     if hit { s.invalidate_profile(login) }
-    hit
+    hit || listed
+}
+
+/// Someone on a list of an organization's people, in any case.
+pub fn Store.org_member(s: Store, org: str, login: str) -> Option<OrgMember> {
+    let low = std.text.ascii_lower_str(login)
+    let who = std.text.ascii_lower_str(org)
+    let out: Option<OrgMember> = .None
+    s.answers.for_each { key, a =>
+        if key.starts_with("org-people") && key.ends_with(" $who") && a is .OrgPeople { members, .. } {
+            for m in members { if std.text.ascii_lower_str(m.login) == low { out = .Some(m.clone()) } }
+        }
+    }
+    out
 }
 
 pub fn Store.repo(s: Store, id: RepoId) -> Option<view RepoInfo> {
@@ -1644,6 +2482,120 @@ pub fn Store.profile(s: Store, login: str) -> Option<view Profile> {
     if a is .Profile { profile } { .Some(profile) } else { .None }
 }
 
+/// A page of someone's stars or of an organization's people, as it is to be shown.
+pub struct Listed<T> {
+    pub items: Vec<T>
+    /// How many match, or how many there are when everything does.
+    pub total: u64
+    pub more: bool
+    /// Whether there are others that couldn't be looked through.
+    pub is_capped: bool
+    /// Of the first and the last item, where pages go by that.
+    pub start_cursor: str = ""
+    pub end_cursor: str = ""
+    pub has_previous: bool = false
+}
+
+/// Cuts a page out of everything that matched.
+priv fn page_of<T>(move all: Vec<T>, page: u64, is_capped: bool) -> Listed<T> {
+    let from = (std.num.max(page, 1) - 1) * PROFILE_REPOS_PER_PAGE
+    let total = all.len()
+    let items: Vec<T> = []
+    let i: u64 = 0
+    for x in move all {
+        if i >= from && i < from + PROFILE_REPOS_PER_PAGE { items.push(move x) }
+        i += 1
+    }
+    Listed { items, total, more: from + PROFILE_REPOS_PER_PAGE < total, is_capped }
+}
+
+/// Whether every word of `search` is in one of `texts`, in any case.
+priv fn has_words(search: str, texts: Vec<str>) -> bool {
+    let low = std.text.ascii_lower_str(std.text.join(texts, "\n"))
+    for w in std.text.ascii_lower_str(search).split(" ") { if !w.is_empty() && !low.contains(w) { return false } }
+    true
+}
+
+/// What someone starred, searched, filtered and sorted.
+pub fn Store.profile_stars(s: Store, login: str, search: str, language: str, sort: StarSort, page: u64, repo_type: RepoTypeFilter = .All, after: str = "", before: str = "") -> Option<Listed<RepoCard>> {
+    let q = stars_query_at(login, search, repo_type, language, sort, page, after, before)
+    let .Some(.ProfileStars { repos, total, more, is_capped, start_cursor, end_cursor, has_previous }) = s.look(q) else { return .None }
+    if !q.is_whole_list() { return .Some(Listed { items: repos.clone(), total, more, is_capped, start_cursor: start_cursor.clone(), end_cursor: end_cursor.clone(), has_previous }) }
+    let lang = std.text.ascii_lower_str(language.trim())
+    let found: Vec<RepoCard> = []
+    for r in repos {
+        if !lang.is_empty() && !is_language(r.language, lang) { continue }
+        if is_star_of_type(r, repo_type) && is_star_found(r, search) { found.push(r.clone()) }
+    }
+    match sort.effective(has_star_search(search, language)) {
+        .Default | .RecentlyStarred => {}
+        .RecentlyActive => found.sort_by { a, b => b.pushed.cmp(a.pushed) }
+        .MostStars => found.sort_by { a, b => b.stars.cmp(a.stars) }
+    }
+    .Some(page_of(move found, page, is_capped))
+}
+
+/// Whether every word of `search` is in a repository's name or description, or is the whole of one of its topics.
+priv fn is_star_found(r: RepoCard, search: str) -> bool {
+    let text = std.text.ascii_lower_str("${r.id.slug()}\n${r.about}")
+    for w in std.text.ascii_lower_str(search).split(" ") {
+        if !w.is_empty() && !text.contains(w) && !r.topics.any({ t => std.text.ascii_lower_str(t) == w }) { return false }
+    }
+    true
+}
+
+/// Among stars, GitHub's sources are without the archived ones. That isn't so for someone's own repositories.
+priv fn is_star_of_type(r: RepoCard, t: RepoTypeFilter) -> bool {
+    match t {
+        .All => true
+        .Public => !r.is_private
+        .Private => r.is_private
+        .Sources => !r.is_fork && !r.is_archived
+        .Forks => r.is_fork
+        .Archived => r.is_archived
+        .Mirrors => r.is_mirror
+        .Templates => r.is_template
+    }
+}
+
+/// GitHub's addresses have `jupyter-notebook` for `Jupyter Notebook`.
+priv fn is_language(name: str, low: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    n == low || n.replace(" ", "-") == low
+}
+
+/// The question whose answer has a page of an organization's people: when everyone is here already it is the one that
+/// got them, whatever page that was for. While one that may get everyone is on its way, that is waited for.
+pub fn Store.org_people_query(s: Store, login: str, search: str, page: u64) -> Query {
+    let own = Query.OrgPeople { login: login.clone(), search: search.clone(), page }
+    let others: Vec<Query> = [.OrgPeople { login: login.clone(), search: "a" }]
+    for n in 1..=MAX_PEOPLE_PAGE { others.push(.OrgPeople { login: login.clone(), page: n }) }
+    if s.has_everyone(own) { return own }
+    for q in others { if s.has_everyone(q) { return q.clone() } }
+    // With more people than can be listed, each page is another answer.
+    if s.look(own) is .Some(_) || s.is_out(own) || s.profile(login) is .Some(p) && p.members > MAX_PEOPLE_LISTED { return own }
+    for q in others { if s.is_out(q) { return q.clone() } }
+    own
+}
+
+/// Whether an answer is about all of an organization's people: who they are, or that GitHub won't tell.
+priv fn Store.has_everyone(s: Store, q: Query) -> bool { s.look(q) is .Some(.OrgPeople { is_complete, is_private, .. }) && (is_complete || is_private) }
+
+/// Whether GitHub is being asked this, also ahead of time.
+priv fn Store.is_out(s: Store, q: Query) -> bool {
+    let key = q.key()
+    s.inflight.contains(key) || s.retrying.contains(key) || s.prefetch_inflight.contains(key)
+}
+
+/// Who is in an organization, by name or login. The flag says that GitHub won't tell.
+pub fn Store.org_people(s: Store, login: str, search: str, page: u64) -> Option<(Listed<OrgMember>, bool)> {
+    let .Some(.OrgPeople { members, total, has_more, is_capped, is_private, is_complete }) = s.look(s.org_people_query(login, search, page)) else { return .None }
+    if !is_complete && search.trim().is_empty() { return .Some((Listed { items: members.clone(), total, more: has_more, is_capped }, is_private)) }
+    let words = search.trim()
+    let bare = if words.starts_with("@") { words[1..words.len()].clone() } else { words }
+    .Some((page_of([m.clone() for m in members if has_words(bare, [m.login.clone(), m.name.clone()])], page, is_capped), is_private))
+}
+
 pub fn Store.profile_repos(
     s: Store,
     login: str,
@@ -1667,6 +2619,22 @@ pub fn Store.issue_meta(s: Store, repo: RepoId) -> Option<view IssueMeta> {
     if a is .IssueMeta { meta } { .Some(meta) } else { .None }
 }
 
+/// What GitHub found of one kind, or nothing until it did.
+pub fn Store.found_meta(s: Store, repo: RepoId, kind: MetaKind, words: str) -> Option<view IssueMeta> {
+    let .Some(a) = s.look(.FindMeta { repo: repo.clone(), kind, words: words.clone() }) else { return .None }
+    if a is .IssueMeta { meta } { .Some(meta) } else { .None }
+}
+
+pub fn Store.stack(s: Store, repo: RepoId, number: u64, stack: u64) -> Option<view Vec<StackEntry>> {
+    let .Some(a) = s.look(.Stack { repo: repo.clone(), number, stack }) else { return .None }
+    if a is .Stack { entries } { .Some(entries) } else { .None }
+}
+
+pub fn Store.issue_setup(s: Store, repo: RepoId) -> Option<view IssueSetup> {
+    let .Some(a) = s.look(.IssueSetup { repo: repo.clone() }) else { return .None }
+    if a is .IssueSetup { setup } { .Some(setup) } else { .None }
+}
+
 pub fn Store.ticket_refs(s: Store, repo: RepoId) -> Option<view Vec<TicketRef>> {
     let .Some(a) = s.look(.TicketRefs { repo: repo.clone() }) else { return .None }
     if a is .TicketRefs { items } { .Some(items) } else { .None }
@@ -1680,6 +2648,12 @@ pub fn Store.thread(s: Store, repo: RepoId, number: u64) -> Option<view Thread> 
 pub fn Store.run(s: Store, repo: RepoId, id: u64) -> Option<view Run> {
     let .Some(a) = s.look(.Run { repo: repo.clone(), id }) else { return .None }
     if a is .Run { run } { .Some(run) } else { .None }
+}
+
+/// A job that was asked for by itself.
+pub fn Store.lone_job(s: Store, repo: RepoId, id: u64) -> Option<view Job> {
+    let .Some(a) = s.look(.Job { repo: repo.clone(), id }) else { return .None }
+    if a is .RunJobs { jobs } && jobs.len() > 0 { .Some(jobs[0]) } else { .None }
 }
 
 pub fn Store.run_jobs(s: Store, repo: RepoId, id: u64) -> Option<view Vec<Job>> {
@@ -1883,10 +2857,139 @@ pub fn Store.known_ticket_refs(s: Store, repo: RepoId) -> Vec<TicketRef> {
 /// If cached answers for `repo` already establish that `#number` is a pull request, returns its
 /// known state; returns `.None` if it is known to be an issue or unknown.
 pub fn Store.known_pull(s: Store, repo: RepoId, number: u64) -> Option<TicketState> {
+    if s.known_kind(repo, number) is .Some(state) { state } else { .None }
+}
+
+/// Authoritative loaded thread state for `repo#number` (case-insensitive on repository slug):
+/// `.Some(.Some(state))` for a loaded PR, `.Some(.None)` for a loaded issue, `.None` if not loaded.
+priv fn Store.loaded_thread_state(s: Store, repo: RepoId, number: u64) -> Option<Option<TicketState>> {
     if number == 0 { return .None }
     if s.thread(repo, number) is .Some(t) {
-        return if t.pull is .Some(_) { .Some(t.state) } else { .None }
+        return .Some(if t.pull is .Some(_) { .Some(t.state) } else { .None })
     }
+    let slug = repo.slug()
+    let found: Option<Option<TicketState>> = .None
+    s.answers.for_each { key, ans =>
+        if found is .Some(_) { return }
+        if ans is .Thread { thread } && thread.number == number && is_key_of(key, slug) {
+            found = .Some(if thread.pull is .Some(_) { .Some(thread.state) } else { .None })
+        }
+    }
+    found
+}
+
+/// Whether the thread on a page is a pull request. Once it is loaded, it says so itself. Until then whatever else names it
+/// does, and only then the link that led to it: GitHub goes on from an issue's address to the pull request with that number,
+/// and the other way round. `.None` when nothing does.
+pub fn Store.is_pull(s: Store, p: Page) -> Option<bool> {
+    let .Thread { repo, number, .. } = p else { return .None }
+    if s.loaded_thread_state(repo, number) is .Some(state) { return .Some(state is .Some(_)) }
+    if s.known_kind(repo, number) is .Some(state) { return .Some(state is .Some(_)) }
+    if s.named_kind(repo, number) is .Some(is_pull) { return .Some(is_pull) }
+    p.says_pull()
+}
+
+/// The same from answers that only name it in passing, also those about other repositories.
+priv fn Store.named_kind(s: Store, repo: RepoId, number: u64) -> Option<bool> {
+    let found: Option<bool> = .None
+    s.answers.for_each { key, ans =>
+        if found is .Some(_) { return }
+        found = match ans {
+            .Tickets { pinned, .. } => if pinned.any({ t => t.number == number }) && is_key_about(key, repo) { .Some(false) } else { .None }
+            .TicketRefs { items } => {
+                let out: Option<bool> = .None
+                for x in items { if x.number == number && (if x.repo.is_empty() { is_key_about(key, repo) } else { is_slug_of(x.repo, repo) }) { out = .Some(x.is_pull) } }
+                out
+            }
+            .Thread { thread } => {
+                let out = kind_in_events(thread.events, key, repo, number)
+                if thread.parent is .Some(x) && is_link_to(x, key, repo, number) { out = .Some(x.is_pull) }
+                if thread.duplicate_of is .Some(x) && is_link_to(x, key, repo, number) { out = .Some(x.is_pull) }
+                kind_in_links(thread.linked, key, repo, number, mut out)
+                kind_in_links(thread.sub_issues, key, repo, number, mut out)
+                kind_in_links(thread.blocked_by, key, repo, number, mut out)
+                kind_in_links(thread.blocking, key, repo, number, mut out)
+                kind_in_links(thread.related, key, repo, number, mut out)
+                out
+            }
+            .Events { events, .. } => kind_in_events(events, key, repo, number)
+            .Stack { entries } => if entries.any({ e => e.number == number }) && is_key_about(key, repo) { .Some(true) } else { .None }
+            .PullOffer { offer } => if offer.existing is .Some(x) && x.number == number && is_key_about(key, repo) { .Some(true) } else { .None }
+            .ProjectItems { items, .. } => {
+                let out: Option<bool> = .None
+                for x in items { if x.number == number && x.kind is .Issue | .Pull && is_slug_of(x.repo, repo) { out = .Some(x.kind == .Pull) } }
+                out
+            }
+            .Notifications { items, .. } => {
+                let out: Option<bool> = .None
+                for n in items { if n.subject_number == number && n.subject_kind is .Issue | .PullRequest && n.repo.is_same(repo) { out = .Some(n.subject_kind == .PullRequest) } }
+                out
+            }
+            _ => .None
+        }
+    }
+    found
+}
+
+/// What the events of a thread say that `#number` is, where they name it. `key` is the question they answer.
+priv fn kind_in_events(events: Vec<Event>, key: str, repo: RepoId, number: u64) -> Option<bool> {
+    for e in events {
+        if e is .Note { tally: .Some(t), .. } && t is .Mention { from: x } | .Relation { issue: x, .. } && is_link_to(x, key, repo, number) { return .Some(x.is_pull) }
+    }
+    .None
+}
+
+/// The same where one of `links` is that one.
+priv fn kind_in_links(links: Vec<Linked>, key: str, repo: RepoId, number: u64, mut out: Option<bool>) {
+    for x in links { if is_link_to(x, key, repo, number) { out = .Some(x.is_pull) } }
+}
+
+/// Whether `x`, from the answer to `key`, is that one.
+priv fn is_link_to(x: Linked, key: str, repo: RepoId, number: u64) -> bool {
+    x.number == number && if x.repo.is_empty() { is_key_about(key, repo) } else { is_slug_of(x.repo, repo) }
+}
+
+priv fn is_key_about(key: str, repo: RepoId) -> bool {
+    let p = key.split(" ")
+    p.len() > 1 && is_slug_of(p[1], repo)
+}
+
+priv fn is_slug_of(slug: str, repo: RepoId) -> bool { std.text.ascii_lower_str(slug) == std.text.ascii_lower_str(repo.slug()) }
+
+/// A workflow's name and its file, from the list of them or from the newest matching run of it. Empty while neither is here.
+pub fn Store.workflow_named(s: Store, repo: RepoId, id: u64) -> (str, str) {
+    if s.look(.Workflows { repo: repo.clone() }) is .Some(.Workflows { workflows }) { for w in workflows { if w.id == id { return (w.name.clone(), w.path.clone()) } } }
+    let slug = repo.slug()
+    let found: (str, str) = ("", "")
+    let best_created: i64 = -1
+    let best_id: u64 = 0
+    s.answers.for_each { key, ans =>
+        if !is_key_of(key, slug) { return }
+        match ans {
+            .Workflows { workflows } => for w in workflows { if w.id == id && !w.name.is_empty() { found = (w.name.clone(), w.path.clone()); best_created = 9_223_372_036_854_775_807 } }
+            .Run { run } => if run.workflow_id == id && !run.workflow.is_empty() && (found.0.is_empty() || run.created > best_created || (run.created == best_created && run.id > best_id)) {
+                found = (run.workflow.clone(), run.file.clone())
+                best_created = run.created
+                best_id = run.id
+            }
+            .Runs { runs, .. } => for r in runs {
+                if r.workflow_id == id && !r.workflow.is_empty() && (found.0.is_empty() || r.created > best_created || (r.created == best_created && r.id > best_id)) {
+                    found = (r.workflow.clone(), r.file.clone())
+                    best_created = r.created
+                    best_id = r.id
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// What the answers about `repo` say that `#number` is: a pull request with its state, or an issue without one. `.None`
+/// when none of them has it.
+priv fn Store.known_kind(s: Store, repo: RepoId, number: u64) -> Option<Option<TicketState>> {
+    if number == 0 { return .None }
+    if s.loaded_thread_state(repo, number) is .Some(state) { return .Some(state) }
     let slug = repo.slug()
     let has_ticket = false
     let ticket_at: u64 = 0
@@ -1896,7 +2999,7 @@ pub fn Store.known_pull(s: Store, repo: RepoId, number: u64) -> Option<TicketSta
     let linked_pull: Option<TicketState> = .None
     let from_run = false
     s.answers.for_each { key, ans =>
-        if key_repo_is(key, slug) {
+        if is_key_of(key, slug) {
             let fetched_at = if s.asked.lookup(key) is .Some(a) { a.fetched_at_ms } else { 0 }
             match ans {
                 .Tickets { tickets, .. } => {
@@ -1910,7 +3013,7 @@ pub fn Store.known_pull(s: Store, repo: RepoId, number: u64) -> Option<TicketSta
                 }
                 .Thread { thread } => {
                     for l in thread.linked {
-                        if l.number == number && (l.repo.is_empty() || l.repo == slug) && (!has_linked || fetched_at >= linked_at) {
+                        if l.number == number && (l.repo.is_empty() || is_slug_of(l.repo, repo)) && (!has_linked || fetched_at >= linked_at) {
                             has_linked = true
                             linked_at = fetched_at
                             linked_pull = if l.is_pull { .Some(l.state) } else { .None }
@@ -1929,9 +3032,9 @@ pub fn Store.known_pull(s: Store, repo: RepoId, number: u64) -> Option<TicketSta
             }
         }
     }
-    if has_ticket { return ticket_pull }
-    if has_linked { return linked_pull }
-    if from_run { .Some(.Open) } else { .None }
+    if has_ticket { return .Some(ticket_pull) }
+    if has_linked { return .Some(linked_pull) }
+    if from_run { .Some(.Some(.Open)) } else { .None }
 }
 
 /// One worker: answers questions until `jobs` closes.
@@ -1953,27 +3056,60 @@ pub fn work_cached(
     out: std.sync.Channel<Landed>,
     done: () -> (),
 ) needs { GitHub, std.sys.Fs, std.sys.Clock } {
+    let net = NetworkDebug.new()
+    defer NetworkDebug.release(move net)
     while (try jobs.recv()).ok() is .Some(item) {
         let (q, gen) = move item
-        let key = q.key()
-        let saved: Option<DiskSaved> = .None
-        let result: Result<Answer, ApiError> = if cache_dir.is_empty() {
-            try q.run()
-        } else {
-            match record_run(q) {
-                .Ok(pair) => {
-                    let (answer, replies) = move pair
-                    if replies.len() > 0 {
-                        saved = write_cache_entry(cache_dir, key, wall_now_ms(), replies)
-                    }
-                    .Ok(move answer)
-                }
-                .Err(e) => .Err(move e)
-            }
-        }
-        let _ = out.send(Landed { key, result: move result, disk: move saved, gen })
+        let _ = out.send(run_cached(cache_dir, net, q, gen))
         done()
     }
+}
+
+/// The same over the connection that `net` pretends to have, writing nothing while that has the cache
+/// disabled. Requests go out as the account that they are for or not at all: see `GitHub.Pinned`.
+pub fn work_cached_debug(
+    cache_dir: str,
+    net: NetworkDebug,
+    auth: AuthOverride,
+    own: AuthOverride,
+    jobs: std.sync.Channel<(Query, u64)>,
+    out: std.sync.Channel<Landed>,
+    done: () -> (),
+) needs { GitHub, std.sys.Fs, std.sys.Clock } {
+    while (try jobs.recv()).ok() is .Some(item) {
+        let (q, gen) = move item
+        let _ = out.send(run_pinned(cache_dir, net, auth, own, q, gen))
+        done()
+    }
+}
+
+// The account is looked at after the wait, so it is the layer underneath.
+priv fn run_pinned(cache_dir: str, net: NetworkDebug, auth: AuthOverride, own: AuthOverride, q: Query, gen: u64) -> Landed needs { GitHub, std.sys.Fs, std.sys.Clock } {
+    provide { GitHub.Pinned(auth, own, gen) } { run_throttled(cache_dir, net, q, gen) }
+}
+
+priv fn run_throttled(cache_dir: str, net: NetworkDebug, q: Query, gen: u64) -> Landed needs { GitHub, std.sys.Fs, std.sys.Clock } {
+    provide { GitHub.Throttled(net) } { run_cached(cache_dir, net, q, gen) }
+}
+
+priv fn run_cached(cache_dir: str, net: NetworkDebug, q: Query, gen: u64) -> Landed needs { GitHub, std.sys.Fs, std.sys.Clock } {
+    let key = q.key()
+    let saved: Option<DiskSaved> = .None
+    let result: Result<Answer, ApiError> = if cache_dir.is_empty() || net.cache_disabled() || q.is_secret() {
+        try q.run()
+    } else {
+        match record_run(q) {
+            .Ok(pair) => {
+                let (answer, replies) = move pair
+                if replies.len() > 0 && !net.cache_disabled() {
+                    saved = write_cache_entry(cache_dir, key, wall_now_ms(), replies)
+                }
+                .Ok(move answer)
+            }
+            .Err(e) => .Err(move e)
+        }
+    }
+    Landed { key, result: move result, disk: move saved, gen }
 }
 
 /// Files whose path has every typed word in it, best first: the name beats the folder, and short beats long.
@@ -2039,30 +3175,116 @@ pub fn Store.each_event(s: Store, repo: RepoId, number: u64, f: (u64, Event) -> 
 /// pages of 100.
 pub fn Store.each_file(s: Store, page: Page, f: FileDiff -> () from { f }) {
     match page {
-        .Commit { repo, sha } => { if s.look(.Commit { repo: repo.clone(), sha: sha.clone() }) is .Some(.Commit { files, .. }) { for x in files { f(x) } } }
-        .Thread { repo, number, .. } => {
-            let .Some(t) = s.thread(repo, number) else { return }
-            let .Some(pull) = t.pull else { return }
-            let pages = file_pages(pull)
-            if pages == 0 { return }
-            let seen: Set<str> = Set.new()
-            for n in 1..=pages {
-                let .Some(answer) = s.look(.PullFiles { repo: repo.clone(), number, page: n }) else { return }
-                if answer is .Files { files } {
-                    for x in files {
-                        if seen.insert(x.path.clone()) { f(x) }
-                    }
-                }
+        .Commit { repo, sha } => for page in 1..=MAX_FILE_PAGES {
+            let .Some(.Commit { files, .. }) = s.look(.Commit { repo: repo.clone(), sha: sha.clone(), page }) else { return }
+            for x in files { f(x) }
+            if files.len() < FILES_PER_PAGE { return }
+        }
+        .NewPull { repo, .. } => if page.compared(s) is .Some((base, head)) && s.comparison(repo, base, head) is .Some(c) { for x in c.files { f(x) } }
+        .Thread { repo, number, commit, .. } => {
+            if commit_range(commit) is .Some((start, _)) {
+                // Anything else isn't what changed between the two. A base that went on since has what changed all the same.
+                if s.range_ends(repo, number, commit) is .Some((from, to)) && s.comparison(repo, from, to) is .Some(c) && (start == PULL_BASE || !c.is_apart()) { for x in c.files { f(x) } }
+                return
             }
+            if !commit.is_empty() { s.each_file(.Commit { repo: repo.clone(), sha: commit.clone() }, f); return }
+            s.each_pull_file(repo, number, f)
         }
         _ => {}
+    }
+}
+
+/// Everything that is known of a commit's checks: the answer to `q`, and those to the questions after it as far as they
+/// were asked. `rollup` is how GitHub counts all of them, and `state` what it makes of them. `is_cut` is whether some
+/// aren't here, and `next` the question for those. Without one the pages don't add up to what GitHub counts, as checks
+/// came or ended between them, and only asking for all again helps.
+pub struct CheckList { pub checks: Vec<CheckRun>, pub is_cut: bool, pub rollup: Option<Rollup>, pub next: Option<Query>, pub state: Check = Check.None, pub is_torn: bool = false }
+
+/// The question for the checks after those that answer `q`, if there are any.
+pub fn Store.checks_after(s: Store, repo: RepoId, number: u64, q: Query) -> Option<Query> {
+    let .Some(.Checks { checks, is_cut: true }) = s.look(q) else { return .None }
+    if checks.is_empty() { return .None }
+    let .Some(o) = checks[checks.len() - 1].onward else { return .None }
+    if o.after.is_empty() { .None } else { .Some(.MoreChecks { repo: repo.clone(), number, sha: o.sha.clone(), after: o.after.clone() }) }
+}
+
+pub fn Store.check_list(s: Store, number: u64, q: Query) -> Option<CheckList> {
+    let repo = match q { .PullChecks { repo, .. } | .CommitStatus { repo, .. } => repo.clone(), _ => return .None }
+    if !(s.look(q) is .Some(.Checks { .. })) { return .None }
+    let out = CheckList { checks: [], is_cut: false, rollup: .None, next: .None }
+    let at = q.clone()
+    let seen: Set<str> = Set.new()
+    while seen.insert(at.key()) {
+        let .Some(.Checks { checks, is_cut }) = s.look(at) else { out.next = .Some(at); break }
+        join_checks(mut out.checks, checks)
+        out.is_cut = is_cut
+        if !checks.is_empty() && checks[checks.len() - 1].onward is .Some(o) { out.rollup = .Some(o.rollup); out.state = o.state }
+        let .Some(next) = s.checks_after(repo, number, at) else { break }
+        at = next
+    }
+    if out.next is .None && out.rollup is .Some(r) {
+        let (good, bad, live, other) = tally_checks(out.checks)
+        out.is_torn = r.total() > out.checks.len() || r.good > good || r.bad > bad || r.live > live || r.other > other || (out.state == .Failed && bad == 0 && count_cancelled(out.checks) == 0) || (out.state.is_live() && live == 0)
+        if out.is_torn { out.is_cut = true }
+    }
+    .Some(out)
+}
+
+/// What the page shows that changes by itself, like `Page.live`, and what it only found out it has.
+pub fn Store.live_queries(s: Store, p: Page) -> Vec<Query> {
+    let out = p.live()
+    if p is .Run { repo, job, .. } && s.lone_job(repo, job) is .Some(_) { out.push(.Job { repo: repo.clone(), id: job }) }
+    let .Thread { repo, number, tab: .Checks, job, .. } = p else { return out }
+    for i in 0..out.len() {
+        let at = out[i].clone()
+        let seen: Set<str> = Set.new()
+        while seen.insert(at.key()) && s.checks_after(repo, number, at) is .Some(next) {
+            at = next
+            if s.look(at) is .Some(_) { out.push(at.clone()) }
+        }
+    }
+    if job > 0 && s.check_of(p) is .Some(c) && c.run > 0 { out.push(.RunJobs { repo: repo.clone(), id: c.run }) }
+    if job > 0 && s.lone_job(repo, job) is .Some(_) { out.push(.Job { repo: repo.clone(), id: job }) }
+    out
+}
+
+/// The checks that the Checks tab of a pull request shows: those of its last commit, or of another one.
+pub fn Page.checks_query(p: Page) -> Option<Query> {
+    let .Thread { repo, number, commit, .. } = p else { return .None }
+    if commit.is_empty() { .Some(.PullChecks { repo: repo.clone(), number }) } else { .Some(.CommitStatus { repo: repo.clone(), sha: commit.clone() }) }
+}
+
+/// The check that the Checks tab has open, if it is among those that are here.
+pub fn Store.check_of(s: Store, p: Page) -> Option<CheckRun> {
+    let .Thread { number, job, .. } = p else { return .None }
+    let .Some(q) = p.checks_query() else { return .None }
+    if job == 0 { return .None }
+    let .Some(list) = s.check_list(number, q) else { return .None }
+    for c in list.checks { if c.job == job { return .Some(c.clone()) } }
+    .None
+}
+
+/// Every file of a whole pull request, as far as they are loaded.
+pub fn Store.each_pull_file(s: Store, repo: RepoId, number: u64, f: FileDiff -> () from { f }) {
+    let .Some(t) = s.thread(repo, number) else { return }
+    let .Some(pull) = t.pull else { return }
+    let pages = file_pages(pull)
+    if pages == 0 { return }
+    let seen: Set<str> = Set.new()
+    for n in 1..=pages {
+        let .Some(answer) = s.look(.PullFiles { repo: repo.clone(), number, page: n }) else { return }
+        if answer is .Files { files } {
+            for x in files {
+                if seen.insert(x.path.clone()) { f(x) }
+            }
+        }
     }
 }
 
 /// Whether something on the page is still running, so its answer goes stale. An answer that the page
 /// doesn't show, like one that was prefetched for another tab, isn't followed.
 pub fn Store.is_live(s: Store, p: Page) -> bool {
-    for q in p.live() {
+    for q in s.live_queries(p) {
         let key = q.key()
         if !s.active.contains(key) || s.errors.contains(key) { continue }
         let .Some(answer) = s.look(q) else { continue }
@@ -2080,7 +3302,9 @@ pub fn Store.is_live(s: Store, p: Page) -> bool {
             }
             .Checks { checks, .. } => {
                 let any = false
-                for c in checks { if c.check.is_live() { any = true; break } }
+                for c in checks {
+                    if c.check.is_live() || (c.onward is .Some(o) && (o.state.is_live() || o.rollup.live > 0)) { any = true; break }
+                }
                 any
             }
             _ => false
@@ -2088,4 +3312,25 @@ pub fn Store.is_live(s: Store, p: Page) -> bool {
         if live { return true }
     }
     false
+}
+
+/// How far the files of a commit have loaded.
+pub struct CommitFiles {
+    /// How many are here.
+    pub n: u64
+    /// The last page that there is, as far as that is known. It may not be here yet.
+    pub page: u64
+    pub is_loaded: bool
+    /// Whether GitHub has no more of them to give, though there may be.
+    pub is_cut: bool
+}
+
+pub fn Store.commit_files(s: Store, repo: RepoId, sha: str) -> CommitFiles {
+    let n: u64 = 0
+    for page in 1..=MAX_FILE_PAGES {
+        let .Some(.Commit { files, .. }) = s.look(.Commit { repo: repo.clone(), sha: sha.clone(), page }) else { return CommitFiles { n, page, is_loaded: false, is_cut: false } }
+        n += files.len()
+        if files.len() < FILES_PER_PAGE { return CommitFiles { n, page, is_loaded: true, is_cut: false } }
+    }
+    CommitFiles { n, page: MAX_FILE_PAGES, is_loaded: true, is_cut: true }
 }

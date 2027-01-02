@@ -1,0 +1,940 @@
+/// GitHub Projects: what of them is shown, what is being changed, and what each action does. `projects_draw.blood` and
+/// `projects_side.blood` draw it.
+namespace patch_gui
+
+/// The lists and boxes that open on a project, on a list of them, and beside an issue.
+@derive(Copy, Eq, Show)
+pub enum ProjectMenu {
+    /// How a list of projects goes.
+    Sort
+    /// Another project to link to the repository.
+    Link
+    /// The choices of a field in a table, and what can be done with an item. `App.menu_on` says of which.
+    Cell
+    Card
+    /// Over the page: one item with all its fields, and what the project says about itself.
+    Item
+    Details
+    /// A project to put an issue in, and where it stands in one. Beside the conversation.
+    AddTo
+    Status
+}
+
+/// A field of one line to type in.
+@derive(Copy, Eq, Show)
+pub enum ProjectInput { NewProject, Filter, NewItem, Title, Value { i: u64 }, Start, Target }
+
+/// How many points a day has on a roadmap.
+@derive(Copy, Eq, Show)
+pub enum RoadmapZoom { Month, Quarter, Year }
+
+pub fn RoadmapZoom.all() -> [RoadmapZoom; 3] { [.Month, .Quarter, .Year] }
+pub fn RoadmapZoom.label(z: RoadmapZoom) -> str { match z { .Month => "Month", .Quarter => "Quarter", .Year => "Year" } }
+pub fn RoadmapZoom.day_w(z: RoadmapZoom) -> f32 { match z { .Month => 12.0, .Quarter => 5.0, .Year => 2.0 } }
+
+@derive(Eq)
+pub enum ProjectAct {
+    /// Load what was refused for want of a scope once more.
+    Retry
+    /// The next page of a list or of a project's items.
+    More
+    Hush
+    StartProject
+    CancelProject
+    CreateProject
+    Link { card: patch.ProjectCard, on: bool }
+    /// Ask whether something should really be done, or not any more. `what` is as `App.is_asking` takes it.
+    Ask { what: str }
+    SetClosed { on: bool }
+    /// Show the items another way than the view does.
+    PickLayout { layout: patch.ViewLayout }
+    ResetFilter
+    ShowArchived { on: bool }
+    /// Sort by a field, then the other way, and then as the view does.
+    Sort { field: str }
+    Zoom { to: RoadmapZoom }
+    /// Scroll sideways to `x`, with the bar held at `grip` of its thumb or not at all.
+    Scroll { x: f32, grip: Option<f32> = .None }
+    OpenItem { id: str }
+    /// Open or close the choices of a field of the item that is open.
+    Unfold { field: str }
+    SetField { item: str, field: str, value: Option<patch.FieldValue> }
+    /// Take an option of a field that has several, or let it go.
+    Tick { item: str, field: str, option: patch.FieldOption }
+    SaveField { i: u64 }
+    SaveDraft
+    /// Let go of what was typed for the item that is open, and close it.
+    Discard
+    Convert { repo: patch.ProjectRepo }
+    Archive { item: str, on: bool }
+    Remove { item: str }
+    /// Write the title of a new draft at the end of a group.
+    StartItem { group: str }
+    CancelItem
+    AddItem
+    StartStatus
+    PickStatus { status: patch.ProjectStatus }
+    CancelStatus
+    PostStatus
+    /// Put the issue or pull request on this page in a project, say where it stands there, or take it out.
+    AddTo { card: patch.ProjectCard }
+    SetStatus { item: str, option: Option<patch.FieldOption> }
+    TakeOut { item: str }
+}
+
+/// The project that something is about, and the issue or pull request beside which it was asked for. `list` is the list of
+/// projects where it was, as `App.list_name` calls it.
+@derive(Eq)
+pub struct ProjectPlace { pub owner: str, pub number: u64, pub thread: Option<Place> = .None, pub list: str = "" }
+
+pub fn ProjectPlace.is_same(a: ProjectPlace, b: ProjectPlace) -> bool { a.number == b.number && same_login(a.owner, b.owner) }
+
+/// What GitHub is asked to change. `project` and the others are its names for them.
+pub enum ProjectWork {
+    Create { owner_id: str, title: str, repo_id: str }
+    Close { project: str, on: bool }
+    Link { project: str, title: str, repo_id: str, on: bool }
+    SetField { project: str, item: str, field: str, value: Option<patch.FieldValue> }
+    AddDraft { project: str, title: str, field: Option<(str, patch.FieldValue)>, group: str }
+    AddItem { card: patch.ProjectCard, content: str }
+    EditDraft { item: str, draft: str, title: str, body: str }
+    Convert { item: str, repo: patch.ProjectRepo }
+    Archive { project: str, item: str, on: bool }
+    Remove { project: str, item: str }
+    PostStatus { project: str, draft: patch.StatusDraft }
+}
+
+pub enum ProjectAnswer {
+    Done
+    Card { card: patch.ProjectCard }
+    /// `trouble` is why its field couldn't be set, when only that failed.
+    Item { item: patch.ProjectItem, trouble: Option<patch.ApiError> }
+    Draft { title: str, body: str }
+    Added { project: patch.ThreadProject }
+    Update { update: patch.ProjectUpdate }
+}
+
+/// Something that is on its way. It shows as if it had been done.
+pub struct ProjectSent { pub errand: u64, pub at: ProjectPlace, pub work: ProjectWork }
+
+/// Why something couldn't be done. `beside` is whether it was asked for beside an issue.
+pub struct ProjectTrouble { pub title: str, pub why: str, pub lacks_scope: bool = false, pub beside: bool = false }
+
+/// What is typed for the item that is open, and not saved yet.
+pub struct ItemForm {
+    pub id: str = ""
+    /// A draft's title and text as they were.
+    pub was_title: str = ""
+    pub was_body: str = ""
+    pub title: str = ""
+    pub body: Writing = Writing {}
+    /// By the field's id.
+    pub values: Vec<(str, str)> = []
+    /// The field whose choices are open, or `convert`.
+    pub unfolded: str = ""
+}
+
+/// What is written for a status update of a project.
+pub struct StatusForm { pub project: str = "", pub draft: patch.StatusDraft = patch.StatusDraft {}, pub body: Writing = Writing {} }
+
+pub struct Projects {
+    /// The project that the page is about, whose pages and archived items stay as its views are gone through.
+    pub at: Option<ProjectPlace> = .None
+    /// How many pages of the list are wanted.
+    pub pages: u64 = 1
+    pub archived: bool = false
+    /// What the person chose in the place of what the view says.
+    pub layout: Option<patch.ViewLayout> = .None
+    pub filter: Option<str> = .None
+    pub sort: Option<patch.SortBy> = .None
+    pub zoom: RoadmapZoom = RoadmapZoom.Month
+    /// How far the columns or days are scrolled sideways, and where the bar is held. A roadmap starts at today.
+    pub x: Option<f32> = .None
+    pub grip: Option<f32> = .None
+    pub item: ItemForm = ItemForm {}
+    pub status: StatusForm = StatusForm {}
+    /// Those of other projects that something is written in.
+    pub parked: Vec<StatusForm> = []
+    /// The group that a new draft is being written in, by its key.
+    pub adding: Option<str> = .None
+    pub naming: bool = false
+    /// The title of a new project or draft.
+    pub words: str = ""
+    /// What is asked about before it is done.
+    pub asks: str = ""
+    pub out: Vec<ProjectSent> = []
+    pub trouble: Option<ProjectTrouble> = .None
+    /// Whether the token was refused for want of a scope, so that not every issue asks again in vain.
+    pub no_scope: bool = false
+    /// What the menu that is open hangs from, as it was last drawn, and where that is in the window.
+    pub hook: std.cell.Cell<ui.Id> = std.cell.Cell.new(ui.Id.none())
+    pub spot: Option<HangSpot> = .None
+}
+
+/// Where the thing is that a menu hangs from, the page that it is on, and how tall the menu would like to be.
+@derive(Copy, Eq)
+pub struct HangSpot { pub id: ui.Id, pub box: ui.Rect, pub port: ui.Rect, pub h: f32 }
+
+/// How a menu hangs: how far to the right and down it is from the corner of its thing, and how tall it may be.
+@derive(Copy, Eq, Show)
+pub struct Hang { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+/// What a menu keeps from the edges of the window and of its thing.
+priv const HANG_EDGE: f32 = 8.0
+priv const HANG_GAP: f32 = 4.0
+
+/// Where a menu of `w` by `h` goes: under `box` or over it, wherever there is more room if it doesn't fit under it, and at
+/// either side inside the window of `win_w`. With `from_end` its right edge is at that of `box` if it can be.
+pub fn hang_at(box: ui.Rect, port: ui.Rect, win_w: f32, w: f32, h: f32, from_end: bool) -> Hang {
+    let wide_ = std.num.min(w, win_w - HANG_EDGE * 2.0)
+    let left = std.num.clamp(if from_end { box.x + box.w - wide_ } else { box.x }, HANG_EDGE, win_w - HANG_EDGE - wide_)
+    let under = port.y + port.h - HANG_EDGE - (box.y + box.h + HANG_GAP)
+    let over = box.y - HANG_GAP - (port.y + HANG_EDGE)
+    let up = under < h && over > under
+    let tall = std.num.clamp(h, 0.0, std.num.max(if up { over } else { under }, 60.0))
+    Hang { x: left - box.x, y: if up { -(HANG_GAP + tall) } else { box.h + HANG_GAP }, w: wide_, h: tall }
+}
+
+/// The same for the menu that hangs from `id`, which is `size` wide and tall. Until the window has shown it nobody knows where
+/// that is, and it goes where it would if there was room.
+pub fn App.hang_of(a: App, id: ui.Id, size: (f32, f32), w: f32, most: f32, from_end: bool) -> Hang {
+    if a.projects.spot is .Some(s) && s.id == id { return hang_at(s.box, s.port, a.w, w, std.num.min(s.h, most), from_end) }
+    let wide_ = std.num.min(w, a.w - HANG_EDGE * 2.0)
+    Hang { x: if from_end { size.0 - wide_ } else { 0.0 }, y: size.1 + HANG_GAP, w: wide_, h: most }
+}
+
+/// Whether a menu is open that `hung` draws.
+pub fn App.has_hung(a: App) -> bool { a.menu is .Project { part: .Card | .Cell } }
+
+/// Learns where the menu that is open hangs. True when it has to be drawn again for that.
+///
+/// The window shows a frame first and takes the input after that. So what a click opened is only in the draft of the next
+/// frame by now, and what somebody filtered away still is in the window. Whether there is a menu is up to the draft, and
+/// where it is up to the window, once that shows it.
+pub fn App.see_hang(mut a: App, w: ui.Scene<Do>) -> bool {
+    let was = a.projects.spot
+    if !a.has_hung() { a.projects.spot = .None; return false }
+    let id = a.projects.hook.get()
+    let inner = hung_id(id).child("rows").child("in")
+    let is_drawn = !id.is_none() && (if w.staged { w.draft.decl.find(inner) } else { w.slab.v.decl.find(inner) }) is .Some(_)
+    if !is_drawn {
+        // With a frame still to be drawn it may be in that. Without one, what it hung from is gone.
+        if w.staged || !(w.pending is .Rebuild { .. }) { a.set_menu(.None) }
+        return true
+    }
+    if w.rect_of(id) is .Some(box) && w.rect_of(pane(a.visit)) is .Some(port) {
+        if box.y + box.h <= port.y || box.y >= port.y + port.h || box.x + box.w <= port.x || box.x >= port.x + port.w {
+            a.set_menu(.None)
+            return true
+        }
+        if w.rect_of(inner) is .Some(in_) {
+            let now = HangSpot { id, box, port, h: in_.h + 2.0 }
+            a.projects.spot = .Some(now)
+            let .Some(x) = was else { return true }
+            return x.id != id || x.h != now.h || hang_at(x.box, x.port, a.w, 1.0, x.h, false).y != hang_at(box, port, a.w, 1.0, now.h, false).y || x.box.x != box.x
+        }
+    }
+    // Drawn, and not in the window yet. That is a matter of one frame, and without one to come it never will be.
+    if w.staged || w.pending is .Rebuild { .. } { a.projects.spot = .None } else { a.set_menu(.None) }
+    true
+}
+
+/// The menu that `hung` draws from `id`.
+pub fn hung_id(id: ui.Id) -> ui.Id { id.child("hang").child("x").child("y").child("menu") }
+
+/// What stays when the token of the same account was read again: all that somebody typed or chose here.
+pub fn Projects.kept(move p: Projects) -> Projects {
+    p.out = []
+    p.trouble = .None
+    p.asks = ""
+    p.no_scope = false
+    p.spot = .None
+    p
+}
+
+priv const ITEM_EDGE: f32 = 20.0
+priv const DRAWER_W: f32 = 520.0
+
+/// A project takes the whole window, as a board and a table need the room.
+pub fn App.project_w(a: App) -> f32 { std.num.max(a.w - 48.0, 200.0) }
+pub fn App.drawer_w(a: App) -> f32 { std.num.min(a.w - 24.0, DRAWER_W) }
+/// What is in it: clear of its edges, its border and its scrollbar.
+pub fn App.drawer_in(a: App) -> f32 { a.drawer_w() - ITEM_EDGE * 2.0 - 2.0 }
+
+/// Whether an item or the details are open over the page.
+pub fn App.has_drawer(a: App) -> bool { a.menu is .Project { part: .Item } | .Project { part: .Details } && a.menu_visible() }
+
+pub fn App.has_menu(a: App, m: ProjectMenu) -> bool { a.menu is .Project { part } && part == m }
+
+pub fn App.today(a: App) -> i64 { a.now / 86_400 }
+
+/// The project on this page.
+pub fn App.project_place(a: App) -> Option<ProjectPlace> { if a.page is .Project { owner, number, .. } { .Some(ProjectPlace { owner: owner.clone(), number }) } else { .None } }
+
+pub fn App.open_project(a: App) -> Option<view patch.Project> {
+    let .Project { owner, number, .. } = a.page else { return .None }
+    if a.project_refusal(.Project { owner: owner.clone(), number }) is .Some(_) { return .None }
+    a.store.project(owner, number)
+}
+
+/// The view that shows. Its number in the address may be 0, or that of one that is gone.
+pub fn App.open_view(a: App) -> Option<view patch.ProjectView> {
+    let .Project { view: n, .. } = a.page else { return .None }
+    let .Some(p) = a.open_project() else { return .None }
+    p.view(n)
+}
+
+pub fn App.project_layout(a: App) -> patch.ViewLayout {
+    if a.projects.layout is .Some(x) { return x }
+    if a.open_view() is .Some(v) { v.layout } else { .Table }
+}
+
+pub fn App.project_filter(a: App) -> str {
+    if a.projects.filter is .Some(s) { return s.clone() }
+    if a.open_view() is .Some(v) { v.filter.clone() } else { "" }
+}
+
+pub fn App.project_sort(a: App) -> Vec<patch.SortBy> {
+    if a.projects.sort is .Some(s) { return [s.clone()] }
+    if a.open_view() is .Some(v) { v.sort.clone() } else { [] }
+}
+
+/// What the items are put in groups or columns by.
+pub fn App.project_groups(a: App, p: patch.Project) -> Option<patch.ProjectField> {
+    let v = a.open_view()
+    if a.project_layout() != .Board {
+        if v is .Some(x) && p.field(x.group_by) is .Some(f) { return .Some(f.to_owned()) }
+        return .None
+    }
+    if v is .Some(x) && p.field(x.column_by) is .Some(f) && f.has_columns() { return .Some(f.to_owned()) }
+    if p.status_field() is .Some(f) { return .Some(f.to_owned()) }
+    for f in p.fields { if f.has_columns() { return .Some(f.clone()) } }
+    .None
+}
+
+pub fn App.seer(a: App) -> patch.Seer { patch.Seer { me: a.my_login(), today: a.today() } }
+
+/// The first page of the list of projects on this page.
+pub fn App.projects_query(a: App) -> Option<patch.Query> {
+    match a.page {
+        .Projects { repo, search } => .Some(.RepoProjects { repo: repo.clone(), search: search.clone() })
+        .Profile { login, search, .. } => if a.profile_tab() == .Some(.Projects) { Option.Some(patch.Query.OwnerProjects { owner: login.clone(), search: search.clone() }) } else { .None }
+        _ => .None
+    }
+}
+
+/// The same list with another search.
+pub fn App.projects_page(a: App, s: patch.ProjectSearch) -> patch.Page {
+    match a.page {
+        .Projects { repo, .. } => .Projects { repo: repo.clone(), search: s.text() }
+        .Profile { login, .. } => .Profile { login: login.clone(), tab: .Projects, search: s.text(), org_hint: a.is_org() }
+        _ => a.page.clone()
+    }
+}
+
+/// The items that are loaded, as they will be once GitHub has done what it was asked.
+pub fn App.project_items(a: App) -> Option<patch.LoadedItems> {
+    let .Some(at) = a.project_place() else { return .None }
+    let .Some(all) = a.store.project_items(at.owner, at.number, a.projects.archived, a.projects.pages) else { return .None }
+    for s in a.projects.out {
+        if !s.at.is_same(at) { continue }
+        match s.work {
+            .SetField { item, field, value, .. } => for i in 0..all.items.len() { if all.items[i].id == item { all.items[i].set(field, value.clone()) } }
+            .EditDraft { item, title, body, .. } => for i in 0..all.items.len() { if all.items[i].id == item { all.items[i].title = title.clone(); all.items[i].body = body.clone() } }
+            .Archive { item, on, .. } => for i in 0..all.items.len() { if all.items[i].id == item { all.items[i].is_archived = on } }
+            .Remove { item, .. } => all.items.retain { x => x.id != item }
+            .AddDraft { title, field, .. } => {
+                let x = patch.ProjectItem { id: "$NEW_ITEM${s.errand}", kind: .Draft, title: title.clone() }
+                if field is .Some(f) { x.set(f.0, .Some(f.1.clone())) }
+                all.items.push(x)
+            }
+            _ => {}
+        }
+    }
+    if !a.projects.archived { all.items.retain { x => !x.is_archived } }
+    .Some(all)
+}
+
+priv const NEW_ITEM: str = "new-item-"
+
+/// Whether GitHub has an item, and it isn't only about to.
+pub fn is_item_there(x: patch.ProjectItem) -> bool { !x.id.starts_with(NEW_ITEM) }
+
+/// The item that is open over the page.
+pub fn App.open_item(a: App) -> Option<patch.ProjectItem> {
+    let .Some(at) = a.project_place() else { return .None }
+    if a.open_project() is .None || a.project_refusal(.ProjectItems { owner: at.owner.clone(), number: at.number, archived: a.projects.archived }) is .Some(_) { return .None }
+    let .Some(all) = a.project_items() else { return .None }
+    for x in all.items { if x.id == a.projects.item.id { return .Some(x.clone()) } }
+    .None
+}
+
+/// What the list of projects on this page is of, or empty.
+pub fn App.list_name(a: App) -> str {
+    if a.projects_query() is .None { return "" }
+    std.text.ascii_lower_str(match a.page { .Projects { repo, .. } => repo.slug(), .Profile { login, .. } => login.clone(), _ => "" })
+}
+
+/// Whether this page is the one where something was asked for: the same list, project or issue.
+pub fn App.is_place_of(a: App, at: ProjectPlace) -> bool {
+    if at.thread is .Some(t) { return a.open_thread() is .Some(x) && x == t }
+    if !at.list.is_empty() { return a.list_name() == at.list }
+    a.project_place() is .Some(x) && x.is_same(at)
+}
+
+/// Whether something of that kind is on its way for the list, project or issue on this page.
+pub fn App.is_sending(a: App, is_it: patch_gui.ProjectWork -> bool from { is_it }) -> bool { a.projects.out.any { s => a.is_place_of(s.at) && is_it(s.work) } }
+
+/// Whether a field of an item is on its way, and can't be changed again yet.
+pub fn App.is_setting(a: App, item: str, field: str) -> bool { a.projects.out.any { s => s.work is .SetField { item: x, field: f, .. } && x == item && f == field } }
+
+/// Whether the draft that is open is being saved or becoming an issue, and stays as it is.
+pub fn App.is_draft_out(a: App) -> bool { a.projects.out.any { s => s.work is .EditDraft { item, .. } | .Convert { item, .. } && item == a.projects.item.id } }
+
+/// What GitHub has against showing an answer, also where there still is one from before it had: a token that lost its scope
+/// mustn't look as if nothing happened. That it can't be reached is no reason.
+pub fn App.project_refusal(a: App, q: patch.Query) -> Option<patch.ApiError> {
+    if a.store.refresh_error(q) is .Some(e) && e is .MissingScope { .. } | .Refused { .. } | .NotFound | .SignedOut { .Some(e.to_owned()) } else { .None }
+}
+
+/// Whether the repository is known to have no projects.
+pub fn App.lacks_projects(a: App, repo: patch.RepoId) -> bool { !a.store.has_projects(repo) }
+
+/// Whether this is the list of projects of a repository that has them turned off.
+pub fn App.is_without_projects(a: App) -> bool { a.page is .Projects { repo, .. } && a.lacks_projects(repo) }
+
+/// Whether GitHub has said if the repository has projects, or won't.
+priv fn App.knows_of_projects(a: App, repo: patch.RepoId) -> bool {
+    let on = patch.Query.ProjectsEnabled { repo: repo.clone() }
+    a.store.look(on) is .Some(_) || a.store.refresh_error(on) is .Some(_) || a.store.refresh_error(.Repo { repo: repo.clone() }) is .Some(_)
+}
+
+/// The questions behind a list of projects to choose from. Where there are more than one page, GitHub looks among all of them
+/// for what is typed.
+pub fn App.choice_queries(a: App, owner: str) -> Vec<patch.Query> {
+    let first = patch.Query.OwnerProjects { owner: owner.clone(), search: patch.OPEN }
+    let out: Vec<patch.Query> = [first.clone()]
+    let words = a.draft.find.trim()
+    if words.len() >= 2 && a.store.project_list(first, 1) is .Some(list) && !list.after.is_empty() { out.push(.OwnerProjects { owner: owner.clone(), search: patch.ProjectSearch { words: words.clone() }.text() }) }
+    out
+}
+
+pub fn App.is_asking(a: App, what: str) -> bool { a.projects.asks == what }
+
+/// Whether the person can change what is in this project.
+pub fn App.can_edit_project(a: App) -> bool { a.open_project() is .Some(p) && p.card.can_update && !p.card.is_closed }
+
+/// Whether the form for a status update of this project is open.
+pub fn App.is_writing_status(a: App) -> bool { a.open_project() is .Some(p) && p.card.can_update && a.projects.status.project == p.card.id }
+
+/// A new project belongs to whoever's list this is, which only works for oneself and for an organization. GitHub has the
+/// last word about those.
+pub fn App.can_start_project(a: App, list: patch.ProjectList) -> bool {
+    if list.owner_id.is_empty() { return false }
+    let owner = match a.page { .Projects { repo, .. } => repo.owner.clone(), .Profile { login, .. } => login.clone(), _ => return false }
+    list.is_org || same_login(owner, a.my_login())
+}
+
+pub fn App.project_menu_visible(a: App, m: ProjectMenu) -> bool {
+    match m {
+        .Sort => !a.is_without_projects() && a.projects_query() is .Some(q) && a.project_refusal(q) is .None
+        .Link => !a.is_without_projects() && a.projects_query() is .Some(q) && a.project_refusal(q) is .None && a.store.project_list(q, 1) is .Some(list) && list.can_link
+        .Cell | .Card => a.open_project() is .Some(_)
+        .Item => a.open_item() is .Some(_)
+        .Details => a.open_project() is .Some(_)
+        .AddTo | .Status => a.page is .Thread { repo, number, tab: .Talk, .. } && !a.lacks_projects(repo) && a.project_refusal(.ThreadProjects { repo: repo.clone(), number }) is .None && a.store.thread_projects(repo, number) is .Some(_)
+    }
+}
+
+/// Asks for the further pages of a list, for whether the repository has a Projects tab at all, and for the projects of an
+/// issue once that itself is there. Those questions are apart from all others, as a token may not be allowed to ask them.
+pub fn App.push_project_wants(a: App, mut qs: Vec<patch.Query>) {
+    if a.is_signed_out() { return }
+    if a.page.repo() is .Some(repo) && (a.page is .Projects { .. } || a.store.repo(repo) is .Some(_)) { qs.push(.ProjectsEnabled { repo }) }
+    // A list waits until it is known whether there can be one. A token without the scope would be refused for nothing.
+    if a.page is .Projects { repo, .. } && (a.lacks_projects(repo) || !a.knows_of_projects(repo)) { qs.retain { q => !(q is .RepoProjects { .. }) }; return }
+    let (first, pages): (Option<patch.Query>, u64) = match a.page {
+        .Project { owner, number, .. } => (.Some(.ProjectItems { owner: owner.clone(), number, archived: a.projects.archived }), a.projects.pages)
+        _ => (a.projects_query(), a.projects.pages)
+    }
+    if first is .Some(q) { for x in move a.store.project_pages(q, pages) { qs.push(move x) } }
+    // With the archived items come all others.
+    if a.page is .Project { .. } && a.projects.archived { qs.retain { q => !(q is .ProjectItems { archived: false, .. }) } }
+    if a.has_menu(.Link) && a.page.repo() is .Some(repo) { for q in move a.choice_queries(repo.owner) { qs.push(move q) } }
+    let .Thread { repo, number, tab: .Talk, .. } = a.page else { return }
+    if a.projects.no_scope || a.store.thread(repo, number) is .None || a.lacks_projects(repo) { return }
+    // Until it is known whether there can be any, this waits.
+    if !a.knows_of_projects(repo) { return }
+    qs.push(.ThreadProjects { repo: repo.clone(), number })
+    if a.has_menu(.AddTo) { for q in move a.choice_queries(repo.owner) { qs.push(move q) } }
+}
+
+/// Takes note of whether the token may read projects.
+pub fn App.note_project_scope(mut a: App, key: str, result: Result<patch.Answer, patch.ApiError>) {
+    match result {
+        .Ok(.Projects { .. }) | .Ok(.Project { .. }) | .Ok(.ProjectItems { .. }) | .Ok(.ThreadProjects { .. }) => a.projects.no_scope = false
+        .Err(e) => if e.lacks_project_scope() && ["thread-projects ", "repo-projects ", "owner-projects ", "project ", "project-items "].any({ x => key.starts_with(x) }) { a.projects.no_scope = true }
+        _ => {}
+    }
+}
+
+/// Another page is there: what was chosen for the last one is over.
+pub fn App.arrive_at_projects(mut a: App) {
+    let at = a.project_place()
+    let stays = match (a.projects.at, at) { (.Some(x), .Some(y)) => x.is_same(y), _ => false }
+    if !stays { a.projects.pages = 1; a.projects.archived = false }
+    a.projects.at = at
+    a.projects.layout = .None
+    a.projects.filter = .None
+    a.projects.sort = .None
+    a.projects.x = .None
+    a.projects.grip = .None
+    a.projects.adding = .None
+    a.projects.naming = false
+    a.projects.words = ""
+    a.projects.asks = ""
+    a.projects.trouble = .None
+}
+
+/// Whether something typed for the item that is open isn't saved.
+pub fn App.is_item_unsaved(a: App) -> bool {
+    let f = a.projects.item
+    let .Some(x) = a.open_item() else { return false }
+    if x.kind == .Draft && a.can_edit_project() && (f.title != f.was_title || f.body.body.text != f.was_body) { return true }
+    let .Some(p) = a.open_project() else { return false }
+    // What is being saved stays in the form until GitHub has it.
+    f.values.any { v => p.field(v.0) is .Some(field) && v.1 != x.words(field) && !a.is_setting(f.id, v.0) }
+}
+
+/// A box over the page that has something unsaved in it asks before it closes, and stays until that is answered. True when
+/// it does.
+pub fn App.keep_drawer(mut a: App) -> bool {
+    if !a.has_menu(.Item) || !a.is_item_unsaved() { return false }
+    a.projects.asks = "leave"
+    true
+}
+
+/// A draft becomes an issue as it was last saved. So with something typed since, that isn't offered or asked about any more.
+pub fn App.leave_convert(mut a: App) {
+    if !a.is_item_unsaved() { return }
+    if a.projects.item.unfolded == "convert" { a.projects.item.unfolded = "" }
+    if a.projects.asks.starts_with("convert/") { a.projects.asks = "" }
+}
+
+/// What is asked before a draft becomes an issue of a repository.
+pub fn convert_ask(item: str, repo: str) -> str { "convert/$item/$repo" }
+
+/// What is typed for a field of the open item, or else what it has.
+pub fn App.field_words(a: App, x: patch.ProjectItem, f: patch.ProjectField) -> str {
+    for v in a.projects.item.values { if v.0 == f.id { return v.1.clone() } }
+    x.words(f)
+}
+
+pub fn App.type_project(mut a: App, part: ProjectInput, move text: str) {
+    match part {
+        .NewProject | .NewItem => a.projects.words = text
+        .Filter => { a.projects.filter = .Some(text); a.mark_layout_dirty() }
+        .Title => if !a.is_draft_out() { a.projects.item.title = text; a.leave_convert() }
+        .Value { i } => {
+            let .Some(p) = a.open_project() else { return }
+            if i >= p.fields.len() { return }
+            let id = p.fields[i].id.clone()
+            if a.is_setting(a.projects.item.id, id) { return }
+            a.projects.item.values.retain { v => v.0 != id }
+            a.projects.item.values.push((id, text))
+            a.leave_convert()
+        }
+        .Start => a.projects.status.draft.start = text
+        .Target => a.projects.status.draft.target = text
+    }
+}
+
+pub fn App.submit_project(mut a: App, part: ProjectInput) {
+    match part {
+        .NewProject => a.project_act(.CreateProject)
+        .NewItem => a.project_act(.AddItem)
+        .Title => a.project_act(.SaveDraft)
+        .Value { i } => a.project_act(.SaveField { i })
+        .Filter | .Start | .Target => {}
+    }
+}
+
+priv fn place_of(items: Vec<patch.ProjectItem>, id: str) -> Option<u64> {
+    for i in 0..items.len() { if items[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Puts an item over the page, with what was typed for it and not saved.
+priv fn App.show_item(mut a: App, id: str) {
+    let .Some(all) = a.project_items() else { return }
+    let .Some(i) = place_of(all.items, id) else { return }
+    let x = all.items[i]
+    if !is_item_there(x) { return }
+    a.set_menu(.Project { part: .Item })
+    a.projects.asks = ""
+    if a.projects.item.id == id && (a.is_item_unsaved() || a.projects.out.any { s => s.work is .SetField { item, .. } | .EditDraft { item, .. } | .Convert { item, .. } && item == id }) { return }
+    let body = a.new_writing(Pad { text: pad_clean(x.body) })
+    a.projects.item = ItemForm { id: id.clone(), was_title: x.title.clone(), was_body: body.body.text.clone(), title: x.title.clone(), body: move body }
+}
+
+priv fn App.send_project(mut a: App, move at: ProjectPlace, move work: ProjectWork) {
+    a.projects.trouble = .None
+    a.projects.asks = ""
+    let errand = a.run(.Project { at: at.clone(), work: work.clone() })
+    a.projects.out.push(ProjectSent { errand, at, work })
+    a.mark_layout_dirty()
+}
+
+pub fn App.project_act(mut a: App, move act: ProjectAct) {
+    match move act {
+        .Retry => {
+            a.projects.no_scope = false
+            a.projects.trouble = .None
+            // A chosen account's token is read only once, so the one that `gh` has now is another.
+            if !a.auth_pinned.is_empty() { a.refuse_token(); a.chores.push(.RefreshAuth) }
+            a.visit_epoch += 1
+            a.store.refresh(a.page_wants(), a.visit_epoch, a.now_ms)
+        }
+        .More => { a.projects.at = a.project_place(); a.projects.pages += 1; a.ask() }
+        .Hush => a.projects.trouble = .None
+        .Ask { what } => a.projects.asks = what
+        .StartProject => { a.projects.naming = true; a.projects.words = ""; a.focus = .At { id: a.projects_id().child("new").child("row").child("field") } }
+        .CancelProject => { a.projects.naming = false; a.projects.words = "" }
+        .CreateProject => {
+            let .Some(q) = a.projects_query() else { return }
+            let .Some(list) = a.store.project_list(q, 1) else { return }
+            if !a.can_start_project(list) || a.projects.words.trim().is_empty() || a.is_sending({ w => w is .Create { .. } }) { return }
+            let owner = match a.page { .Projects { repo, .. } => repo.owner.clone(), .Profile { login, .. } => login.clone(), _ => return }
+            a.send_project(ProjectPlace { owner, number: 0, list: a.list_name() }, .Create { owner_id: list.owner_id.clone(), title: a.projects.words.trim().clone(), repo_id: if a.page is .Projects { .. } && list.can_link { list.id.clone() } else { "" } })
+        }
+        .Link { card, on } => {
+            let .Some(q) = a.projects_query() else { return }
+            let .Some(list) = a.store.project_list(q, 1) else { return }
+            a.set_menu(.None)
+            if !list.can_link || on && !card.can_update || a.is_sending({ w => w is .Link { project, .. } && project == card.id }) { return }
+            a.send_project(ProjectPlace { owner: card.owner.clone(), number: card.number, list: a.list_name() }, .Link { project: card.id, title: card.title, repo_id: list.id.clone(), on })
+        }
+        .SetClosed { on } => {
+            let (.Some(at), .Some(p)) = (a.project_place(), a.open_project()) else { return }
+            if !(if on { p.card.can_close } else { p.card.can_reopen }) || p.card.is_closed == on || a.is_sending({ w => w is .Close { .. } }) { return }
+            a.send_project(at, .Close { project: p.card.id.clone(), on })
+        }
+        .PickLayout { layout } => {
+            let own: patch.ViewLayout = if a.open_view() is .Some(v) { v.layout } else { .Table }
+            a.projects.layout = if layout == own { .None } else { .Some(layout) }
+            a.projects.x = .None
+            a.projects.adding = .None
+            a.mark_layout_dirty()
+        }
+        .ResetFilter => { a.projects.filter = .None; a.mark_layout_dirty() }
+        .ShowArchived { on } => { a.projects.at = a.project_place(); a.projects.archived = on; a.projects.pages = 1; a.ask() }
+        .Sort { field } => a.projects.sort = match a.projects.sort {
+            .Some(s) => if s.field != field { .Some(patch.SortBy { field }) } else if !s.desc { .Some(patch.SortBy { field, desc: true }) } else { .None }
+            .None => .Some(patch.SortBy { field })
+        }
+        .Zoom { to } => { a.projects.zoom = to; a.projects.x = .None }
+        .Scroll { x, grip } => { a.projects.x = .Some(x); a.projects.grip = grip }
+        .OpenItem { id } => a.show_item(id)
+        .Unfold { field } => a.projects.item.unfolded = if a.projects.item.unfolded == field { "" } else { field }
+        .SetField { item, field, value } => a.set_field(item, field, move value)
+        .Tick { item, field, option } => {
+            let .Some(all) = a.project_items() else { return }
+            let have: Vec<patch.FieldOption> = []
+            for x in all.items { if x.id == item && x.value(field) is .Some(.Choices { options }) { have = options.clone() } }
+            let n = have.len()
+            have.retain { o => o.id != option.id }
+            if have.len() == n { have.push(option) }
+            a.set_field(item, field, if have.len() == 0 { .None } else { .Some(.Choices { options: have }) })
+        }
+        .SaveField { i } => {
+            let (.Some(p), .Some(x)) = (a.open_project(), a.open_item()) else { return }
+            if i >= p.fields.len() { return }
+            let f = p.fields[i].clone()
+            let words = a.field_words(x, f)
+            if words == x.words(f) { return }
+            if f.typed(words) is .Ok(v) { a.set_field(x.id, f.id, v) }
+        }
+        .SaveDraft => {
+            let (.Some(at), .Some(x)) = (a.project_place(), a.open_item()) else { return }
+            let form = a.projects.item
+            let (title, body) = (form.title.trim().clone(), form.body.body.text.clone())
+            if !a.can_edit_project() || x.kind != .Draft || title.is_empty() || a.is_draft_out() { return }
+            a.send_project(at, .EditDraft { item: x.id.clone(), draft: x.content_id.clone(), title, body })
+        }
+        .Discard => { a.projects.item = ItemForm {}; a.projects.asks = ""; a.act(.Dismiss) }
+        .Convert { repo } => {
+            let (.Some(at), .Some(x)) = (a.project_place(), a.open_item()) else { return }
+            if !a.can_edit_project() || x.kind != .Draft || !repo.can_write || a.is_draft_out() { return }
+            // GitHub only has what was saved, and there is no way back.
+            if a.is_item_unsaved() || !a.is_asking(convert_ask(x.id, repo.id)) { a.leave_convert(); return }
+            a.projects.item.unfolded = ""
+            a.send_project(at, .Convert { item: x.id.clone(), repo })
+        }
+        .Archive { item, on } => {
+            let (.Some(at), .Some(p)) = (a.project_place(), a.open_project()) else { return }
+            if !a.can_edit_project() { return }
+            let project = p.card.id.clone()
+            a.set_menu(.None)
+            a.send_project(at, .Archive { project, item, on })
+        }
+        .Remove { item } => {
+            let (.Some(at), .Some(p)) = (a.project_place(), a.open_project()) else { return }
+            if !a.can_edit_project() || !a.is_asking("remove/$item") { return }
+            let project = p.card.id.clone()
+            a.set_menu(.None)
+            a.send_project(at, .Remove { project, item })
+        }
+        .StartItem { group } => { a.focus = .At { id: a.new_item_id(group) }; a.projects.adding = .Some(group); a.projects.words = "" }
+        .CancelItem => { a.projects.adding = .None; a.projects.words = "" }
+        .AddItem => {
+            let (.Some(at), .Some(p), .Some(group)) = (a.project_place(), a.open_project(), a.projects.adding.clone()) else { return }
+            let title = a.projects.words.trim().clone()
+            if !a.can_edit_project() || title.is_empty() { return }
+            let field: Option<(str, patch.FieldValue)> = .None
+            if !group.is_empty() && a.project_groups(p) is .Some(f) && f.is_writable() {
+                for g in patch.group_items([], [], f, true) { if g.key == group && g.value is .Some(v) { field = .Some((f.id.clone(), v.clone())) } }
+            }
+            let project = p.card.id.clone()
+            // The next one can be written right away.
+            a.projects.words = ""
+            a.send_project(at, .AddDraft { project, title, field: move field, group })
+        }
+        .StartStatus => {
+            let .Some(p) = a.open_project() else { return }
+            let id = p.card.id.clone()
+            if a.projects.status.project == id { return }
+            let body = a.new_writing()
+            let old = std.mem.replace(mut a.projects.status, StatusForm { project: id.clone(), draft: patch.StatusDraft {}, body: move body })
+            // What is written for another project waits there.
+            if !old.project.is_empty() { a.projects.parked.push(move old) }
+            a.unpark_status(id)
+        }
+        .PickStatus { status } => a.projects.status.draft.status = status
+        .CancelStatus => if !(a.is_sending { w => w is .PostStatus { .. } }) { a.projects.status = StatusForm {} }
+        .PostStatus => {
+            let (.Some(at), .Some(p)) = (a.project_place(), a.open_project()) else { return }
+            let form = a.projects.status
+            if form.project != p.card.id || !p.card.can_update || a.is_sending({ w => w is .PostStatus { .. } }) { return }
+            let draft = patch.StatusDraft { body: form.body.body.text.trim().clone(), ..form.draft.clone() }
+            if !draft.problem().is_empty() { return }
+            a.send_project(at, .PostStatus { project: p.card.id.clone(), draft })
+        }
+        .AddTo { card } => {
+            let .Some(at) = a.open_thread() else { return }
+            let .Some(t) = a.store.thread(at.repo, at.number) else { return }
+            let .Some(in_) = a.store.thread_projects(at.repo, at.number) else { return }
+            a.set_menu(.None)
+            if !card.can_update || card.is_closed || in_.any({ x => x.card.id == card.id }) || a.is_sending({ w => w is .AddItem { card: c, .. } && c.id == card.id }) { return }
+            a.send_project(ProjectPlace { owner: card.owner.clone(), number: card.number, thread: .Some(at) }, .AddItem { card, content: t.id.clone() })
+        }
+        .SetStatus { item, option } => {
+            let .Some((at, x)) = a.thread_project(item) else { return }
+            a.set_menu(.None)
+            let .Some(f) = x.status_field else { return }
+            if !x.card.can_update || a.is_setting(item, f.id) { return }
+            let value: Option<patch.FieldValue> = if option is .Some(o) { .Some(.Choice { option: o }) } else { .None }
+            a.send_project(ProjectPlace { owner: x.card.owner.clone(), number: x.card.number, thread: .Some(at) }, .SetField { project: x.card.id.clone(), item, field: f.id.clone(), value: move value })
+        }
+        .TakeOut { item } => {
+            let .Some((at, x)) = a.thread_project(item) else { return }
+            if !x.card.can_update || !a.is_asking("out/$item") { return }
+            a.send_project(ProjectPlace { owner: x.card.owner.clone(), number: x.card.number, thread: .Some(at) }, .Remove { project: x.card.id.clone(), item })
+        }
+    }
+}
+
+/// Takes up what was written for a project before, if anything.
+priv fn App.unpark_status(mut a: App, project: str) {
+    for i in 0..a.projects.parked.len() {
+        if a.projects.parked[i].project != project { continue }
+        let form = a.projects.parked.remove(i) catch { _ => return }
+        a.projects.status = move form
+        return
+    }
+}
+
+/// The project that the issue or pull request on this page is in as `item`.
+priv fn App.thread_project(a: App, item: str) -> Option<(Place, patch.ThreadProject)> {
+    let .Some(at) = a.open_thread() else { return .None }
+    let .Some(all) = a.store.thread_projects(at.repo, at.number) else { return .None }
+    for x in all { if x.item == item { return .Some((at, x.clone())) } }
+    .None
+}
+
+/// Changes a field of an item, unless it has that already. One change of it at a time.
+priv fn App.set_field(mut a: App, item: str, field: str, move value: Option<patch.FieldValue>) {
+    let (.Some(at), .Some(p), .Some(all)) = (a.project_place(), a.open_project(), a.project_items()) else { return }
+    let .Some(found) = p.field(field) else { return }
+    let (f, project) = (found.to_owned(), p.card.id.clone())
+    // Several of these can be taken one after the other.
+    if a.has_menu(.Card) || a.has_menu(.Cell) && f.kind != .MultiSelect { a.set_menu(.None) }
+    if !a.can_edit_project() || !f.is_writable() || a.is_setting(item, field) { return }
+    let .Some(i) = place_of(all.items, item) else { return }
+    if !is_item_there(all.items[i]) { return }
+    if f.kind != .MultiSelect { a.projects.item.unfolded = "" }
+    let same = match (all.items[i].value(field), value) { (.Some(x), .Some(y)) => x == y, (.None, .None) => true, _ => false }
+    if same { return }
+    a.send_project(at, .SetField { project, item: item.clone(), field: field.clone(), value: move value })
+}
+
+// What a worker does, and what comes of it.
+
+pub fn run_project(at: ProjectPlace, w: ProjectWork) -> Outcome needs { patch.GitHub } {
+    let result: Result<ProjectAnswer, patch.ApiError> = try { change_project(w)? }
+    .Project { at: at.clone(), work: w.clone(), result: move result }
+}
+
+priv fn change_project(w: ProjectWork) -> ProjectAnswer needs { patch.GitHub } fails { patch.ApiError } {
+    match w {
+        .Create { owner_id, title, repo_id } => .Card { card: patch.create_project(owner_id, title, repo_id)? }
+        .Close { project, on } => .Card { card: patch.set_project_closed(project, on)? }
+        .Link { project, repo_id, on, .. } => { patch.set_project_linked(project, repo_id, on)?; .Done }
+        .SetField { project, item, field, value } => { patch.set_item_field(project, item, field, value)?; .Done }
+        .AddDraft { project, title, field, .. } => { let (item, trouble) = patch.add_project_draft(project, title, "", field)?; .Item { item, trouble } }
+        .AddItem { card, content } => .Added { project: patch.add_project_item(card.id, content)? }
+        .EditDraft { draft, title, body, .. } => { let (title, body) = patch.edit_project_draft(draft, title, body)?; .Draft { title, body } }
+        .Convert { item, repo } => .Item { item: patch.convert_project_draft(item, repo.id)?, trouble: .None }
+        .Archive { project, item, on } => { patch.set_item_archived(project, item, on)?; .Done }
+        .Remove { project, item } => { patch.delete_project_item(project, item)?; .Done }
+        .PostStatus { project, draft } => .Update { update: patch.post_project_status(project, draft)? }
+    }
+}
+
+/// What to say when it failed.
+priv fn ProjectWork.failed(w: ProjectWork) -> str {
+    match w {
+        .Create { .. } => "Couldn't create the project"
+        .Close { on, .. } => if on { "Couldn't close the project" } else { "Couldn't reopen the project" }
+        .Link { title, on, .. } => if on { "Couldn't link $title" } else { "Couldn't unlink $title" }
+        .SetField { .. } => "Couldn't save the field"
+        .AddDraft { title, .. } => "Couldn't add “$title”"
+        .AddItem { card, .. } => "Couldn't add this to ${card.title}"
+        .EditDraft { .. } => "Couldn't save the draft"
+        .Convert { .. } => "Couldn't convert the draft to an issue"
+        .Archive { on, .. } => if on { "Couldn't archive the item" } else { "Couldn't restore the item" }
+        .Remove { .. } => "Couldn't remove the item from the project"
+        .PostStatus { .. } => "Couldn't post the status update"
+    }
+}
+
+pub fn App.report_project(mut a: App, id: u64, at: ProjectPlace, work: ProjectWork, move result: Result<ProjectAnswer, patch.ApiError>) {
+    a.projects.out.retain { s => s.errand != id }
+    a.mark_layout_dirty()
+    let is_here = a.is_place_of(at)
+    match move result {
+        .Err(e) => {
+            if e.lacks_project_scope() { a.refuse_token() }
+            if is_here { a.projects.trouble = .Some(ProjectTrouble { title: work.failed(), why: a.scope_why(e, patch.PROJECT_SCOPE), lacks_scope: e.lacks_project_scope(), beside: at.thread is .Some(_) }) }
+            // What was typed isn't lost. It is still in its form, unless another item is open by now.
+            if is_here && work is .SetField { item, value: .Some(v), .. } && v is .Text { .. } | .Number { .. } | .Date { .. } && a.projects.item.id != item && a.projects.trouble is .Some(t) { a.projects.trouble = .Some(ProjectTrouble { why: "${t.why} What you typed: ${v.words()}", ..t.clone() }) }
+            if is_here && work is .AddDraft { title, group, .. } && a.projects.words.is_empty() { a.projects.adding = .Some(group.clone()); a.projects.words = title.clone() }
+        }
+        .Ok(got) => a.take_project(at, work, move got, is_here)
+    }
+    a.ask()
+}
+
+priv fn App.take_project(mut a: App, at: ProjectPlace, work: ProjectWork, move got: ProjectAnswer, is_here: bool) {
+    let (owner, number) = (at.owner.clone(), at.number)
+    match (work, move got) {
+        (.Create { .. }, .Card { card }) => {
+            a.store.outdate_projects(owner)
+            // Whoever went elsewhere meanwhile stays there, with what they are writing.
+            if is_here { a.projects.naming = false; a.projects.words = ""; a.go(card.page()) }
+        }
+        (.Close { .. }, .Card { card }) => {
+            a.store.change_project(owner, number) { mut p => p.card = card.clone() }
+            a.store.outdate_projects(owner)
+        }
+        (.Link { .. }, _) => a.store.outdate_projects(owner)
+        (.SetField { item, field, value, .. }, _) => {
+            if a.projects.item.id == item { a.projects.item.values.retain { v => v.0 != field } }
+            a.store.change_project_item(owner, number, item) { mut x => x.set(field, value.clone()) }
+            if at.thread is .Some(t) {
+                a.store.change_thread_projects(t.repo, t.number) { mut all =>
+                    for i in 0..all.len() { if all[i].item == item { all[i].status = if value is .Some(.Choice { option }) { .Some(option.clone()) } else { .None } } }
+                }
+            }
+        }
+        (.AddDraft { .. }, .Item { item, trouble }) => {
+            a.store.add_project_item(owner, number, item)
+            if trouble is .Some(e) && is_here { a.projects.trouble = .Some(ProjectTrouble { title: "The draft was added, but its field couldn't be set", why: a.scope_why(e, patch.PROJECT_SCOPE), lacks_scope: e.lacks_project_scope() }) }
+        }
+        (.AddItem { .. }, .Added { project }) => {
+            if at.thread is .Some(t) { a.store.change_thread_projects(t.repo, t.number) { mut all => all.push(project.clone()) } }
+            // No item is called this: the lists of them are only asked for again.
+            a.store.change_project_item(owner, number, "") { mut _x => }
+        }
+        (.EditDraft { item, .. }, .Draft { title, body }) => {
+            a.store.change_project_item(owner, number, item) { mut x => x.title = title.clone(); x.body = body.clone() }
+            if a.projects.item.id == item {
+                // As the form has it, where somebody may have gone on writing.
+                if a.projects.item.title.trim() == title { a.projects.item.title = title.clone() }
+                a.projects.item.was_title = title
+                a.projects.item.was_body = pad_clean(body)
+            }
+        }
+        (.Convert { item, repo }, .Item { item: now, .. }) => {
+            if patch.RepoId.parse(repo.slug) is .Some(home) { a.store.drop_issues(home) }
+            a.store.change_project_item(owner, number, item) { mut x => x = patch.ProjectItem { values: if now.values.len() == 0 { x.values.clone() } else { now.values.clone() }, ..now.clone() } }
+            if a.projects.item.id == item { a.projects.item = ItemForm { id: now.id.clone(), values: a.projects.item.values.clone() } }
+        }
+        (.Archive { item, on, .. }, _) => a.store.change_project_item(owner, number, item) { mut x => x.is_archived = on }
+        (.Remove { item, .. }, _) => {
+            a.store.drop_project_item(owner, number, item)
+            if at.thread is .Some(t) { a.store.change_thread_projects(t.repo, t.number) { mut all => all.retain { x => x.item != item } } }
+        }
+        (.PostStatus { project, .. }, .Update { update }) => {
+            a.store.change_project(owner, number) { mut p =>
+                let all: Vec<patch.ProjectUpdate> = [update.clone()]
+                for x in p.updates { all.push(x.clone()) }
+                p.updates = move all
+            }
+            a.projects.parked.retain { f => f.project != project }
+            if a.projects.status.project == project { a.projects.status = StatusForm {}; let _ = a.laid.remove(PadTarget.StatusBody.paper()) }
+        }
+        _ => {}
+    }
+}
+
+/// What to tell about an error. How a token gets a scope depends on whose it is: `gh auth refresh` is only about the account
+/// that `gh` itself acts for, and can do nothing for a token in the environment.
+pub fn App.scope_why(a: App, e: patch.ApiError, scope: str) -> str {
+    if !e.lacks_project_scope() { return e.message() }
+    if a.auth_pinned.is_empty() && !a.auth.env_var.is_empty() { return "GitHub needs the $scope scope for this. Add it to the token in ${a.auth.env_var} on GitHub, then try again." }
+    "GitHub needs the $scope scope for this, which your token doesn't have."
+}
+
+/// The command that gives the token a scope, or nothing where only GitHub's website can.
+pub fn App.scope_fix(a: App, scope: str) -> str {
+    if a.auth_pinned.is_empty() { return if a.auth.env_var.is_empty() { patch.scope_command(scope) } else { "" } }
+    if a.is_gh_default(a.auth_pinned) { patch.scope_command(scope) } else { "gh auth switch -u ${a.auth_pinned} && ${patch.scope_command(scope)}" }
+}
+
+/// The documents that are on the page, by the names they are laid out under. Each is drawn here from Markdown, as GitHub
+/// only gives a project's README and a draft's text like that.
+pub fn App.project_papers(a: App) -> Vec<(str, patch.Doc)> {
+    let out: Vec<(str, patch.Doc)> = []
+    let .Some(p) = a.open_project() else { return out }
+    let here = patch.RepoId { owner: p.card.owner.clone(), name: "" }
+    if a.has_menu(.Details) {
+        if !(a.laid.get_view("project-readme") is .Some(d) && d.w == a.drawer_in()) { out.push(("project-readme", patch.render_markdown_local(here, p.readme))) }
+        for i in 0..p.updates.len() { if !p.updates[i].body.is_empty() { out.push(("project-update$i", p.updates[i].body.clone())) } }
+    }
+    if a.has_menu(.Item) && !a.can_edit_project() && a.open_item() is .Some(x) && !x.body.trim().is_empty() {
+        let key = "project-body/${x.id}"
+        if !(a.laid.get_view(key) is .Some(d) && d.w == a.drawer_in()) { out.push((key, patch.render_markdown_local(here, x.body))) }
+    }
+    out
+}
+
+// Where things are, for the keyboard.
+
+pub fn App.projects_id(a: App) -> ui.Id { let in_ = ui.key("root").child("page${a.visit}").child("in"); if a.page is .Profile { .. } { in_.child("profile").child("projects") } else { in_.child("projects") } }
+pub fn App.project_id(a: App) -> ui.Id { ui.key("root").child("page${a.visit}").child("in").child("project") }
+pub fn new_item_key(group: str) -> str { "add-$group" }
+priv fn App.new_item_id(a: App, group: str) -> ui.Id {
+    let layout = a.project_id().child(if a.project_layout() == .Board { "board" } else { "table" })
+    (if a.project_layout() == .Board { layout.child("cols").child("col-$group") } else { layout }).child(new_item_key(group)).child("field")
+}
+pub fn App.drawer_id(a: App) -> ui.Id { ui.key("root").child("drawer").child("all").child("in").child("box").child("list").child("in") }

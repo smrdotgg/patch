@@ -1,0 +1,887 @@
+/// Comparing two branches, and opening a pull request of what differs: what is chosen and written, what becomes of it,
+/// and how the page looks.
+namespace patch_gui
+
+/// What has been written and chosen for a pull request so far. It stays while the branches change.
+pub struct PullForm {
+    /// The repository it goes into, which the people, labels and milestone are of.
+    pub repo: Option<patch.RepoId> = .None
+    /// The branch it was last about.
+    pub head: str = ""
+    /// Whether the page that is open is this one.
+    pub is_here: bool = false
+    pub title: str = ""
+    /// Whether the person wrote the title. Until then it is the one that GitHub would suggest.
+    pub is_titled: bool = false
+    pub text: Writing = Writing {}
+    pub is_draft: bool = false
+    pub can_modify: bool = true
+    pub reviewers: Vec<str> = []
+    pub assignees: Vec<str> = []
+    pub labels: Vec<str> = []
+    pub milestone: Option<patch.MilestoneRef> = .None
+    /// The other repositories that it was for before another one was chosen.
+    pub others: Vec<patch.RepoId> = []
+    /// Whether the repositories can be chosen too.
+    pub forks: bool = false
+    /// Whether the open list of branches shows tags.
+    pub tags: bool = false
+    pub sending: bool = false
+    pub error: str = ""
+    /// Whether that is about a picture instead.
+    pub upload_error: str = ""
+    /// The errand whose answer it waits for.
+    pub create_id: u64 = 0
+}
+
+/// What couldn't be set on a pull request that was just opened. It shows on its page until it is put away.
+pub struct PullNotice { pub at: Place, pub troubles: Vec<str> }
+
+/// What the page does.
+@derive(Eq)
+pub enum PullAct {
+    /// Choose between the repository's forks too.
+    Forks
+    /// A list of branches shows tags, or branches again.
+    Tags { on: bool }
+    /// Have it go into another repository, and keep what is written.
+    Move { repo: patch.RepoId, to: patch.Page }
+    /// Write the pull request.
+    Expand
+    /// Take someone or something from the list that `menu` is, or let go of it.
+    Item { menu: Menu, name: str }
+    Milestone { milestone: patch.MilestoneRef }
+    /// Choose what the button creates.
+    Kind { is_draft: bool }
+    CanModify
+    Create
+    /// Put away what couldn't be set.
+    Hush
+}
+
+/// How far a comparison is from being a pull request.
+@derive(Copy, Eq, Show)
+pub enum PullState {
+    Loading
+    /// GitHub can't compare the two.
+    Failed
+    /// Both are the same.
+    Same
+    /// The head has nothing that the base doesn't have.
+    Empty
+    /// There is one already.
+    Exists
+    /// One of the two is no branch, but a tag or a commit.
+    NoBranch
+    /// The person can't push to the repository that the head is in.
+    NoAccess
+    /// The repository has no branches at all.
+    EmptyRepo
+    Open
+}
+
+/// What the page compares: where the pull request goes, the base, and the head as `patch.HeadRef` says.
+pub struct Range { pub repo: patch.RepoId, pub base: str, pub head: str }
+
+// What is known.
+
+pub fn App.pull_range(a: App) -> Option<Range> {
+    let .NewPull { repo, .. } = a.page else { return .None }
+    let (base, head) = a.page.compared(a.store)?
+    .Some(Range { repo: repo.clone(), base, head })
+}
+
+pub fn App.pull_comparison(a: App) -> Option<view patch.Comparison> {
+    let .Some(r) = a.pull_range() else { return .None }
+    a.store.comparison(r.repo, r.base, r.head)
+}
+
+/// What is known about opening a pull request. Where GitHub didn't say, nothing stands in the way: it has the last word.
+priv fn App.pull_offer(a: App, r: Range) -> Option<patch.PullOffer> {
+    let q = patch.Query.PullOffer { repo: r.repo.clone(), base: r.base.clone(), head: r.head.clone() }
+    if a.store.look(q) is .Some(.PullOffer { offer }) { return .Some(offer.clone()) }
+    if a.store.error(q) is .Some(_) { .Some(patch.PullOffer {}) } else { .None }
+}
+
+pub fn App.pull_state(a: App) -> PullState {
+    let .Some(r) = a.pull_range() else { return if a.page is .NewPull { repo, .. } && a.store.is_empty_repo(repo) { .EmptyRepo } else { .Loading } }
+    if r.base == r.head { return .Same }
+    if a.store.error(.Compare { repo: r.repo.clone(), base: r.base.clone(), head: r.head.clone() }) is .Some(_) { return .Failed }
+    let (.Some(c), .Some(offer)) = (a.store.comparison(r.repo, r.base, r.head), a.pull_offer(r)) else { return .Loading }
+    if c.status == .Identical { return .Same }
+    if offer.existing is .Some(_) { return .Exists }
+    if c.total == 0 { return .Empty }
+    if !offer.has_base || !offer.has_head { .NoBranch } else if offer.can_push { .Open } else { .NoAccess }
+}
+
+/// The repository that the head is in, and its branch. A fork may have another name than its parent, which its address
+/// doesn't have to say.
+pub fn App.pull_head(a: App, r: Range) -> (patch.RepoId, str) {
+    let (from, branch) = patch.head_repo(r.repo, r.head)
+    if a.pull_offer(r) is .Some(o) && o.from is .Some(x) { return (x.clone(), branch) }
+    if from != r.repo && a.store.network(r.repo) is .Some(all) && !all.any({ x => x.id == from }) {
+        for x in all { if x.id.owner == from.owner && x.id != r.repo { return (x.id.clone(), branch) } }
+    }
+    (from, branch)
+}
+
+/// Whether the page has the repositories to choose, too.
+pub fn App.has_pull_forks(a: App) -> bool {
+    let .NewPull { repo, head, .. } = a.page else { return false }
+    a.pull.forks || head.contains(":") || a.store.repo(repo) is .Some(info) && info.is_fork
+}
+
+/// Whether the pull request is there to be written.
+pub fn App.is_pull_drawn(a: App) -> bool {
+    let .NewPull { repo, expand: true, .. } = a.page else { return false }
+    !a.is_signed_out() && a.store.error(.Repo { repo: repo.clone() }) is .None && !a.is_archived(repo) && a.pull_state() == .Open
+}
+
+/// The title as it is now.
+pub fn App.pull_title(a: App) -> str {
+    if a.pull.is_titled { return a.pull.title.clone() }
+    let (.Some(r), .Some(c)) = (a.pull_range(), a.pull_comparison()) else { return "" }
+    c.suggested_title(r.head)
+}
+
+pub fn App.can_create_pull(a: App) -> bool { a.is_pull_drawn() && !a.pull.sending && !a.pull.text.is_waiting() && !a.pull_title().trim().is_empty() }
+
+/// Whether one of the page's lists is drawn when it is open.
+pub fn App.pull_menu_visible(a: App) -> bool {
+    let .NewPull { repo, .. } = a.page else { return false }
+    if a.is_signed_out() || a.pull.sending || a.is_archived(repo) { return false }
+    match a.menu {
+        .PullBase | .PullHead => a.pull_range() is .Some(_)
+        .PullBaseRepo | .PullHeadRepo => a.pull_range() is .Some(_) && a.has_pull_forks()
+        .PullKind => a.is_pull_drawn()
+        .Reviewers | .Assignees | .Labels | .Milestone => a.is_pull_drawn() && a.store.issue_meta(repo) is .Some(m) && m.can_triage
+        _ => false
+    }
+}
+
+/// What to ask GitHub for as a branch's name is typed: nothing while the first 100 are all there are.
+pub fn App.pull_ref_find(a: App, of: patch.RepoId) -> str {
+    let words = a.draft.find.trim()
+    if words.len() < 2 { return "" }
+    if a.store.look(.Refs { repo: of.clone(), find: "" }) is .Some(.Refs { branches, tags }) && branches.len() < 100 && tags.len() < 100 { "" } else { words }
+}
+
+/// What the page needs besides the comparison.
+pub fn App.push_pull_wants(a: App, mut out: Vec<patch.Query>) {
+    let .NewPull { repo, head, .. } = a.page else { return }
+    if a.has_pull_forks() { out.push(.Network { repo: repo.clone() }) }
+    if head.is_empty() { out.push(.Refs { repo: repo.clone(), find: "" }) }
+    let .Some(r) = a.pull_range() else { return }
+    if a.menu is .PullBase | .PullHead {
+        let of = if a.menu == .PullBase { repo.clone() } else { a.pull_head(r).0 }
+        let find = a.pull_ref_find(of)
+        out.push(.Refs { repo: of.clone(), find: "" })
+        if !find.is_empty() { out.push(.Refs { repo: of, find }) }
+    }
+}
+
+/// Where a new pull request in a repository starts. From a fork it goes to the repository that it was forked from.
+pub fn App.pull_start(a: App, repo: patch.RepoId) -> patch.Page {
+    if a.store.repo(repo) is .Some(info) && info.is_fork && !info.branch.is_empty() && patch.RepoId.parse(info.parent) is .Some(parent) {
+        return .NewPull { repo: parent.clone(), head: patch.head_in(parent, repo, info.branch) }
+    }
+    .NewPull { repo: repo.clone() }
+}
+
+// What changes.
+
+/// Whether what is written is kept on a comparison with `head` in `repo`.
+pub fn App.keeps_pull(a: App, repo: patch.RepoId, head: str) -> bool {
+    let .Some(own) = a.pull.repo else { return false }
+    // Only the page's own list takes it to another repository, and back and forward between those.
+    if own != repo && !(a.pull.is_here && a.pull.others.contains(repo)) { return false }
+    a.pull.is_here || a.pull.head == head
+}
+
+/// Whether anything is written or chosen that would be missed.
+pub fn PullForm.is_written(f: PullForm) -> bool {
+    f.is_titled && !f.title.is_empty() || !f.text.body.text.is_empty() || !f.text.body.composing.is_empty() || f.labels.len() > 0 || f.assignees.len() > 0 || f.reviewers.len() > 0 || f.milestone is .Some(_)
+}
+
+/// On a comparison: starts over, unless what was written is for this one or the person only chose other branches.
+pub fn App.start_pull(mut a: App) {
+    let .NewPull { repo, head, .. } = a.page else {
+        a.pull.is_here = false
+        a.pull.text.body.focused = false
+        return
+    }
+    let (repo, head) = (repo.clone(), head.clone())
+    if !a.keeps_pull(repo, head) { a.new_pull_form() }
+    if a.pull.repo != Option.Some(repo.clone()) {
+        // People and labels are of one repository.
+        a.pull.reviewers.clear()
+        a.pull.assignees.clear()
+        a.pull.labels.clear()
+        a.pull.milestone = .None
+        if a.pull.repo is .Some(was) && !a.pull.others.contains(was) { a.pull.others.push(was.clone()) }
+        a.pull.repo = .Some(repo)
+    }
+    a.pull.head = head
+    a.pull.is_here = true
+    a.pull.text.body.focused = false
+    if a.pull.upload_error.is_empty() { a.pull.error = "" }
+}
+
+pub fn App.new_pull_form(mut a: App) {
+    let text = a.new_writing()
+    a.pull = PullForm { text }
+}
+
+pub fn App.pull_act(mut a: App, move act: PullAct) {
+    // What is on its way stays as it is.
+    if a.pull.sending && !(act is .Hush) { return }
+    match move act {
+        .Forks => { a.pull.forks = true; a.ask() }
+        .Tags { on } => { a.pull.tags = on; a.draft.find = ""; a.ask() }
+        .Move { repo, to } => {
+            if !a.pull.others.contains(repo) { a.pull.others.push(repo) }
+            a.go(to)
+        }
+        .Expand => if a.page is .NewPull { repo, base, head, .. } {
+            a.page = .NewPull { repo: repo.clone(), base: base.clone(), head: head.clone(), expand: true }
+            a.focus = .At { id: a.pull_form_id().child("Title") }
+            a.mark_layout_dirty()
+            a.ask()
+        }
+        .Item { menu, name } => match menu {
+            .Reviewers => toggle(mut a.pull.reviewers, name)
+            .Assignees => if a.pull.assignees.contains(name) || a.pull.assignees.len() < patch.MAX_ASSIGNEES { toggle(mut a.pull.assignees, name) }
+            .Labels => toggle(mut a.pull.labels, name)
+            _ => {}
+        }
+        .Milestone { milestone } => {
+            a.pull.milestone = if a.pull.milestone is .Some(m) && m.number == milestone.number { .None } else { .Some(milestone) }
+            a.set_menu(.None)
+        }
+        .Kind { is_draft } => { a.pull.is_draft = is_draft; a.set_menu(.None) }
+        .CanModify => a.pull.can_modify = !a.pull.can_modify
+        .Create => a.create_pull()
+        .Hush => a.pull_notice = .None
+    }
+}
+
+pub fn App.type_pull_title(mut a: App, move text: str) {
+    if a.pull.sending { return }
+    a.pull.title = text
+    a.pull.is_titled = true
+}
+
+priv fn App.create_pull(mut a: App) {
+    if !a.can_create_pull() { return }
+    let .Some(r) = a.pull_range() else { return }
+    let f = a.pull
+    let pull = patch.PullDraft {
+        repo: r.repo.clone(), base: r.base.clone(), head: r.head.clone(), title: a.pull_title().trim(), body: f.text.body.text.clone(), is_draft: f.is_draft, can_modify: f.can_modify,
+        reviewers: f.reviewers.clone(), assignees: f.assignees.clone(), labels: f.labels.clone(), milestone: f.milestone.clone(),
+    }
+    a.pull.sending = true
+    a.pull.error = ""
+    a.pull.upload_error = ""
+    a.set_menu(.None)
+    let id = a.run(.CreatePull { pull })
+    a.pull.create_id = id
+}
+
+/// Takes GitHub's answer. The pull request is there even when nobody waits for it any more.
+pub fn App.report_pull(mut a: App, id: u64, base: str, head: str, repo: patch.RepoId, move result: Result<patch.CreatedPull, patch.ApiError>) {
+    // One that failed may be there all the same, as somebody else's or as its own.
+    if result is .Ok(_) { a.store.drop_pulls(repo, base, head) } else { a.store.outdate(.PullOffer { repo: repo.clone(), base: base.clone(), head: head.clone() }) }
+    if result is .Ok(made) && made.troubles.len() > 0 { a.pull_notice = .Some(PullNotice { at: Place { repo: repo.clone(), number: made.number }, troubles: made.troubles.clone() }) }
+    if id != a.pull.create_id { a.ask(); return }
+    a.pull.sending = false
+    match move result {
+        .Err(e) => { a.pull.error = e.message(); a.ask() }
+        .Ok(made) => {
+            let is_here = a.page is .NewPull { .. }
+            a.pull = PullForm {}
+            a.forget_comparisons(repo)
+            if !is_here { a.ask(); return }
+            a.page = .Thread { repo: repo.clone(), number: made.number, tab: .Talk, hint: patch.A_PULL }
+            a.arrive()
+        }
+    }
+}
+
+/// Takes the comparisons out of the pages to go back and forward to, as `App.close_form` does for an issue.
+priv fn App.forget_comparisons(mut a: App, repo: patch.RepoId) {
+    let (back, back_scroll) = without_comparisons(a.back, a.back_scroll)
+    let (forward, forward_scroll) = without_comparisons(a.forward, a.forward_scroll)
+    a.back = back
+    a.back_scroll = back_scroll
+    a.forward = forward
+    a.forward_scroll = forward_scroll
+    let n = a.back.len()
+    if !(a.page is .NewPull { .. }) || n > 0 && a.back[n - 1] is .Tickets { repo: r, pulls: true, .. } && r == repo { return }
+    a.back.push(.Tickets { repo: repo.clone(), pulls: true, search: patch.OPEN, page: 1 })
+    a.back_scroll.push(0.0)
+}
+
+priv fn without_comparisons(pages: Vec<patch.Page>, scroll: Vec<f32>) -> (Vec<patch.Page>, Vec<f32>) {
+    let (kept, at): (Vec<patch.Page>, Vec<f32>) = ([], [])
+    for i in 0..pages.len() {
+        if pages[i] is .NewPull { .. } { continue }
+        kept.push(pages[i].clone())
+        at.push(if i < scroll.len() { scroll[i] } else { 0.0 })
+    }
+    (kept, at)
+}
+
+// How it looks.
+
+pub fn App.pull_page_id(a: App) -> ui.Id { ui.key("root").child("page${a.visit}").child("in").child("new_pull") }
+
+/// The main column of what is written.
+pub fn App.pull_form_id(a: App) -> ui.Id {
+    let form = a.pull_page_id()
+    if a.is_wide() { form.child("cols").child("main") } else { form.child("main") }
+}
+
+pub fn new_pull(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.col("new_pull", ui.Box { w: .Fixed(a.full()), gap: 16.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 24.0, bottom: 0.0, specified: true } }) { mut v =>
+        let q = patch.Query.Repo { repo: repo.clone() }
+        if a.store.error(q) is .Some(_) { waiting(a, l, mut v, q); return }
+        if a.is_archived(repo) {
+            blank(mut v, l, "shut", .GitPullRequest, "This repository is archived", "Pull requests here are read-only.")
+            v.row("out", ui.Box { justify: .Center }) { mut v => button(mut v, l, "leave", .None, "Back to pull requests", .None, .Plain, .Link { to: .Page { page: .Tickets { repo: repo.clone(), pulls: true, search: patch.OPEN, page: 1 } } }) }
+            return
+        }
+        let state = a.pull_state()
+        pull_heading(a, l, state, mut v)
+        if state == .EmptyRepo { blank(mut v, l, "empty", .GitBranch, "This repository is empty", "There are no branches to compare."); return }
+        let .Some(r) = a.pull_range() else { return }
+        pull_range_box(a, l, r, state, mut v)
+        match state {
+            .Loading => return
+            .Failed => { pull_failed(a, l, r, mut v); return }
+            .Same | .Empty => { pull_nothing(a, l, r, state, mut v); return }
+            .Exists => if a.pull_offer(r) is .Some(o) && o.existing is .Some(p) { pull_existing(a, l, repo, p, mut v) }
+            .NoBranch | .EmptyRepo => {}
+            .NoAccess => no_access(a, l, r, mut v)
+            .Open => if a.is_pull_drawn() { pull_form(a, l, r, mut v) } else { pull_invite(a, l, mut v) }
+        }
+        pull_changes(a, l, r, mut v)
+    }
+}
+
+priv fn pull_heading(a: App, l: Look, state: PullState, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let (title, about) = if state is .Same { ("Compare changes", "Compare changes across branches, commits, tags, and more.") }
+        else if a.is_pull_drawn() { ("Open a pull request", "Create a new pull request by comparing changes across two branches.") }
+        else { ("Comparing changes", "Choose two branches to see what’s changed or to start a new pull request.") }
+    v.row("top", ui.Box { h: .Fixed(34.0), gap: 8.0, align: .Center }) { mut v =>
+        line(mut v, "title", title, regular(24.0), l.fg, .Hug)
+        v.space()
+        button(mut v, l, "web", .Some(.LinkExternal), "Open on github.com", .None, .SmallGhost, .Link { to: .Web { url: a.page.url() } })
+    }
+    v.row("about", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        prose(mut v, "words", about, regular(14.0), l.muted)
+        if !a.has_pull_forks() {
+            link_face(mut v, "forks", "Compare across forks", medium(14.0), l.accent, l.fg, .Hug)
+            on_act(mut v, .Pull { act: .Forks })
+        }
+    }
+    rule(mut v, "r", l.soft)
+}
+
+// The branches.
+
+/// A button that opens a list: what it says, and how wide it is.
+priv struct Chooser { menu: Menu, prefix: str, name: str, label: str, w: f32 }
+
+priv const CHOOSER_X: f32 = 12.0
+
+priv fn chooser_w(mut v: ui.View<Do>, c: Chooser) -> f32 needs { Pictures } {
+    std.f32.ceil(wide(mut v, c.prefix, regular(12.0)) + wide(mut v, c.name, bold(12.0)) + CHOOSER_X * 2.0 + 4.0 + 8.0 + 16.0) + 2.0
+}
+
+priv fn chooser(a: App, l: Look, r: Range, c: Chooser, x: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    // Of a width of its own, so that the list moves nothing.
+    v.col(c.prefix, ui.Box { w: .Fixed(c.w), h: .Fixed(32.0) }) { mut v =>
+        let on = !a.pull.sending
+        let st = v.style(ui.Style { bg: .Some(l.button), hover_bg: .Some(if on { l.button_hover } else { l.button }), border: .Some(l.border), border_w: 1.0, radius: 6.0, opacity: if on { 1.0 } else { 0.5 } })
+        v.row("open", ui.Box { h: .Fixed(32.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(CHOOSER_X, 0.0), style: st }) { mut v =>
+            line(mut v, "what", c.prefix, regular(12.0), l.muted, .Hug)
+            line(mut v, "name", c.name, bold(12.0), l.fg, .Fill)
+            icon(mut v, .TriangleDown, 16.0, l.muted)
+        }
+        if on { on_act(mut v, .Pop { menu: c.menu }) }
+        v.describe_click_label("${c.label}: ${c.name}")
+        if a.menu != c.menu || !a.menu_visible() { return }
+        let menu_st = menu_style(mut v, l)
+        v.col("menu", ui.Box { w: .Fixed(std.num.clamp(a.w - 24.0 - x, 200.0, 320.0)), style: menu_st }) { mut v =>
+            if c.menu is .PullBase | .PullHead { pull_refs(a, l, r, c, mut v) } else { pull_repos(a, l, r, c, mut v) }
+        }
+    }
+}
+
+priv fn pull_refs(a: App, l: Look, r: Range, c: Chooser, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let is_base = c.menu == .PullBase
+    let tags = a.pull.tags
+    let (from, branch) = a.pull_head(r)
+    let of = if is_base { r.repo.clone() } else { from.clone() }
+    v.col("head", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        say(mut v, c.label, bold(14.0), l.fg)
+        search_field(mut v, l, "q", if tags { "Find a tag…" } else { "Find a branch…" }, a.draft.find, 0.0, .Pick)
+        v.row("which", ui.Box { gap: 4.0 }) { mut v =>
+            button(mut v, l, "Branches", .None, "Branches", .None, if tags { .Ghost } else { .Small }, .Plain { act: .Pull { act: .Tags { on: false } } })
+            button(mut v, l, "Tags", .None, "Tags", .None, if tags { .Small } else { .Ghost }, .Plain { act: .Pull { act: .Tags { on: true } } })
+        }
+    }
+    rule(mut v, "r", l.border)
+    v.scroll("list", ui.Box { h: .Fixed(260.0), pad: ui.Insets.all(8.0) }) { mut v =>
+        let first = patch.Query.Refs { repo: of.clone(), find: "" }
+        // What is here already shows until GitHub has looked further.
+        let found = a.store.look(.Refs { repo: of.clone(), find: a.pull_ref_find(of) })
+        let .Some(.Refs { branches, tags: tag_names }) = (if found is .Some(_) { found } else { a.store.look(first) }) else {
+            prose(mut v, "wait", if a.store.error(first) is .Some(e) { e.message() } else { "Loading…" }, regular(14.0), l.muted)
+            return
+        }
+        let low = std.text.ascii_lower_str(a.draft.find.trim())
+        let n: u64 = 0
+        for name in if tags { tag_names.clone() } else { branches.clone() } {
+            if !std.text.ascii_lower_str(name.clone()).contains(low) { continue }
+            let to: patch.Page = if is_base { a.pull_with(r.repo, name, from, branch) } else { a.pull_with(r.repo, r.base, from, name) }
+            pull_choice(mut v, l, n, name, name == (if is_base { r.base } else { branch }), pull_link(to))
+            n += 1
+        }
+        if n == 0 { say(mut v, "Nothing to show", regular(14.0), l.muted) }
+    }
+}
+
+/// The comparison of other branches, as far along as this one is.
+priv fn App.pull_with(a: App, repo: patch.RepoId, base: str, from: patch.RepoId, branch: str) -> patch.Page {
+    .NewPull { repo: repo.clone(), base: base.clone(), head: patch.head_in(repo, from, branch), expand: a.page is .NewPull { expand: true, .. } }
+}
+
+priv fn pull_choice(mut v: ui.View<Do>, l: Look, ix: u64, name: str, on: bool, move to: Link) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+    v.row_ix(ix, ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+        v.col("tick", ui.Box { w: .Fixed(16.0) }) { mut v => if on { icon(mut v, .Check, 16.0, l.fg) } }
+        line(mut v, "n", name, regular(12.0), l.fg, .Fill)
+    }
+    on_link(mut v, move to)
+}
+
+/// A comparison is a lot to load for every name that passes by.
+priv fn pull_link(to: patch.Page) -> Link { .Page { page: to.clone(), prefetch: .Force { mode: .None } } }
+
+/// What is written goes along to another repository.
+priv fn move_link(repo: patch.RepoId, to: patch.Page) -> Link { .Both { act: .Pull { act: .Move { repo: repo.clone(), to: to.clone() } }, url: to.url(), prefetch: .Force { mode: .None } } }
+
+priv fn pull_repos(a: App, l: Look, r: Range, c: Chooser, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let is_base = c.menu == .PullBaseRepo
+    let (from, branch) = a.pull_head(r)
+    v.col("head", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        say(mut v, c.label, bold(14.0), l.fg)
+        search_field(mut v, l, "q", "Find a repository…", a.draft.find, 0.0, .Pick)
+    }
+    rule(mut v, "r", l.border)
+    v.scroll("list", ui.Box { h: .Fixed(260.0), pad: ui.Insets.all(8.0) }) { mut v =>
+        let q = patch.Query.Network { repo: r.repo.clone() }
+        let .Some(all) = a.store.network(r.repo) else {
+            prose(mut v, "wait", if a.store.error(q) is .Some(e) { e.message() } else { "Loading…" }, regular(14.0), l.muted)
+            return
+        }
+        let low = std.text.ascii_lower_str(a.draft.find.trim())
+        let n: u64 = 0
+        // A popular repository has more forks than are listed, and the one that is chosen may be among those.
+        let list: Vec<patch.NetworkRepo> = if all.any({ x => x.id == from }) { [] } else { [patch.NetworkRepo { id: from.clone(), branch: branch.clone() }] }
+        for x in all { list.push(x.clone()) }
+        for x in list {
+            if !std.text.ascii_lower_str(x.id.slug()).contains(low) { continue }
+            let to: patch.Page = if is_base { a.pull_with(x.id, "", from, branch) } else { a.pull_with(r.repo, r.base, x.id, if x.branch.is_empty() { branch.clone() } else { x.branch.clone() }) }
+            pull_choice(mut v, l, n, x.id.slug(), x.id == (if is_base { r.repo } else { from }), if is_base { move_link(x.id, to) } else { pull_link(to) })
+            n += 1
+        }
+        if n == 0 && patch.RepoId.parse(a.draft.find) is .Some(typed) {
+            pull_choice(mut v, l, 0, typed.slug(), false, if is_base { move_link(typed, a.pull_with(typed, "", from, branch)) } else { pull_link(a.pull_with(r.repo, r.base, typed, branch)) })
+            n += 1
+        }
+        if n == 0 { say(mut v, "Nothing to show", regular(14.0), l.muted) }
+    }
+}
+
+/// The bar with both ends of the comparison, and how they go together.
+priv fn pull_range_box(a: App, l: Look, r: Range, state: PullState, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let (from, branch) = a.pull_head(r)
+    let forks = a.has_pull_forks()
+    let inner = a.full() - 32.0
+    let sides: [Vec<Chooser>; 2] = [
+        [Chooser { menu: .PullBase, prefix: "base:", name: r.base.clone(), label: "Choose a base branch", w: 0.0 }],
+        [Chooser { menu: .PullHead, prefix: "compare:", name: branch, label: "Choose a branch to compare", w: 0.0 }],
+    ]
+    if forks {
+        sides = [
+            [Chooser { menu: .PullBaseRepo, prefix: "base repository:", name: r.repo.slug(), label: "Choose a base repository", w: 0.0 }, sides[0][0].clone()],
+            [Chooser { menu: .PullHeadRepo, prefix: "head repository:", name: from.slug(), label: "Choose a head repository", w: 0.0 }, sides[1][0].clone()],
+        ]
+    }
+    // Before each side there is a sign, and between all of them a gap.
+    let sign: f32 = 16.0 + 12.0
+    let total = sign * 2.0 + 12.0
+    for s in 0..2 { for c in sides[s] { total += chooser_w(mut v, c) + 8.0 } }
+    // Either all in one row, or a row for each side.
+    let is_row = total <= inner || !forks
+    let n: f32 = if forks { 2.0 } else { 1.0 }
+    let most = if is_row { (inner - sign * 2.0 - 12.0) / 2.0 } else { (inner - sign - 8.0) / n }
+    for s in 0..2 { for i in 0..sides[s].len() { let w = chooser_w(mut v, sides[s][i]); sides[s][i].w = if is_row && forks { w } else { std.num.min(w, std.num.min(most, 420.0)) } } }
+    let words = a.merge_words(l, r, state)
+    let used = sign * 2.0 + 12.0
+    for s in 0..2 { for c in sides[s] { used += c.w + 8.0 } }
+    let says = if words is .Some(w) { 28.0 + wide(mut v, w.title, bold(14.0)) + 6.0 + wide(mut v, w.about, regular(14.0)) } else { 0.0 }
+    let beside = is_row && used + says <= inner
+    let st = v.style(ui.Style { bg: .Some(l.subtle), border: .Some(l.border), border_w: 1.0, radius: 6.0 })
+    v.col("range", ui.Box { gap: 10.0, pad: ui.Insets.xy(16.0, 10.0), style: st }) { mut v =>
+        let x = 24.0 + (a.w - 48.0 - a.full()) / 2.0 + 16.0
+        if is_row {
+            v.row("both", ui.Box { h: .Fixed(32.0), gap: 12.0, align: .Center }) { mut v =>
+                let at = pull_side(a, l, r, "from", .GitPullRequest, sides[0], x, mut v)
+                let _ = pull_side(a, l, r, "to", .ArrowLeft, sides[1], at + 12.0, mut v)
+                if beside && words is .Some(w) { verdict(mut v, w, l, false) }
+            }
+        } else {
+            let _ = pull_side(a, l, r, "from", .GitPullRequest, sides[0], x, mut v)
+            let _ = pull_side(a, l, r, "to", .ArrowLeft, sides[1], x, mut v)
+        }
+        if !beside && words is .Some(w) { verdict(mut v, w, l, true) }
+    }
+}
+
+/// One side: its sign, and what can be chosen. It returns where it ends.
+priv fn pull_side(a: App, l: Look, r: Range, key: str, sign: Icon, list: Vec<Chooser>, from: f32, mut v: ui.View<Do>) -> f32 needs { Pictures, Targets } {
+    let x = from + 16.0 + 12.0
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+        v.row("sign", ui.Box { w: .Fixed(20.0), h: .Fixed(32.0), align: .Center }) { mut v => icon(mut v, sign, 16.0, l.muted) }
+        for c in list { chooser(a, l, r, c, x, mut v); x += c.w + 8.0 }
+    }
+    x - 8.0
+}
+
+/// What is known about merging the two.
+priv struct Verdict { sign: Icon, ink: ui.Color, title: str, about: str }
+
+priv fn App.merge_words(a: App, l: Look, r: Range, state: PullState) -> Option<Verdict> {
+    match state {
+        .Loading => return .Some(Verdict { sign: .Sync, ink: l.muted, title: "Comparing…", about: "" })
+        .Same | .Empty | .Failed | .EmptyRepo => return .None
+        .NoBranch => return .Some(Verdict { sign: .Info, ink: l.muted, title: "These aren’t two branches.", about: "Choose branches to open a pull request." })
+        .Exists | .NoAccess | .Open => {}
+    }
+    let (.Some(c), .Some(offer)) = (a.store.comparison(r.repo, r.base, r.head), a.pull_offer(r)) else { return .None }
+    .Some(match patch.mergeability(c, offer) {
+        .Clean => Verdict { sign: .Check, ink: l.success, title: "Able to merge.", about: "These branches can be automatically merged." }
+        .Conflicts => Verdict { sign: .X, ink: l.danger, title: "Can’t automatically merge.", about: "These branches have conflicts." }
+        .Unknown => Verdict { sign: .Info, ink: l.muted, title: "Not checked for conflicts yet.", about: if state == .Open { "You can still create the pull request." } else { "" } }
+    })
+}
+
+priv fn verdict(mut v: ui.View<Do>, w: Verdict, l: Look, wraps: bool) needs { Pictures, Targets } {
+    v.row("verdict", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        icon(mut v, w.sign, 16.0, w.ink)
+        line(mut v, "title", w.title, bold(14.0), w.ink, .Hug)
+        if w.about.is_empty() { return }
+        if wraps { prose(mut v, "about", w.about, regular(14.0), l.muted) } else { line(mut v, "about", w.about, regular(14.0), l.muted, .Fill) }
+    }
+}
+
+// In place of a pull request.
+
+/// The names of branches can be long, so this wraps.
+priv fn centered(mut v: ui.View<Do>, l: Look, words: str) needs { Pictures, Targets } {
+    let font = ui.Font { line_height: 21.0, trim_line_height: false, align: .Center, ..whole_font(words, regular(14.0)) }
+    v.text_box("why", words, .Fill, .Hug, v.style(ui.Style { font, color: .Some(l.muted) }))
+}
+
+priv fn pull_failed(a: App, l: Look, r: Range, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let q = patch.Query.Compare { repo: r.repo.clone(), base: r.base.clone(), head: r.head.clone() }
+    if !(a.store.error(q) is .Some(.NotFound)) { waiting(a, l, mut v, q); return }
+    blank_with(mut v, l, "failed", .NoEntry, "GitHub can’t compare these") { mut v =>
+        centered(mut v, l, "${r.base} or ${r.head} may not exist, or they have no history in common.")
+    }
+}
+
+/// Both are the same, or the head is behind. A page that nobody chose anything on yet has branches to start with.
+priv fn pull_nothing(a: App, l: Look, r: Range, state: PullState, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    if a.page is .NewPull { head: "", .. } { pull_starts(a, l, r, mut v); return }
+    blank_with(mut v, l, "nothing", .GitPullRequest, "There isn’t anything to compare.") { mut v =>
+        if state == .Same { centered(mut v, l, "${r.base} and ${r.head} are identical."); return }
+        centered(mut v, l, "${r.base} is up to date with all commits from ${r.head}.")
+        if r.head.contains(":") { return }
+        button(mut v, l, "switch", .Some(.Sync), "Switch the base", .None, .Plain, .Link { to: .Page { page: a.pull_with(r.repo, r.head, r.repo, r.base) } })
+    }
+}
+
+priv const PULL_STARTS: u64 = 6
+
+priv fn pull_starts(a: App, l: Look, r: Range, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let q = patch.Query.Refs { repo: r.repo.clone(), find: "" }
+    let .Some(.Refs { branches, .. }) = a.store.look(q) else { waiting(a, l, mut v, q); return }
+    let list = [x.clone() for x in branches if x != r.base]
+    if list.len() == 0 { blank(mut v, l, "nothing", .GitBranch, "There isn’t anything to compare.", "${r.base} is the only branch."); return }
+    v.col("starts", ui.Box { style: frame(mut v, l) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(48.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v => say(mut v, "Choose a branch to compare with ${r.base}", bold(14.0), l.fg) }
+        for i in 0..std.num.min(list.len(), PULL_STARTS) {
+            rule(mut v, "r$i", l.border)
+            v.row_ix(i, ui.Box { h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                icon(mut v, .GitBranch, 16.0, l.muted)
+                link(mut v, "n", list[i], medium(14.0), l.accent, l.accent, .Fill, .Page { page: a.pull_with(r.repo, r.base, r.repo, list[i]), prefetch: .Force { mode: .Hover } })
+            }
+        }
+    }
+}
+
+/// The pull request that is there already.
+priv fn pull_existing(a: App, l: Look, repo: patch.RepoId, p: patch.OpenPull, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let to = patch.Page.Thread { repo: repo.clone(), number: p.number, tab: .Talk, hint: patch.A_PULL }
+    let (sign, ink) = ticket_sign(l, if p.is_draft { .Draft } else { .Open }, true)
+    v.row("existing", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.all(16.0), style: loose_frame(mut v, l) }) { mut v =>
+        icon(mut v, sign, 16.0, ink)
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            link(mut v, "title", p.title, bold(16.0), l.fg, l.accent, .Fill, .Page { page: to.clone() })
+            line(mut v, "about", "#${p.number} is ${if p.is_draft { "a draft" } else { "open" }} for these branches", regular(12.0), l.muted, .Fill)
+        }
+        button(mut v, l, "view", .None, "View pull request #${p.number}", .None, .Primary, .Link { to: .Page { page: to } })
+    }
+}
+
+/// Who reads a repository can compare its branches, but not ask for them to be merged.
+priv fn no_access(a: App, l: Look, r: Range, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(l.subtle), border: .Some(l.border), border_w: 1.0, radius: 6.0 })
+    v.row("no_access", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        icon(mut v, .Lock, 16.0, l.muted)
+        prose(mut v, "why", "Opening a pull request from here takes write access to ${a.pull_head(r).0.slug()}.", regular(14.0), l.fg)
+    }
+}
+
+/// The step before writing it.
+priv fn pull_invite(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(l.accent_tint), border: .Some(l.border), border_w: 1.0, radius: 6.0 })
+    v.row("invite", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        prose(mut v, "words", "Discuss and review the changes in this comparison with others.", regular(14.0), l.fg)
+        let url = if a.page is .NewPull { repo, base, head, .. } { patch.Page.NewPull { repo: repo.clone(), base: base.clone(), head: head.clone(), expand: true }.url() } else { "" }
+        button(mut v, l, "start", .None, "Create pull request", .None, .Primary, .Link { to: .Both { act: .Pull { act: .Expand }, url } })
+    }
+}
+
+// The pull request.
+
+priv fn pull_form(a: App, l: Look, r: Range, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    if a.is_wide() {
+        v.row("cols", ui.Box { gap: 24.0, align: .Start }) { mut v =>
+            v.col("main", ui.Box { w: .Fixed(a.main_w()), gap: 8.0 }) { mut v => pull_writing(a, l, r, mut v) }
+            v.col("side", ui.Box { w: .Fixed(SIDE) }) { mut v => pull_choices(a, l, r.repo, SIDE, mut v) }
+        }
+        return
+    }
+    v.col("main", ui.Box { w: .Fixed(a.main_w()), gap: 8.0 }) { mut v => pull_writing(a, l, r, mut v) }
+    v.col("side", ui.Box { w: .Fixed(a.main_w()) }) { mut v => pull_choices(a, l, r.repo, a.main_w(), mut v) }
+}
+
+priv fn pull_writing(a: App, l: Look, r: Range, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let f = a.pull
+    v.row("title-name", ui.Box { gap: 4.0 }) { mut v =>
+        say(mut v, "Title", bold(14.0), l.fg)
+        say(mut v, "*", bold(14.0), l.danger)
+    }
+    edit_field(mut v, l, "Title", "Title", a.pull_title(), .PullTitle, !f.sending)
+    v.spacer("s", .Fixed(1.0), .Fixed(4.0))
+    say(mut v, "Description", bold(14.0), l.fg)
+    write_box(a, l, .NewPull, mut v)
+    if !f.error.is_empty() { banner(mut v, l, if f.upload_error.is_empty() { "Couldn’t create the pull request" } else { f.upload_error }, f.error) }
+    if r.head.contains(":") {
+        v.row("modify", ui.Box { h: .Fixed(28.0), gap: 4.0, align: .Center }) { mut v =>
+            let name = "Allow edits by maintainers"
+            checkbox(mut v, l, "box", if f.can_modify { 1 } else { 0 }, name, .Pull { act: .CanModify })
+            say(mut v, name, regular(14.0), l.fg)
+        }
+    }
+    v.row("end", ui.Box { gap: 12.0, justify: .End, align: .Center, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        if f.text.is_uploading() { line(mut v, "uploads", f.text.upload_note(), regular(12.0), l.muted, .Hug) }
+        pull_button(a, l, mut v)
+    }
+    if a.store.repo(r.repo) is .Some(info) && !info.contributing.is_empty() {
+        v.row("rules", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            icon(mut v, .Info, 16.0, l.muted)
+            link(mut v, "guide", "Contributing guidelines", regular(12.0), l.accent, l.accent, .Hug, .Web { url: info.contributing.clone() })
+        }
+    }
+}
+
+priv fn pull_kind_words(is_draft: bool) -> (str, str) {
+    if is_draft { ("Create draft pull request", "Can’t be merged until it is marked ready for review") } else { ("Create pull request", "Open a pull request that is ready for review") }
+}
+
+/// The button, and the arrow that chooses what it creates.
+priv fn pull_button(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let f = a.pull
+    let label = if f.sending { "Creating…" } else { pull_kind_words(f.is_draft).0 }
+    let on = a.can_create_pull()
+    let label_w = std.f32.ceil(wide(mut v, label, medium(14.0))) + 26.0
+    let hover = if l.dark { rgb(0x29903B) } else { rgb(0x1C8139) }
+    let white = rgb(0xFFFFFF)
+    let half = ui.Style { bg: .Some(l.success_fill), hover_bg: .Some(if on { hover } else { l.success_fill }), opacity: if on { 1.0 } else { 0.5 } }
+    // Of a width of its own, so that the list hangs from its right edge and moves nothing.
+    v.col("create", ui.Box { w: .Fixed(label_w + 33.0), h: .Fixed(32.0), align: .End }) { mut v =>
+        let st = v.style(ui.Style { radius: 6.0, clip_children: true })
+        v.row("both", ui.Box { h: .Fixed(32.0), gap: 1.0, style: st }) { mut v =>
+            v.row("go", ui.Box { w: .Fixed(label_w), h: .Fixed(32.0), align: .Center, justify: .Center, style: v.style(half) }) { mut v => line(mut v, "label", label, medium(14.0), white, .Hug) }
+            if on { on_act(mut v, .Pull { act: .Create }) }
+            v.row("how", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(if f.sending { l.success_fill } else { hover }), opacity: if f.sending { 0.5 } else { 1.0 }, ..half }) }) { mut v => icon(mut v, .TriangleDown, 16.0, white) }
+            if !f.sending {
+                on_act(mut v, .Pop { menu: .PullKind })
+                v.describe_click_label("Choose what to create")
+            }
+        }
+        if a.menu != .PullKind || !a.menu_visible() { return }
+        let menu_st = menu_style(mut v, l)
+        v.col("kinds", ui.Box { w: .Fixed(300.0), pad: ui.Insets.all(8.0), style: menu_st }) { mut v =>
+            for is_draft in [false, true] {
+                let (name, about) = pull_kind_words(is_draft)
+                let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+                v.row(if is_draft { "draft" } else { "ready" }, ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.all(8.0), style: item }) { mut v =>
+                    v.col("tick", ui.Box { w: .Fixed(16.0), h: .Fixed(20.0) }) { mut v => if is_draft == f.is_draft { icon(mut v, .Check, 16.0, l.fg) } }
+                    v.col("t", ui.Box { gap: 2.0 }) { mut v =>
+                        line(mut v, "n", name, medium(14.0), l.fg, .Fill)
+                        prose(mut v, "a", about, regular(12.0), l.muted)
+                    }
+                }
+                on_act(mut v, .Pull { act: .Kind { is_draft } })
+                v.describe_label(name)
+                v.describe_radio(is_draft == f.is_draft)
+            }
+        }
+    }
+}
+
+/// Who and what it is for, for those who may say so.
+priv fn pull_choices(a: App, l: Look, repo: patch.RepoId, w: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let .Some(meta) = a.store.issue_meta(repo) else {
+        if a.store.error(.IssueMeta { repo: repo.clone() }) is .Some(e) { prose(mut v, "failed", "Couldn't load reviewers and labels. ${e.message()}", regular(12.0), l.muted) }
+        return
+    }
+    if !meta.can_triage {
+        prose(mut v, "note", "Reviewers, assignees, labels and milestones are set by people with write access to this repository.", regular(12.0), l.muted)
+        return
+    }
+    let f = a.pull
+    let me: Option<patch.Actor> = if a.store.look(.Me) is .Some(.Me { me }) { .Some(me.clone()) } else { .None }
+    let own = if me is .Some(x) { x.login.clone() } else { "" }
+    pull_people(a, l, .Reviewers, meta, me, f.reviewers, own, mut v) { mut v => say(mut v, "No reviews", regular(12.0), l.muted) }
+    pull_people(a, l, .Assignees, meta, me, f.assignees, "", mut v) { mut v =>
+        v.row("none", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            if own.is_empty() || f.sending { say(mut v, "No one assigned", regular(12.0), l.muted); return }
+            say(mut v, "No one —", regular(12.0), l.muted)
+            link_face(mut v, "self", "assign yourself", regular(12.0), l.muted, l.accent, .Hug)
+            on_act(mut v, .Pull { act: .Item { menu: .Assignees, name: own.clone() } })
+        }
+    }
+    let low = std.text.ascii_lower_str(a.draft.find.trim())
+    pull_part(a, l, .Labels, "Find a label…", mut v, { mut v =>
+        let n: u64 = 0
+        for x in meta.labels {
+            if !std.text.ascii_lower_str("${x.name} ${x.about}").contains(low) { continue }
+            pick_row(mut v, l, n, f.labels.contains(x.name), .Pull { act: .Item { menu: .Labels, name: x.name.clone() } }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(rgb(x.color)), radius: 6.0 }) })
+                line(mut v, "n", x.name, medium(12.0), l.fg, .Fill)
+            }
+            n += 1
+        }
+        n
+    }) { mut v =>
+        let chosen = [x.clone() for x in meta.labels if f.labels.contains(x.name)]
+        if chosen.len() == 0 { say(mut v, "None yet", regular(12.0), l.muted) } else { chips(mut v, l, chosen, w) }
+    }
+    pull_part(a, l, .Milestone, "Find a milestone…", mut v, { mut v =>
+        let n: u64 = 0
+        for m in meta.milestones {
+            if !std.text.ascii_lower_str(m.title).contains(low) { continue }
+            pick_row(mut v, l, n, f.milestone is .Some(x) && x.number == m.number, .Pull { act: .Milestone { milestone: m.clone() } }) { mut v => line(mut v, "n", m.title, medium(12.0), l.fg, .Fill) }
+            n += 1
+        }
+        n
+    }) { mut v => if f.milestone is .Some(m) { line(mut v, "chosen", m.title, bold(12.0), l.fg, .Fill) } else { say(mut v, "No milestone", regular(12.0), l.muted) } }
+}
+
+/// A part whose name opens a list. `rows` draws the list and says how many it has, and `body` what is chosen.
+priv fn pull_part(a: App, l: Look, menu: Menu, hint: str, mut v: ui.View<Do>, rows: (mut ui.View<Do>) -> u64 from { rows }, body: (mut ui.View<Do>) -> () from { body }) needs { Pictures, Targets } {
+    let .Some(which) = menu.part() else { return }
+    let on = !a.pull.sending
+    // While a list is open, its whole part and the others' openers stay in reach.
+    let any = a.menu.part() is .Some(_) && a.menu_visible()
+    let is_open = any && a.menu == menu
+    picker(mut v, l, which.label(), menu != .Reviewers, menu, on, is_open, any, .TriangleDown, 14.0) { mut v =>
+        if is_open { pick_list(a, l, hint, mut v) { mut v => rows(mut v) } }
+        body(mut v)
+    }
+}
+
+/// People to choose from, without `but`, and those who are chosen.
+priv fn pull_people(a: App, l: Look, menu: Menu, meta: patch.IssueMeta, me: Option<patch.Actor>, chosen: Vec<str>, but: str, mut v: ui.View<Do>, none: (mut ui.View<Do>) -> () from { none }) needs { Pictures, Targets } {
+    let low = std.text.ascii_lower_str(a.draft.find.trim())
+    pull_part(a, l, menu, "Find someone…", mut v, { mut v =>
+        let n: u64 = 0
+        for x in meta.assignees {
+            if x.login == but || !std.text.ascii_lower_str("${x.login} ${x.name}").contains(low) { continue }
+            pick_row(mut v, l, n, chosen.contains(x.login), .Pull { act: .Item { menu, name: x.login.clone() } }) { mut v =>
+                avatar(mut v, l, "p", x, 20.0)
+                line(mut v, "n", x.login, medium(12.0), l.fg, .Fill)
+            }
+            n += 1
+        }
+        n
+    }) { mut v =>
+        for login in chosen {
+            v.row(login, ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+                avatar(mut v, l, "p", known(meta, me, login), 20.0)
+                line(mut v, "n", login, bold(12.0), l.fg, .Hug)
+                if a.pull.sending { return }
+                let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+                v.row("x", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, .X, 16.0, l.muted) }
+                on_act(mut v, .Pull { act: .Item { menu, name: login.clone() } })
+                v.describe_click_label("Remove $login")
+            }
+        }
+        if chosen.len() == 0 { none(mut v) }
+    }
+}
+
+// What differs.
+
+priv fn pull_changes(a: App, l: Look, r: Range, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let .Some(c) = a.store.comparison(r.repo, r.base, r.head) else { return }
+    let (added, removed) = c.lines()
+    let all_listed = c.commits.len() >= c.total
+    let files = c.files.len()
+    v.row("summary", ui.Box { h: .Fixed(40.0), style: frame(mut v, l) }) { mut v =>
+        pull_fact(mut v, l, "commits", .GitCommit, patch.commas(c.total), if c.total == 1 { "commit" } else { "commits" })
+        pull_fact(mut v, l, "files", .FileDiff, "${patch.commas(files)}${if c.is_files_cut() { "+" } else { "" }}", if files == 1 { "file changed" } else { "files changed" })
+        let n = c.contributors()
+        pull_fact(mut v, l, "people", .People, "$n${if all_listed { "" } else { "+" }}", if n == 1 && all_listed { "contributor" } else { "contributors" })
+    }
+    if !all_listed { prose(mut v, "commits-cut", "Showing the latest ${patch.commas(c.commits.len())} of ${patch.commas(c.total)} commits.", regular(12.0), l.muted) }
+    commit_list(a, l, a.pull_head(r).0, c.commits, mut v)
+    changed_bar(a, l, files, added, removed, mut v)
+    if c.is_files_cut() { prose(mut v, "files-cut", "Showing the first ${patch.commas(files)} changed files. GitHub lists no more of a comparison.", regular(12.0), l.muted) }
+    diffs(a, l, mut v)
+}
+
+priv fn pull_fact(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, n: str, words: str) needs { Pictures, Targets } {
+    v.row(key, ui.Box { h: .Fill, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+        icon(mut v, sign, 16.0, l.muted)
+        line(mut v, "n", n, bold(14.0), l.fg, .Hug)
+        line(mut v, "w", words, regular(14.0), l.muted, .Hug)
+    }
+}
+
+/// On a pull request that was just opened: what it is without.
+pub fn pull_notice(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let .Some(n) = a.pull_notice else { return }
+    if !(a.page is .Thread { repo, number, .. } && repo == n.at.repo && number == n.at.number) { return }
+    v.col("pull_notice", ui.Box { w: .Fixed(a.full()), pad: ui.Insets { left: 0.0, right: 0.0, top: 16.0, bottom: 0.0, specified: true } }) { mut v =>
+        banner(mut v, l, "The pull request was created, but not everything was set", std.text.join(n.troubles, "\n"), .Some(.Pull { act: .Hush }))
+    }
+}

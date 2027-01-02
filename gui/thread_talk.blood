@@ -21,6 +21,8 @@ pub struct Composer {
     pub number: u64 = 0
     pub text: Writing = Writing {}
     pub reason: patch.CloseReason = patch.CloseReason.Completed
+    /// The issue that it duplicates, which only that reason has.
+    pub duplicate: Option<patch.TicketRef> = .None
     pub sending: Sending = Sending.None
     /// What went wrong the last time, and why.
     pub error: str = ""
@@ -39,7 +41,7 @@ pub struct Edit {
     pub sending: bool = false
     pub error: str = ""
     /// Whether that is about a picture, and not about saving it.
-    pub is_upload_error: bool = false
+    pub upload_error: str = ""
     pub send_id: u64 = 0
 }
 
@@ -57,8 +59,14 @@ pub struct Toggle {
 /// An edit that is on its way, by the number of its errand and the comment it changes.
 pub struct Editing { pub errand: u64, pub id: str }
 
+/// A comment that is on its way to be hidden, or shown again, by the number of its errand.
+pub struct Hiding { pub errand: u64, pub id: str, pub hides: bool }
+
+/// A comment that is about to be pinned, or taken from there.
+pub struct Pinning { pub errand: u64, pub id: str, pub on: bool }
+
 /// A thread that is on its way to be closed or reopened, by the number of its errand.
-pub struct Turning { pub errand: u64, pub at: Place, pub turn: Turn }
+pub struct Turning { pub errand: u64, pub at: Place, pub turn: Turn, pub duplicate: Option<patch.TicketRef> = .None }
 
 /// Something that went wrong with one comment, shown in it.
 pub struct Trouble { pub id: str = "", pub title: str = "", pub why: str = "" }
@@ -71,37 +79,60 @@ pub enum ComposeState { Hidden, Archived, Locked, Open }
 @derive(Copy, Eq, Show)
 pub enum Spot { None, Opening, Event { i: u64 }, Inner { k: u64, i: u64 } }
 
-priv const PADS: [PadTarget; 3] = [PadTarget.NewIssue, .Reply, .Edit]
+pub fn App.pads(a: App) -> Vec<PadTarget> {
+    let all: Vec<PadTarget> = [.NewIssue, .NewPull, .Reply, .Edit, .Merge, .TalkReply, .LineNote, .Review, .DraftBody, .StatusBody]
+    for i in 0..a.draft.areas.len() { if a.draft.areas[i].seq != 0 { all.push(.Area { i }) } }
+    all
+}
 
 /// The names of a pad in the window, and of its text as it was laid out.
-pub fn PadTarget.label(t: PadTarget) -> str { match t { .NewIssue => "Description", .Reply => "Comment", .Edit => "Edit comment" } }
-pub fn PadTarget.paper(t: PadTarget) -> str { match t { .NewIssue => "preview", .Reply => "reply-preview", .Edit => "edit-preview" } }
+pub fn PadTarget.label(t: PadTarget) -> str { match t { .NewIssue | .NewPull => "Description", .Reply => "Comment", .Edit => "Edit comment", .Merge => "Commit message", .TalkReply => "Reply", .LineNote => "Line comment", .Review => "Review", .Area { .. } => "Answer", .DraftBody => "Draft description", .StatusBody => "Status update" } }
+/// What a screen reader calls it.
+pub fn App.pad_name(a: App, t: PadTarget) -> str { if t is .Area { i } && i < a.draft.parts.len() { a.draft.parts[i].label.clone() } else { t.label() } }
+pub fn PadTarget.paper(t: PadTarget) -> str { match t { .NewIssue => "preview", .NewPull => "pull-preview", .Reply => "reply-preview", .Edit => "edit-preview", .Merge => "merge-preview", .TalkReply => "talk-preview", .LineNote => "line-preview", .Review => "review-preview", .DraftBody => "draft-preview", .StatusBody => "status-preview", .Area { i } => "answer$i-preview" } }
+
+/// Whether what is written there is code, in which nothing is Markdown: no name, number or sign means anything.
+pub fn App.is_code_pad(a: App, t: PadTarget) -> bool { t is .Area { i } && i < a.draft.parts.len() && !a.draft.parts[i].render.is_empty() }
 
 /// What a pad writes to.
 pub fn App.writing(a: App, target: PadTarget) -> view Writing {
-    match target { .NewIssue => a.draft.text, .Reply => a.compose.text, .Edit => a.edit.text }
+    match target { .NewIssue => a.draft.text, .NewPull => a.pull.text, .Reply => a.compose.text, .Edit => a.edit.text, .Merge => a.form.text, .TalkReply | .LineNote | .Review => a.note(target).text, .DraftBody => a.projects.item.body, .StatusBody => a.projects.status.body, .Area { i } => if i < a.draft.areas.len() { a.draft.areas[i] } else { a.draft.no_area } }
 }
 
 /// The size of a pad.
 pub fn App.sheet(a: App, target: PadTarget = .NewIssue) -> Sheet {
     match target {
-        .NewIssue => Sheet.of(a.main_w() - 2.0, a.adv)
+        .NewIssue | .NewPull => Sheet.of(a.main_w() - 2.0, a.adv)
+        .Area { .. } => Sheet.of(a.main_w() - 2.0, a.adv, PAD_SHORT_H)
         .Reply => Sheet.of(a.reply_w() - 2.0, a.adv, PAD_SHORT_H)
-        .Edit => {
+        .Edit | .TalkReply | .LineNote => {
             let w = if a.page is .Thread { tab: .Files, .. } { std.num.max(80.0, a.inline_w() - 34.0) } else { a.comment_w() }
             Sheet.of(w - 2.0, a.adv, PAD_SHORT_H)
         }
+        .Merge => Sheet.of(a.merge_w() - 2.0, a.adv, PAD_SHORT_H)
+        .Review => Sheet.of(a.review_w() - 34.0, a.adv, PAD_SHORT_H)
+        .DraftBody | .StatusBody => Sheet.of(a.drawer_in() - 2.0, a.adv, PAD_SHORT_H)
     }
 }
 
 /// After the window changed, every pad wraps and scrolls anew.
 pub fn App.settle_pads(mut a: App) {
-    let (issue, reply, edit) = (a.sheet(.NewIssue), a.sheet(.Reply), a.sheet(.Edit))
+    let (issue, reply, edit, merge) = (a.sheet(.NewIssue), a.sheet(.Reply), a.sheet(.Edit), a.sheet(.Merge))
     // The caret of the one that is written in stays in sight.
     let on = a.focused_pad()
+    for target in [PadTarget.TalkReply, .LineNote, .Review, .DraftBody, .StatusBody] {
+        let g = a.sheet(target)
+        let w = a.swap_writing(target, Writing {})
+        w.body.settle(g, on == .Some(target))
+        let _ = a.swap_writing(target, move w)
+    }
     a.draft.text.body.settle(issue, on == .Some(.NewIssue))
+    let area = a.sheet(.Area { i: 0 })
+    for i in 0..a.draft.areas.len() { if a.draft.areas[i].seq != 0 { a.draft.areas[i].body.settle(area, on == .Some(.Area { i })) } }
+    a.pull.text.body.settle(issue, on == .Some(.NewPull))
     a.compose.text.body.settle(reply, on == .Some(.Reply))
     a.edit.text.body.settle(edit, on == .Some(.Edit))
+    a.form.text.body.settle(merge, on == .Some(.Merge))
 }
 
 /// Where a pad is in the window.
@@ -115,7 +146,15 @@ pub fn App.write_id(a: App, target: PadTarget) -> ui.Id {
     let main_ = a.thread_id().child("cols").child("main")
     let at = match target {
         .NewIssue => return a.in_form("write")
+        .Area { i } => return a.in_form("part$i").child("write")
+        .NewPull => a.pull_form_id()
         .Reply => main_.child("compose").child("box")
+        .Merge => a.merge_form_id()
+        .TalkReply => return a.reply_id()
+        .LineNote => return a.line_note_id()
+        .Review => a.review_panel_id()
+        .DraftBody => return a.drawer_id().child("edit").child("write")
+        .StatusBody => return a.drawer_id().child("status").child("edit").child("write")
         .Edit => match a.spot(a.edit.id) {
             .None => return ui.Id.none()
             .Opening => main_.child("row-c0").child("box").child("body").child("edit")
@@ -125,7 +164,7 @@ pub fn App.write_id(a: App, target: PadTarget) -> ui.Id {
                     let diffs_ = a.thread_id().child("cols").child("diffs")
                     if a.store.look(.ReviewThreads { repo: repo.clone(), number }) is .Some(.ReviewThreads { threads, .. }) && k < threads.len() {
                         let rt = threads[k]
-                        if a.is_thread_attached(rt) && a.talk_open(k, rt) {
+                        if a.talk_place(k, rt) == .Inline {
                             diffs_.child("long").child(rt.path).child("talk$k").child("w").child("talk").child("b$i").child("edit")
                         } else {
                             diffs_.child("talks-panel").child("item$k").child("body").child("card").child("b$i").child("edit")
@@ -140,27 +179,33 @@ pub fn App.write_id(a: App, target: PadTarget) -> ui.Id {
     at.child("write")
 }
 
-priv fn App.thread_id(a: App) -> ui.Id { ui.key("root").child("page${a.visit}").child("in").child("thread") }
+pub fn App.thread_id(a: App) -> ui.Id { ui.key("root").child("page${a.visit}").child("in").child("thread") }
 
 /// Whether a pad is on this page to write in.
 pub fn App.is_pad_drawn(a: App, target: PadTarget) -> bool {
     if a.writing(target).preview { return false }
     match target {
-        .NewIssue => a.page is .NewIssue { repo } && a.is_form_drawn(repo)
+        .NewIssue => a.page is .NewIssue { repo, .. } && a.is_form_drawn(repo) && a.draft.parts.len() == 0
+        .Area { i } => a.page is .NewIssue { repo, .. } && a.is_form_drawn(repo) && a.writing(target).seq != 0 && i < a.draft.parts.len()
+        .NewPull => a.is_pull_drawn()
         .Reply => a.here() is .Some(at) && a.compose_state(at.repo, at.number) == .Open
         .Edit => a.spot(a.edit.id) != .None
+        .Merge => a.is_writing_commit()
+        .TalkReply | .LineNote | .Review => a.is_note_open(target)
+        .DraftBody => a.has_menu(.Item) && a.can_edit_project() && a.open_item() is .Some(x) && x.kind == .Draft
+        .StatusBody => a.has_menu(.Details) && a.is_writing_status()
     }
 }
 
 /// The pad on this page that has the keyboard.
 pub fn App.focused_pad(a: App) -> Option<PadTarget> {
-    for target in PADS { if a.writing(target).body.focused && a.is_pad_drawn(target) { return .Some(target) } }
+    for target in a.pads() { if a.writing(target).body.focused && a.is_pad_drawn(target) { return .Some(target) } }
     .None
 }
 
 /// Whether what is written in a pad is on its way, and stays as it is.
 pub fn App.is_locked(a: App, target: PadTarget) -> bool {
-    match target { .NewIssue => a.draft.sending, .Reply => a.compose.sending != .None, .Edit => a.edit.sending }
+    match target { .NewIssue | .Area { .. } => false, .NewPull => a.pull.sending, .Reply => a.compose.sending != .None, .Edit => a.edit.sending, .Merge => a.form.repo is .Some(repo) && a.changing(repo, a.form.number, .Merge) is .Some(_), .TalkReply | .LineNote | .Review => a.note(target).out != 0, .DraftBody => a.is_draft_out(), .StatusBody => a.is_sending({ w => w is .PostStatus { .. } }) }
 }
 
 /// Takes the keyboard from a pad.
@@ -177,7 +222,7 @@ priv fn App.let_go(mut a: App, target: PadTarget) {
 
 /// A pad that went away, or that the shortcuts are in front of, doesn't have the keyboard.
 pub fn App.drop_hidden_focus(mut a: App) {
-    for target in PADS { if a.writing(target).body.focused && (a.menu == .Shortcuts || !a.is_pad_drawn(target)) { a.let_go(target) } }
+    for target in a.pads() { if a.writing(target).body.focused && (a.menu == .Shortcuts || !a.is_pad_drawn(target)) { a.let_go(target) } }
 }
 
 /// An editor that wasn't there before.
@@ -205,18 +250,20 @@ pub fn App.paste(mut a: App, target: PadTarget, seq: u64, move text: str) -> boo
 }
 
 pub fn App.write(mut a: App, target: PadTarget, move stroke: Stroke) {
-    if target == .Edit && a.edit.id.is_empty() { return }
+    if target == .Edit && a.edit.id.is_empty() || target is .TalkReply | .LineNote | .Review && a.note(target).key.is_empty() { return }
     if stroke is .Press { .. } | .Focus { on: true } { a.unselect() }
     // Only one has the keyboard. The window doesn't always say that a press gave it.
     if stroke is .Press { .. } && !a.writing(target).body.focused { a.write(target, .Focus { on: true }) }
-    if stroke is .Focus { on: true } { for other in PADS { if other != target { a.let_go(other) } } }
+    if stroke is .Focus { on: true } { for other in a.pads() { if other != target { a.let_go(other) } } }
     let g = a.sheet(target)
     let locked = a.is_locked(target)
-    let was = mention_at(a.writing(target).body, locked)
+    let is_code = a.is_code_pad(target)
+    if is_code && stroke is .Format { .. } { return }
+    let was = mention_at(a.writing(target).body, locked || is_code)
     let asked = a.mention_kind()
     let typed = stroke is .Insert { text } | .Fill { text, .. } && (text.ends_with("@") || text.ends_with("#"))
     // A closed list stays closed when its `@` or `#` moves.
-    if stroke is .Fill { key, text } && a.mention.dismissed_at is .Some(x) && x.0 == target {
+    if stroke is .Fill { key, text, .. } && a.mention.dismissed_at is .Some(x) && x.0 == target {
         a.mention.dismissed_at = .Some((target, a.writing(target).body.moved_by_fill(key, pad_clean(text), x.1)))
     }
     let changed = stroke.changes()
@@ -225,9 +272,20 @@ pub fn App.write(mut a: App, target: PadTarget, move stroke: Stroke) {
     if turned { a.forget_mention(target); a.pad_room = .None }
     let ask = match target {
         .NewIssue => a.draft.text.body.take(move stroke, g, locked)
+        .NewPull => a.pull.text.body.take(move stroke, g, locked)
         .Reply => a.compose.text.body.take(move stroke, g, locked)
         .Edit => a.edit.text.body.take(move stroke, g, locked)
+        .Merge => a.form.text.body.take(move stroke, g, locked)
+        .TalkReply => a.notes.reply.text.body.take(move stroke, g, locked)
+        .LineNote => a.notes.line.text.body.take(move stroke, g, locked)
+        .Review => a.notes.review.text.body.take(move stroke, g, locked)
+        .DraftBody => a.projects.item.body.body.take(move stroke, g, locked)
+        .StatusBody => a.projects.status.body.body.take(move stroke, g, locked)
+        .Area { i } => if i < a.draft.areas.len() { a.draft.areas[i].body.take(move stroke, g, locked) } else { PadAsk.None }
     }
+    if changed && target == .DraftBody { a.leave_convert() }
+    // The diff makes room for what is written in it.
+    if changed && target is .Edit | .TalkReply | .LineNote { a.mark_layout_dirty() }
     // Nobody names anything by opening a comment that ends in a name or number.
     if turned && target == .Edit && a.edit.text.body.focused && a.edit.text.body.text == a.edit.was { a.hush_mention(.Edit) }
     a.follow_mention(target, was, typed, changed)
@@ -243,17 +301,28 @@ pub fn App.write(mut a: App, target: PadTarget, move stroke: Stroke) {
 pub fn App.swap_writing(mut a: App, target: PadTarget, move w: Writing) -> Writing {
     match target {
         .NewIssue => std.mem.replace(mut a.draft.text, move w)
+        .NewPull => std.mem.replace(mut a.pull.text, move w)
         .Reply => std.mem.replace(mut a.compose.text, move w)
         .Edit => std.mem.replace(mut a.edit.text, move w)
+        .Merge => std.mem.replace(mut a.form.text, move w)
+        .TalkReply => std.mem.replace(mut a.notes.reply.text, move w)
+        .LineNote => std.mem.replace(mut a.notes.line.text, move w)
+        .Review => std.mem.replace(mut a.notes.review.text, move w)
+        .DraftBody => std.mem.replace(mut a.projects.item.body, move w)
+        .StatusBody => std.mem.replace(mut a.projects.status.body, move w)
+        .Area { i } => if i < a.draft.areas.len() { std.mem.replace(mut a.draft.areas[i], move w) } else { move w }
     }
 }
 
 /// Turns a text over. It is drawn here at once. GitHub draws it again only when something in it needs
 /// that, as a mention does, and only once.
 pub fn App.preview(mut a: App, target: PadTarget, on: bool) {
-    if target == .Edit && a.edit.id.is_empty() { return }
+    if target == .Edit && a.edit.id.is_empty() || target is .TalkReply | .LineNote | .Review && a.note(target).key.is_empty() { return }
     if on { a.let_go(target) }
-    let repo = a.writing_repo(target)
+    if target is .Edit | .TalkReply | .LineNote { a.mark_layout_dirty() }
+    if target is .TalkReply | .LineNote | .Review { a.notes.shown = if on { .Some(target) } else { .None } }
+    // A project is in no repository, and nothing that is written there needs one to be drawn.
+    let repo: Option<patch.RepoId> = if target is .DraftBody | .StatusBody { .Some(patch.RepoId { owner: "", name: "" }) } else { a.writing_repo(target) }
     let w = a.swap_writing(target, Writing {})
     w.preview = on
     if !on {
@@ -267,7 +336,7 @@ pub fn App.preview(mut a: App, target: PadTarget, on: bool) {
             let _ = a.laid.remove(target.paper())
         }
         if !w.drawn_refined && w.draw_id == 0 {
-            if patch.needs_github_markdown(w.body.text) { w.draw_id = a.run(.Draw { target, repo: r.clone(), text: w.body.text.clone() }) } else { w.drawn_refined = true }
+            if !(target is .DraftBody | .StatusBody) && patch.needs_github_markdown(w.body.text) { w.draw_id = a.run(.Draw { target, repo: r.clone(), text: w.body.text.clone() }) } else { w.drawn_refined = true }
         }
     }
     let _ = a.swap_writing(target, move w)
@@ -309,6 +378,9 @@ pub fn App.start_thread(mut a: App) {
     let .Thread { repo, number, .. } = a.page else { return }
     let repo = repo.clone()
     let number = number
+    a.start_form(repo, number)
+    a.start_notes(repo, number)
+    a.unfold_changed()
     if a.compose.repo is .Some(r) && r == repo && a.compose.number == number { return }
     let text = a.new_writing()
     a.compose = Composer { repo: .Some(repo), number, text }
@@ -321,13 +393,13 @@ priv fn App.here(a: App) -> Option<Place> {
 }
 
 /// The thread shown on either Conversation or Files changed (where inline review comments live).
-priv fn App.thread_place(a: App) -> Option<Place> {
+pub fn App.thread_place(a: App) -> Option<Place> {
     if a.page is .Thread { repo, number, tab, .. } && (tab is .Talk | .Files) && !a.is_signed_out() {
         .Some(Place { repo: repo.clone(), number })
     } else { .None }
 }
 
-priv fn App.is_at(a: App, at: Place) -> bool { a.page is .Thread { repo, number, .. } && repo == at.repo && number == at.number }
+pub fn App.is_at(a: App, at: Place) -> bool { a.page is .Thread { repo, number, .. } && repo == at.repo && number == at.number }
 
 pub fn App.compose_state(a: App, repo: patch.RepoId, number: u64) -> ComposeState {
     let .Some(t) = a.store.thread(repo, number) else { return .Hidden }
@@ -378,17 +450,14 @@ pub fn App.each_drawn(a: App, f: (Spot, patch.Comment) -> () from { f }) {
 priv fn App.each_placed_typed(a: App, f: (Spot, patch.CommentTarget, patch.Comment) -> () from { f }) {
     let .Some(at) = a.thread_place() else { return }
     let .Some(t) = a.store.thread(at.repo, at.number) else { return }
-    if a.page is .Thread { tab: .Files, .. } {
+    if a.page is .Thread { tab: .Files, commit, .. } {
+        // Where the lines of one commit are in the whole change isn't known, so nothing hangs from them.
+        if !commit.is_empty() { return }
         let .Some(answer) = a.store.look(.ReviewThreads { repo: at.repo.clone(), number: at.number }) else { return }
         let .ReviewThreads { threads, .. } = answer else { return }
-        let panel_open = a.open.contains("files-talks/${at.repo.slug()}/${at.number}")
         for k in 0..threads.len() {
             let rt = threads[k]
-            let attached = a.is_thread_attached(rt)
-            let inline_open = attached && a.talk_open(k, rt)
-            let default_open = !rt.is_resolved && !attached
-            let item_open = panel_open && (a.open.contains("files-talk-item/$k") != default_open)
-            if !inline_open && !item_open { continue }
+            if a.talk_place(k, rt) == .None { continue }
             for i in 0..rt.comments.len() { f(.Inner { k, i }, .ReviewComment, rt.comments[i]) }
         }
         return
@@ -449,14 +518,39 @@ pub fn App.comment_permalink(a: App, target: patch.CommentTarget, database_id: u
 }
 
 /// What the menu of a comment has in it: to quote, to edit and to delete.
-pub fn comment_actions(c: patch.Comment, target: patch.CommentTarget, quotes: bool) -> (bool, bool, bool) {
-    (quotes && !c.raw.is_empty(), c.can_edit && !c.id.is_empty(), c.can_delete && !c.id.is_empty() && target is .IssueComment | .ReviewComment)
+pub fn comment_actions(c: patch.Comment, target: patch.CommentTarget, quotes: bool, tucked: bool = false) -> (bool, bool, bool) {
+    (quotes && !c.raw.is_empty(), !tucked && c.can_edit && !c.id.is_empty(), !tucked && c.can_delete && !c.id.is_empty() && target is .IssueComment | .ReviewComment)
+}
+
+/// Whether the person may hide a comment from everyone, and show it again once it is hidden.
+pub fn can_hide(c: patch.Comment) -> bool { !c.id.is_empty() && !c.is_minimized && c.can_minimize }
+pub fn can_unhide(c: patch.Comment) -> bool { !c.id.is_empty() && c.is_minimized && c.can_unminimize }
+
+/// What is on its way for a comment: whether it is to be hidden.
+pub fn App.is_hiding(a: App, id: str) -> Option<bool> {
+    for h in a.hiding { if h.id == id { return .Some(h.hides) } }
+    .None
+}
+
+/// Whether the person may pin a comment to its issue, and take it from there. GitHub says that one may be unpinned also when
+/// it isn't pinned. On a pull request nothing can be pinned.
+pub fn App.can_pin_comment(a: App, c: patch.Comment, target: patch.CommentTarget) -> bool { a.is_pinnable(c, target) && !c.is_pinned && c.can_pin }
+pub fn App.can_unpin_comment(a: App, c: patch.Comment, target: patch.CommentTarget) -> bool { a.is_pinnable(c, target) && c.is_pinned && c.can_unpin }
+
+priv fn App.is_pinnable(a: App, c: patch.Comment, target: patch.CommentTarget) -> bool {
+    target == .IssueComment && !c.id.is_empty() && a.open_thread() is .Some(at) && a.store.thread(at.repo, at.number) is .Some(t) && t.pull is .None
+}
+
+/// What is on its way for a comment: whether it is to be pinned.
+pub fn App.is_pinning(a: App, id: str) -> Option<bool> {
+    for p in a.pinning { if p.id == id { return .Some(p.on) } }
+    .None
 }
 
 /// Whether a comment's `...` menu has at least one read or write action available.
 pub fn App.has_comment_menu(a: App, c: patch.Comment, target: patch.CommentTarget, quotes: bool, tucked: bool = false) -> bool {
-    let (quote, edit, delete) = if tucked { (false, false, false) } else { comment_actions(c, target, quotes) }
-    !a.comment_permalink(target, c.database_id).is_empty() || !c.raw.is_empty() || quote || edit || delete
+    let (quote, edit, delete) = comment_actions(c, target, quotes, tucked)
+    !a.comment_permalink(target, c.database_id).is_empty() || !c.raw.is_empty() || quote || edit || delete || can_hide(c) || can_unhide(c) || a.can_pin_comment(c, target) || a.can_unpin_comment(c, target)
 }
 
 pub fn can_react(c: patch.Comment) -> bool { c.can_react && !c.id.is_empty() }
@@ -470,13 +564,17 @@ pub fn App.thread_menu_visible(a: App) -> bool {
     if !(tab is .Talk | .Files) { return false }
     let .Some(t) = a.store.thread(repo, number) else { return false }
     let quotes = a.compose_state(repo, number) == .Open
-    if a.menu == .CloseReason { return tab == .Talk && quotes && a.compose.sending == .None && turn_of(t) == .CloseIssue && a.turning(repo, number) == .None }
+    if a.menu is .CloseReason | .Duplicate { return tab == .Talk && quotes && a.compose.sending == .None && turn_of(t) == .CloseIssue && a.turning(repo, number) == .None }
     let menu = a.menu
     let shows = false
     a.each_placed_typed { s, target, c =>
         if mark_of(c, s.key()) == a.menu_on {
             let tucked = a.is_tucked(c, s.key())
-            shows = if menu == .React { !tucked && can_react(c) } else { a.has_comment_menu(c, target, quotes, tucked) && !a.deleting.contains(c.id) }
+            shows = match menu {
+                .React => !tucked && can_react(c)
+                .Hide => can_hide(c) && !a.deleting.contains(c.id) && a.is_hiding(c.id) is .None && a.is_pinning(c.id) is .None
+                _ => a.has_comment_menu(c, target, quotes, tucked) && !a.deleting.contains(c.id) && a.is_hiding(c.id) is .None && a.is_pinning(c.id) is .None
+            }
         }
     }
     shows
@@ -509,10 +607,13 @@ pub fn App.turn_thread(mut a: App) {
     let turn: Turn = if a.store.thread(at.repo, at.number) is .Some(t) { turn_of(t) } else { .None }
     // Without its picture the comment isn't ready, and the thread would close without it.
     if subject.is_empty() || a.compose.text.is_waiting() || turn == .None || a.turning(at.repo, at.number) != .None { return }
+    let duplicate: Option<patch.TicketRef> = if turn == .CloseIssue && a.compose.reason == .Duplicate { a.compose.duplicate.clone() } else { .None }
+    if turn == .CloseIssue && a.compose.reason == .Duplicate && duplicate is .None { return }
+    let n: u64 = if duplicate is .Some(x) { x.number } else { 0 }
     let body = if a.compose.is_ready() { a.compose.text.body.text.clone() } else { "" }
     a.start_sending(.Turn)
-    let id = a.run(.Turn { at: Place { repo: at.repo.clone(), number: at.number }, subject, turn, reason: a.compose.reason, body })
-    a.turns.push(Turning { errand: id, at, turn })
+    let id = a.run(.Turn { at: Place { repo: at.repo.clone(), number: at.number }, subject, turn, reason: a.compose.reason, body, duplicate: n })
+    a.turns.push(Turning { errand: id, at, turn, duplicate: move duplicate })
     a.compose.send_id = id
 }
 
@@ -520,13 +621,22 @@ priv fn App.start_sending(mut a: App, what: Sending) {
     a.compose.sending = what
     a.compose.error = ""
     a.compose.why = ""
-    a.menu = .None
+    a.set_menu(.None)
     // It is locked now, and needs nothing to mention.
     a.ask()
 }
 
-/// Adds what was written, and only if that worked closes or reopens the thread.
-pub fn run_turn(at: Place, subject: str, turn: Turn, reason: patch.CloseReason, body: str) -> Outcome needs { patch.GitHub } {
+/// Adds what was written, and only if that worked closes or reopens the thread. Before that it finds the issue that this
+/// one duplicates, so that nothing is done when there is none.
+pub fn run_turn(at: Place, subject: str, turn: Turn, reason: patch.CloseReason, body: str, duplicate: u64 = 0) -> Outcome needs { patch.GitHub } {
+    let other = ""
+    if turn == .CloseIssue && reason == .Duplicate {
+        let found: Result<str, patch.ApiError> = try patch.find_issue_id(at.repo, duplicate, subject)
+        match move found {
+            .Ok(id) => other = id
+            .Err(e) => return .Turned { at: at.clone(), turn, posted: .None, comment_failed: false, result: .Err(e) }
+        }
+    }
     let posted: Option<patch.Comment> = .None
     if !body.is_empty() {
         let added: Result<patch.Comment, patch.ApiError> = try patch.add_comment(subject, body)
@@ -536,7 +646,7 @@ pub fn run_turn(at: Place, subject: str, turn: Turn, reason: patch.CloseReason, 
         }
     }
     let result: Result<patch.ThreadStateUpdate, patch.ApiError> = match turn {
-        .CloseIssue => try patch.close_issue(subject, reason)
+        .CloseIssue => try patch.close_issue(subject, reason, other)
         .ReopenIssue => try patch.reopen_issue(subject)
         .ClosePull => try patch.close_pull(subject)
         .ReopenPull => try patch.reopen_pull(subject)
@@ -550,7 +660,7 @@ pub fn App.quote(mut a: App, raw: str) {
     a.menu = .None
     let quote = patch.quote_markdown(raw)
     if a.page is .Thread { repo, number, tab: .Files, .. } {
-        a.go(.Thread { repo: repo.clone(), number, tab: .Talk })
+        a.go(.Thread { repo: repo.clone(), number, tab: .Talk, hint: patch.A_PULL })
     }
     let .Some(at) = a.here() else { return }
     if quote.is_empty() || a.subject(at).is_empty() { return }
@@ -560,6 +670,25 @@ pub fn App.quote(mut a: App, raw: str) {
     a.write(.Reply, .Insert { text })
     a.focus = .Pad { target: .Reply }
     a.chores.push(.Reveal { id: a.thread_id().child("cols").child("main").child("compose") })
+}
+
+/// Whether a new issue can be started from a comment here.
+pub fn App.can_refer(a: App, c: patch.Comment) -> bool {
+    a.page is .Thread { repo, .. } && !c.raw.trim().is_empty() && a.store.repo(repo) is .Some(info) && info.has_issues && !info.is_archived
+}
+
+/// Starts a new issue from a comment, which it names. What is already written there stays.
+pub fn App.refer(mut a: App, c: patch.CommentRef) {
+    a.set_menu(.None)
+    let .Thread { repo, .. } = a.page else { return }
+    let repo = repo.clone()
+    a.open_draft(repo)
+    let (title, body) = patch.refer_to(c)
+    if a.draft.title.trim().is_empty() { a.draft.title = title }
+    a.draft.text.preview = false
+    // Before the page arrives, which would fill in a draft that has nothing in it.
+    a.write_under(.NewIssue, body)
+    a.go(a.draft_page(repo))
 }
 
 /// Opens a comment for editing, in place of another one that was. One that is open stays as it is.
@@ -587,7 +716,7 @@ pub fn App.save_edit(mut a: App) {
     if a.edit.text.body.text == a.edit.was { a.edit = Edit {}; a.ask(); return }
     a.edit.sending = true
     a.edit.error = ""
-    a.edit.is_upload_error = false
+    a.edit.upload_error = ""
     let id = a.run(.Edit { at, target: a.edit.target, id: a.edit.id.clone(), body: a.edit.text.body.text.clone() })
     a.edit.send_id = id
     a.edits.push(Editing { errand: id, id: a.edit.id.clone() })
@@ -605,6 +734,130 @@ pub fn App.delete_comment(mut a: App, target: patch.CommentTarget, id: str) {
     if a.edit.id == id { a.edit = Edit {}; a.ask() }
     a.deleting.push(id.clone())
     let _ = a.run(.Delete { at, target, id: id.clone() })
+}
+
+/// Hides a comment from everyone for a reason, or shows it again without one.
+pub fn App.hide_comment(mut a: App, id: str, reason: Option<patch.HideReason>) {
+    a.menu = .None
+    let .Some(at) = a.thread_place() else { return }
+    if id.is_empty() || a.deleting.contains(id) || a.is_hiding(id) is .Some(_) { return }
+    let may = false
+    a.each_comment(at.repo, at.number) { c => if c.id == id { may = if reason is .Some(_) { can_hide(c) } else { can_unhide(c) } } }
+    if !may { return }
+    a.forget_trouble(id)
+    let errand = a.run(.Hide { at, id: id.clone(), reason })
+    a.hiding.push(Hiding { errand, id: id.clone(), hides: reason is .Some(_) })
+}
+
+/// Pins a comment to the top of its issue, in place of the one that is there, or takes it from there.
+pub fn App.pin_comment(mut a: App, id: str, on: bool) {
+    a.menu = .None
+    let .Some(at) = a.thread_place() else { return }
+    // Two at once could leave either pinned.
+    if id.is_empty() || a.pinning.len() > 0 || a.deleting.contains(id) || a.is_hiding(id) is .Some(_) { return }
+    let may = false
+    a.each_comment(at.repo, at.number) { c => if c.id == id { may = if on { a.can_pin_comment(c, .IssueComment) } else { a.can_unpin_comment(c, .IssueComment) } } }
+    if !may { return }
+    a.forget_trouble(id)
+    let errand = a.run(.PinComment { at, id: id.clone(), on })
+    a.pinning.push(Pinning { errand, id: id.clone(), on })
+}
+
+// Closing an issue as a duplicate of another one. Its relationships are picked from the same search.
+
+/// How many issues are listed to choose from.
+priv const MOST_DUPLICATES: u64 = 20
+
+/// Gives the keyboard to the field that looks for them.
+pub fn App.start_duplicate(mut a: App) {
+    a.dup = TicketSearch {}
+    if a.menu == .StatusDuplicate {
+        if a.change_menu_visible() { a.focus = .At { id: a.thread_id().child("top").child("state").child("status").child("duplicates").child("list").child("find").child("q").child("f") } }
+        return
+    }
+    if a.thread_menu_visible() { a.focus = .At { id: a.thread_id().child("cols").child("main").child("compose").child("box").child("end").child("above").child("duplicates").child("list").child("find").child("q").child("f") } }
+}
+
+/// What to search for. A number may be typed as `#123` too, the way it is written everywhere.
+priv fn duplicate_words(typed: str) -> str {
+    let s = typed.trim()
+    if s.starts_with("#") { s[1..s.len()].trim() } else { s }
+}
+
+/// The same for the list that is open. In one of relationships an issue can be named with its repository, which this one doesn't
+/// need.
+priv fn App.picker_words(a: App) -> str {
+    if a.menu is .Relate { .. } && patch.read_issue_name(a.draft.find) is .Some((repo, n)) { return if a.page.repo() is .Some(here) && here.is_same(repo) { "$n" } else { "${repo.slug()}#$n" } }
+    duplicate_words(a.draft.find)
+}
+
+/// The issue of another repository that is typed, if one is.
+pub fn App.sought_elsewhere(a: App) -> Option<(patch.RepoId, u64)> { if a.menu is .Relate { .. } { patch.read_issue_name(a.picker_words()) } else { .None } }
+
+/// The issues that are known here or were found, and match what is typed. Never this one, and no pull requests.
+pub fn App.duplicates(a: App, repo: patch.RepoId, number: u64) -> Vec<patch.TicketRef> { a.sought(repo, number, false) }
+
+/// The same, or only pull requests.
+pub fn App.sought(a: App, repo: patch.RepoId, number: u64, pulls: bool) -> Vec<patch.TicketRef> {
+    let all = [x.clone() for x in a.dup.found if x.repo.is_empty()]
+    for x in a.store.known_ticket_refs(repo) { all.push(x.clone()) }
+    let some = [x.clone() for x in all if x.is_pull == pulls && x.number != number]
+    patch.rank_ticket_refs(some, a.picker_words(), number, [], MOST_DUPLICATES)
+}
+
+/// Waits again before GitHub is asked, as something else is typed now. The same words are asked for again only after
+/// that failed.
+pub fn App.look_for_duplicate(mut a: App) {
+    let words = a.picker_words()
+    if words == a.dup.words && a.dup.error.is_empty() { return }
+    // Issues of different repositories have the same numbers, so what was found for one isn't shown for another.
+    let found: Vec<patch.TicketRef> = if a.sought_elsewhere() is .Some(_) { [] } else { [x.clone() for x in a.dup.found if x.repo.is_empty()] }
+    a.dup = TicketSearch { words, since_ms: a.now_ms, found }
+}
+
+/// When GitHub is to be asked for it. The duplicate of a new issue may well be older than all that is known here.
+pub fn App.duplicate_search_due(a: App) -> Option<u64> {
+    if !a.menu.picks_issue() || a.dup.words.is_empty() || a.dup.asked || !a.menu_visible() { return .None }
+    .Some(a.dup.since_ms + TICKET_SEARCH_AFTER_MS)
+}
+
+pub fn App.search_duplicate(mut a: App) -> bool {
+    let .Some(due) = a.duplicate_search_due() else { return false }
+    let .Some(repo) = a.page.repo() else { return false }
+    if a.now_ms < due { return false }
+    let query = a.dup.words.clone()
+    if a.sought_elsewhere() is .Some((there, n)) { repo = there; query = "$n" }
+    a.dup.asked = true
+    a.dup.id = a.run(.FindTicketRefs { repo, query, of: if a.menu == .LinkPull { .Pulls } else { .Issues } })
+    true
+}
+
+/// Takes what GitHub found. What it found for other words stays, as it may match these too.
+pub fn App.show_found_duplicates(mut a: App, repo: patch.RepoId, move result: Result<Vec<patch.TicketRef>, patch.ApiError>) {
+    a.dup.id = 0
+    let is_here = a.page.repo() is .Some(r) && r == repo
+    if !is_here && !(a.sought_elsewhere() is .Some((r, _)) && r == repo) { return }
+    match move result {
+        .Ok(items) => {
+            // Each says where it is only when that is elsewhere. A repository may have another name by now.
+            for x in mut items { if is_here { x.repo = "" } else if x.repo.is_empty() { x.repo = repo.slug() } }
+            for x in a.dup.found { items.push(x.clone()) }
+            a.dup.found = items
+        }
+        .Err(e) => a.dup.error = e.message()
+    }
+}
+
+/// Has the button below close the issue as a duplicate of this one.
+pub fn App.pick_duplicate(mut a: App, issue: patch.TicketRef) {
+    if a.menu == .StatusDuplicate { a.pick_status_duplicate(issue); return }
+    if a.menu != .Duplicate || !a.thread_menu_visible() { return }
+    a.compose.reason = .Duplicate
+    a.compose.duplicate = .Some(issue.clone())
+    a.compose.error = ""
+    a.compose.why = ""
+    a.set_menu(.None)
+    a.ask()
 }
 
 priv fn App.forget_trouble(mut a: App, id: str) { if a.trouble.id == id { a.trouble = Trouble {} } }
@@ -641,15 +894,24 @@ priv fn reaction_of(all: Vec<patch.Reaction>, kind: patch.ReactionKind) -> Optio
     .None
 }
 
+/// How many of those who reacted GitHub is asked to name.
+priv const MOST_NAMED: u64 = 10
+
+/// What `App.react_pointed` is while the pointer is over a reaction. `mark` is the comment's.
+pub fn reaction_mark(mark: str, r: patch.Reaction) -> str { "$mark ${r.emoji}" }
+
 /// The reactions to a comment as they will be once GitHub has answered for those on their way.
 pub fn App.shown_reactions(a: App, c: patch.Comment) -> Vec<patch.Reaction> {
     let out = c.reactions.clone()
     if c.id.is_empty() { return out }
+    let me = if a.store.look(.Me) is .Some(.Me { me }) { me.login.clone() } else { "" }
     for t in a.toggles {
         if t.subject != c.id { continue }
         let r = reaction_of(out, t.kind) ?? patch.Reaction { emoji: t.kind.emoji(), count: 0, kind: .Some(t.kind), viewer_reacted: false }
         if r.viewer_reacted == t.add { continue }
         r.viewer_reacted = t.add
+        r.who.retain { x => !is_same_login(x, me) }
+        if t.add && !me.is_empty() && r.who.len() < MOST_NAMED { r.who.push(me.clone()) }
         r.count = if t.add { r.count + 1 } else if r.count > 0 { r.count - 1 } else { 0 }
         out = with_reaction(out, t.kind, .Some(r))
     }
@@ -664,7 +926,7 @@ priv fn App.file_comment(mut a: App, at: Place, move c: patch.Comment) {
 }
 
 /// Has a thread asked for again, and laid out again if it is the one on this page.
-priv fn App.renew(mut a: App, at: Place, state_changed: bool) {
+pub fn App.renew(mut a: App, at: Place, state_changed: bool) {
     a.store.invalidate_thread(at.repo, at.number, state_changed)
     if a.is_at(at) { a.laid.clear() }
     a.ask()
@@ -672,7 +934,7 @@ priv fn App.renew(mut a: App, at: Place, state_changed: bool) {
 
 /// After something failed. GitHub may have done it all the same, so the thread is looked at again
 /// where it is on this page: elsewhere that would only throw away what is known of it.
-priv fn App.doubt(mut a: App, at: Place, state_changed: bool) {
+pub fn App.doubt(mut a: App, at: Place, state_changed: bool) {
     if a.is_at(at) { a.store.invalidate_thread(at.repo, at.number, state_changed); a.ask() }
 }
 
@@ -706,6 +968,8 @@ pub fn App.report_thread(mut a: App, id: u64, move outcome: Outcome) {
         .Turned { at, turn, posted, comment_failed, result } => {
             let is_mine = id == a.compose.send_id
             let is_posted = posted is .Some(_)
+            let duplicate: Option<patch.TicketRef> = .None
+            for t in a.turns { if t.errand == id { duplicate = t.duplicate.clone() } }
             a.turns.retain { t => t.errand != id }
             if is_mine { a.compose.sending = .None }
             if move posted is .Some(c) {
@@ -716,7 +980,10 @@ pub fn App.report_thread(mut a: App, id: u64, move outcome: Outcome) {
             match move result {
                 .Ok(upd) => {
                     let _ = a.store.apply_thread_state(at.repo, at.number, upd.state, upd.can_close, upd.can_reopen)
-                    if is_mine { a.compose.reason = .Completed }
+                    if duplicate is .Some(x) {
+                        let _ = a.store.change_thread(at.repo, at.number, true) { mut t => t.duplicate_of = .Some(patch.Linked { number: x.number, title: x.title.clone(), state: x.state, is_pull: false }) }
+                    }
+                    if is_mine { a.compose.reason = .Completed; a.compose.duplicate = .None }
                     a.renew(at, true)
                 }
                 .Err(e) => {
@@ -781,6 +1048,44 @@ pub fn App.report_thread(mut a: App, id: u64, move outcome: Outcome) {
                 }
             }
         }
-        .Created { .. } | .Drawn { .. } | .Followed { .. } | .NotificationRead { .. } | .NotificationDone { .. } | .AllNotificationsRead { .. } | .RepoNotificationsRead { .. } | .NotificationUnsubscribed { .. } | .NotificationResubscribed { .. } | .ClipboardImage { .. } | .ImageUploaded { .. } | .FoundTicketRefs { .. } => {}
+        .Hidden { at, id: comment, hides, result } => {
+            a.hiding.retain { h => h.errand != id }
+            let fold = "min/$comment"
+            match move result {
+                .Ok(state) => {
+                    let _ = a.store.apply_hidden(at.repo, at.number, comment, state)
+                    // It folds up, also when it was opened the last time that it was hidden.
+                    let _ = a.open.remove(fold)
+                    a.mark_layout_dirty()
+                    a.renew(at, false)
+                }
+                .Err(e) => {
+                    if a.is_at(at) {
+                        // What went wrong is said below the comment, so that has to show.
+                        if !hides { let _ = a.open.insert(fold); a.mark_layout_dirty() }
+                        a.trouble = Trouble { id: comment, title: if hides { "Couldn't hide the comment" } else { "Couldn't unhide the comment" }, why: e.message() }
+                    }
+                    a.doubt(at, false)
+                }
+            }
+        }
+        .CommentPinned { at, id: comment, on, result } => {
+            a.pinning.retain { p => p.errand != id }
+            match move result {
+                .Ok(state) => {
+                    let _ = a.store.apply_pinned(at.repo, at.number, comment, state)
+                    a.mark_layout_dirty()
+                    a.renew(at, false)
+                }
+                .Err(e) => {
+                    // It shows below the comment, so one that is folded up opens.
+                    if a.is_at(at) { let _ = a.open.insert("min/$comment"); a.mark_layout_dirty(); a.trouble = Trouble { id: comment, title: if on { "Couldn't pin the comment" } else { "Couldn't unpin the comment" }, why: e.message() } }
+                    a.doubt(at, false)
+                }
+            }
+        }
+        .Changed { at, change, result } => a.report_change(id, at, change, result)
+        .Reviewed { at, act, result } => a.report_review(id, at, act, move result)
+        .Created { .. } | .Project { .. } | .VideoSigned { .. } | .PullCreated { .. } | .Drawn { .. } | .Followed { .. } | .NotificationRead { .. } | .NotificationDone { .. } | .AllNotificationsRead { .. } | .RepoNotificationsRead { .. } | .NotificationUnsubscribed { .. } | .NotificationResubscribed { .. } | .ClipboardImage { .. } | .FilePicked { .. } | .MediaUploaded { .. } | .FoundTicketRefs { .. } | .ChangedAll { .. } | .SettingChanged { .. } => {}
     }
 }

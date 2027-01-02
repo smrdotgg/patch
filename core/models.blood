@@ -50,6 +50,7 @@ pub struct RepoCard {
     pub is_archived: bool
     pub pushed: i64
     pub is_template: bool = false
+    pub is_mirror: bool = false
     pub parent: str = ""
     pub license: str = ""
     pub topics: Vec<str> = []
@@ -64,6 +65,8 @@ pub struct RepoInfo {
     pub homepage: str
     pub is_private: bool
     pub is_archived: bool
+    /// Seconds since 1970, or 0 when it isn't archived or GitHub doesn't say.
+    pub archived_at: i64 = 0
     pub has_issues: bool = true
     pub is_fork: bool
     pub is_template: bool
@@ -88,6 +91,10 @@ pub struct RepoInfo {
     pub contributing: str
     pub starred: bool
     pub watching: bool
+    /// The person's role in it, as `Thread.permission`.
+    pub permission: str = ""
+    /// The types an issue in it can have. Only an organization's repositories have any.
+    pub issue_types: Vec<IssueType> = []
 }
 
 /// What someone writing an issue can choose from.
@@ -97,9 +104,67 @@ pub struct IssueMeta {
     pub can_triage: bool
     pub labels: Vec<Label>
     pub assignees: Vec<Actor>
+    /// The open ones, those due first first.
+    pub milestones: Vec<MilestoneRef> = []
+    /// Those that were closed last.
+    pub closed_milestones: Vec<MilestoneRef> = []
+    /// What kinds of issues there are. Most repositories of a person have none.
+    pub types: Vec<IssueType> = []
+    /// The teams that can be asked for a review, as far as the person may see them.
+    pub teams: Vec<Team> = []
+    /// Of which of these there are more than are here. `Query.FindMeta` finds the others. `.Milestones` is about the open ones.
+    pub cut: Vec<MetaKind> = []
+    /// Whether more milestones are closed than are here.
+    pub has_more_closed: bool = false
+    /// The steps of its workflow, in GitHub's order.
+    pub statuses: Vec<IssueStatus> = []
 }
 
-/// An issue to create. `labels` are names and `assignees` are logins.
+/// A list of what a thread can have.
+@derive(Copy, Eq, Hash, Show)
+pub enum MetaKind { Labels, People, Milestones, Teams }
+
+pub fn MetaKind.name(k: MetaKind) -> str { match k { .Labels => "labels", .People => "people", .Milestones => "milestones", .Teams => "teams" } }
+
+/// A team of the organization that has the repository.
+@derive(Eq, Show)
+pub struct Team { pub slug: str, pub name: str, pub avatar: str = "", pub about: str = "" }
+
+/// A kind of issue. `color` is GitHub's name for it, as `RED`.
+@derive(Eq, Show)
+pub struct IssueType { pub id: str, pub name: str, pub color: str = "" }
+
+/// GitHub's name for the color of a kind of issue, as 0xRRGGBB.
+pub fn issue_type_hex(color: str) -> u32 {
+    match std.text.ascii_upper_str(color.trim()) {
+        "RED" => 0xCF222E
+        "BLUE" => 0x0969DA
+        "GREEN" => 0x1A7F37
+        "YELLOW" => 0x9A6700
+        "ORANGE" => 0xBC4C00
+        "PINK" => 0xBF3989
+        "PURPLE" => 0x8250DF
+        _ => 0x59636E
+    }
+}
+
+/// A milestone that a thread can be put in. `number` is what GitHub's REST API calls it by.
+@derive(Eq, Show)
+pub struct MilestoneRef {
+    pub id: str
+    pub number: u64
+    pub title: str
+    /// Seconds since 1970, or 0 without a due date.
+    pub due: i64 = 0
+    pub is_closed: bool = false
+    /// How many issues and pull requests in it are open, and how many closed.
+    pub open: u64 = 0
+    pub closed: u64 = 0
+}
+
+/// An issue to create. `labels` are names and `assignees` are logins, while `milestone` and `issue_type` are what GitHub
+/// calls them by. It gives the issue what the template called `template` has set, also for those who may not. That has to be
+/// one that GitHub's API knows (`IssueTemplate.api_name`).
 @derive(Eq)
 pub struct IssueDraft {
     pub repo: RepoId
@@ -107,6 +172,11 @@ pub struct IssueDraft {
     pub body: str
     pub labels: Vec<str>
     pub assignees: Vec<str>
+    pub milestone: str = ""
+    pub issue_type: str = ""
+    pub template: str = ""
+    /// The step of the workflow that it starts in, by its node ID. Without one, GitHub chooses. It has to be an open one.
+    pub status: str = ""
 }
 
 pub struct ReleaseBrief { pub name: str, pub tag: str, pub at: i64 }
@@ -184,7 +254,23 @@ pub struct Commit {
     pub at: i64
     pub check: Check
     pub parents: Vec<str>
+    /// Whether GitHub vouches for its signature. One that is signed and not verified has a signature that GitHub
+    /// can't or doesn't confirm.
+    pub is_verified: bool = false
+    pub is_signed: bool = false
+    /// Who committed what the author wrote, where that is somebody else. Empty when it is the author, or GitHub itself.
+    pub committer: str = ""
+    /// Whether the author committed it too, as far as GitHub says.
+    pub is_own: bool = true
+    /// What checked it, counted by GitHub.
+    pub rollup: Rollup = Rollup {}
 }
+
+/// How many checks went how, without the checks themselves.
+@derive(Copy, Eq, Show)
+pub struct Rollup { pub good: u64 = 0, pub bad: u64 = 0, pub live: u64 = 0, pub other: u64 = 0 }
+
+pub fn Rollup.total(r: Rollup) -> u64 { r.good + r.bad + r.live + r.other }
 
 /// All unique authors of this commit in order, falling back to `[c.author]` when `c.authors` was not populated.
 pub fn Commit.all_authors(c: Commit) -> Vec<Actor> {
@@ -192,6 +278,9 @@ pub fn Commit.all_authors(c: Commit) -> Vec<Actor> {
     if !c.author.login.is_empty() { return [c.author.clone()] }
     []
 }
+
+/// How many checks of a listed pull request count, of which commit, and what GitHub said of them all then.
+pub struct ListedChecks { pub oid: str, pub state: Check, pub good: u64, pub all: u64 }
 
 /// An issue or a pull request in a list.
 pub struct Ticket {
@@ -209,8 +298,60 @@ pub struct Ticket {
     pub milestone: str
     pub check: Check
     pub review: str
-    /// Pull requests that would close this issue.
+    /// Pull requests that would close this issue, or issues that this pull request would close.
     pub linked: u64
+    /// What GraphQL calls it.
+    pub id: str = ""
+    /// How many checks its last commit has, and how many of them went well. Skipped ones did.
+    /// With every run of them: see `Query.TicketChecks` for how many GitHub's lists count.
+    pub checks: u64 = 0
+    pub checks_good: u64 = 0
+    /// Which commit that is.
+    pub checks_oid: str = ""
+    /// Whether a pull request was put away.
+    pub is_archived: bool = false
+    /// Its place in a stack of pull requests from 1 on, and how many that has. 0 when it is in none.
+    pub stack_at: u64 = 0
+    pub stack_size: u64 = 0
+    /// What kind of issue it is, as `Bug`, with GitHub's name for the color, as `RED`. Empty without one.
+    pub issue_type: str = ""
+    pub issue_type_color: str = ""
+    /// How many sub-issues it has, and how many of them are done.
+    pub sub_total: u64 = 0
+    pub sub_done: u64 = 0
+    /// How many issues it waits for.
+    pub blocked_by: u64 = 0
+    pub status: Option<IssueStatus> = .None
+}
+
+/// Where an issue is in the repository's workflow, as `In progress`. GitHub's schema calls it a `PlanningStatus`.
+@derive(Eq, Show)
+pub struct IssueStatus {
+    pub id: str
+    pub name: str
+    /// What statuses like it have in common, whatever a repository calls them: `backlog`, `planned`, `started`, `completed`...
+    pub category: str = ""
+    /// What an issue becomes that gets it.
+    pub state: TicketState = .Open
+}
+
+/// Whether someone has planned the issue or works on it, which is what GitHub counts as active.
+pub fn IssueStatus.is_active(s: IssueStatus) -> bool { s.category == "planned" || s.category == "started" }
+
+/// A milestone, as the list of what is in it shows it.
+@derive(Eq, Show)
+pub struct Milestone {
+    pub number: u64
+    pub title: str
+    /// What it is for, in Markdown.
+    pub about: str = ""
+    pub closed: bool = false
+    /// Seconds since 1970, or 0 without a due date.
+    pub due: i64 = 0
+    /// How much of it is done, in percent, and the issues and pull requests that are open and closed.
+    pub done: u64 = 0
+    pub open_count: u64 = 0
+    pub closed_count: u64 = 0
 }
 
 /// A lightweight issue or pull request reference for `#` autocomplete and quick lookups.
@@ -222,7 +363,18 @@ pub struct TicketRef {
     pub state: TicketState
     pub updated: i64 = 0
     pub author: Actor = Actor { login: "", avatar: "" }
+    /// The repository it is in, where that isn't the one it was looked for from.
+    pub repo: str = ""
 }
+
+/// Which of issues and pull requests to look for.
+@derive(Copy, Eq, Show)
+pub enum TicketKinds { All, Issues, Pulls }
+
+fn TicketKinds.has(k: TicketKinds, x: TicketRef) -> bool { k == .All || (k == .Pulls) == x.is_pull }
+
+/// How it is written: `#12`, or `owner/name#12` when it is elsewhere.
+pub fn TicketRef.name(x: TicketRef) -> str { "${x.repo}#${x.number}" }
 
 @derive(Copy, Eq, Show)
 pub enum TicketState { Open, Draft, Merged, Closed, NotPlanned, Duplicate }
@@ -234,6 +386,15 @@ pub struct ThreadStateUpdate {
     pub state: TicketState
     pub can_close: Option<bool> = .None
     pub can_reopen: Option<bool> = .None
+}
+
+/// What an issue is once it has another status, and what the person may do with it then.
+@derive(Eq, Show)
+pub struct StatusUpdate {
+    pub status: IssueStatus
+    pub state: ThreadStateUpdate
+    /// None when GitHub doesn't say.
+    pub can_set_status: Option<bool> = .None
 }
 
 pub fn TicketState.word(s: TicketState) -> str {
@@ -313,6 +474,8 @@ pub struct Reaction {
     pub count: u64
     pub kind: Option<ReactionKind> = .None
     pub viewer_reacted: bool = false
+    /// The first few who reacted, by login.
+    pub who: Vec<str> = []
 }
 
 pub struct Comment {
@@ -328,6 +491,8 @@ pub struct Comment {
     pub database_id: u64 = 0
     /// Raw Markdown source from GraphQL `body`.
     pub raw: str = ""
+    /// What each block of a suggestion in it puts in place of the lines it is on, for those that everybody sees.
+    pub suggested: Vec<Vec<str>> = []
     pub can_edit: bool = false
     pub can_delete: bool = false
     pub can_react: bool = false
@@ -338,6 +503,14 @@ pub struct Comment {
     pub is_minimized: bool = false
     /// Why it was minimized, as returned by GitHub (e.g. `"outdated"`, `"off-topic"`, `"resolved"`, `"spam"`, `"abuse"`, `"duplicate"`), or `""`.
     pub minimized_reason: str = ""
+    /// Whether the person may hide it, and show it again to everyone.
+    pub can_minimize: bool = false
+    pub can_unminimize: bool = false
+    /// Whether it is pinned to the top of its issue, and whether the person may pin it and take it from there. GitHub says that
+    /// one may be unpinned also when it isn't pinned.
+    pub is_pinned: bool = false
+    pub can_pin: bool = false
+    pub can_unpin: bool = false
     /// Seconds since 1970 when the body was last edited, or 0 when unedited.
     pub edited_at: i64 = 0
     /// Who last edited the body, when known.
@@ -345,7 +518,57 @@ pub struct Comment {
 }
 
 @derive(Copy, Eq, Show)
-pub enum CloseReason { Completed, NotPlanned }
+pub enum CloseReason { Completed, NotPlanned, Duplicate }
+
+/// Why a conversation is locked. GitHub takes no reason too.
+@derive(Copy, Eq, Show)
+pub enum LockReason { None, OffTopic, TooHeated, Resolved, Spam }
+
+pub fn LockReason.all() -> [LockReason; 5] { [.None, .OffTopic, .TooHeated, .Resolved, .Spam] }
+
+/// What GitHub calls it, or nothing for no reason.
+pub fn LockReason.api(r: LockReason) -> str {
+    match r { .None => "", .OffTopic => "OFF_TOPIC", .TooHeated => "TOO_HEATED", .Resolved => "RESOLVED", .Spam => "SPAM" }
+}
+
+pub fn LockReason.label(r: LockReason) -> str {
+    match r { .None => "No reason", .OffTopic => "Off-topic", .TooHeated => "Too heated", .Resolved => "Resolved", .Spam => "Spam" }
+}
+
+/// Why a comment is hidden: those of GitHub's `ReportedContentClassifiers` that its own menu offers.
+@derive(Copy, Eq, Show)
+pub enum HideReason { Spam, Abuse, OffTopic, Outdated, Duplicate, Resolved }
+
+pub fn HideReason.all() -> [HideReason; 6] { [.Spam, .Abuse, .OffTopic, .Outdated, .Duplicate, .Resolved] }
+
+pub fn HideReason.api(r: HideReason) -> str {
+    match r { .Spam => "SPAM", .Abuse => "ABUSE", .OffTopic => "OFF_TOPIC", .Outdated => "OUTDATED", .Duplicate => "DUPLICATE", .Resolved => "RESOLVED" }
+}
+
+pub fn HideReason.label(r: HideReason) -> str {
+    match r { .Spam => "Spam", .Abuse => "Abuse", .OffTopic => "Off-topic", .Outdated => "Outdated", .Duplicate => "Duplicate", .Resolved => "Resolved" }
+}
+
+/// Whether a comment is hidden after it was hidden or shown again, and what the person may do about it then.
+@derive(Eq, Show)
+pub struct HiddenState { pub is_minimized: bool, pub reason: str, pub can_minimize: bool, pub can_unminimize: bool }
+
+/// Whether a comment is pinned after it was pinned or taken from there, and what the person may do about it then.
+@derive(Copy, Eq, Show)
+pub struct PinState { pub is_pinned: bool, pub can_pin: bool, pub can_unpin: bool }
+
+/// How a pull request's commits get into its base branch.
+@derive(Copy, Eq, Show)
+pub enum MergeMethod { Merge, Squash, Rebase }
+
+/// What GitHub's REST API calls it.
+pub fn MergeMethod.api(m: MergeMethod) -> str {
+    match m { .Merge => "merge", .Squash => "squash", .Rebase => "rebase" }
+}
+
+/// Whether the person hears of what happens in a thread.
+@derive(Copy, Eq, Show)
+pub enum SubscriptionState { Subscribed, Unsubscribed, Ignored }
 
 @derive(Copy, Eq, Show)
 pub enum CommentTarget { Issue, Pull, IssueComment, Review, ReviewComment }
@@ -355,14 +578,37 @@ pub enum ReviewState { Commented, Approved, ChangesRequested, Dismissed, Pending
 
 /// The sign beside a one-line event.
 @derive(Copy, Eq, Show)
-pub enum Sign { Closed, PullClosed, NotPlanned, Reopened, Merged, Tag, Person, Link, Pencil, Milestone, Push, Branch, Eye, Draft, Lock, Unlock, Pin, Transfer, Dot }
+pub enum Sign { Closed, PullClosed, NotPlanned, Reopened, Merged, Tag, Person, Link, Pencil, Milestone, Push, Branch, Eye, Draft, Lock, Unlock, Pin, Transfer, Dot, AutoMerge, Deploy }
 
 pub enum Event {
     Comment { comment: Comment }
     Review { id: u64, state: ReviewState, comment: Comment }
     Commit { commit: Commit }
-    Note { sign: Sign, by: Actor, at: i64, text: Vec<Inline> }
+    /// `dismissed` is the review that this took back, if that is what happened.
+    Note { sign: Sign, by: Actor, at: i64, text: Vec<Inline>, dismissed: Option<Dismissal> = .None, tally: Option<Tally> = .None }
 }
+
+/// What an event added or took away, for those that read as one with others like them.
+@derive(Eq, Show)
+pub enum Tally {
+    Label { add: bool, name: str, color: u32 }
+    Assignee { add: bool, who: Actor }
+    Reviewer { add: bool, who: Actor }
+    /// A force-push of `branch`, which was at `before` and is at `after`.
+    Push { branch: str, before: str, after: str }
+    Relation { add: bool, kind: RelationKind, issue: Linked }
+    /// Another issue or pull request that names this one.
+    Mention { from: Linked }
+}
+
+/// What another issue is to the one it is listed on. One that it relates to neither holds it up nor is part of it, and has
+/// this one in its own list.
+@derive(Copy, Eq, Show)
+pub enum RelationKind { SubIssue, Parent, BlockedBy, Blocking, RelatesTo }
+
+/// A review that no longer counts, and what it said while it did.
+@derive(Copy, Eq, Show)
+pub struct Dismissal { pub review: u64, pub was: ReviewState }
 
 /// An issue or a pull request, opened.
 pub struct Thread {
@@ -393,6 +639,15 @@ pub struct Thread {
     /// GitHub issue type (e.g. `"Bug"` with color `"RED"`), or empty.
     pub issue_type: str = ""
     pub issue_type_color: str = ""
+    /// Whether the person may choose another one.
+    pub can_type: bool = false
+    /// Where it is in the repository's workflow, and whether the person may move it.
+    pub status: Option<IssueStatus> = .None
+    pub can_set_status: bool = false
+    /// Whether it is pinned to the repository's list. Only an issue can be.
+    pub pinned: bool = false
+    /// How many issues the repository has pinned, this one too. See `MAX_PINS`.
+    pub pins: u64 = 0
     /// Canonical issue/PR when closed as a duplicate.
     pub duplicate_of: Option<Linked> = .None
     /// Milestone due date (seconds since 1970, or 0) and closed flag.
@@ -404,10 +659,112 @@ pub struct Thread {
     pub sub_issues_total: u64 = 0
     pub sub_issues_completed: u64 = 0
     pub blocked_by: Vec<Linked> = []
+    /// How many open issues block it. `blocked_by` has only the first ones, closed or not.
+    pub blocked_by_open: u64 = 0
     pub blocking: Vec<Linked> = []
+    pub related: Vec<Linked> = []
+    /// Branches that were made or linked for this issue.
+    pub branches: Vec<LinkedBranch> = []
+    /// Those of `linked` that someone linked by hand, by node ID. The others are named in the text of a pull request, and only
+    /// an edit of that takes them off.
+    pub by_hand: Vec<str> = []
+    /// The comment that is pinned to the top of it.
+    pub pinned_comment: Option<PinnedComment> = .None
+    /// What the person may change. `opening.can_edit` is for the title and the text.
+    pub can_assign: bool = false
+    pub can_label: bool = false
+    pub can_subscribe: bool = false
+    /// None when GitHub doesn't say.
+    pub subscription: Option<SubscriptionState> = .None
+    /// What GitHub calls the person's role in the repository (`ADMIN`, `MAINTAIN`, `WRITE`, `TRIAGE`, `READ`), or empty.
+    pub permission: str = ""
 }
 
-pub struct Linked { pub number: u64, pub title: str, pub state: TicketState, pub is_pull: bool, pub repo: str = "" }
+/// Whether a role lets someone push to the repository.
+pub fn can_write(permission: str) -> bool { permission is "ADMIN" | "MAINTAIN" | "WRITE" }
+
+/// Whether a role lets someone lock the conversation of an issue, which moderators may without being able to push.
+/// That of a pull request takes `can_write`. GitHub's schema has two names for the role.
+pub fn can_moderate(permission: str) -> bool { can_write(permission) || permission is "MODERATE" | "TRIAGE_PLUS" }
+
+/// Whether a role lets someone label, assign and close what others wrote.
+pub fn can_triage(permission: str) -> bool { permission == "TRIAGE" || can_moderate(permission) }
+
+/// How many issues a repository can have pinned at a time.
+pub const MAX_PINS: u64 = 3
+
+/// Another issue or pull request that a thread names. `repo` is where it is, and `id` what GraphQL calls it; either is empty
+/// where GitHub wasn't asked.
+@derive(Eq, Show)
+pub struct Linked { pub number: u64, pub title: str, pub state: TicketState, pub is_pull: bool, pub repo: str = "", pub id: str = "" }
+
+/// A branch for an issue. `id` is what GitHub calls the link, and `repo` is where the branch is.
+@derive(Eq, Show)
+pub struct LinkedBranch { pub id: str, pub name: str, pub repo: str = "" }
+
+/// The comment that is pinned to an issue: its node ID, its number in addresses, and who wrote it.
+@derive(Eq, Show)
+pub struct PinnedComment { pub id: str, pub database_id: u64, pub by: str }
+
+/// What a branch for an issue is called before anyone says otherwise, as on GitHub: `12-a-title-like-this`.
+pub fn branch_name_for(number: u64, title: str) -> str {
+    let out = "$number"
+    let is_apart = true
+    for i in 0..title.len() {
+        let c = title.byte(i)
+        let low = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if low >= 'a' && low <= 'z' || low >= '0' && low <= '9' {
+            if is_apart {
+                if out.len() >= MOST_BRANCH_WORDS { break }
+                out.push("-")
+                is_apart = false
+            }
+            out.push(std.text.ascii_lower_str(title[i..(i + 1)].clone()))
+        } else { is_apart = true }
+    }
+    out
+}
+
+/// The name of a branch doesn't start another word past this.
+priv const MOST_BRANCH_WORDS: u64 = 50
+
+/// Why Git wouldn't take a name for a branch, or nothing when it would.
+pub fn branch_name_trouble(name: str) -> str {
+    if name.trim().is_empty() { return "The branch needs a name." }
+    let is_bad = name.starts_with("-") || name.starts_with("/") || name.ends_with("/") || name.ends_with(".") || name.contains("..") || name.contains("//") || name.contains("@{") || name == "@"
+        || name.split("/").any({ p => p.starts_with(".") || p.ends_with(".lock") })
+    if is_bad { return "Git doesn't allow “$name” as the name of a branch." }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c <= ' ' || c == 127 || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' { return "Git doesn't allow “$name” as the name of a branch." }
+    }
+    ""
+}
+
+/// Reads `owner/name#12`. None for anything else, and for what can't be the name of a repository or the number of an issue.
+pub fn read_issue_name(s: str) -> Option<(RepoId, u64)> {
+    let parts = s.trim().split("#")
+    if parts.len() != 2 { return .None }
+    let .Some(number) = parse_positive_graphql_int(parts[1]) else { return .None }
+    let .Some(repo) = RepoId.parse(parts[0]) else { return .None }
+    for i in 0..repo.owner.len() { if !is_name_byte(repo.owner.byte(i)) || repo.owner.byte(i) == '.' { return .None } }
+    for i in 0..repo.name.len() { if !is_name_byte(repo.name.byte(i)) { return .None } }
+    if repo.name is "." | ".." { return .None }
+    .Some((repo, number))
+}
+
+priv fn is_name_byte(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' }
+
+/// Whether two names are of one repository. GitHub takes them in any case.
+pub fn RepoId.is_same(r: RepoId, other: RepoId) -> bool { std.text.ascii_lower_str(r.slug()) == std.text.ascii_lower_str(other.slug()) }
+
+/// How it is written on a page of `here`: `#12`, or `owner/name#12` when it is elsewhere.
+pub fn Linked.name(x: Linked, here: RepoId) -> str {
+    if x.repo.is_empty() || std.text.ascii_lower_str(x.repo) == std.text.ascii_lower_str(here.slug()) { "#${x.number}" } else { "${x.repo}#${x.number}" }
+}
+
+/// The repository it is in, which is `here` unless it says another.
+pub fn Linked.home(x: Linked, here: RepoId) -> RepoId { RepoId.parse(x.repo) ?? here.clone() }
 
 /// What only a pull request has.
 pub struct Pull {
@@ -446,12 +803,78 @@ pub struct Pull {
     pub review_thread_count: u64 = 0
     /// Unresolved review threads counted from `thread_query` (first 100 threads).
     pub unresolved_threads: u64 = 0
+    /// How the repository lets pull requests be merged, in GitHub's order.
+    pub merge_methods: Vec<MergeMethod> = []
+    /// Whether GitHub deletes the head branch itself after a merge.
+    pub deletes_branch: bool = false
+    pub can_bypass: bool = false
+    pub can_delete_head: bool = false
+    pub can_update_branch: bool = false
+    pub can_rebase: bool = false
+    /// The commit GitHub suggests for a merge, and for a squash.
+    pub merge_title: str = ""
+    pub merge_message: str = ""
+    pub squash_title: str = ""
+    pub squash_message: str = ""
+    /// What the head commit was deployed to, the latest first and each environment once.
+    pub deployments: Vec<DeploymentInfo> = []
+    /// What the person merges with unless they choose another one.
+    pub default_method: Option<MergeMethod> = .None
+    /// Its place among pull requests that build on each other, if it has one.
+    pub stack: Option<StackPlace> = .None
+    /// The last approval or request for changes of everyone who gave one. `reviewers` has the last review of any kind.
+    pub opinions: Vec<Reviewer> = []
+    /// Whether there are more of those than are here.
+    pub has_more_opinions: bool = false
+    /// How many are asked for a review beside those in `reviewers`: GitHub doesn't say who, or there are too many.
+    pub hidden_requests: u64 = 0
+    /// How many deployments of the last commit there are beside those that `deployments` was made of.
+    pub older_deployments: u64 = 0
+    /// Where github.com makes a pull request that takes this one back, or empty.
+    pub revert_url: str = ""
+}
+
+/// Where a pull request is in a stack. `position` counts from the one that is merged first, which goes into `base`.
+@derive(Eq, Show)
+pub struct StackPlace { pub number: u64, pub size: u64, pub position: u64, pub base: str = "" }
+
+/// A pull request of a stack.
+@derive(Eq, Show)
+pub struct StackEntry { pub position: u64, pub number: u64, pub title: str, pub state: TicketState, pub head: str = "", pub merge_state: str = "", pub decision: str = "" }
+
+/// The latest deployment of a commit to one environment.
+@derive(Eq, Show)
+pub struct DeploymentInfo {
+    pub environment: str
+    /// GitHub's `DeploymentStatusState`, or its `DeploymentState` before there is a status.
+    pub state: str
+    /// Where it can be seen, or empty.
+    pub url: str = ""
+    pub about: str = ""
+    pub at: i64 = 0
+}
+
+/// How a deployment went: `Active`, `In progress`, `Failed` or `Inactive`, with the check that looks like it.
+pub fn DeploymentInfo.status(d: DeploymentInfo) -> (str, Check) {
+    match d.state {
+        "SUCCESS" | "ACTIVE" => ("Active", .Passed)
+        "FAILURE" | "ERROR" => ("Failed", .Failed)
+        "INACTIVE" | "DESTROYED" | "ABANDONED" => ("Inactive", .Neutral)
+        "QUEUED" | "WAITING" => ("Queued", .Queued)
+        _ => ("In progress", .Running)
+    }
 }
 
 /// `state` is none while the review is only requested.
-pub struct Reviewer { pub who: Actor, pub state: Option<ReviewState> }
+/// `is_writer` is whether what they say counts for the rules of the branch, as far as GitHub says, and `team` the slug of
+/// a team.
+pub struct Reviewer { pub who: Actor, pub state: Option<ReviewState>, pub is_writer: Option<bool> = .None, pub team: str = "" }
 
-/// A conversation on a line of a diff.
+/// What a list of reviewers calls them. No login has a slash.
+pub fn Reviewer.key(r: Reviewer) -> str { if r.team.is_empty() { r.who.login.clone() } else { team_key(r.team) } }
+pub fn team_key(slug: str) -> str { "team/$slug" }
+
+/// A conversation on a line of a diff, or on a whole file.
 pub struct ReviewThread {
     /// The review that started it.
     pub review: u64
@@ -473,7 +896,31 @@ pub struct ReviewThread {
     pub original_start_line: u64 = 0
     /// Whether the thread has more than the loaded 50 comments on GitHub.
     pub has_more_comments: bool = false
+    /// GitHub's id of the thread, or empty when it didn't say.
+    pub id: str = ""
+    pub can_reply: bool = false
+    pub can_resolve: bool = false
+    pub can_unresolve: bool = false
+    /// Who resolved it, or empty.
+    pub resolved_by: str = ""
+    /// Whether it is on the whole file. Then it has no line.
+    pub is_file: bool = false
 }
+
+/// What a review says about a pull request.
+@derive(Copy, Eq, Show)
+pub enum ReviewEvent { Comment, Approve, RequestChanges }
+
+pub fn ReviewEvent.api(e: ReviewEvent) -> str {
+    match e { .Comment => "COMMENT", .Approve => "APPROVE", .RequestChanges => "REQUEST_CHANGES" }
+}
+
+/// Whether such a review has to say something.
+pub fn ReviewEvent.needs_body(e: ReviewEvent) -> bool { e != .Approve }
+
+/// Whether the person has seen a file of a pull request. `.Dismissed` is one that changed after they did.
+@derive(Copy, Eq, Show)
+pub enum ViewedState { Unviewed, Viewed, Dismissed }
 
 pub struct CheckRun {
     pub name: str
@@ -494,7 +941,20 @@ pub struct CheckRun {
     pub is_status: bool = false
     /// Trigger event of the associated workflow run (e.g. `"push"`, `"pull_request"`), or empty.
     pub event: str = ""
+    /// The workflow, which keeps its id when its name changes, or 0.
+    pub workflow: u64 = 0
+    /// How many annotations it has.
+    pub notes: u64 = 0
+    /// GitHub's own id of it, or empty.
+    pub id: str = ""
+    /// Only on the last of a list: what GitHub counts, and how to get those after it.
+    pub onward: Option<Onward> = .None
 }
+
+/// Where a list of checks goes on. `rollup` counts all of the commit's, also those that aren't here, and `state` is what
+/// GitHub makes of them. `after` is empty at the end.
+@derive(Eq, Show)
+pub struct Onward { pub sha: str, pub after: str, pub rollup: Rollup, pub state: Check = Check.None }
 
 pub struct Workflow { pub id: u64, pub name: str, pub path: str, pub is_on: bool }
 
@@ -526,6 +986,10 @@ pub struct Job {
     pub ended: i64
     pub steps: Vec<Step>
     pub runner: str
+    /// The run it is of, the name of the workflow and the commit, or 0 and empty.
+    pub run: u64 = 0
+    pub workflow: str = ""
+    pub sha: str = ""
 }
 
 pub struct Step { pub number: u64, pub name: str, pub check: Check, pub started: i64, pub ended: i64 }
@@ -808,7 +1272,7 @@ pub fn Notification.target_page(n: Notification) -> Option<Page> {
     match n.subject_kind {
         .Issue | .PullRequest => {
             if n.subject_number > 0 {
-                .Some(.Thread { repo: n.repo.clone(), number: n.subject_number, tab: .Talk })
+                .Some(.Thread { repo: n.repo.clone(), number: n.subject_number, tab: .Talk, hint: hint_of(n.subject_kind == .PullRequest) })
             } else { .None }
         }
         .Commit => {
@@ -872,7 +1336,7 @@ pub fn notification_reason_label(reason: str) -> str {
 }
 
 @derive(Copy, Eq, Hash, Show)
-pub enum RepoTypeFilter { All, Public, Private, Sources, Forks, Archived, Templates }
+pub enum RepoTypeFilter { All, Public, Private, Sources, Forks, Archived, Mirrors, Templates }
 
 pub fn RepoTypeFilter.parse(s: str) -> RepoTypeFilter {
     match std.text.ascii_lower_str(s.trim()) {
@@ -881,6 +1345,7 @@ pub fn RepoTypeFilter.parse(s: str) -> RepoTypeFilter {
         "source" | "sources" => .Sources
         "fork" | "forks" => .Forks
         "archived" => .Archived
+        "mirror" | "mirrors" => .Mirrors
         "template" | "templates" => .Templates
         _ => .All
     }
@@ -894,6 +1359,7 @@ pub fn RepoTypeFilter.param(t: RepoTypeFilter) -> str {
         .Sources => "source"
         .Forks => "fork"
         .Archived => "archived"
+        .Mirrors => "mirror"
         .Templates => "template"
     }
 }
@@ -906,8 +1372,21 @@ pub fn RepoTypeFilter.label(t: RepoTypeFilter) -> str {
         .Sources => "Sources"
         .Forks => "Forks"
         .Archived => "Archived"
+        .Mirrors => "Mirrors"
         .Templates => "Templates"
     }
+}
+
+/// What the Stars tab can be filtered by. GitHub leaves anything else in `type=` unfiltered there, or knows more
+/// about it than its API does, as with `sponsorable`.
+pub const STAR_TYPES: [RepoTypeFilter; 7] = [.All, .Public, .Private, .Sources, .Forks, .Mirrors, .Templates]
+
+/// The `type=` of a Stars address, and what it says when that isn't one of `STAR_TYPES`.
+pub fn parse_star_type(s: str) -> (RepoTypeFilter, str) {
+    let t = RepoTypeFilter.parse(s)
+    let low = std.text.ascii_lower_str(s.trim())
+    if t == .Archived || t == .All && !low.is_empty() && low != "all" { return (.All, s.trim()) }
+    (t, "")
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -937,6 +1416,67 @@ pub fn RepoSort.label(s: RepoSort) -> str {
     }
 }
 
+/// Whether repositories are searched, filtered or in another order than GitHub starts with.
+pub fn has_repo_filter(search: str, repo_type: RepoTypeFilter, language: str, sort: RepoSort) -> bool {
+    !search.trim().is_empty() || repo_type != .All || !language.trim().is_empty() || sort != .Pushed
+}
+
+/// The orders of GitHub's Stars tab. `Default` is when nobody chose one: see `StarSort.effective`.
+@derive(Copy, Eq, Hash, Show)
+pub enum StarSort { Default, RecentlyStarred, RecentlyActive, MostStars }
+
+pub fn StarSort.parse(s: str) -> StarSort {
+    match std.text.ascii_lower_str(s.trim()) {
+        "created" => .RecentlyStarred
+        "updated" => .RecentlyActive
+        "stars" | "stargazers" => .MostStars
+        _ => .Default
+    }
+}
+
+/// The order that shows: the one that was chosen, or else the latest star first, and the most stars first for what
+/// a search finds (see `has_star_search`).
+pub fn StarSort.effective(s: StarSort, searched: bool) -> StarSort { if s != .Default { s } else if searched { .MostStars } else { .RecentlyStarred } }
+
+/// Whether stars are searched, for words or a language. GitHub doesn't count a type as that: it leaves the order as it
+/// was, and its pages have no offsets.
+pub fn has_star_search(search: str, language: str) -> bool { !search.trim().is_empty() || !language.trim().is_empty() }
+
+/// Whether stars are searched or filtered.
+pub fn has_star_filter(search: str, repo_type: RepoTypeFilter, language: str) -> bool { has_star_search(search, language) || repo_type != .All }
+
+/// Its value in GitHub's `sort=`. There is none when nobody chose one.
+pub fn StarSort.param(s: StarSort) -> str {
+    match s {
+        .Default => ""
+        .RecentlyStarred => "created"
+        .RecentlyActive => "updated"
+        .MostStars => "stars"
+    }
+}
+
+pub fn StarSort.label(s: StarSort) -> str {
+    match s {
+        .Default | .RecentlyStarred => "Recently starred"
+        .RecentlyActive => "Recently active"
+        .MostStars => "Most stars"
+    }
+}
+
+/// Someone in an organization. GitHub only says the `role` (`ADMIN` or `MEMBER`) to those who may see it.
+@derive(Eq, Show)
+pub struct OrgMember {
+    pub login: str
+    pub name: str = ""
+    pub avatar: str = ""
+    pub role: str = ""
+    pub viewer_is_following: bool = false
+    /// False for oneself too.
+    pub viewer_can_follow: bool = false
+}
+
+pub fn OrgMember.is_owner(m: OrgMember) -> bool { m.role == "ADMIN" }
+
 @derive(Copy, Eq, Show)
 pub enum ProfileKind { User, Organization }
 
@@ -959,9 +1499,43 @@ pub struct ContributionWeek {
     pub days: Vec<ContributionDay>
 }
 
+/// What someone did in the time a calendar is about.
+@derive(Copy, Eq, Show)
+pub struct ContributionActivity {
+    pub commits: u64 = 0
+    /// How many repositories those commits are in.
+    pub commit_repos: u64 = 0
+    pub issues: u64 = 0
+    pub pulls: u64 = 0
+    pub reviews: u64 = 0
+    pub repos: u64 = 0
+    /// Contributions in private repositories, of which GitHub says no more than how many there are.
+    pub restricted: u64 = 0
+}
+
+/// How much of something someone did in a repository, which is `owner/name`.
+@derive(Eq, Show)
+pub struct RepoContribution { pub repo: str, pub count: u64 }
+
+/// What someone did on a day. The lists are about the repositories that the signed-in account can see, and GitHub
+/// gives up to `MAX_DAY_REPOS` in each.
+@derive(Eq, Show)
+pub struct DayActivity {
+    pub totals: ContributionActivity = ContributionActivity {}
+    pub commits: Vec<RepoContribution> = []
+    pub issues: Vec<RepoContribution> = []
+    pub pulls: Vec<RepoContribution> = []
+    pub reviews: Vec<RepoContribution> = []
+}
+
+pub const MAX_DAY_REPOS: u64 = 25
+
 pub struct ContributionCalendar {
     pub total: u64
     pub weeks: Vec<ContributionWeek>
+    /// The years that have a calendar, newest first.
+    pub years: Vec<u32> = []
+    pub activity: ContributionActivity = ContributionActivity {}
 }
 
 pub struct Profile {
@@ -990,7 +1564,8 @@ pub struct Profile {
     pub public_repos: u64 = 0
     /// Organization member count (`membersWithRole.totalCount`), or 0 for users.
     pub members: u64 = 0
-    pub starred: u64
+    /// How many repositories a User has starred.
+    pub stars_count: u64
     pub created: i64
     pub is_verified: bool
     pub is_viewer: bool
@@ -1011,6 +1586,13 @@ pub struct Profile {
     /// Topics aggregated from an organization's repository sample (most frequent first).
     pub top_topics: Vec<str> = []
     pub contributions: Option<ContributionCalendar>
+    pub is_github_star: bool = false
+    pub is_developer_program_member: bool = false
+    pub is_campus_expert: bool = false
+    /// Whether they can be sponsored.
+    pub has_sponsors_listing: bool = false
+    /// How many they sponsor.
+    pub sponsoring: u64 = 0
     pub readme_repo: Option<RepoId>
     pub readme_path: str
 }

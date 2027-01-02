@@ -1,0 +1,258 @@
+/// The end of a pull request's merge box: the ways to merge it, the commit that does, where its head is deployed, and
+/// what becomes of its branch. What these do is in `thread_change.blood`.
+namespace patch_gui
+
+/// The room inside the merge box's padding.
+pub fn App.merge_w(a: App) -> f32 { std.num.max(a.main_w() - 56.0 - 32.0, 120.0) }
+
+pub fn App.merge_form_id(a: App) -> ui.Id { a.thread_id().child("cols").child("main").child("merge").child("box").child("act").child("form") }
+
+/// Whether the message of the commit is on this page to write in.
+pub fn App.is_writing_commit(a: App) -> bool {
+    let .Thread { repo, number, tab: .Talk, .. } = a.page else { return false }
+    if !a.form.merging || a.is_signed_out() { return false }
+    let .Some(t) = a.store.thread(repo, number) else { return false }
+    a.merge_offer(repo, t) is .Some(o) && o.method != .Rebase
+}
+
+/// A method as the button says it, and in the list of them what it does.
+pub fn method_words(m: patch.MergeMethod) -> (str, str) {
+    match m {
+        .Merge => ("Merge pull request", "All commits from this branch will be added to the base branch via a merge commit.")
+        .Squash => ("Squash and merge", "The commits from this branch will be combined into one commit in the base branch.")
+        .Rebase => ("Rebase and merge", "The commits from this branch will be rebased and added to the base branch.")
+    }
+}
+
+priv const BYPASS: str = "Merge without waiting for requirements to be met (bypass branch protections)"
+
+/// What the person can do about merging, under what stands in the way. Draws nothing when that is nothing.
+pub fn merge_acts(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch.Pull, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let offer = a.merge_offer(repo, t)
+    let can_edit = t.opening.can_edit && !a.is_archived(repo)
+    let can_update = p.can_update_branch && t.state is .Open | .Draft && !p.head_oid.is_empty() && !a.is_archived(repo)
+    let trouble = a.change_trouble(repo, t.number, .Merge)
+    let is_draft = t.state == .Draft
+    // GitHub merges a stack by itself, on its own page.
+    let is_away = p.stack is .Some(_) && a.may_merge(repo, t, p)
+    if offer is .None && !is_away && !can_edit && !can_update && trouble is .None { return }
+    let out = a.changing(repo, t.number, .Merge)
+    rule(mut v, "r-act", l.border)
+    v.col("act", ui.Box { gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        if offer is .Some(o) && o.asks { bypass_row(a, l, p, o, mut v) }
+        if offer is .Some(o) && a.form.merging { commit_form(a, l, p, o, out, mut v) } else if offer is .Some(_) || is_away || can_update || is_draft && can_edit {
+            stack_or_row(mut v, "go", a.merge_w() < 400.0) { mut v =>
+                if offer is .Some(o) { merge_button(a, l, p, o, mut v) }
+                if is_away && !is_draft { button(mut v, l, "merge-away", .Some(.LinkExternal), "Merge on GitHub", .None, .Plain, .Link { to: .Web { url: "https://github.com/${repo.slug()}/pull/${t.number}" } }) }
+                if is_draft && can_edit {
+                    let label = if out is .Some(.Draft { .. }) { "Marking as ready…" } else { "Ready for review" }
+                    act_button(mut v, l, "ready", .None, label, .Plain, out is .None, .SetDraft { on: false })
+                }
+                if can_update {
+                    let is_busy = out is .Some(.UpdateBranch { .. }) || a.is_updating_branch(p)
+                    act_button(mut v, l, "update", .None, if is_busy { "Updating branch…" } else { "Update branch" }, .Plain, out is .None && !is_busy, .UpdateBranch)
+                }
+            }
+            if a.menu == .MergeMethod && a.menu_visible() && offer is .Some(o) { method_list(a, l, p, o, mut v) }
+        }
+        if trouble is .Some(x) { banner(mut v, l, x.0, x.1) }
+        if t.state == .Open && can_edit && !(offer is .Some(_) && a.form.merging) {
+            v.row("draft", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                say(mut v, "Still in progress?", regular(12.0), l.muted)
+                let is_busy = out is .Some(.Draft { .. })
+                text_act(mut v, l, "to-draft", if is_busy { "Converting to draft…" } else { "Convert to draft" }, out is .None, .SetDraft { on: true })
+            }
+        }
+    }
+}
+
+/// A button that is there but off while it can't be pressed.
+pub fn act_button(mut v: ui.View<Do>, l: Look, key: str, sign: Option<Icon>, label: str, kind: ButtonKind, on: bool, move act: Do, fill: bool = false) needs { Pictures, Targets } {
+    if on { button(mut v, l, key, sign, label, .None, kind, .Plain { act }, fill) } else { button_face(mut v, l, key, sign, label, .None, kind, false, fill) }
+}
+
+/// Side by side, or below each other where it is tight.
+priv fn stack_or_row(mut v: ui.View<Do>, key: str, is_tight: bool, body: (mut ui.View<Do>) -> () from { body }) {
+    if is_tight { v.col(key, ui.Box { gap: 8.0 }) { mut v => body(mut v) } } else { v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v => body(mut v) } }
+}
+
+/// A button that looks like a link, in a sentence.
+priv fn text_act(mut v: ui.View<Do>, l: Look, key: str, label: str, on: bool, move act: Do) needs { Pictures, Targets } {
+    if !on { line(mut v, key, label, medium(12.0), l.muted, .Hug); return }
+    link_face(mut v, key, label, medium(12.0), l.accent, l.fg, .Hug)
+    on_act(mut v, move act)
+}
+
+priv fn bypass_row(a: App, l: Look, p: patch.Pull, o: MergeOffer, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.row("bypass", ui.Box { gap: 4.0, align: .Start }) { mut v =>
+        if o.is_busy { v.row("box", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v => icon(mut v, .Check, 12.0, l.muted) } }
+        else { checkbox(mut v, l, "box", if a.is_bypassing(p) { 1 } else { 0 }, BYPASS, .Bypass) }
+        v.col("w", ui.Box { pad: ui.Insets { left: 0.0, right: 0.0, top: 3.0, bottom: 0.0, specified: true } }) { mut v => prose(mut v, "n", BYPASS, regular(14.0), l.danger, a.merge_w() - 32.0) }
+        if !o.is_busy { on_act(mut v, .Bypass) }
+    }
+}
+
+/// Opens the commit for writing. The arrow beside it chooses between the methods, where there are several.
+priv fn merge_button(a: App, l: Look, p: patch.Pull, o: MergeOffer, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let is_red = o.asks && a.is_bypassing(p)
+    let (fill, hover) = if is_red { (l.danger_fill, if l.dark { rgb(0xE5534B) } else { rgb(0xA40E26) }) } else { (l.success_fill, if l.dark { rgb(0x29903B) } else { rgb(0x1C8139) }) }
+    let on = o.is_ready && !o.is_busy
+    // The other methods may be possible when this one isn't.
+    let can_choose = o.methods.len() > 1 && !o.is_busy
+    let white = rgb(0xFFFFFF)
+    let half = ui.Style { bg: .Some(fill), hover_bg: .Some(if on { hover } else { fill }), opacity: if on { 1.0 } else { 0.5 } }
+    let st = v.style(ui.Style { radius: 6.0, clip_children: true })
+    v.row("merge", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 1.0, style: st }) { mut v =>
+        v.row("go", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(half) }) { mut v => line(mut v, "label", method_words(o.method).0, medium(14.0), white, .Hug) }
+        if on { on_act(mut v, .StartMerge) }
+        if o.methods.len() < 2 { return }
+        v.row("how", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: v.style(ui.Style { hover_bg: .Some(if can_choose { hover } else { fill }), ..half }) }) { mut v => icon(mut v, .TriangleDown, 16.0, white) }
+        if can_choose {
+            on_act(mut v, .Pop { menu: .MergeMethod })
+            v.describe_click_label("Choose how to merge")
+        }
+    }
+}
+
+/// The methods the repository allows. The list opens in the box, which would cut one that floats.
+priv fn method_list(a: App, l: Look, p: patch.Pull, o: MergeOffer, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(l.canvas), border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true, overlay: true })
+    v.col("methods", ui.Box { w: .Fixed(std.num.min(a.merge_w(), 420.0)), pad: ui.Insets.all(4.0), style: st }) { mut v =>
+        for m in o.methods {
+            let can = m != .Rebase || p.can_rebase
+            let (name, about) = method_words(m)
+            let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(if can { l.hover } else { ui.Color.clear() }), radius: 6.0, opacity: if can { 1.0 } else { 0.5 } })
+            v.row(m.api(), ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.all(8.0), style: item }) { mut v =>
+                v.col("tick", ui.Box { w: .Fixed(16.0), h: .Fixed(20.0) }) { mut v => if m == o.method { icon(mut v, .Check, 16.0, l.fg) } }
+                v.col("t", ui.Box { gap: 2.0 }) { mut v =>
+                    line(mut v, "n", name, medium(14.0), l.fg, .Fill)
+                    prose(mut v, "a", if can { about } else { "This branch can't be rebased because of conflicts." }, regular(12.0), l.muted)
+                }
+            }
+            if can { on_act(mut v, .PickMethod { method: m }) }
+            v.describe_label(name)
+            v.describe_radio(m == o.method)
+        }
+    }
+}
+
+/// The commit that merges the pull request, and the button that does it.
+priv fn commit_form(a: App, l: Look, p: patch.Pull, o: MergeOffer, out: Option<ThreadChange>, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.col("form", ui.Box { gap: 8.0 }) { mut v =>
+        if o.method == .Rebase {
+            prose(mut v, "about", "The ${patch.plural(p.commits, "commit", "commits")} from ${p.head} will be rebased and added to ${p.base}.", regular(14.0), l.fg, a.merge_w())
+        } else {
+            say(mut v, "Commit title", bold(14.0), l.fg)
+            edit_field(mut v, l, "field", "Commit title", a.form.title, .MergeTitle, !o.is_busy)
+            say(mut v, "Commit message", bold(14.0), l.fg)
+            let st = v.style(ui.Style { border: .Some(if a.form.text.body.focused { l.accent } else { l.border }), border_w: 1.0, radius: 6.0, clip_children: true })
+            v.col("write", ui.Box { pad: ui.Insets.all(1.0), style: st }) { mut v =>
+                let key = PadTarget.Merge.label()
+                pad(.Merge, a.form.text.body, a.sheet(.Merge), l, key, key, "Add an optional extended description…", ui.Id.none(), a.keymap, false, mut v)
+            }
+        }
+        let is_outdated = a.is_form_outdated(p)
+        if is_outdated && !o.is_busy { outdated_note(a, l, p, mut v) }
+        v.row("end", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let is_sent = out is .Some(.Merge { .. })
+            let label = if is_sent { "Merging…" } else {
+                match o.method { .Merge => "Confirm merge", .Squash => "Confirm squash and merge", .Rebase => "Confirm rebase and merge" }
+            }
+            act_button(mut v, l, "confirm", if is_sent { .Some(.Sync) } else { .None }, label, if o.asks { .Danger } else { .Primary }, o.is_ready && !o.is_busy && !is_outdated, .ConfirmMerge)
+            act_button(mut v, l, "cancel", .None, "Cancel", .Plain, !o.is_busy, .CancelMerge)
+        }
+    }
+}
+
+/// Says that what would be merged, or what into, isn't what was there when the commit was opened. Nothing is merged until
+/// the person agrees to that.
+priv fn outdated_note(a: App, l: Look, p: patch.Pull, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let has_base = a.form.merge_base != p.base
+    let has_head = a.form.merge_sha != p.head_oid
+    let why = if has_base && has_head { "Since you opened this form, the base branch changed from ${a.form.merge_base} to ${p.base} and new commits were pushed." }
+        else if has_base { "The base branch changed from ${a.form.merge_base} to ${p.base} since you opened this form." }
+        else { "New commits were pushed to this pull request since you opened this form." }
+    let st = v.style(ui.Style { border: .Some(l.warn), border_w: 1.0, radius: 6.0 })
+    v.row("outdated", ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        v.row("sign", ui.Box { w: .Fixed(16.0), h: .Fixed(20.0), align: .Center }) { mut v => icon(mut v, .Alert, 16.0, l.warn) }
+        v.col("w", ui.Box { gap: 8.0 }) { mut v =>
+            prose(mut v, "why", why, regular(14.0), l.fg, a.merge_w() - 50.0)
+            v.row("go", ui.Box {}) { mut v => act_button(mut v, l, "take", .None, if has_base { "Merge into ${p.base}" } else { "Include the new commits" }, .Plain, true, .TakeHead) }
+        }
+    }
+}
+
+/// A field of one line to change something in, as wide as there is room. Enter does what its field is for. What is typed
+/// while it isn't `on` is left out, by whoever takes it.
+pub fn edit_field(mut v: ui.View<Do>, l: Look, key: str, hint: str, words: str, field: Field, on: bool, size: f32 = 14.0) needs { Pictures, Targets } {
+    // Inset as in `search_field`, so that a line has as much room in both.
+    let box = v.style(ui.Style {
+        font: whole_font(words, regular(size)), color: .Some(if words.is_empty() || !on { l.muted } else { l.fg }), bg: .Some(if on { l.canvas } else { l.inset }), border: .Some(l.border), pressed_border: .Some(if on { l.accent } else { l.border }),
+        border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(12.0, 4.0),
+    })
+    v.field(key, hint, words, ui.FieldSpec { h: .Fixed(36.0), style: box }) { move text => .Type { field, text } }
+    on_field_focus(mut v, field)
+    v.on_key(.Enter, ui.Mods {}, .Submit { field })
+    if field == .ThreadTitle { v.on_key(.Escape, ui.Mods {}, .CancelTitle) }
+    if field == .SubIssueTitle { v.on_key(.Escape, ui.Mods {}, .Relate { act: .CancelNew }) }
+    if field == .BranchName { v.on_key(.Escape, ui.Mods {}, .Develop { act: .CancelBranch }) }
+    if field is .Project { part: .NewItem } { v.on_key(.Escape, ui.Mods {}, .Project { act: .CancelItem }) }
+    if field is .Project { part: .NewProject } { v.on_key(.Escape, ui.Mods {}, .Project { act: .CancelProject }) }
+}
+
+/// Where the last commit is deployed, and the way there.
+pub fn deployments(l: Look, repo: patch.RepoId, number: u64, p: patch.Pull, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    if p.deployments.len() == 0 { return }
+    v.col("deploys", ui.Box { gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.row("h", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            icon(mut v, .Server, 20.0, l.muted)
+            say(mut v, "Deployments", bold(16.0), l.fg)
+        }
+        environments(l, p, repo, number, mut v)
+    }
+    rule(mut v, "r-deploys", l.border)
+}
+
+/// Each environment, how the deployment to it went, and the way there.
+pub fn environments(l: Look, p: patch.Pull, repo: patch.RepoId, number: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    for i in 0..p.deployments.len() {
+        let d = p.deployments[i]
+        let (word, check) = d.status()
+        let (sign, ink) = check_sign(l, check)
+        v.row("d$i", ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 32.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            icon(mut v, sign, 16.0, ink)
+            line(mut v, "env", d.environment, bold(14.0), l.fg, .Hug)
+            say(mut v, word, regular(14.0), l.muted)
+            line(mut v, "about", if d.at > 0 { patch.when(d.at, l.now) } else { "" }, regular(12.0), l.muted, .Fill)
+            if !d.url.is_empty() { link(mut v, "view", "View deployment", medium(12.0), l.accent, l.fg, .Hug, .Web { url: d.url.clone() }) }
+        }
+    }
+    if p.older_deployments == 0 { return }
+    v.row("older", ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 32.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        // One of them may still be active, in an environment that isn't here.
+        line(mut v, "n", "${patch.plural(p.older_deployments, "older deployment isn’t", "older deployments aren’t")} shown", regular(12.0), l.muted, .Fill)
+        link(mut v, "gh", "View on GitHub", medium(12.0), l.accent, l.fg, .Hug, .Web { url: "https://github.com/${repo.slug()}/pull/$number" })
+    }
+}
+
+/// Deletes the head branch of a pull request that is over, or restores it, and takes a merged one back.
+pub fn branch_acts(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: patch.Pull, is_gone: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let can = a.branch_change(repo, t, p, is_gone)
+    let out = a.changing(repo, t.number, .Merge)
+    let trouble = a.change_trouble(repo, t.number, .Merge)
+    let can_revert = t.state == .Merged && !p.revert_url.is_empty() && patch.can_write(t.permission) && !a.is_archived(repo)
+    if can is .None && out is .None && trouble is .None && !can_revert { return }
+    v.col("act", ui.Box { gap: 12.0, pad: ui.Insets { left: 48.0, right: 16.0, top: 0.0, bottom: 16.0, specified: true } }) { mut v =>
+        let label = match out {
+            .Some(.DeleteBranch { .. }) => "Deleting branch…"
+            .Some(.RestoreBranch { .. }) => "Restoring branch…"
+            _ => if is_gone { "Restore branch" } else { "Delete branch" }
+        }
+        v.row("go", ui.Box { gap: 8.0 }) { mut v =>
+            if can is .Some(_) || out is .Some(_) { act_button(mut v, l, "branch", .None, label, .Plain, out is .None, .TurnBranch) }
+            // GitHub makes the pull request that does it, and asks for its words first.
+            if can_revert { button(mut v, l, "revert", .Some(.LinkExternal), "Revert", .None, .Plain, .Link { to: .Web { url: p.revert_url.clone() } }) }
+        }
+        if trouble is .Some(x) { banner(mut v, l, x.0, x.1) }
+    }
+}

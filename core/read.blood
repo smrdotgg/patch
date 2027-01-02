@@ -26,7 +26,38 @@ priv fn read_issue_meta(v: std.json.Value) -> IssueMeta {
         },
         labels: each(v, "labels.nodes") { l => read_label(l) },
         assignees: each(v, "assignableUsers.nodes") { a => read_actor(a, "") },
+        milestones: each(v, "milestones.nodes") { m => read_milestone_ref(m) },
+        closed_milestones: each(v, "closedMilestones.nodes") { m => read_milestone_ref(m) },
+        types: read_issue_types(v),
+        cut: read_meta_cuts(v),
+        has_more_closed: has_more(v, "closedMilestones"),
+        statuses: [x.clone() for x in each(v, "planningStatuses.nodes", { s => read_issue_status(s) }) if !x.id.is_empty()],
     }
+}
+
+priv fn read_milestone_ref(m: std.json.Value) -> MilestoneRef {
+    MilestoneRef {
+        id: text(m, "id"), number: count(m, "number"), title: text(m, "title"), due: epoch(text(m, "dueOn")),
+        is_closed: text(m, "state") == "CLOSED", open: count(m, "openIssueCount"), closed: count(m, "closedIssueCount"),
+    }
+}
+
+/// Which lists have more than GitHub gave.
+priv fn read_meta_cuts(v: std.json.Value) -> Vec<MetaKind> {
+    let out: Vec<MetaKind> = []
+    for (kind, name) in [(MetaKind.Labels, "labels"), (.People, "assignableUsers"), (.Milestones, "milestones")] {
+        if has_more(v, name) { out.push(kind) }
+    }
+    out
+}
+
+/// Whether GitHub has more of a list than it gave.
+priv fn has_more(v: std.json.Value, name: str) -> bool { flag(v, "$name.pageInfo.hasNextPage") || count(v, "$name.totalCount") > size(v, "$name.nodes") }
+
+/// A team that has access to a repository.
+priv fn read_team(t: std.json.Value) -> Team {
+    let id = count(t, "id")
+    Team { slug: text(t, "slug"), name: either(text(t, "name"), text(t, "slug")), avatar: if id == 0 { "" } else { "https://avatars.githubusercontent.com/t/$id?s=80" }, about: text(t, "description") }
 }
 
 priv fn read_license_label(spdx: str, name: str) -> str {
@@ -96,7 +127,7 @@ priv fn language_color(lang: str) -> u32 {
 priv fn read_card(v: std.json.Value) -> RepoCard {
     let topics: Vec<str> = []
     for t in move each(v, "repositoryTopics.nodes", { n => text(n, "topic.name") }) {
-        if !t.is_empty() && topics.len() < 7 { topics.push(t) }
+        if !t.is_empty() { topics.push(t) }
     }
     RepoCard {
         id: RepoId { owner: text(v, "owner.login"), name: text(v, "name") },
@@ -106,6 +137,7 @@ priv fn read_card(v: std.json.Value) -> RepoCard {
         is_private: flag(v, "isPrivate"), is_fork: flag(v, "isFork"), is_archived: flag(v, "isArchived"),
         pushed: epoch(text(v, "pushedAt")),
         is_template: flag(v, "isTemplate"),
+        is_mirror: flag(v, "isMirror"),
         parent: text(v, "parent.nameWithOwner"),
         license: read_license_label(text(v, "licenseInfo.spdxId"), text(v, "licenseInfo.name")),
         topics,
@@ -119,7 +151,6 @@ priv fn read_rest_card(v: std.json.Value) -> RepoCard {
     let topics: Vec<str> = []
     if at(v, "topics") is .Some(arr) && arr.is_array() {
         for i in 0..arr.len() {
-            if topics.len() >= 7 { break }
             if arr.at_view(i) is .Some(item) && item.as_str() is .Some(s) && !s.is_empty() { topics.push(s.clone()) }
         }
     }
@@ -131,6 +162,7 @@ priv fn read_rest_card(v: std.json.Value) -> RepoCard {
         is_private: flag(v, "private"), is_fork: flag(v, "fork"), is_archived: flag(v, "archived"),
         pushed: epoch(text(v, "pushed_at")),
         is_template: flag(v, "is_template"),
+        is_mirror: !text(v, "mirror_url").is_empty(),
         parent: text(v, "parent.full_name"),
         license: read_license_label(text(v, "license.spdx_id"), text(v, "license.name")),
         topics,
@@ -180,7 +212,7 @@ priv fn read_repo(v: std.json.Value, extra_drafts: u64 = 0) -> RepoInfo {
     RepoInfo {
         id: RepoId { owner: text(v, "owner.login"), name: text(v, "name") },
         owner_avatar: text(v, "owner.avatarUrl"), about: text(v, "description"), homepage: text(v, "homepageUrl"),
-        is_private: flag(v, "isPrivate"), is_archived: flag(v, "isArchived"), has_issues: !has(v, "hasIssuesEnabled") || flag(v, "hasIssuesEnabled"), is_fork: flag(v, "isFork"), is_template: flag(v, "isTemplate"),
+        is_private: flag(v, "isPrivate"), is_archived: flag(v, "isArchived"), archived_at: epoch(text(v, "archivedAt")), has_issues: !has(v, "hasIssuesEnabled") || flag(v, "hasIssuesEnabled"), is_fork: flag(v, "isFork"), is_template: flag(v, "isTemplate"),
         parent: text(v, "parent.nameWithOwner"), stars: count(v, "stargazerCount"), forks: count(v, "forkCount"),
         watchers: count(v, "watchers.totalCount"), issues: count(v, "issues.totalCount"), pulls: count(v, "pullRequests.totalCount"),
         license, branch: text(v, "defaultBranchRef.name"),
@@ -191,7 +223,43 @@ priv fn read_repo(v: std.json.Value, extra_drafts: u64 = 0) -> RepoInfo {
         packages: count(v, "packages.totalCount"), deployments: count(v, "deployments.totalCount"),
         conduct: text(v, "codeOfConduct.name"), security: text(v, "securityPolicyUrl"), contributing: text(v, "contributingGuidelines.url"),
         starred: flag(v, "viewerHasStarred"), watching: text(v, "viewerSubscription") == "SUBSCRIBED",
+        permission: text(v, "viewerPermission"), issue_types: read_issue_types(v),
     }
+}
+
+/// The types that an organization gives its issues, but for those that it turned off.
+priv fn read_issue_types(v: std.json.Value) -> Vec<IssueType> {
+    [x.clone() for x in each(v, "issueTypes.nodes", { t => if has(t, "isEnabled") && !flag(t, "isEnabled") { IssueType { id: "", name: "" } } else { IssueType { id: text(t, "id"), name: text(t, "name"), color: text(t, "color") } } }) if !x.id.is_empty()]
+}
+
+priv fn read_issue_status(v: std.json.Value) -> IssueStatus {
+    let state: TicketState = if text(v, "category.state") != "CLOSED" { .Open } else {
+        match text(v, "category.stateReason") { "NOT_PLANNED" => .NotPlanned, "DUPLICATE" => .Duplicate, _ => .Closed }
+    }
+    IssueStatus { id: text(v, "id"), name: text(v, "name"), category: std.text.ascii_lower_str(text(v, "category.key")), state }
+}
+
+/// The status of an issue, which it may not have.
+priv fn read_status_of(v: std.json.Value) -> Option<IssueStatus> {
+    let .Some(s) = at(v, "status") else { return .None }
+    if text(s, "name").is_empty() { .None } else { .Some(read_issue_status(s)) }
+}
+
+priv fn read_milestone(v: std.json.Value) -> Milestone {
+    Milestone {
+        number: count(v, "number"), title: text(v, "title"), about: text(v, "description"), closed: text(v, "state") == "CLOSED", due: epoch(text(v, "dueOn")),
+        done: whole(v, "progressPercentage"), open_count: count(v, "openIssueCount"), closed_count: count(v, "closedIssueCount"),
+    }
+}
+
+/// The milestone called `title` among those that GitHub found for it. A search has no quotes inside a name.
+priv fn read_milestone_titled(v: std.json.Value, title: str) -> Option<Milestone> {
+    if title.is_empty() { return .None }
+    let want = std.text.ascii_lower_str(title)
+    for m in each(v, "data.repository.milestones.nodes", { m => read_milestone(m) }) {
+        if std.text.ascii_lower_str(m.title.replace("\"", "").trim()) == want { return .Some(m.clone()) }
+    }
+    .None
 }
 
 priv fn read_entry(v: std.json.Value) -> TreeEntry {
@@ -325,7 +393,30 @@ priv fn read_commit(v: std.json.Value) -> Commit {
         author, authors,
         at: epoch(text(v, "committedDate")), check: Check.read(text(v, "statusCheckRollup.state"), ""),
         parents: each(v, "parents.nodes") { p => text(p, "oid") },
+        // GitHub's pages also have "Partially verified", which its API doesn't tell.
+        is_verified: flag(v, "signature.isValid"), is_signed: has(v, "signature") && text(v, "signature.state") != "UNSIGNED",
+        committer: read_committer(v), is_own: !has(v, "authoredByCommitter") || flag(v, "authoredByCommitter"),
+        rollup: read_rollup(v, "statusCheckRollup.contexts"),
     }
+}
+
+/// Who committed what someone else wrote. What is committed on github.com is GitHub's, which says nothing.
+priv fn read_committer(v: std.json.Value) -> str {
+    if !has(v, "authoredByCommitter") || flag(v, "authoredByCommitter") { return "" }
+    let who = either(text(v, "committer.user.login"), text(v, "committer.name"))
+    if who == "GitHub" || who == "web-flow" { "" } else { who }
+}
+
+/// What GitHub counts in the list of checks at `path`.
+priv fn read_rollup(v: std.json.Value, path: str) -> Rollup {
+    let out = Rollup {}
+    for list in ["checkRunCountsByState", "statusContextCountsByState"] {
+        for (state, n) in each(v, if path.is_empty() { list.clone() } else { "$path.$list" }, { x => (text(x, "state"), count(x, "count")) }) {
+            // GraphQL has one word for what REST has two for, so it may be either.
+            match Check.read(state, state) { .Passed => out.good += n, .Failed => out.bad += n, .Queued | .Running | .Waiting => out.live += n, _ => out.other += n }
+        }
+    }
+    out
 }
 
 priv fn read_commit_in(v: std.json.Value) -> Commit {
@@ -499,6 +590,7 @@ priv fn read_file(v: std.json.Value) -> FileDiff {
     let changes = count(v, "changes")
     let is_empty_blob = sha == EMPTY_BLOB_SHA1 || sha == EMPTY_BLOB_SHA256
     let is_large = patch.is_empty() && changes > 0
+    let is_binary = patch.is_empty() && !is_large && !is_empty_blob && status != .Renamed && status != .Copied
     let note = if !patch.is_empty() { "" }
         else if is_large { "This diff is too large to show here." }
         else if status == .Renamed { "File renamed without changes." }
@@ -511,7 +603,7 @@ priv fn read_file(v: std.json.Value) -> FileDiff {
             }
         }
         else { "Binary file not shown." }
-    FileDiff { rows: read_patch(patch, path), path, old_path, status, additions: count(v, "additions"), deletions: count(v, "deletions"), note, blob_url, is_large }
+    FileDiff { rows: read_patch(patch, path), path, old_path, status, additions: count(v, "additions"), deletions: count(v, "deletions"), note, blob_url, is_large, is_binary }
 }
 
 priv fn read_release(v: std.json.Value) -> Release {
@@ -552,9 +644,33 @@ priv fn read_thread_state_update(v: std.json.Value) -> Option<ThreadStateUpdate>
     .Some(ThreadStateUpdate { state, can_close, can_reopen })
 }
 
+/// How many checks went well, of those that GitHub counts by how they went.
+priv fn count_good(v: std.json.Value, path: str) -> u64 {
+    let n: u64 = 0
+    for x in each(v, path, { x => (text(x, "state"), count(x, "count")) }) { if x.0 is "SUCCESS" | "NEUTRAL" | "SKIPPED" { n += x.1 } }
+    n
+}
+
+/// The issues or pull requests at `path` that are in `repo`. Any from elsewhere are left out: a page of one repository
+/// would take them for its own by their number, and change another with it. A pinned one is an `issue` in its node.
+priv fn tickets_of(v: std.json.Value, path: str, repo: RepoId) -> Vec<Ticket> {
+    let home = std.text.ascii_lower_str(repo.slug())
+    let all = each(v, path) { n =>
+        let t = at(n, "issue") ?? n
+        (std.text.ascii_lower_str(text(t, "repository.nameWithOwner")), read_ticket(t))
+    }
+    [x.1.clone() for x in all if x.0 == home]
+}
+
 priv fn read_ticket(v: std.json.Value) -> Ticket {
     let check: Check = .None
-    for c in each(v, "commits.nodes", { n => Check.read(text(n, "commit.statusCheckRollup.state"), "") }) { check = c }
+    let checks: u64 = 0
+    let good: u64 = 0
+    let oid = ""
+    for c in each(v, "commits.nodes", { n =>
+        let at = "commit.statusCheckRollup"
+        (Check.read(text(n, "$at.state"), ""), count(n, "$at.contexts.totalCount"), count_good(n, "$at.contexts.checkRunCountsByState") + count_good(n, "$at.contexts.statusContextCountsByState"), text(n, "commit.oid"))
+    }) { check = c.0; checks = c.1; good = c.2; oid = c.3.clone() }
     let is_pull = text(v, "__typename") == "PullRequest"
     let comments = if is_pull && has(v, "totalCommentsCount") { count(v, "totalCommentsCount") } else { count(v, "comments.totalCount") }
     Ticket {
@@ -563,6 +679,11 @@ priv fn read_ticket(v: std.json.Value) -> Ticket {
         labels: each(v, "labels.nodes") { l => read_label(l) }, assignees: each(v, "assignees.nodes") { a => read_actor(a, "") },
         comments, milestone: text(v, "milestone.title"), check, review: text(v, "reviewDecision"),
         linked: count(v, "closedByPullRequestsReferences.totalCount") + count(v, "closingIssuesReferences.totalCount"),
+        id: text(v, "id"), checks, checks_good: good, checks_oid: oid, is_archived: flag(v, "isArchived"), stack_at: count(v, "stackEntry.position"), stack_size: count(v, "stack.size"),
+        issue_type: text(v, "issueType.name"), issue_type_color: text(v, "issueType.color"),
+        sub_total: count(v, "subIssuesSummary.total"), sub_done: count(v, "subIssuesSummary.completed"),
+        // An issue that is closed by now blocks nothing, and only the summary leaves those out.
+        blocked_by: count(v, if has(v, "issueDependenciesSummary.blockedBy") { "issueDependenciesSummary.blockedBy" } else { "blockedBy.totalCount" }), status: read_status_of(v),
     }
 }
 
@@ -577,6 +698,7 @@ priv fn read_ticket_ref(v: std.json.Value, is_pull: bool) -> Option<TicketRef> {
         state: read_ticket_state(v),
         updated: epoch(text(v, "updatedAt")),
         author: read_actor(v, "author"),
+        repo: text(v, "repository.nameWithOwner"),
     })
 }
 
@@ -649,6 +771,7 @@ priv fn read_reactions(v: std.json.Value) -> Vec<Reaction> {
             count: count(g, "reactors.totalCount"),
             kind,
             viewer_reacted: flag(g, "viewerHasReacted"),
+            who: [x.clone() for x in each(g, "reactors.nodes", { n => text(n, "login") }) if !x.is_empty()],
         }
     }
     for r in move all {
@@ -668,6 +791,7 @@ priv fn read_comment(v: std.json.Value) -> Comment {
         id: text(v, "id"),
         database_id: count(v, "databaseId"),
         raw: text(v, "body"),
+        suggested: suggestions_in(text(v, "body"), text(v, "bodyHTML")),
         can_edit: flag(v, "viewerCanUpdate"),
         can_delete: flag(v, "viewerCanDelete"),
         can_react: flag(v, "viewerCanReact"),
@@ -675,6 +799,11 @@ priv fn read_comment(v: std.json.Value) -> Comment {
         is_pending: text(v, "state") == "PENDING" || text(v, "pullRequestReview.state") == "PENDING",
         is_minimized,
         minimized_reason: if is_minimized { text(v, "minimizedReason") } else { "" },
+        can_minimize: flag(v, "viewerCanMinimize"),
+        can_unminimize: flag(v, "viewerCanUnminimize"),
+        is_pinned: flag(v, "isPinned"),
+        can_pin: flag(v, "viewerCanPin"),
+        can_unpin: flag(v, "viewerCanUnpin"),
         edited_at: epoch(text(v, "lastEditedAt")),
         editor: if has(v, "editor.login") { .Some(read_actor(v, "editor")) } else { .None },
     }
@@ -693,7 +822,7 @@ priv fn read_review_state(s: str) -> ReviewState {
 priv fn read_linked_issue(v: std.json.Value, is_pull: bool) -> Option<Linked> {
     let n = count(v, "number")
     if n == 0 { return .None }
-    .Some(Linked { number: n, title: text(v, "title"), state: read_ticket_state(v), is_pull, repo: text(v, "repository.nameWithOwner") })
+    .Some(Linked { number: n, title: text(v, "title"), state: read_ticket_state(v), is_pull, repo: text(v, "repository.nameWithOwner"), id: text(v, "id") })
 }
 
 priv fn read_linked_list(v: std.json.Value, path: str, is_pull: bool) -> Vec<Linked> {
@@ -704,6 +833,21 @@ priv fn read_linked_list(v: std.json.Value, path: str, is_pull: bool) -> Vec<Lin
     out
 }
 
+/// GitHub lists one without a branch when that was deleted, or when the person can't see where it is.
+priv fn read_linked_branches(v: std.json.Value) -> Vec<LinkedBranch> {
+    let all = each(v, "linkedBranches.nodes") { b => read_linked_branch(b) }
+    let out: Vec<LinkedBranch> = []
+    for b in move all { if !b.id.is_empty() && !b.name.is_empty() { out.push(move b) } }
+    out
+}
+
+fn read_linked_branch(v: std.json.Value) -> LinkedBranch { LinkedBranch { id: text(v, "id"), name: text(v, "ref.name"), repo: text(v, "ref.repository.nameWithOwner") } }
+
+priv fn read_pinned_comment(v: std.json.Value) -> Option<PinnedComment> {
+    let (id, n) = (text(v, "id"), count(v, "databaseId"))
+    if id.is_empty() || n == 0 { .None } else { .Some(PinnedComment { id, database_id: n, by: text(v, "author.login") }) }
+}
+
 priv fn read_thread(v: std.json.Value, repo: RepoId) -> Thread {
     let is_pull = text(v, "__typename") == "PullRequest"
     let number = count(v, "number")
@@ -712,12 +856,13 @@ priv fn read_thread(v: std.json.Value, repo: RepoId) -> Thread {
     let sub_total = if is_pull { 0u64 } else { count(v, "subIssuesSummary.total") }
     let sub_completed = if is_pull { 0u64 } else { count(v, "subIssuesSummary.completed") }
     Thread {
-        number, title: text(v, "title"), state: read_ticket_state(v), opening: read_comment(v),
+        number, title: text(v, "title"), state: read_ticket_state(v), // That an issue is pinned is about the list of issues: nothing here pins the text that it opens with.
+        opening: Comment { is_pinned: false, can_pin: false, can_unpin: false, ..read_comment(v) },
         labels: each(v, "labels.nodes") { l => read_label(l) }, assignees: each(v, "assignees.nodes") { a => read_actor(a, "") },
         milestone: text(v, "milestone.title"), milestone_done: whole(v, "milestone.progressPercentage"),
         participants: each(v, "participants.nodes") { a => read_actor(a, "") }, participant_count: count(v, "participants.totalCount"),
         comments,
-        linked: each(v, "linked.nodes") { l => Linked { number: count(l, "number"), title: text(l, "title"), state: read_ticket_state(l), is_pull: !is_pull, repo: text(l, "repository.nameWithOwner") } },
+        linked: each(v, "linked.nodes") { l => Linked { number: count(l, "number"), title: text(l, "title"), state: read_ticket_state(l), is_pull: !is_pull, repo: text(l, "repository.nameWithOwner"), id: text(l, "id") } },
         pull: if is_pull { Option.Some(read_pull(v)) } else { .None },
         events: read_events(v, repo, number, is_pull), more: next_events(v),
         id: text(v, "id"),
@@ -727,6 +872,10 @@ priv fn read_thread(v: std.json.Value, repo: RepoId) -> Thread {
         can_reopen: flag(v, "viewerCanReopen"),
         issue_type: if is_pull { "" } else { text(v, "issueType.name") },
         issue_type_color: if is_pull { "" } else { text(v, "issueType.color") },
+        can_type: !is_pull && flag(v, "viewerCanType"),
+        status: if is_pull { .None } else { read_status_of(v) },
+        can_set_status: !is_pull && flag(v, "viewerCanSetStatus"),
+        pinned: !is_pull && flag(v, "isPinned"),
         duplicate_of: if !is_pull && at(v, "duplicateOf") is .Some(d) { read_linked_issue(d, false) } else { .None },
         milestone_due: epoch(text(v, "milestone.dueOn")),
         milestone_closed: text(v, "milestone.state") == "CLOSED",
@@ -735,8 +884,54 @@ priv fn read_thread(v: std.json.Value, repo: RepoId) -> Thread {
         sub_issues_completed: sub_completed,
         sub_issues,
         blocked_by: if is_pull { [] } else { read_linked_list(v, "blockedBy.nodes", false) },
+        blocked_by_open: if is_pull { 0u64 } else { count(v, "issueDependenciesSummary.blockedBy") },
         blocking: if is_pull { [] } else { read_linked_list(v, "blocking.nodes", false) },
+        related: if is_pull { [] } else { read_linked_list(v, "relatesTo.nodes", false) },
+        branches: if is_pull { [] } else { read_linked_branches(v) },
+        by_hand: each(v, "manual.nodes") { x => text(x, "id") },
+        pinned_comment: if !is_pull && at(v, "pinnedIssueComment.issueComment") is .Some(c) { read_pinned_comment(c) } else { .None },
+        can_assign: flag(v, "viewerCanAssign"),
+        can_label: flag(v, "viewerCanLabel"),
+        can_subscribe: flag(v, "viewerCanSubscribe"),
+        subscription: read_subscription(text(v, "viewerSubscription")),
     }
+}
+
+priv fn read_subscription(state: str) -> Option<SubscriptionState> {
+    match state {
+        "SUBSCRIBED" => .Some(.Subscribed)
+        "UNSUBSCRIBED" => .Some(.Unsubscribed)
+        "IGNORED" => .Some(.Ignored)
+        _ => .None
+    }
+}
+
+/// What the repository of a thread says: the person's role in it, and how it merges pull requests.
+priv fn read_rules(v: std.json.Value, mut t: Thread) {
+    t.permission = text(v, "viewerPermission")
+    t.pins = count(v, "pinnedIssues.totalCount")
+    let .Some(p) = move std.mem.replace(mut t.pull, .None) else { return }
+    if flag(v, "mergeCommitAllowed") { p.merge_methods.push(.Merge) }
+    if flag(v, "squashMergeAllowed") { p.merge_methods.push(.Squash) }
+    if flag(v, "rebaseMergeAllowed") { p.merge_methods.push(.Rebase) }
+    p.deletes_branch = flag(v, "deleteBranchOnMerge")
+    p.default_method = match text(v, "viewerDefaultMergeMethod") { "MERGE" => .Some(.Merge), "SQUASH" => .Some(.Squash), "REBASE" => .Some(.Rebase), _ => .None }
+    t.pull = .Some(move p)
+}
+
+/// The deployments of a commit, which GitHub gives from the newest. An environment that had several shows the last.
+priv fn read_deployments(v: std.json.Value) -> Vec<DeploymentInfo> {
+    let all = each(v, "commit.deployments.nodes") { d =>
+        DeploymentInfo {
+            environment: text(d, "environment"), state: either(text(d, "latestStatus.state"), text(d, "state")),
+            url: text(d, "latestStatus.environmentUrl"), about: text(d, "latestStatus.description"),
+            at: epoch(either(text(d, "latestStatus.createdAt"), text(d, "createdAt"))),
+        }
+    }
+    let out: Vec<DeploymentInfo> = []
+    let seen: Set<str> = Set.new()
+    for d in move all { if seen.insert(d.environment.clone()) { out.push(move d) } }
+    out
 }
 
 /// A number that may have a fraction, without it.
@@ -781,6 +976,11 @@ priv fn read_required_checks(v: std.json.Value) -> Vec<str> {
         }
     }
     out
+}
+
+priv fn lower_first(s: str) -> str {
+    if s.is_empty() || s.byte(0) < 'A' || s.byte(0) > 'Z' { return s.clone() }
+    "${std.text.ascii_lower_str(s[0..1].clone())}${s[1..s.len()].clone()}"
 }
 
 /// Whether classic branch protection or active rulesets require all conversations to be resolved.
@@ -838,8 +1038,14 @@ priv fn read_pull(v: std.json.Value) -> Pull {
     for c in each(v, "last.nodes", { n =>
         (Check.read(text(n, "commit.statusCheckRollup.state"), ""), count(n, "commit.statusCheckRollup.contexts.checkRunCount"))
     }) { check = c.0; check_runs = c.1 }
+    let deployments: Vec<DeploymentInfo> = []
+    let older: u64 = 0
+    for x in each(v, "last.nodes", { n => (read_deployments(n), count(n, "commit.deployments.totalCount"), size(n, "commit.deployments.nodes")) }) {
+        deployments = x.0.clone()
+        older = if x.1 > x.2 { x.1 - x.2 } else { 0 }
+    }
     let reviewers: Vec<Reviewer> = each(v, "latestReviews.nodes") { r =>
-        Reviewer { who: read_actor(r, "author"), state: .Some(read_review_state(text(r, "state"))) }
+        Reviewer { who: read_actor(r, "author"), state: .Some(read_review_state(text(r, "state"))), is_writer: read_writer(r) }
     }
     let asked = each(v, "reviewRequests.nodes") { r =>
         let login = text(r, "requestedReviewer.login")
@@ -851,13 +1057,15 @@ priv fn read_pull(v: std.json.Value) -> Pull {
                 login: either(login, team_name),
                 avatar,
                 name: if login.is_empty() { "" } else { user_name },
-                kind: if login.is_empty() { .Name } else { .Account },
+                kind: if login.is_empty() { .Name } else if text(r, "requestedReviewer.__typename") == "Bot" { .Bot } else { .Account },
             },
-            state: .None,
+            state: .None, team: if login.is_empty() { text(r, "requestedReviewer.teamSlug") } else { "" },
         }
     }
-    // GitHub leaves out the names of teams this account can't see.
-    for r in move asked { if !r.who.login.is_empty() { reviewers.push(move r) } }
+    // GitHub leaves out who was asked where this account can't see them, as with a team of an organization it isn't in.
+    let named: u64 = 0
+    for r in move asked { if !r.who.login.is_empty() { named += 1; reviewers.push(move r) } }
+    let asked_n = std.num.max(count(v, "reviewRequests.totalCount"), size(v, "reviewRequests.nodes"))
     let head_exists = match v.get_view("headRef") {
         .Some(hr) => !hr.is_null()
         .None => true
@@ -882,7 +1090,43 @@ priv fn read_pull(v: std.json.Value) -> Pull {
         required_approving_reviews: read_required_approving_reviews(v),
         review_thread_count: count(v, "reviewThreads.totalCount"),
         unresolved_threads,
+        can_bypass: flag(v, "viewerCanMergeAsAdmin"),
+        can_delete_head: flag(v, "viewerCanDeleteHeadRef"),
+        can_update_branch: flag(v, "viewerCanUpdateBranch"),
+        can_rebase: flag(v, "canBeRebased"),
+        merge_title: text(v, "mergeHeadline"), merge_message: text(v, "mergeBody"),
+        squash_title: text(v, "squashHeadline"), squash_message: text(v, "squashBody"),
+        deployments, older_deployments: older,
+        hidden_requests: asked_n - named,
+        stack: read_stack_place(v),
+        opinions: [x.clone() for x in each(v, "latestOpinionatedReviews.nodes", { r =>
+            Reviewer { who: read_actor(r, "author"), state: .Some(read_review_state(text(r, "state"))), is_writer: read_writer(r) }
+        }) if x.state is .Some(.Approved | .ChangesRequested)],
+        has_more_opinions: count(v, "latestOpinionatedReviews.totalCount") > size(v, "latestOpinionatedReviews.nodes"),
+        revert_url: text(v, "revertUrl"),
     }
+}
+
+/// Whether the author of a review may write to the repository, if GitHub says so.
+priv fn read_writer(r: std.json.Value) -> Option<bool> { if has(r, "authorCanPushToRepository") { .Some(flag(r, "authorCanPushToRepository")) } else { .None } }
+
+priv fn read_stack_place(v: std.json.Value) -> Option<StackPlace> {
+    let number = count(v, "stack.number")
+    if number == 0 { return .None }
+    .Some(StackPlace { number, size: count(v, "stack.size"), position: count(v, "stackEntry.position"), base: text(v, "stack.baseRefName") })
+}
+
+/// The pull requests of a stack, from the one that is merged first.
+priv fn read_stack(v: std.json.Value) -> Vec<StackEntry> {
+    let out = [x.clone() for x in each(v, "stack.entries.nodes", { e =>
+        StackEntry {
+            position: count(e, "position"), number: count(e, "pullRequest.number"), title: text(e, "pullRequest.title"),
+            state: if at(e, "pullRequest") is .Some(p) { read_ticket_state(p) } else { .Open },
+            head: text(e, "pullRequest.headRefName"), merge_state: text(e, "pullRequest.mergeStateStatus"), decision: text(e, "pullRequest.reviewDecision"),
+        }
+    }) if x.number > 0]
+    out.sort_by { a, b => a.position.cmp(b.position) }
+    out
 }
 
 priv fn next_events(v: std.json.Value) -> str {
@@ -916,20 +1160,33 @@ priv fn read_events(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull
 }
 
 /// A sentence being written, for one-line events.
-priv struct Say { text: Vec<Inline> = [] }
+struct Say { text: Vec<Inline> = [] }
 
-priv fn Say.plain(mut s: Say, t: str) { s.text.push(.Text { text: t.clone(), marks: 0, link: "" }) }
+fn Say.plain(mut s: Say, t: str) { s.text.push(.Text { text: t.clone(), marks: 0, link: "" }) }
 priv fn Say.bold(mut s: Say, t: str) { s.text.push(.Text { text: t.clone(), marks: BOLD, link: "" }) }
 priv fn Say.link(mut s: Say, t: str, to: str) { s.text.push(.Text { text: t.clone(), marks: BOLD, link: to.clone() }) }
 priv fn Say.code(mut s: Say, t: str) { s.text.push(.Text { text: t.clone(), marks: CODE, link: "" }) }
 priv fn Say.code_link(mut s: Say, t: str, to: str) { s.text.push(.Text { text: t.clone(), marks: CODE, link: to.clone() }) }
-priv fn Say.actor_link(mut s: Say, a: Actor) {
+fn Say.actor_link(mut s: Say, a: Actor) {
     let link = if a.login == "ghost" { "" } else { a.url() }
     s.text.push(.Text { text: a.login.clone(), marks: BOLD, link })
 }
 
 priv fn commit_link_url(repo: RepoId, oid: str) -> str {
     if oid.is_empty() || repo.owner.is_empty() || repo.name.is_empty() { "" } else { "https://github.com/${repo.slug()}/commit/$oid" }
+}
+
+/// `force-pushed the feat branch 3 times, most recently from a1b2c3d to e4f5a6b`, and a link to what that changed.
+fn Say.pushed(mut s: Say, repo: RepoId, branch: str, before: str, after: str, times: u64) {
+    // GitHub no longer knows the name of a branch that is gone.
+    if branch.is_empty() { s.plain("force-pushed the branch") } else { s.plain("force-pushed the "); s.code(branch); s.plain(" branch") }
+    s.plain(if times > 1 { " $times times, most recently from " } else { " from " })
+    s.code_link(if before.is_empty() { "an unknown commit" } else { short_sha(before) }, commit_link_url(repo, before))
+    s.plain(" to ")
+    s.code_link(if after.is_empty() { "an unknown commit" } else { short_sha(after) }, commit_link_url(repo, after))
+    if before.is_empty() || after.is_empty() || repo.owner.is_empty() { return }
+    s.plain(" · ")
+    s.link("Compare", "https://github.com/${repo.slug()}/compare/$before..$after")
 }
 
 priv fn same_repo_slug(a: str, b: str) -> bool {
@@ -956,16 +1213,89 @@ priv fn Say.issue_ref(mut s: Say, v: std.json.Value, cur_slug: str, is_pull_defa
     true
 }
 
+/// The kind of issue that a change of it names. One that the organization has since deleted has no name.
+priv fn Say.issue_type(mut s: Say, v: std.json.Value, field: str) {
+    let name = text(v, "$field.name")
+    if name.is_empty() { s.plain("deleted") } else { s.text.push(.Chip { name, color: issue_type_hex(text(v, "$field.color")) }) }
+}
+
+/// `mentioned this in pull requests Release #74 and #80`, for some that are called the same. Each has its own link.
+fn Say.mentioned(mut s: Say, from: Vec<Linked>, here: str) {
+    let n = from.len()
+    if n == 0 { return }
+    s.plain("mentioned this in ${if from[0].is_pull { "pull request" } else { "issue" }}${if n == 1 { "" } else { "s" }} ")
+    for i in 0..n {
+        if i > 0 { s.plain(if i + 1 < n { ", " } else if n > 2 { ", and " } else { " and " }) }
+        let x = from[i]
+        let slug = either(x.repo, here)
+        let name = if same_repo_slug(slug, here) { "#${x.number}" } else { "$slug#${x.number}" }
+        s.text.push(.State { state: x.state, is_pull: x.is_pull })
+        s.link(if i > 0 || x.title.is_empty() { name } else { "${x.title} $name" }, if slug.is_empty() { "#${x.number}" } else { "https://github.com/$slug/${if x.is_pull { "pull" } else { "issues" }}/${x.number}" })
+    }
+}
+
+/// What changed between an issue and others: `added #1 Title and #2 Title as sub-issues`.
+fn Say.relation(mut s: Say, add: bool, kind: RelationKind, issues: Vec<Linked>, here: str) {
+    let n = issues.len()
+    let (before, after): (str, str) = match kind {
+        .SubIssue => if add { ("added ", if n == 1 { " as a sub-issue" } else { " as sub-issues" }) } else { (if n == 1 { "removed sub-issue " } else { "removed sub-issues " }, "") }
+        .Parent => if add { ("added ", if n == 1 { " as a parent issue" } else { " as parent issues" }) } else { (if n == 1 { "removed parent issue " } else { "removed parent issues " }, "") }
+        .BlockedBy => if add { ("marked this issue as blocked by ", "") } else { ("removed ", " as blocking this issue") }
+        .Blocking => if add { ("marked this issue as blocking ", "") } else { ("removed ", " as blocked by this issue") }
+        .RelatesTo => if add { ("marked this issue as related to ", "") } else { ("removed ", " as related to this issue") }
+    }
+    s.plain(before)
+    for i in 0..n {
+        if i > 0 { s.plain(if i + 1 < n { ", " } else if n > 2 { ", and " } else { " and " }) }
+        let x = issues[i]
+        let slug = either(x.repo, here)
+        let name = if same_repo_slug(slug, here) { "#${x.number}" } else { "$slug#${x.number}" }
+        s.text.push(.State { state: x.state, is_pull: x.is_pull })
+        s.link(if x.title.is_empty() { name } else { "${x.title} $name" }, if slug.is_empty() { "#${x.number}" } else { "https://github.com/$slug/${if x.is_pull { "pull" } else { "issues" }}/${x.number}" })
+    }
+    if !after.is_empty() { s.plain(after) }
+}
+
 priv fn read_named_actor(v: std.json.Value, field: str) -> Actor {
     let login = text(v, "$field.login")
     let kind: ActorKind = if text(v, "$field.__typename") == "Bot" || login.ends_with("[bot]") { .Bot } else { .Account }
     Actor { login, avatar: "", kind }
 }
 
+/// Whose review was asked for, unless GitHub says only that it is some team.
+priv fn read_reviewer_tally(v: std.json.Value, add: bool) -> Option<Tally> {
+    if has(v, "requestedReviewer.login") { return .Some(.Reviewer { add, who: read_named_actor(v, "requestedReviewer") }) }
+    let name = text(v, "requestedReviewer.name")
+    if name.is_empty() { return .None }
+    .Some(.Reviewer { add, who: Actor { login: name, avatar: "", kind: .Name } })
+}
+
+/// `deployed to preview`, and where it can be seen. `state` is how that went since.
+priv fn Say.deployed(mut s: Say, to: str, state: str, url: str) {
+    s.plain(match state {
+        "INACTIVE" | "DESTROYED" | "ABANDONED" => "temporarily deployed to "
+        "ERROR" | "FAILURE" => "had a problem deploying to "
+        "PENDING" | "QUEUED" | "WAITING" | "REQUESTED" => "requested a deployment to "
+        "IN_PROGRESS" => "started deploying to "
+        _ => "deployed to "
+    })
+    if to.is_empty() { s.plain("an environment") } else { s.bold(to) }
+    match state {
+        "INACTIVE" | "DESTROYED" | "ABANDONED" => s.plain(" · Inactive")
+        "ERROR" | "FAILURE" => s.plain(" · Failed")
+        _ => if is_web_url(url) { s.plain(" · "); s.link("View deployment", url) }
+    }
+}
+
+priv fn is_web_url(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://") }
+
 priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull: bool) -> Option<Event> {
     let cur_slug = repo.slug()
     let s = Say {}
     let sign: Sign = .Dot
+    let dismissed: Option<Dismissal> = .None
+    let tally: Option<Tally> = .None
+    let is_automatic = false
     match text(v, "__typename") {
         "IssueComment" => return .Some(.Comment { comment: read_comment(v) })
         "PullRequestReview" => {
@@ -1038,12 +1368,14 @@ priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull:
         "ReopenedEvent" => { sign = .Reopened; s.plain("reopened this") }
         "LabeledEvent" => {
             sign = .Tag
+            tally = .Some(.Label { add: true, name: text(v, "label.name"), color: color_of(text(v, "label.color")) })
             s.plain("added the ")
             s.text.push(.Chip { name: text(v, "label.name"), color: color_of(text(v, "label.color")) })
             s.plain(" label")
         }
         "UnlabeledEvent" => {
             sign = .Tag
+            tally = .Some(.Label { add: false, name: text(v, "label.name"), color: color_of(text(v, "label.color")) })
             s.plain("removed the ")
             s.text.push(.Chip { name: text(v, "label.name"), color: color_of(text(v, "label.color")) })
             s.plain(" label")
@@ -1051,12 +1383,14 @@ priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull:
         "AssignedEvent" => {
             sign = .Person
             let who = read_named_actor(v, "assignee")
+            tally = .Some(.Assignee { add: true, who: who.clone() })
             if who.login == text(v, "actor.login") { s.plain("self-assigned this") }
             else { s.plain("assigned "); s.actor_link(who) }
         }
         "UnassignedEvent" => {
             sign = .Person
             let who = read_named_actor(v, "assignee")
+            tally = .Some(.Assignee { add: false, who: who.clone() })
             if who.login == text(v, "actor.login") { s.plain("removed their assignment") }
             else { s.plain("unassigned "); s.actor_link(who) }
         }
@@ -1066,6 +1400,7 @@ priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull:
             if count(src, "number") == 0 { return .None }
             s.plain(if text(src, "__typename") == "PullRequest" { "mentioned this in pull request " } else { "mentioned this in issue " })
             let _ = s.issue_ref(src, cur_slug)
+            if read_linked_issue(src, text(src, "__typename") == "PullRequest") is .Some(from) { tally = .Some(.Mention { from }) }
         }
         "ReferencedEvent" => {
             sign = .Link
@@ -1117,65 +1452,28 @@ priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull:
             if from_repo.is_empty() { s.plain("transferred this issue") }
             else { s.plain("transferred this issue from "); s.link(from_repo, "https://github.com/$from_repo") }
         }
-        "SubIssueAddedEvent" => {
+        "SubIssueAddedEvent" | "SubIssueRemovedEvent" | "ParentIssueAddedEvent" | "ParentIssueRemovedEvent"
+            | "BlockedByAddedEvent" | "BlockedByRemovedEvent" | "BlockingAddedEvent" | "BlockingRemovedEvent" => {
             sign = .Link
-            let .Some(sub) = at(v, "subIssue") else { return .None }
-            if count(sub, "number") == 0 { return .None }
-            s.plain("added ")
-            let _ = s.issue_ref(sub, cur_slug)
-            s.plain(" as a sub-issue")
+            let name = text(v, "__typename")
+            let (kind, field): (RelationKind, str) = if name.starts_with("SubIssue") { (.SubIssue, "subIssue") }
+                else if name.starts_with("ParentIssue") { (.Parent, "parent") }
+                else if name.starts_with("BlockedBy") { (.BlockedBy, "blockingIssue") }
+                else { (.Blocking, "blockedIssue") }
+            let .Some(node) = at(v, field) else { return .None }
+            let .Some(issue) = read_linked_issue(node, false) else { return .None }
+            let add = name.ends_with("AddedEvent")
+            s.relation(add, kind, [issue.clone()], cur_slug)
+            tally = .Some(.Relation { add, kind, issue: move issue })
         }
-        "SubIssueRemovedEvent" => {
-            sign = .Link
-            let .Some(sub) = at(v, "subIssue") else { return .None }
-            if count(sub, "number") == 0 { return .None }
-            s.plain("removed sub-issue ")
-            let _ = s.issue_ref(sub, cur_slug)
-        }
-        "ParentIssueAddedEvent" => {
-            sign = .Link
-            let .Some(par) = at(v, "parent") else { return .None }
-            if count(par, "number") == 0 { return .None }
-            s.plain("added ")
-            let _ = s.issue_ref(par, cur_slug)
-            s.plain(" as a parent issue")
-        }
-        "ParentIssueRemovedEvent" => {
-            sign = .Link
-            let .Some(par) = at(v, "parent") else { return .None }
-            if count(par, "number") == 0 { return .None }
-            s.plain("removed parent issue ")
-            let _ = s.issue_ref(par, cur_slug)
-        }
-        "BlockedByAddedEvent" => {
-            sign = .Link
-            let .Some(blk) = at(v, "blockingIssue") else { return .None }
-            if count(blk, "number") == 0 { return .None }
-            s.plain("marked this issue as blocked by ")
-            let _ = s.issue_ref(blk, cur_slug)
-        }
-        "BlockedByRemovedEvent" => {
-            sign = .Link
-            let .Some(blk) = at(v, "blockingIssue") else { return .None }
-            if count(blk, "number") == 0 { return .None }
-            s.plain("removed ")
-            let _ = s.issue_ref(blk, cur_slug)
-            s.plain(" as blocking this issue")
-        }
-        "BlockingAddedEvent" => {
-            sign = .Link
-            let .Some(blk) = at(v, "blockedIssue") else { return .None }
-            if count(blk, "number") == 0 { return .None }
-            s.plain("marked this issue as blocking ")
-            let _ = s.issue_ref(blk, cur_slug)
-        }
-        "BlockingRemovedEvent" => {
-            sign = .Link
-            let .Some(blk) = at(v, "blockedIssue") else { return .None }
-            if count(blk, "number") == 0 { return .None }
-            s.plain("removed ")
-            let _ = s.issue_ref(blk, cur_slug)
-            s.plain(" as blocked by this issue")
+        "IssueTypeAddedEvent" => { sign = .Tag; s.plain("added the "); s.issue_type(v, "issueType"); s.plain(" issue type") }
+        "IssueTypeRemovedEvent" => { sign = .Tag; s.plain("removed the "); s.issue_type(v, "issueType"); s.plain(" issue type") }
+        "IssueTypeChangedEvent" => {
+            sign = .Tag
+            s.plain("changed the issue type from ")
+            s.issue_type(v, "prevIssueType")
+            s.plain(" to ")
+            s.issue_type(v, "issueType")
         }
         "MergedEvent" => {
             sign = .Merged
@@ -1186,10 +1484,9 @@ priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull:
         }
         "HeadRefForcePushedEvent" => {
             sign = .Push
-            s.plain("force-pushed the branch from ")
-            s.code_link(text(v, "beforeCommit.abbreviatedOid"), commit_link_url(repo, text(v, "beforeCommit.oid")))
-            s.plain(" to ")
-            s.code_link(text(v, "afterCommit.abbreviatedOid"), commit_link_url(repo, text(v, "afterCommit.oid")))
+            let (branch, before, after) = (text(v, "ref.name"), text(v, "beforeCommit.oid"), text(v, "afterCommit.oid"))
+            s.pushed(repo, branch, before, after, 1)
+            tally = .Some(.Push { branch, before, after })
         }
         "HeadRefDeletedEvent" => { sign = .Branch; s.plain("deleted the "); s.code(text(v, "headRefName")); s.plain(" branch") }
         "HeadRefRestoredEvent" => { sign = .Branch; s.plain("restored the branch") }
@@ -1204,6 +1501,7 @@ priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull:
             sign = .Eye
             let login = text(v, "requestedReviewer.login")
             let who = either(login, text(v, "requestedReviewer.name"))
+            tally = read_reviewer_tally(v, true)
             if who.is_empty() { s.plain("requested review from a team") }
             else if who == text(v, "actor.login") { s.plain("self-requested a review") }
             else if !login.is_empty() {
@@ -1211,8 +1509,18 @@ priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull:
                 s.actor_link(read_named_actor(v, "requestedReviewer"))
             } else { s.plain("requested a review from "); s.bold(who) }
         }
+        "ReviewRequestRemovedEvent" => {
+            sign = .Eye
+            let login = text(v, "requestedReviewer.login")
+            let who = either(login, text(v, "requestedReviewer.name"))
+            tally = read_reviewer_tally(v, false)
+            s.plain("removed review request for ")
+            if who.is_empty() { s.plain("a team") } else if login.is_empty() { s.bold(who) } else { s.actor_link(read_named_actor(v, "requestedReviewer")) }
+        }
         "ReviewDismissedEvent" => {
             sign = .Eye
+            let id = count(v, "review.databaseId")
+            if id > 0 && has(v, "previousReviewState") { dismissed = .Some(Dismissal { review: id, was: read_review_state(text(v, "previousReviewState")) }) }
             let reviewer = text(v, "review.author.login")
             let actor = text(v, "actor.login")
             let what = match text(v, "previousReviewState") {
@@ -1243,10 +1551,30 @@ priv fn read_event(v: std.json.Value, repo: RepoId, thread_number: u64, is_pull:
         }
         "ReadyForReviewEvent" => { sign = .Eye; s.plain("marked this pull request as ready for review") }
         "ConvertToDraftEvent" => { sign = .Draft; s.plain("marked this pull request as draft") }
-        "AutoMergeEnabledEvent" => { sign = .Merged; s.plain("enabled auto-merge") }
+        // Not `.Merged`: after that, a pull request that closes says nothing more.
+        "AutoMergeEnabledEvent" => { sign = .AutoMerge; s.plain("enabled auto-merge") }
+        "AutoMergeDisabledEvent" => {
+            sign = .AutoMerge
+            let code = text(v, "reasonCode")
+            if code.is_empty() || code == "manually_disabled" { s.plain("disabled auto-merge") } else {
+                // Whom GitHub names here did something else, like converting it to a draft.
+                is_automatic = true
+                let why = if code == "converted_to_draft" { "pull request converted to draft" } else { lower_first(text(v, "reason").trim()) }
+                s.plain(if why.is_empty() { "Auto-merge was automatically disabled" } else { "Auto-merge was automatically disabled ($why)" })
+            }
+        }
+        "DeployedEvent" => {
+            sign = .Deploy
+            s.deployed(text(v, "deployment.environment"), either(text(v, "deployment.latestStatus.state"), text(v, "deployment.state")), text(v, "deployment.latestStatus.environmentUrl"))
+        }
+        "DeploymentEnvironmentChangedEvent" => {
+            sign = .Deploy
+            s.deployed(text(v, "deploymentStatus.deployment.environment"), text(v, "deploymentStatus.state"), text(v, "deploymentStatus.environmentUrl"))
+        }
         _ => return .None
     }
-    .Some(.Note { sign, by: read_actor(v, "actor"), at: epoch(text(v, "createdAt")), text: move s.text })
+    let by = if is_automatic { Actor { login: "", avatar: "", kind: .Name } } else { read_actor(v, "actor") }
+    .Some(.Note { sign, by, at: epoch(text(v, "createdAt")), text: move s.text, dismissed, tally: move tally })
 }
 
 priv fn read_review_thread(v: std.json.Value) -> ReviewThread {
@@ -1263,12 +1591,14 @@ priv fn read_review_thread(v: std.json.Value) -> ReviewThread {
         if i >= skip && r.kind != .Hunk { hunk.push(move r) }
         i += 1
     }
-    let line = if has(v, "line") { count(v, "line") } else { count(v, "originalLine") }
+    // GitHub has line 1 for a conversation on a whole file.
+    let is_file = text(v, "subjectType") == "FILE"
+    let line = if is_file { 0 } else if has(v, "line") { count(v, "line") } else { count(v, "originalLine") }
     let raw_start = if has(v, "startLine") { count(v, "startLine") } else { count(v, "originalStartLine") }
     let start_line: u64 = if raw_start > 0 && raw_start != line { raw_start } else { 0 }
     let is_old = text(v, "diffSide") == "LEFT"
     let start_is_old = if has(v, "startDiffSide") { text(v, "startDiffSide") == "LEFT" } else { is_old }
-    let original_line = count(v, "originalLine")
+    let original_line = if is_file { 0 } else { count(v, "originalLine") }
     let raw_orig_start = count(v, "originalStartLine")
     let original_start_line: u64 = if raw_orig_start > 0 && raw_orig_start != original_line { raw_orig_start } else { 0 }
     ReviewThread {
@@ -1277,7 +1607,13 @@ priv fn read_review_thread(v: std.json.Value) -> ReviewThread {
         is_resolved: flag(v, "isResolved"), is_outdated: flag(v, "isOutdated"), hunk, comments,
         start_line, start_is_old, original_line, original_start_line,
         has_more_comments: flag(v, "comments.pageInfo.hasNextPage"),
+        id: text(v, "id"), can_reply: flag(v, "viewerCanReply"), can_resolve: flag(v, "viewerCanResolve"),
+        can_unresolve: flag(v, "viewerCanUnresolve"), resolved_by: text(v, "resolvedBy.login"), is_file,
     }
+}
+
+priv fn read_viewed_state(s: str) -> ViewedState {
+    match s { "VIEWED" => .Viewed, "DISMISSED" => .Dismissed, _ => .Unviewed }
 }
 
 priv fn read_check(v: std.json.Value) -> CheckRun {
@@ -1286,7 +1622,7 @@ priv fn read_check(v: std.json.Value) -> CheckRun {
     if text(v, "__typename") == "StatusContext" {
         return CheckRun {
             name: text(v, "context"), group: "", check: Check.read(text(v, "state"), ""), about: text(v, "description"),
-            started: 0, ended: 0, run: 0, job: 0, url: text(v, "targetUrl"), required, required_known, is_status: true, event: "",
+            started: 0, ended: 0, run: 0, job: 0, url: text(v, "targetUrl"), required, required_known, is_status: true, event: "", id: text(v, "id"),
         }
     }
     let run = count(v, "checkSuite.workflowRun.databaseId")
@@ -1296,7 +1632,42 @@ priv fn read_check(v: std.json.Value) -> CheckRun {
         started: epoch(text(v, "startedAt")), ended: epoch(text(v, "completedAt")), run, job: if run == 0 { 0 } else { count(v, "databaseId") },
         url: text(v, "detailsUrl"), required, required_known, is_status: false,
         event: text(v, "checkSuite.workflowRun.event"),
+        workflow: count(v, "checkSuite.workflowRun.workflow.databaseId"), notes: count(v, "annotations.totalCount"), id: text(v, "id"),
     }
+}
+
+/// Adds a page of a commit's checks to those before it, and says where the next page starts. `v` is the commit.
+priv fn read_checks_page(v: std.json.Value, sha: str, mut out: Vec<CheckRun>) -> str {
+    let .Some(list) = at(v, "statusCheckRollup.contexts") else { return "" }
+    join_checks(mut out, each(list, "nodes") { x => read_check(x) })
+    for c in mut out { if c.onward is .Some(_) { c.onward = .None } }
+    let after = if flag(list, "pageInfo.hasNextPage") { text(list, "pageInfo.endCursor") } else { "" }
+    let n = out.len()
+    if n > 0 {
+        let onward = Onward { sha: either(text(v, "oid"), sha), after: after.clone(), rollup: read_rollup(list, ""), state: Check.read(text(v, "statusCheckRollup.state"), "") }
+        out[n - 1].onward = .Some(move onward)
+    }
+    after
+}
+
+/// Adds checks to others of the same commit. One that is there already, as when the pages of a list moved meanwhile, is
+/// replaced by how it is now.
+pub fn join_checks(mut out: Vec<CheckRun>, more: Vec<CheckRun>) {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..out.len() { let key = out[i].identity(); if !key.is_empty() { at.insert(key, i) } }
+    for c in more {
+        let key = c.identity()
+        if !key.is_empty() && at.lookup(key) is .Some(i) { out[i] = c.clone(); continue }
+        if !key.is_empty() { at.insert(key, out.len()) }
+        out.push(c.clone())
+    }
+}
+
+/// What stays the same about a check while it runs, or empty where GitHub gave nothing like that. A status is replaced by
+/// another one of its name.
+priv fn CheckRun.identity(c: CheckRun) -> str {
+    if c.is_status { return "status\n${c.name}" }
+    if !c.id.is_empty() { c.id.clone() } else if c.job > 0 { "job\n${c.job}" } else { "" }
 }
 
 priv fn workflow_file(path: str) -> str {
@@ -1331,7 +1702,7 @@ priv fn read_job(v: std.json.Value) -> Job {
             number: count(s, "number"), name: text(s, "name"), check: Check.read(text(s, "status"), text(s, "conclusion")),
             started: epoch(text(s, "started_at")), ended: epoch(text(s, "completed_at")),
         } },
-        runner: text(v, "runner_name"),
+        runner: text(v, "runner_name"), run: count(v, "run_id"), workflow: text(v, "workflow_name"), sha: text(v, "head_sha"),
     }
 }
 
@@ -1458,7 +1829,8 @@ priv fn read_contribution_level(s: str) -> u8 {
 }
 
 priv fn read_contribution_calendar(owner: std.json.Value) -> Option<ContributionCalendar> {
-    let .Some(cal) = at(owner, "contributionsCollection.contributionCalendar") else { return .None }
+    let .Some(all) = at(owner, "contributionsCollection") else { return .None }
+    let .Some(cal) = at(all, "contributionCalendar") else { return .None }
     let weeks = each(cal, "weeks") { w =>
         ContributionWeek {
             days: each(w, "contributionDays") { d =>
@@ -1470,7 +1842,47 @@ priv fn read_contribution_calendar(owner: std.json.Value) -> Option<Contribution
             },
         }
     }
-    .Some(ContributionCalendar { total: count(cal, "totalContributions"), weeks })
+    let years: Vec<u32> = []
+    for y in each(all, "contributionYears", { x => x.as_u64() ?? 0 }) { if y > 0 && y < 10_000 { years.push(y.to_u32()) } }
+    .Some(ContributionCalendar {
+        total: count(cal, "totalContributions"),
+        weeks,
+        years,
+        activity: read_activity(all),
+    })
+}
+
+priv fn read_activity(all: std.json.Value) -> ContributionActivity {
+    ContributionActivity {
+        commits: count(all, "totalCommitContributions"),
+        commit_repos: count(all, "totalRepositoriesWithContributedCommits"),
+        issues: count(all, "totalIssueContributions"),
+        pulls: count(all, "totalPullRequestContributions"),
+        reviews: count(all, "totalPullRequestReviewContributions"),
+        repos: count(all, "totalRepositoryContributions"),
+        restricted: count(all, "restrictedContributionsCount"),
+    }
+}
+
+/// How much someone did in each repository, the most first.
+priv fn read_contributed(all: std.json.Value, path: str) -> Vec<RepoContribution> {
+    let out: Vec<RepoContribution> = []
+    for x in move each(all, path, { r => RepoContribution { repo: text(r, "repository.nameWithOwner"), count: count(r, "contributions.totalCount") } }) {
+        if !x.repo.is_empty() && x.count > 0 { out.push(move x) }
+    }
+    out.sort_by { a, b => b.count.cmp(a.count) }
+    out
+}
+
+priv fn read_day_activity(all: std.json.Value) -> DayActivity {
+    let commits = read_contributed(all, "commitContributionsByRepository")
+    DayActivity {
+        totals: ContributionActivity { commit_repos: commits.len(), ..read_activity(all) },
+        commits,
+        issues: read_contributed(all, "issueContributionsByRepository"),
+        pulls: read_contributed(all, "pullRequestContributionsByRepository"),
+        reviews: read_contributed(all, "pullRequestReviewContributionsByRepository"),
+    }
 }
 
 /// Extracts the rendered Unicode emoji from `status.emojiHTML` (stripping wrapper tags like `<div>🤓</div>`),
@@ -1708,7 +2120,7 @@ priv fn read_profile(v: std.json.Value) -> Option<Profile> {
         repos: total_repos,
         public_repos,
         members: if is_org { count(owner, "membersWithRole.totalCount") } else { 0 },
-        starred: if is_org { 0 } else { count(owner, "starredRepositories.totalCount") },
+        stars_count: if is_org { 0 } else { count(owner, "starredRepositories.totalCount") },
         created: epoch(text(owner, "createdAt")),
         is_verified: if is_org { flag(owner, "isVerified") } else { false },
         is_viewer,
@@ -1723,7 +2135,23 @@ priv fn read_profile(v: std.json.Value) -> Option<Profile> {
         top_languages,
         top_topics,
         contributions,
+        is_github_star: flag(owner, "isGitHubStar"),
+        is_developer_program_member: flag(owner, "isDeveloperProgramMember"),
+        is_campus_expert: flag(owner, "isCampusExpert"),
+        has_sponsors_listing: flag(owner, "hasSponsorsListing"),
+        sponsoring: count(owner, "sponsorshipsAsSponsor.totalCount"),
         readme_repo,
         readme_path,
     })
+}
+
+/// The people in an organization's `membersWithRole`.
+priv fn read_org_members(org: std.json.Value) -> Vec<OrgMember> {
+    let out: Vec<OrgMember> = []
+    for m in move each(org, "membersWithRole.edges", { e =>
+        OrgMember { login: text(e, "node.login"), name: text(e, "node.name").trim(), avatar: text(e, "node.avatarUrl"), role: text(e, "role"), viewer_is_following: flag(e, "node.viewerIsFollowing"), viewer_can_follow: flag(e, "node.viewerCanFollow") }
+    }) {
+        if !m.login.is_empty() { out.push(move m) }
+    }
+    out
 }

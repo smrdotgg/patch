@@ -1,0 +1,469 @@
+/// The search of a list of issues or pull requests: what its words say, and how the list's filters change them.
+namespace patch
+
+/// How many issues or pull requests a page of their list has.
+pub const TICKETS_PER_PAGE: u64 = 25
+
+/// The last page that GitHub's search has anything for, however many it counts.
+pub const MAX_TICKETS_PAGE: u64 = MAX_SEARCH_RESULTS / TICKETS_PER_PAGE
+
+/// A word of a search. One that is `fixed` belongs to an expression with `OR`, `NOT` or parentheses, which would
+/// say something else without it, so the filters leave it alone.
+priv struct SearchWord { text: str, fixed: bool }
+
+priv fn is_operator(word: str) -> bool { word == "OR" || word == "AND" || word == "NOT" }
+
+/// How many parentheses a word opens and closes outside quotes.
+priv fn parens(word: str) -> (u64, u64) {
+    let opened: u64 = 0
+    let closed: u64 = 0
+    let in_quotes = false
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if c == '"' { in_quotes = !in_quotes }
+        if in_quotes { continue }
+        if c == '(' { opened += 1 }
+        if c == ')' { closed += 1 }
+    }
+    (opened, closed)
+}
+
+priv fn search_words(search: str) -> Vec<SearchWord> {
+    let all = search_tokens(search)
+    let out: Vec<SearchWord> = []
+    let depth: u64 = 0
+    for i in 0..all.len() {
+        let (opened, closed) = parens(all[i])
+        let beside = i > 0 && is_operator(all[i - 1]) || i + 1 < all.len() && is_operator(all[i + 1])
+        out.push(SearchWord { text: all[i].clone(), fixed: depth > 0 || opened > 0 || closed > 0 || beside || is_operator(all[i]) })
+        depth += opened
+        depth = if closed > depth { 0 } else { depth - closed }
+    }
+    out
+}
+
+/// Cuts `label:"good first issue",bug` into `label` and what it may be, without the quotes. None for a word that
+/// isn't a qualifier, and for one that says what not to find.
+priv fn qualifier(word: str) -> Option<(str, Vec<str>)> {
+    let colon: u64 = 0
+    while colon < word.len() && word.byte(colon) != ':' {
+        if word.byte(colon) == '"' { return .None }
+        colon += 1
+    }
+    if colon == 0 || colon >= word.len() || word.byte(0) == '-' { return .None }
+    let values: Vec<str> = []
+    let from = colon + 1
+    let in_quotes = false
+    for i in from..word.len() {
+        let c = word.byte(i)
+        if c == '"' { in_quotes = !in_quotes }
+        if c == ',' && !in_quotes { values.push(word[from..i].clone().replace("\"", "")); from = i + 1 }
+    }
+    values.push(word[from..word.len()].clone().replace("\"", ""))
+    .Some((std.text.ascii_lower_str(word[0..colon].clone()), values))
+}
+
+/// A qualifier with its value in quotes, as names of labels and milestones need.
+pub fn quoted_qualifier(key: str, value: str) -> str { "$key:\"${value.replace("\"", "")}\"" }
+
+/// How someone's issues are searched for. GitHub knows a bot by the app that it is.
+pub fn author_qualifier(who: Actor) -> str {
+    let name = if who.login.ends_with("[bot]") { who.login[0..(who.login.len() - 5)].clone() } else { who.login.clone() }
+    if who.kind == .Bot || who.login.ends_with("[bot]") { "author:app/$name" } else { "author:$name" }
+}
+
+/// What a word is about. Of words about one thing, a list with a choice of them has one at a time.
+priv fn group_of(word: str) -> str {
+    let .Some((key, values)) = qualifier(word) else { return "" }
+    let value = if values.len() == 1 { std.text.ascii_lower_str(values[0]) } else { "" }
+    match key {
+        "no" => value
+        "state" => "state"
+        "is" => match value {
+            "open" | "closed" | "merged" | "unmerged" => "state"
+            "issue" | "pr" | "pull-request" => "kind"
+            _ => "is:$value"
+        }
+        "type" => match value { "issue" | "pr" | "pull-request" => "kind", _ => "type" }
+        "reviewed-by" | "review-requested" | "user-review-requested" => if value == "@me" { "review" } else { key }
+        _ => key
+    }
+}
+
+priv fn join_words(list: Vec<str>) -> str { std.text.join([w.clone() for w in list if !w.is_empty()], " ") }
+
+/// The key and the value of a word as they are compared. `state:open` is the same as `is:open`, and a hyphen in the
+/// state of a review the same as an underscore.
+priv fn said(word: str) -> (str, Vec<str>) {
+    let .Some((key, values)) = qualifier(word) else { return ("", []) }
+    let low = [std.text.ascii_lower_str(x) for x in values]
+    if key == "state" { return ("is", low) }
+    if key == "review" { return (key, [x.replace("-", "_") for x in low]) }
+    (key, low)
+}
+
+/// Whether a search has a qualifier. `word` has one value.
+pub fn has_qualifier(search: str, word: str) -> bool {
+    let (key, want) = said(word)
+    if key.is_empty() { return false }
+    for w in search_words(search) {
+        if w.fixed { continue }
+        let (k, values) = said(w.text)
+        if k == key && values.contains(want[0]) { return true }
+    }
+    false
+}
+
+/// The search with a qualifier in place of whatever else it says about the same thing, and the rest as it is. One
+/// that it has already is taken out.
+pub fn pick_qualifier(search: str, word: str) -> str {
+    if has_qualifier(search, word) { set_group(search, group_of(word), "") } else { set_group(without_exclusion(search, word), group_of(word), word) }
+}
+
+/// The search without what keeps out just what `word` asks for, like `-label:bug` for `label:bug`: with both it would
+/// find nothing.
+priv fn without_exclusion(search: str, word: str) -> str {
+    let (key, want) = said(word)
+    let out: Vec<str> = []
+    for w in search_words(search) {
+        let positive = if w.text.starts_with("-") { w.text[1..w.text.len()].clone() } else { "" }
+        let (k, low) = said(positive)
+        if w.fixed || k.is_empty() || k != key || !low.contains(want[0]) { out.push(w.text.clone()); continue }
+        let .Some((name, values)) = qualifier(positive) else { continue }
+        let left: Vec<str> = []
+        for i in 0..values.len() { if low[i] != want[0] { left.push("\"${values[i]}\"") } }
+        if left.len() > 0 { out.push("-$name:${std.text.join(left, ",")}") }
+    }
+    join_words(out)
+}
+
+/// Puts `word` where the first word about `group` is, and takes out the others. Without any, it goes to the end.
+priv fn set_group(search: str, group: str, word: str) -> str {
+    let out: Vec<str> = []
+    let is_in = false
+    for w in search_words(search) {
+        if w.fixed || group_of(w.text) != group { out.push(w.text.clone()); continue }
+        if !is_in { out.push(word.clone()); is_in = true }
+    }
+    if !is_in { out.push(word.clone()) }
+    join_words(out)
+}
+
+/// The search with a label more, or without one that it has. Other labels stay, and so does what is kept out, unless
+/// it is this label.
+pub fn toggle_label(search: str, name: str) -> str {
+    let word = quoted_qualifier("label", name)
+    let has = has_qualifier(search, word)
+    let (_, want) = said(word)
+    let out: Vec<str> = []
+    for w in search_words(if has { search.clone() } else { without_exclusion(search, word) }) {
+        if w.fixed || group_of(w.text) != "label" { out.push(w.text.clone()); continue }
+        let .Some((key, values)) = qualifier(w.text) else { continue }
+        // Nothing has both a label and none.
+        if key == "no" { if has { out.push(w.text.clone()) }; continue }
+        let left = [x.clone() for x in values if std.text.ascii_lower_str(x) != want[0]]
+        if left.len() == values.len() { out.push(w.text.clone()) } else if left.len() > 0 { out.push("label:${std.text.join(["\"$x\"" for x in left], ",")}") }
+    }
+    if !has { out.push(word) }
+    join_words(out)
+}
+
+/// The search with its state changed and the rest kept. Active issues are a state too, unless the search names another
+/// one beside them: then they are a filter like any other, and stay.
+pub fn with_state(search: str, state: str) -> str { put_state(if is_active(search) { split_active(search).0 } else { search.clone() }, state) }
+
+priv fn put_state(search: str, state: str) -> str {
+    let rest = set_group(search, "state", "")
+    if rest.is_empty() { state.clone() } else { "$state $rest" }
+}
+
+/// Whether a search names a state of its own, as `is:open` does.
+priv fn has_state(search: str) -> bool { search_words(search).any { w => !w.fixed && group_of(w.text) == "state" } }
+
+/// What finds the issues that someone has planned or works on, in the words of github.com.
+pub const ACTIVE: str = "(category:planned OR category:started)"
+
+/// A search without the expression for active issues, and whether it had that. One that is a part of a longer
+/// expression says something else, and stays.
+priv fn split_active(search: str) -> (str, bool) {
+    let all = search_tokens(search)
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < all.len() {
+        if depth == 0 && i + 2 < all.len() && is_active_words(all[i], all[i + 1], all[i + 2])
+            && !(i > 0 && is_operator(all[i - 1])) && !(i + 3 < all.len() && is_operator(all[i + 3])) {
+            found = true
+            i += 3
+            continue
+        }
+        let (opened, closed) = parens(all[i])
+        depth += opened
+        depth = if closed > depth { 0 } else { depth - closed }
+        out.push(all[i].clone())
+        i += 1
+    }
+    if found { (join_words(out), true) } else { (search.clone(), false) }
+}
+
+priv fn is_active_words(a: str, or: str, b: str) -> bool {
+    if or != "OR" { return false }
+    let first = std.text.ascii_lower_str(a)
+    let last = std.text.ascii_lower_str(b)
+    first == "(category:planned" && last == "category:started)" || first == "(category:started" && last == "category:planned)"
+}
+
+/// Whether a search is for active issues in place of a state. With a state beside it, that is what its list is of.
+pub fn is_active(search: str) -> bool { split_active(search).1 && !has_state(search) }
+
+/// The search for the active ones of what it finds, in place of its state.
+pub fn with_active(search: str) -> str { put_state(split_active(search).0, ACTIVE) }
+
+/// Which of the lists that GitHub counts a search is for. It is one of them at most.
+@derive(Copy, Eq, Show)
+pub enum ListState { Any, Open, Active, Closed }
+
+pub fn list_state(search: str) -> ListState {
+    if is_active(search) { return .Active }
+    if has_qualifier(search, OPEN) { return .Open }
+    if has_qualifier(search, "is:closed") || has_qualifier(search, "is:merged") { .Closed } else { .Any }
+}
+
+/// The milestone that a search is about, or nothing when it names none or several. Its words may have another case than the title.
+pub fn searched_milestone(search: str) -> str {
+    let out = ""
+    for w in search_words(search) {
+        if w.fixed { continue }
+        let .Some((key, values)) = qualifier(w.text) else { continue }
+        if key != "milestone" { continue }
+        if values.len() != 1 || !out.is_empty() || values[0] == "*" { return "" }
+        out = values[0].trim().clone()
+    }
+    out
+}
+
+/// A search with a space in place of every parenthesis outside quotes for which `drop` says so. It is given the place.
+priv fn without_parens(search: str, drop: u64 -> bool from { drop }) -> str {
+    let out: Vec<u8> = []
+    let in_quotes = false
+    for i in 0..search.len() {
+        let c = search.byte(i)
+        if c == '"' { in_quotes = !in_quotes }
+        out.push(if !in_quotes && (c == '(' || c == ')') && drop(i) { ' ' } else { c })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The parentheses outside quotes that have no other half.
+priv fn lone_parens(search: str) -> Vec<u64> {
+    let opened: Vec<u64> = []
+    let lone: Vec<u64> = []
+    let in_quotes = false
+    for i in 0..search.len() {
+        let c = search.byte(i)
+        if c == '"' { in_quotes = !in_quotes }
+        if in_quotes { continue }
+        if c == '(' { opened.push(i) }
+        if c == ')' { if opened.len() > 0 { opened.truncate(opened.len() - 1) } else { lone.push(i) } }
+    }
+    lone.append_cloned(opened)
+    lone
+}
+
+/// A search as GitHub can read it: what a quote or a parenthesis without its other half is in finds nothing at all.
+/// The second is whether it has `OR`, `AND` or `NOT`. Without them parentheses only say to look for a word with them.
+priv fn readable(search: str) -> (str, bool) {
+    // GitHub would take a quote after a backslash for a letter, and have the words after it end elsewhere than here.
+    let s = search.replace("\\\"", "\"")
+    let quotes: u64 = 0
+    let last: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == '"' { quotes += 1; last = i } }
+    if quotes % 2 == 1 { s = "${s[0..last]} ${s[(last + 1)..s.len()]}" }
+    let bare = without_parens(s) { _ => true }
+    if !(search_tokens(bare).any { w => is_operator(w) }) { return (if s.contains("-(") { s } else { bare }, false) }
+    let lone = lone_parens(s)
+    (without_parens(s) { i => lone.contains(i) }, true)
+}
+
+/// What to ask GitHub for to list what `search` finds in a repository, and to count it without regard to its state.
+///
+/// Only this repository is looked in, whatever the search says: `repo:` and its like are left out, and an expression is
+/// in parentheses, as `OR` binds less than the space between words and would reach past the repository. The filters
+/// that stand beside an expression hold for all of it, as they show on the page.
+///
+/// With `mixed` both issues and pull requests are looked for. The count is without `ACTIVE` as well where that is in place of
+/// a state. Beside one it is a filter, and counts like the others.
+priv fn repo_search(repo: RepoId, pulls: bool, mixed: bool, search: str) -> (str, str) {
+    let (inactive, only_active) = split_active(search)
+    let (s, is_expression) = readable(inactive)
+    let scope = "repo:${repo.slug()}${if mixed { "" } else if pulls { " is:pr" } else { " is:issue" }}"
+    // As on github.com. By itself the search would put what fits best first.
+    let order = if has_sort_qualifier(s) { "" } else { "sort:created-desc" }
+    let states: Vec<str> = []
+    let held: Vec<str> = []
+    let rest: Vec<str> = []
+    for w in search_words(s) {
+        if w.fixed { rest.push(w.text.clone()); continue }
+        if is_scope(w.text) { continue }
+        match group_of(w.text) {
+            "sort" => order = sort_sent(w.text)
+            "state" => states.push(w.text.clone())
+            "" => rest.push(w.text.clone())
+            _ => held.push(w.text.clone())
+        }
+    }
+    let words = join_words(rest)
+    if is_expression && !words.is_empty() { words = "($words)" }
+    let either = join_words([scope.clone(), if only_active && states.len() > 0 { ACTIVE } else { "" }, join_words(held), words.clone()])
+    // Both where someone asks for both: `with_active` is what puts one in the other's place.
+    (join_words([scope, if only_active { ACTIVE } else { "" }, join_words(states), join_words(held), words, order]), either)
+}
+
+/// What counts the active ones among those that `either` finds, which may be only those already.
+priv fn active_search(either: str) -> str { if split_active(either).1 { either.clone() } else { "$either $ACTIVE" } }
+
+/// What GitHub's search calls the reaction that its API calls `CONFUSED`. It takes the other name for no order at all.
+pub const CONFUSED_ORDER: str = "reactions-thinking_face"
+
+/// The word that asks for an order, as GitHub knows it.
+priv fn sort_sent(word: str) -> str {
+    let low = std.text.ascii_lower_str(word)
+    if low.contains("reactions-confused") { low.replace("reactions-confused", CONFUSED_ORDER) } else { word.clone() }
+}
+
+/// A search for GitHub's own page. What someone typed stays as it is, but for an order that GitHub calls something else.
+pub fn search_sent(search: str) -> str {
+    let words = search_words(search)
+    if !words.any({ w => is_renamed_sort(w) }) { return search.clone() }
+    join_words([if is_renamed_sort(w) { sort_sent(w.text) } else { w.text.clone() } for w in words])
+}
+
+priv fn is_renamed_sort(w: SearchWord) -> bool { !w.fixed && group_of(w.text) == "sort" && sort_sent(w.text) != w.text }
+
+/// The order a search asks for, like `created-desc`, which is also what it is without one.
+pub fn ticket_sort(search: str) -> str {
+    let out = ""
+    for w in search_words(search) {
+        if !w.fixed && qualifier(w.text) is .Some((key, values)) && key == "sort" { out = sort_sent(std.text.ascii_lower_str(values[0])) }
+    }
+    if out.is_empty() { return "created-desc" }
+    // GitHub's own names for what fits best.
+    if out == "relevance" || out == "best-match" { return "relevance-desc" }
+    if out.ends_with("-desc") || out.ends_with("-asc") { out } else { "$out-desc" }
+}
+
+/// Whether a search looks for words, and so has something to fit better or worse.
+pub fn has_free_text(search: str) -> bool {
+    for w in search_tokens(search) { if !is_operator(w) && !w.starts_with("-") && qualifier(w.replace("(", "")) is .None { return true } }
+    false
+}
+
+/// Whether a list shows what it does when nothing was searched for.
+pub fn is_default_search(search: str) -> bool {
+    let words = search_words(search)
+    words.len() == 1 && !words[0].fixed && has_qualifier(search, OPEN)
+}
+
+/// Whether an issue list shows all that are open, or all that are active, in whatever order. That is where GitHub has the
+/// pinned issues.
+pub fn is_unfiltered(pulls: bool, mixed: bool, search: str) -> bool {
+    if pulls || mixed { return false }
+    let rest = set_group(search, "sort", "")
+    is_default_search(rest) || is_active(rest) && split_active(rest).0.is_empty()
+}
+
+/// Whether what a list counts as open is all that is open in the repository: its search names nothing but a state and an
+/// order, neither of which the counts go by.
+pub fn counts_all(search: str) -> bool {
+    let rest = if is_active(search) { split_active(search).0 } else { search.clone() }
+    !search_words(rest).any { w => w.fixed || group_of(w.text) != "state" && group_of(w.text) != "sort" }
+}
+
+/// A list of issues, of pull requests or of both, from a whole search, as github.com has it. Its `is:pr` or `is:issue`
+/// decides which of them, and isn't kept: the page has that already. Without either it is both. `pulls` is the tab that it
+/// is on then.
+pub fn tickets_page(repo: RepoId, pulls: bool, search: str, page: u64) -> Page {
+    let is_pulls = pulls
+    let mixed = true
+    for w in search_words(search) {
+        if w.fixed || group_of(w.text) != "kind" { continue }
+        let (_, values) = said(w.text)
+        is_pulls = values[0] != "issue"
+        mixed = false
+    }
+    .Tickets { repo: repo.clone(), pulls: is_pulls, mixed, search: set_group(search, "kind", ""), page: std.num.clamp(page, 1, MAX_TICKETS_PAGE) }
+}
+
+/// The whole search of a list, with the `is:issue` or `is:pr` that the page keeps apart.
+pub fn whole_search(pulls: bool, mixed: bool, search: str) -> str {
+    join_words([if mixed { "" } else if pulls { "is:pr" } else { "is:issue" }, search.clone()])
+}
+
+/// Reads the query of such a list's address. Without a search it is the one that GitHub starts with.
+priv fn read_tickets_address(repo: RepoId, pulls: bool, query: str) -> Page {
+    let search = whole_search(pulls, false, OPEN)
+    let page: u64 = 1
+    for pair in query.split("&") {
+        let eq = pair.find("=") ?? pair.len()
+        let value = if eq < pair.len() { pair[(eq + 1)..pair.len()].clone() } else { "" }
+        match pair[0..eq].clone() {
+            "q" => search = form_decoded(value)
+            "page" => page = read_page(value)
+            _ => {}
+        }
+    }
+    tickets_page(repo, pulls, search, page)
+}
+
+/// The number of a page. One that is too large to read is past the last all the same.
+priv fn read_page(s: str) -> u64 {
+    if s.is_empty() { return 1 }
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return 1 } }
+    std.num.parse_u64(s) ?? MAX_TICKETS_PAGE
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// Reads a value as forms write it: `+` is a space, and `%3A` a colon. A `%` that starts no byte is one itself.
+priv fn form_decoded(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() && hex_digit(s.byte(i + 1)) is .Some(hi) && hex_digit(s.byte(i + 2)) is .Some(lo) {
+            out.push(hi * 16 + lo)
+            i += 3
+            continue
+        }
+        out.push(if c == '+' { ' ' } else { c })
+        i += 1
+    }
+    // A line break in it would be a word's end all the same.
+    join_words(search_tokens(std.text.from_utf8_lossy(out)))
+}
+
+/// How many pages a list has that can be shown.
+pub fn ticket_pages(total: u64) -> u64 { std.num.clamp((total + TICKETS_PER_PAGE - 1) / TICKETS_PER_PAGE, 1, MAX_TICKETS_PAGE) }
+
+/// The pages to offer under a list: the first, the last, and those around `page`. 0 stands for the ones left out.
+pub fn page_numbers(page: u64, last: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let before: u64 = 0
+    for n in 1..=last {
+        let near = n + 1 >= page && n <= page + 1
+        // As many at either end as in the middle, so that the row stays about as wide.
+        let at_end = n == 1 || n == last || page <= 3 && n <= 4 || page + 2 >= last && n + 3 >= last
+        if !near && !at_end { continue }
+        // No dots for a single page: its number takes no more room.
+        if n == before + 2 { out.push(before + 1) } else if n > before + 2 { out.push(0) }
+        out.push(n)
+        before = n
+    }
+    out
+}

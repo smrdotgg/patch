@@ -6,8 +6,8 @@ fn draft(title: str, body: str, labels: Vec<str>, assignees: Vec<str>) -> patch.
     patch.IssueDraft { repo: repo(), title: title.clone(), body: body.clone(), labels: labels.clone(), assignees: assignees.clone() }
 }
 
-/// Answers every request with `answer`, and writes down what it was asked.
-layer Saying(sent: std.sync.Channel<str>, move answer: Result<str, patch.ApiError>): patch.GitHub {
+/// Answers every request with the next of `answers`, and the last one from then on, and writes down what it was asked.
+layer Saying(sent: std.sync.Channel<str>, move answers: Vec<Result<str, patch.ApiError>>): patch.GitHub {
     fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
         let words = match r {
             .Graph { query, .. } => query.clone()
@@ -18,57 +18,131 @@ layer Saying(sent: std.sync.Channel<str>, move answer: Result<str, patch.ApiErro
             .Delete { path, accept } => "DELETE $path $accept"
             .Upload { url, content_type, .. } => "UPLOAD $url $content_type"
         }
+        let at = std.num.min(sent.len(), answers.len() - 1)
         let _ = sent.try_send(words)
-        match answer {
+        match answers[at] {
             .Ok(body) => std.bytes.of_str(body)
             .Err(e) => fail e.clone()
         }
     }
 }
 
-/// What was sent to make `d`, and what came of it.
-fn made(d: patch.IssueDraft, move answer: Result<str, patch.ApiError>) -> (Vec<str>, Result<u64, patch.ApiError>) {
+/// What GitHub calls the repository and two of what it has. `gone` is a label that it doesn't have.
+const NAMES: str = "{\"data\":{\"repository\":{\"id\":\"R_1\",\"l0\":{\"id\":\"L_1\"},\"l1\":null,\"a0\":{\"nodes\":[{\"id\":\"U_2\",\"login\":\"monalisa\"},{\"id\":\"U_1\",\"login\":\"Mona\"}]}}}}"
+const MADE: str = "{\"data\":{\"createIssue\":{\"issue\":{\"number\":42}}}}"
+
+/// What was sent to make `d`, and what came of it. `answer` is what GitHub says to the second request.
+fn made(d: patch.IssueDraft, move answer: Result<str, patch.ApiError>) -> (Vec<str>, Result<u64, patch.ApiError>) { asked(d, [.Ok(NAMES), move answer]) }
+
+fn asked(d: patch.IssueDraft, move answers: Vec<Result<str, patch.ApiError>>) -> (Vec<str>, Result<u64, patch.ApiError>) {
     let sent = std.sync.Channel.new<str>(4)
-    let got: Result<u64, patch.ApiError> = provide { Saying(sent, move answer) } { try patch.create_issue(d) }
+    let got: Result<u64, patch.ApiError> = provide { Saying(sent, move answers) } { try patch.create_issue(d) }
     (std.sync.Channel.into_vec(move sent), move got)
+}
+
+/// The `input` of a request to make an issue.
+fn input(said: str) -> str {
+    let head = "POST graphql {\"query\":\"mutation($$input:CreateIssueInput!){createIssue(input:$$input){issue{number}}}\",\"variables\":{\"input\":"
+    if !said.starts_with(head) { return said.clone() }
+    said[head.len()..(said.len() - 2)].clone()
 }
 
 fn drawn(text: str, move answer: Result<str, patch.ApiError>) -> (Vec<str>, Result<patch.Doc, patch.ApiError>) {
     let sent = std.sync.Channel.new<str>(4)
-    let got: Result<patch.Doc, patch.ApiError> = provide { Saying(sent, move answer) } { try patch.render_markdown(repo(), text) }
+    let got: Result<patch.Doc, patch.ApiError> = provide { Saying(sent, [move answer]) } { try patch.render_markdown(repo(), text) }
     (std.sync.Channel.into_vec(move sent), move got)
 }
 
-test "a new issue is posted once, with only what was chosen" {
-    let (sent, got) = made(draft(" It breaks ", "", [], []), .Ok("{\"number\":42}"))
-    assert sent == ["POST repos/a/b/issues {\"title\":\"It breaks\",\"body\":\"\"}"]
+test "a new issue is made once, with only what was chosen" {
+    let (sent, got) = made(draft(" It breaks ", "", [], []), .Ok(MADE))
+    assert sent.len() == 2 && sent[0] == "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){id}}"
+    assert input(sent[1]) == "{\"repositoryId\":\"R_1\",\"title\":\"It breaks\",\"body\":\"\"}"
     assert got is .Ok(42)
 
-    let (sent, got) = made(draft("It breaks", "", ["bug", "good \"first\" issue"], ["mona"]), .Ok("{\"number\":7}"))
-    assert sent == ["POST repos/a/b/issues {\"title\":\"It breaks\",\"body\":\"\",\"labels\":[\"bug\",\"good \\\"first\\\" issue\"],\"assignees\":[\"mona\"]}"]
-    assert got is .Ok(7)
+    let d = patch.IssueDraft { milestone: "MI_1", issue_type: "IT_1", template: "Bug report", ..draft("It breaks", "", ["bug", "gone \"x\""], ["mona"]) }
+    let (sent, got) = made(d, .Ok(MADE))
+    assert sent[0].contains("l0:label(name:\"bug\"){id} l1:label(name:\"gone \\\"x\\\"\"){id} a0:assignableUsers(query:\"mona\",first:20){nodes{id login}}")
+    assert input(sent[1]) == "{\"repositoryId\":\"R_1\",\"title\":\"It breaks\",\"body\":\"\",\"labelIds\":[\"L_1\"],\"assigneeIds\":[\"U_1\"],\"milestoneId\":\"MI_1\",\"issueTypeId\":\"IT_1\",\"issueTemplate\":\"Bug report\"}"
+    assert got is .Ok(42)
+}
+
+test "a new issue starts in a step of the workflow only when one was chosen" {
+    let (sent, _) = made(patch.IssueDraft { status: "PS_todo", ..draft("Hi", "", [], []) }, .Ok(MADE))
+    assert sent.len() == 2 && sent[1].contains(",\"statusId\":\"PS_todo\"}}")
+    let (sent, _) = made(draft("Hi", "", [], []), .Ok(MADE))
+    assert sent.len() == 2 && !sent[1].contains("statusId")
+}
+
+test "an issue is sent once, whatever GitHub says about it" {
+    let d = patch.IssueDraft { template: "A form", ..draft("x", "", [], []) }
+    // These don't say that nothing was made, not even the one about the template.
+    let unclear = [
+        "{\"data\":{\"createIssue\":null},\"errors\":[{\"message\":\"Issue template is invalid\"}]}",
+        "{\"data\":{\"createIssue\":null},\"errors\":[{\"type\":\"INTERNAL\",\"message\":\"Issue template is invalid\"}]}",
+        "{\"data\":null,\"errors\":[{\"message\":\"Issue template is invalid\"},{\"type\":\"FORBIDDEN\",\"message\":\"No\"}]}",
+        "{\"data\":{\"createIssue\":null},\"errors\":[{\"type\":\"FORBIDDEN\",\"message\":\"No\"},{\"type\":\"SERVICE_UNAVAILABLE\",\"message\":\"Issue template is invalid\"}]}",
+        "{\"data\":{\"createIssue\":{\"issue\":null}},\"errors\":[{\"message\":\"Issue template is invalid\"}]}",
+    ]
+    for x in unclear {
+        let (sent, got) = asked(d, [.Ok(NAMES), .Ok(x.clone()), .Ok(MADE)])
+        assert sent.len() == 2 && input(sent[1]).contains("issueTemplate")
+        assert got is .Err(.Refused { why }) && why.contains("“Issue template is invalid”") && why.contains("Check the list of issues")
+    }
+    for x in ["{\"data\":{\"createIssue\":null},\"errors\":[]}", "{\"data\":{\"createIssue\":null},\"errors\":[{}]}", "{\"data\":{\"createIssue\":null},\"errors\":\"template\"}"] {
+        let (sent, got) = asked(d, [.Ok(NAMES), .Ok(x.clone()), .Ok(MADE)])
+        assert sent.len() == 2 && got is .Err(.Refused { why }) && why.starts_with("GitHub didn't say whether")
+    }
+}
+
+test "an issue that GitHub surely didn't make says why, with one error or more" {
+    let d = draft("x", "", [], [])
+    for x in [
+        "{\"data\":{\"createIssue\":null},\"errors\":[{\"type\":\"FORBIDDEN\",\"message\":\"No\"}]}",
+        "{\"data\":{\"createIssue\":null},\"errors\":[{\"type\":\"UNPROCESSABLE\",\"message\":\"No\"},{\"type\":\"FORBIDDEN\",\"message\":\"Nor that\"}]}",
+        "{\"errors\":[{\"extensions\":{\"code\":\"undefinedField\"},\"message\":\"No\"}]}",
+    ] {
+        let (sent, got) = asked(d, [.Ok(NAMES), .Ok(x.clone()), .Ok(MADE)])
+        assert sent.len() == 2 && got is .Err(.Refused { why }) && why == "No"
+    }
+    let (_, got) = made(d, .Ok("{\"data\":{\"createIssue\":null},\"errors\":[{\"type\":\"NOT_FOUND\",\"message\":\"Gone\"}]}"))
+    assert got is .Err(.NotFound)
+    // It was made, whatever else GitHub says.
+    let (sent, got) = made(d, .Ok("{\"data\":{\"createIssue\":{\"issue\":{\"number\":5}}},\"errors\":[{\"message\":\"The template is odd\"},{\"type\":\"FORBIDDEN\",\"message\":\"No\"}]}"))
+    assert sent.len() == 2 && got is .Ok(5)
+}
+
+test "an issue for more people than GitHub allows isn't sent" {
+    let people = ["p$i" for i in 0..11]
+    let (sent, got) = made(draft("x", "", [], people.clone()), .Ok(MADE))
+    assert sent.len() == 0 && got is .Err(.Refused { why }) && why.contains("10 assignees")
+    people.truncate(10)
+    let (sent, got) = made(draft("x", "", [], people), .Ok(MADE))
+    assert sent.len() == 2 && got is .Ok(42)
 }
 
 test "what the person wrote arrives as they wrote it" {
     let title = "\"Quotes\" \\ and $$(id)"
     let body = "# Steps\n\n1. Tab\there\r\n2. é 🎉 </script>\n"
-    let (sent, _) = made(draft(title, body, [], []), .Ok("{\"number\":1}"))
-    let said = sent[0].clone()
-    assert !said.contains("\n")
-    let v = std.json.Value.parse(said["POST repos/a/b/issues ".len()..said.len()].clone()) catch { _ => std.json.Value.Null }
+    let (sent, _) = made(draft(title, body, [], []), .Ok(MADE))
+    assert !sent[1].contains("\n")
+    let v = std.json.Value.parse(input(sent[1])) catch { _ => std.json.Value.Null }
     assert patch.text(v, "title") == title
     assert patch.text(v, "body") == body
 }
 
 test "an issue that wasn't made says why" {
     for e in [patch.ApiError.NoCli, .SignedOut, .NotFound, .RateLimited, .Offline, .Refused { why: "Validation Failed (HTTP 422)" }] {
-        let (sent, got) = made(draft("x", "", [], []), .Err(e.clone()))
+        let (sent, got) = asked(draft("x", "", [], []), [.Err(e.clone())])
         assert sent.len() == 1 && got is .Err(why) && why == e
+        let (sent, got) = made(draft("x", "", [], []), .Err(e.clone()))
+        assert sent.len() == 2 && got is .Err(why) && why == e
     }
-    for odd in ["{}", "{\"number\":0}", "[]", "<html>"] {
+    for odd in ["{}", "{\"data\":{\"createIssue\":{\"issue\":{\"number\":0}}}}", "[]", "<html>"] {
         let (_, got) = made(draft("x", "", [], []), .Ok(odd.clone()))
         assert got is .Err(.Refused { why }) && why.contains("Check the list of issues")
     }
+    let (sent, got) = asked(draft("x", "", [], []), [.Ok("{\"data\":{\"repository\":null},\"errors\":[{\"type\":\"NOT_FOUND\"}]}")])
+    assert sent.len() == 1 && got is .Err(.NotFound)
 }
 
 test "Markdown is drawn by GitHub, as it will be in the repository" {
@@ -137,7 +211,7 @@ const META: str = "{\"data\":{\"repository\":{\"hasIssuesEnabled\":true,\"viewer
 fn meta(answer: str) -> Result<patch.Answer, patch.ApiError> {
     let sent = std.sync.Channel.new<str>(4)
     defer std.sync.Channel.release(move sent)
-    provide { Saying(sent, .Ok(answer.clone())) } { try patch.Query.IssueMeta { repo: repo() }.run() }
+    provide { Saying(sent, [.Ok(answer.clone())]) } { try patch.Query.IssueMeta { repo: repo() }.run() }
 }
 
 test "what a new issue can have" {
@@ -171,8 +245,9 @@ test "a new issue makes the lists of issues out of date, and nothing else" {
     let _ = s.take_jobs()
     for q in [list(false, 1), list(false, 2), list(true, 1), other()] { s.land(patch.Landed { key: q.key(), result: listed(3) }, 10) }
     s.drop_issues(repo())
-    assert s.look(list(false, 1)) is .None && s.look(list(false, 2)) is .None
-    assert total(s, list(true, 1)) == 3 && total(s, other()) == 3
+    // They show what they did until they are here anew.
+    for q in [list(false, 1), list(false, 2), list(true, 1), other()] { assert total(s, q) == 3 }
+    assert !s.is_settled(list(false, 1)) && !s.is_settled(list(false, 2)) && s.is_settled(list(true, 1)) && s.is_settled(other())
     s.sync([list(false, 1), list(true, 1), other(), .Me], 1, 20)
     let jobs = s.take_jobs()
     assert jobs.len() == 1 && jobs[0].key() == list(false, 1).key()
@@ -192,4 +267,75 @@ test "a list asked for before the issue was made isn't shown after it" {
     assert s.take_jobs().len() == 1
     s.land(patch.Landed { key: list(false, 1).key(), result: listed(4) }, 40)
     assert total(s, list(false, 1)) == 4
+}
+
+test "a new issue makes the lists out of date however the repository's name is written" {
+    let as_written = patch.RepoId { owner: "A", name: "B" }
+    let s = patch.Store.new()
+    let about = patch.Query.Repo { repo: as_written.clone() }
+    let mine: patch.Query = .Tickets { repo: as_written, pulls: false, search: patch.OPEN, page: 1 }
+    let pulls: patch.Query = .Tickets { repo: patch.RepoId { owner: "A", name: "B" }, pulls: true, search: patch.OPEN, page: 1 }
+    for q in [mine.clone(), pulls.clone(), other()] { s.sync([q.clone()], 1, 0); let _ = s.take_jobs(); s.land(patch.Landed { key: q.key(), result: listed(3) }, 10) }
+    s.sync([mine.clone(), about.clone()], 1, 20)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: about.key(), result: .Err(.Offline) }, 20)
+    s.drop_issues(repo())
+    assert total(s, mine) == 3 && !s.is_settled(mine) && total(s, pulls) == 3 && total(s, other()) == 3
+    s.sync([mine.clone(), about.clone()], 1, 30)
+    let jobs = [q.key() for q in s.take_jobs()]
+    assert jobs.contains(mine.key()) && jobs.contains(about.key())
+}
+
+fn sent(number: u64, title: str) -> patch.Thread { patch.Thread { number, title: title.clone(), ..patch.checks_tests.empty_thread() } }
+
+test "an issue that was just made shows as it was sent, until GitHub says how it is" {
+    for is_disabled in [false, true] {
+        let s = patch.Store.new()
+        if is_disabled { s.set_cache_disabled(true) }
+        let q = patch.Query.Thread { repo: repo(), number: 7 }
+        s.seed_thread(repo(), sent(7, "Sent"), 10)
+        assert s.thread(repo(), 7) is .Some(t) && t.title == "Sent" && !s.is_settled(q) && s.take_disk_saves().len() == 0
+        // Whoever opens it asks, also at the same visit.
+        s.sync([q.clone()], 0, 20)
+        assert [x.key() for x in s.take_jobs()] == [q.key()] && s.thread(repo(), 7) is .Some(_)
+        s.land(patch.Landed { key: q.key(), result: .Ok(.Thread { thread: sent(7, "As GitHub has it") }) }, 30)
+        assert s.thread(repo(), 7) is .Some(t) && t.title == "As GitHub has it" && s.is_settled(q)
+        assert !s.is_seeded(q)
+        // What GitHub said stays.
+        s.seed_thread(repo(), sent(7, "Sent"), 40)
+        assert s.thread(repo(), 7) is .Some(t) && t.title == "As GitHub has it" && s.is_settled(q)
+    }
+}
+
+test "an issue that was just made stays as it was sent while GitHub can't say how it is" {
+    for is_disabled in [false, true] {
+        let s = patch.Store.new()
+        if is_disabled { s.set_cache_disabled(true) }
+        let q = patch.Query.Thread { repo: repo(), number: 7 }
+        assert !s.is_seeded(q)
+        s.seed_thread(repo(), sent(7, "Sent"), 10)
+        s.sync([q.clone()], 0, 20)
+        for i in 1..3u64 {
+            let _ = s.take_jobs()
+            s.land(patch.Landed { key: q.key(), result: .Err(.NotFound) }, 20 + i)
+            assert s.is_seeded(q) && s.refresh_error(q) is .Some(.NotFound) && s.thread(repo(), 7) is .Some(t) && t.title == "Sent"
+            s.refresh([q.clone()], i, 20 + i)
+            assert s.is_seeded(q) && s.refresh_error(q) is .None && s.is_loading(q)
+        }
+        let _ = s.take_jobs()
+        s.land(patch.Landed { key: q.key(), result: .Ok(.Thread { thread: sent(7, "As GitHub has it") }) }, 30)
+        assert !s.is_seeded(q) && s.thread(repo(), 7) is .Some(t) && t.title == "As GitHub has it"
+        s.seed_thread(repo(), sent(8, "Sent"), 40)
+        s.reset_for_account_switch(.None, 50)
+        assert !s.is_seeded(.Thread { repo: repo(), number: 8 })
+    }
+}
+
+test "the page of an issue that is being created goes with its repository, and has no address of its own" {
+    let page = patch.Page.Creating { repo: repo(), id: 3 }
+    let to = patch.RepoId { owner: "a", name: "c" }
+    assert page.repo() == .Some(repo()) && page.moved(repo(), to) == .Creating { repo: to, id: 3 } && page.url() == "https://github.com/a/b/issues"
+    let s = patch.Store.new()
+    let wants = [q.key() for q in page.wants(s)]
+    assert !wants.any({ k => k.starts_with("thread") }) && wants.contains(patch.Query.IssueSetup { repo: repo() }.key()) && wants.contains(patch.Query.IssueMeta { repo: repo() }.key())
 }

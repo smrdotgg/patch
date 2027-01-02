@@ -1,0 +1,509 @@
+/// Which files of a pull request Files changed shows, and how: one or all of them, those that a filter leaves, with or
+/// without changes of only spaces, and the changes of some commits. Also what of it stays in sight while it scrolls.
+namespace patch_gui
+
+/// How the person wants to see the files. It stays from one pull request to the next, other than `path` and `from`.
+pub struct FilesView {
+    /// One file at a time, and which. Where that isn't among the files, the first is shown.
+    pub single: bool = false
+    pub path: str = ""
+    pub hide_blanks: bool = false
+    pub hide_talks: bool = false
+    /// Whether the lines are closer together.
+    pub compact: bool = false
+    /// Whether the menu that is open hangs from the bar at the top of the window, and not from the page.
+    pub is_pinned: bool = false
+    /// The first and the last of the commits that are picked, or the same one twice, or nothing.
+    pub from: str = ""
+    pub to: str = ""
+}
+
+/// Which conversations the list of them has.
+@derive(Copy, Eq, Show)
+pub enum TalkFilter { All, Open, Mine }
+
+/// Whether the page is the changed files of a pull request.
+pub fn App.is_on_files(a: App) -> bool { a.page is .Thread { tab: .Files, .. } }
+
+pub fn App.hides_blanks(a: App) -> bool { a.view.hide_blanks && a.is_on_files() }
+pub fn App.hides_talks(a: App) -> bool { a.view.hide_talks && a.is_on_files() }
+pub fn App.is_single(a: App) -> bool { a.view.single && a.is_on_files() }
+
+/// A file without the changes of only spaces.
+pub fn without_blanks(f: patch.FileDiff) -> patch.FileDiff {
+    if f.rows.len() == 0 { return f.clone() }
+    let rows = patch.without_blank_changes(f.rows)
+    let note = if rows.len() == 0 { "Only whitespace changed." } else { f.note.clone() }
+    patch.FileDiff { rows: move rows, note, ..f.clone() }
+}
+
+/// Every file on the page, with the lines that it shows.
+pub fn App.each_diff_file(a: App, f: patch.FileDiff -> () from { f }) {
+    let hides = a.hides_blanks()
+    a.store.each_file(a.page) { x =>
+        if hides && a.rows.get_view("d/${x.path}") is .Some(r) && r.quiet is .Some(q) { f(q) } else { f(x) }
+    }
+}
+
+/// The only file that is shown, where that is how they are, and nothing where no file is left.
+pub fn App.file_here(a: App) -> Option<str> {
+    if !a.is_single() { return .None }
+    let first: Option<str> = .None
+    let found = false
+    a.store.each_file(a.page) { x =>
+        if found || !a.matches_diff_filter(x) { return }
+        if first is .None { first = .Some(x.path.clone()) }
+        if x.path == a.view.path { found = true }
+    }
+    if found { .Some(a.view.path.clone()) } else { first }
+}
+
+/// The files that are drawn: those that the filter leaves, or one of them.
+pub fn App.each_shown_file(a: App, f: patch.FileDiff -> () from { f }) {
+    if !a.is_on_files() { a.each_diff_file(f); return }
+    let single = a.is_single()
+    let here = a.file_here() ?? ""
+    a.each_diff_file { x => if if single { x.path == here } else { a.matches_diff_filter(x) } { f(x) } }
+}
+
+/// How many files the filter leaves, and which of them the one that is shown is, from 1.
+pub fn App.file_spot(a: App) -> (u64, u64) {
+    let here = a.file_here() ?? ""
+    let n: u64 = 0
+    let at: u64 = 0
+    a.store.each_file(a.page) { x => if a.matches_diff_filter(x) { n += 1; if x.path == here { at = n } } }
+    (at, n)
+}
+
+/// Whether the files may be fewer than the page has room for. It stays as tall, so that what is pinned to the top
+/// of the window doesn't jump away.
+pub fn App.is_files_cut(a: App) -> bool { a.is_on_files() && (a.view.single || !a.diff_filter.trim().is_empty()) }
+
+/// The file at the top of the window.
+priv fn App.file_at_top(a: App) -> str {
+    let y = a.long_top
+    let out = ""
+    let done = false
+    a.each_shown_file { x =>
+        if done { return }
+        let h = a.file_h(x, a.spots(x))
+        if out.is_empty() || y <= a.scrolled + a.lid() + 1.0 { out = x.path.clone() } else { done = true }
+        y += h
+    }
+    out
+}
+
+pub fn App.show_single(mut a: App, on: bool) {
+    if a.view.single == on { return }
+    let at = if on { a.file_at_top() } else { a.file_here() ?? "" }
+    a.view.single = on
+    a.view.path = at.clone()
+    a.mark_layout_dirty()
+    a.unselect()
+    a.drop_hidden_focus()
+    if at.is_empty() || !a.is_files_pinned() && on { return }
+    a.pending_file_jump = at
+    a.ask()
+}
+
+/// Goes to the file before or after the one that is shown.
+pub fn App.step_file(mut a: App, down: bool) {
+    let .Some(here) = a.file_here() else { return }
+    let before = ""
+    let after = ""
+    let seen = false
+    a.store.each_file(a.page) { x =>
+        if !a.matches_diff_filter(x) { return }
+        if x.path == here { seen = true } else if !seen { before = x.path.clone() } else if after.is_empty() { after = x.path.clone() }
+    }
+    let to = if down { after } else { before }
+    if !to.is_empty() { a.jump_to(to) }
+}
+
+/// Scrolls to a file. A filter that it isn't among gives way.
+pub fn App.jump_to(mut a: App, path: str) {
+    a.show_file(path)
+    if a.menu == .FileTree { a.set_menu(.None) }
+    if a.file_top_ready(path) is .Some(y) {
+        a.pending_file_jump = ""
+        a.chores.push(.Top { offset: y })
+    } else { a.pending_file_jump = path.clone() }
+}
+
+/// Has a file be among those that are drawn.
+pub fn App.show_file(mut a: App, path: str) {
+    let hidden = false
+    a.store.each_file(a.page) { x => if x.path == path && !a.matches_diff_filter(x) { hidden = true } }
+    if hidden { a.diff_filter = ""; a.mark_layout_dirty() }
+    if a.view.single && a.view.path != path { a.view.path = path.clone(); a.unselect(); a.mark_layout_dirty() }
+    a.drop_hidden_focus()
+}
+
+/// After what is listed changed: the first of the files comes into sight where the page was further down.
+pub fn App.type_diff_filter(mut a: App, text: str) {
+    if a.diff_filter == text { return }
+    a.diff_filter = text.clone()
+    a.mark_layout_dirty()
+    a.drop_hidden_focus()
+    let top = a.long_top - a.lid()
+    if a.is_files_pinned() && a.scrolled > top { a.chores.push(.Top { offset: std.num.max(top, a.files_from() + 1.0) }) }
+}
+
+pub fn App.set_hide_blanks(mut a: App, on: bool) {
+    if a.view.hide_blanks == on { return }
+    a.view.hide_blanks = on
+    a.rows.clear()
+    a.mark_layout_dirty()
+    a.unselect()
+    a.drop_hidden_focus()
+    a.ask()
+}
+
+pub fn App.set_hide_talks(mut a: App, on: bool) {
+    if a.view.hide_talks == on { return }
+    a.view.hide_talks = on
+    a.mark_layout_dirty()
+    a.drop_hidden_focus()
+    a.ask()
+}
+
+/// How tall a line of Files changed is where they are closer together.
+pub const COMPACT_ROW: f32 = 18.0
+
+/// How tall a row of a diff is on this page.
+pub fn App.diff_row(a: App) -> f32 { if a.view.compact && a.is_on_files() { COMPACT_ROW } else { ROW } }
+
+/// How many rows of the files' lines are over `y` on the page. One that `y` goes through counts in part.
+pub fn App.rows_over(a: App, y: f32) -> f32 {
+    let row = a.diff_row()
+    let top = a.long_top
+    let n: f32 = 0.0
+    a.each_shown_file { f =>
+        if top >= y { return }
+        let spots = a.spots(f)
+        if !a.is_shut(f) && f.rows.len() > 0 && a.rows.get_view("d/${f.path}") is .Some(rows) {
+            let at = top + a.lines_from(f)
+            let start: u64 = 0
+            for k in 0..=spots.len() {
+                let stop = if k < spots.len() { spots[k].0 } else { rows.tops.len() - 1 }
+                if stop > start {
+                    let all = (rows.tops[stop] - rows.tops[start]).to_f32()
+                    n += std.num.clamp((y - at) / row, 0.0, all)
+                    at += all * row
+                    start = stop
+                }
+                if k < spots.len() { at += a.spot_h(spots[k].1) }
+            }
+        }
+        top += a.file_h(f, spots)
+    }
+    n
+}
+
+/// Draws the lines closer together, or not any more. What is at the top of the window stays there.
+pub fn App.set_compact(mut a: App, on: bool) {
+    if a.view.compact == on { return }
+    let was = a.diff_row()
+    let over = if a.is_files_pinned() { a.rows_over(a.scrolled + a.lid()) } else { 0.0 }
+    a.view.compact = on
+    a.mark_layout_dirty()
+    if over > 0.0 { a.chores.push(.Top { offset: std.num.max(a.scrolled + over * (a.diff_row() - was), a.files_from() + 1.0) }) }
+}
+
+// The list of conversations.
+
+priv fn App.talk_keys(a: App) -> (str, str) {
+    let place = if a.page is .Thread { repo, number, .. } { "${repo.slug()}/$number" } else { "" }
+    ("files-talks-open-only/$place", "files-talks-mine/$place")
+}
+
+pub fn App.talk_filter(a: App) -> TalkFilter {
+    let (open_, mine) = a.talk_keys()
+    if a.open.contains(open_) { .Open } else if a.open.contains(mine) { .Mine } else { .All }
+}
+
+pub fn App.filter_talks(mut a: App, only: TalkFilter) {
+    let (open_, mine) = a.talk_keys()
+    let _ = a.open.remove(open_)
+    let _ = a.open.remove(mine)
+    if only != .All { let _ = a.open.insert(if only == .Open { open_ } else { mine }) }
+    a.mark_layout_dirty()
+    a.drop_hidden_focus()
+    a.ask()
+}
+
+/// Whether the person wrote any of a conversation.
+pub fn is_talk_mine(t: patch.ReviewThread) -> bool { t.comments.any { c => c.is_mine } }
+
+pub fn TalkFilter.takes(f: TalkFilter, t: patch.ReviewThread) -> bool {
+    match f { .All => true, .Open => !t.is_resolved, .Mine => is_talk_mine(t) }
+}
+
+// The commits.
+
+/// The commit before one, which a range that starts with it is compared with.
+priv fn before_commit(list: Vec<patch.Commit>, i: u64, base: str) -> str {
+    if list[i].parents.len() > 0 && !list[i].parents[0].is_empty() { return list[i].parents[0].clone() }
+    if i > 0 { list[i - 1].sha.clone() } else { base.clone() }
+}
+
+/// What `Page.Thread.commit` is for the commits `from` to `to` of a pull request. All of them are the whole change, which
+/// has the conversations.
+pub fn range_of(list: Vec<patch.Commit>, from: u64, to: u64, base: str, all: u64) -> str {
+    if from == to { return list[from].sha.clone() }
+    if from == 0 && to + 1 == list.len() && all <= list.len() { return "" }
+    // GitHub knows the commit before the first one only by this name.
+    if from == 0 { return "${patch.PULL_BASE}..${list[to].sha}" }
+    let start = before_commit(list, from, base)
+    if start.is_empty() { list[to].sha.clone() } else { "$start..${list[to].sha}" }
+}
+
+/// Which of the commits are shown, if they are known.
+pub fn commits_shown(list: Vec<patch.Commit>, commit: str, base: str) -> Option<(u64, u64)> {
+    let .Some((from, to)) = patch.commit_range(commit) else {
+        return if commit_index(list, commit) is .Some(i) { .Some((i, i)) } else { .None }
+    }
+    let .Some(end) = commit_index(list, to) else { return .None }
+    if from == patch.PULL_BASE { return .Some((0, end)) }
+    let low = std.text.ascii_lower_str(from)
+    for i in 0..=end { if before_commit(list, i, base).starts_with(low) { return .Some((i, end)) } }
+    .None
+}
+
+/// Picks a commit as one end of a range. With one picked already, all from that one to this are.
+pub fn App.pick_commit(mut a: App, sha: str) {
+    let .Thread { repo, number, .. } = a.page else { return }
+    let (from, to): (str, str) = {
+        let .Some(.Commits { commits, .. }) = a.store.look(.PullCommits { repo: repo.clone(), number }) else { return }
+        let .Some(i) = commit_index(commits, sha) else { return }
+        let .Some(was) = commit_index(commits, a.view.from) else { a.view.from = sha.clone(); a.view.to = sha.clone(); return }
+        // The third one starts over.
+        if a.view.from != a.view.to { (sha.clone(), sha.clone()) } else if i == was { ("", "") } else if i < was { (sha.clone(), a.view.from.clone()) } else { (a.view.from.clone(), sha.clone()) }
+    }
+    a.view.from = from
+    a.view.to = to
+}
+
+/// The address of what changed since the last review that the person sent, unless nothing did. It is from `NO_COMMIT`
+/// when GitHub doesn't have the commit of that review any more.
+pub fn App.since_review(a: App, repo: patch.RepoId, number: u64) -> Option<str> {
+    let .Some(r) = a.store.own_review(repo, number) else { return .None }
+    let head = a.head_of(repo, number)
+    if head.is_empty() { return .None }
+    if r.is_last_lost { return .Some("${patch.NO_COMMIT}..$head") }
+    if r.last_oid.is_empty() || r.last_oid == head { return .None }
+    .Some("${r.last_oid}..$head")
+}
+
+/// Whether what changed between the two ends of `commit` can't be told: the later one doesn't come after the other, or
+/// GitHub doesn't have that any more. That is so once a branch was force-pushed.
+pub fn App.is_range_apart(a: App, repo: patch.RepoId, number: u64, commit: str) -> bool {
+    let .Some((start, _)) = patch.commit_range(commit) else { return false }
+    if start == patch.NO_COMMIT { return true }
+    let .Some((base, head)) = a.store.range_ends(repo, number, commit) else { return false }
+    // The base may have gone on since the branch left it.
+    if a.store.comparison(repo, base, head) is .Some(c) { return start != patch.PULL_BASE && c.is_apart() }
+    a.store.error(.Compare { repo: repo.clone(), base, head }) is .Some(.NotFound)
+}
+
+/// In place of the files between two such commits: why there are none, and the way to all of them.
+pub fn range_apart(a: App, l: Look, repo: patch.RepoId, number: u64, commit: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let is_lost = patch.commit_range(commit) is .Some((base, _)) && base == patch.NO_COMMIT
+    let is_review = is_lost || a.since_review(repo, number) == .Some(commit.clone())
+    blank_with(mut v, l, "apart", .Alert, if is_review { "This branch was rewritten since your last review" } else { "These commits don't follow one another" }) { mut v =>
+        let why = if is_lost { "The commit that you reviewed is gone, so there is no telling what changed since then." } else if is_review { "It was force-pushed, so there is no telling what changed since then." } else { "There is no telling what changed between them. The branch may have been force-pushed." }
+        let st = v.style(ui.Style { font: ui.Font { line_height: 21.0, trim_line_height: false, ..regular(14.0) }, color: .Some(l.muted), text_align: .Some(.Center) })
+        v.text_box("why", why, .Fill, .Hug, st)
+        v.row("acts", ui.Box { w: .Hug, pad: ui.Insets.xy(0.0, 8.0) }) { mut v => button(mut v, l, "all", .None, "View all changes", .None, .Primary, .Link { to: .Page { page: .Thread { repo: repo.clone(), number, tab: .Files } } }) }
+    }
+}
+
+/// What the files of `commit` are, in a sentence.
+pub fn App.scope_words(a: App, repo: patch.RepoId, number: u64, commit: str) -> str {
+    if a.since_review(repo, number) == .Some(commit.clone()) { return "Showing changes since your last review" }
+    let .Some((from, to)) = patch.commit_range(commit) else { return "Showing changes from 1 commit (${patch.short_sha(commit)})" }
+    let base = if a.store.thread(repo, number) is .Some(t) && t.pull is .Some(p) { p.base_oid.clone() } else { "" }
+    if a.store.look(.PullCommits { repo: repo.clone(), number }) is .Some(.Commits { commits, .. }) && commits_shown(commits, commit, base) is .Some((i, k)) {
+        return "Showing changes from ${patch.plural(k - i + 1, "commit", "commits")} (${patch.short_sha(commits[i].sha)}–${patch.short_sha(to)})"
+    }
+    if from == patch.PULL_BASE { return "Showing changes up to ${patch.short_sha(to)}" }
+    "Showing changes from ${patch.short_sha(from)} to ${patch.short_sha(to)}"
+}
+
+// What stays at the top of the window.
+
+/// How tall the bar with the review is, under the one with the title.
+pub const FILES_BAR_H: f32 = 48.0
+
+/// Whether the menu that is open is drawn in that bar.
+pub fn App.is_menu_pinned(a: App) -> bool { a.view.is_pinned && a.menu is .Review | .DiffSettings | .FileTree && a.is_files_pinned() }
+
+/// Has the menu that just opened hang from where it was asked for.
+pub fn App.pin_menu(mut a: App) { a.view.is_pinned = a.is_files_pinned() }
+
+// How large the files are that have no lines.
+
+/// The name by which GitHub is asked for the size of a file.
+pub fn App.size_object(a: App, f: patch.FileDiff) -> str {
+    let .Thread { repo, number, commit, .. } = a.page else { return "" }
+    let .Some(t) = a.store.thread(repo, number) else { return "" }
+    let .Some(p) = t.pull else { return "" }
+    let is_gone = f.status == .Removed
+    let rev = if a.store.range_ends(repo, number, commit) is .Some((_, to)) { if is_gone { a.store.range_start(repo, number, commit) } else { to } } else if commit.is_empty() { if is_gone { p.base_oid.clone() } else { p.head_oid.clone() } } else if is_gone { "$commit^" } else { commit.clone() }
+    if rev.is_empty() { "" } else { "$rev:${f.path}" }
+}
+
+/// The most questions about sizes at once.
+priv const SIZE_CHUNKS: u64 = 4
+
+/// What GitHub is asked about the sizes of all files without lines, in parts that stay the same whatever is shown.
+priv fn App.size_chunks(a: App) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    a.store.each_file(a.page) { f =>
+        if !f.is_binary { return }
+        let o = a.size_object(f)
+        if o.is_empty() { return }
+        if out.len() == 0 || out[out.len() - 1].len() >= patch.MAX_SIZES { out.push([]) }
+        out[out.len() - 1].push(o)
+    }
+    out
+}
+
+/// Asks for the sizes of the files that are shown, first of those that come next on the page.
+pub fn App.sizes_queries(a: App) -> Vec<patch.Query> {
+    let .Thread { repo, tab: .Files, .. } = a.page else { return [] }
+    let chunks = a.size_chunks()
+    if chunks.len() == 0 { return [] }
+    let top = a.file_at_top()
+    let (before, after): (Vec<str>, Vec<str>) = ([], [])
+    let is_past = false
+    a.each_shown_file { f =>
+        if f.path == top { is_past = true }
+        if f.is_binary { if is_past { after.push(a.size_object(f)) } else { before.push(a.size_object(f)) } }
+    }
+    let out: Vec<patch.Query> = []
+    let picked: Set<u64> = Set.new()
+    for list in [after, before] {
+        for o in list {
+            if picked.len() >= SIZE_CHUNKS { break }
+            for i in 0..chunks.len() { if chunks[i].contains(o) { if picked.insert(i) { out.push(.FileSizes { repo: repo.clone(), objects: chunks[i].clone() }) }; break } }
+        }
+    }
+    out
+}
+
+/// Why a file has no lines, and how large it is if that is known.
+pub fn App.file_note(a: App, f: patch.FileDiff) -> str {
+    if f.note.is_empty() { return "Nothing to show" }
+    let .Thread { repo, .. } = a.page else { return f.note.clone() }
+    if !f.is_binary { return f.note.clone() }
+    let o = a.size_object(f)
+    for objects in a.size_chunks() {
+        if !objects.contains(o) { continue }
+        if a.store.look(.FileSizes { repo: repo.clone(), objects: objects.clone() }) is .Some(.FileSizes { sizes }) && sizes.lookup(o) is .Some(n) { return "${f.note} ${patch.file_size(n)}" }
+    }
+    f.note.clone()
+}
+
+// The bars.
+
+/// The way from one file to the next, where they are shown one at a time.
+pub fn file_steps(a: App, l: Look, pinned: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    if !a.is_single() || !pinned && a.is_up() { return }
+    let (at, n) = a.file_spot()
+    for (name, sign, can, down) in [("Previous file", Icon.ChevronLeft, at > 1, false), ("Next file", .ChevronRight, at < n, true)] {
+        if can { round_button(mut v, l, name, sign, true, .Plain { act: .StepFile { down } }) } else { round_face(mut v, l, name, sign, false) }
+        if !down { line(mut v, "spot", "$at of $n", regular(12.0), l.muted, .Hug) }
+    }
+}
+
+/// Whether a button of the page is at the top of the window instead. Its place in the page stays empty then, as the page
+/// still shows a little of it under that bar. One whose menu is open stays, with the menu.
+pub fn App.is_up(a: App, menu: Menu = Menu.None) -> bool { a.is_files_pinned() && !(menu != .None && a.menu == menu && !a.is_menu_pinned()) }
+
+/// Whether that bar has room for these. Where it hasn't, they are only in the page.
+pub fn App.pins_single(a: App) -> bool { a.diff_w() >= 480.0 || !a.is_single() }
+pub fn App.pins_settings(a: App) -> bool { a.diff_w() >= (if a.is_single() { 590.0 } else { 480.0 }) }
+pub fn App.pins_progress(a: App) -> bool {
+    a.w - BAR_W - 48.0 >= 760.0 + if a.is_single() { 140.0 } else { 0.0 } + if a.pending_here().id.is_empty() { 0.0 } else { 90.0 }
+}
+
+/// Closes a menu of that bar that lost its button, as when the window became narrower. What is behind it would be out of
+/// reach with nothing to see.
+pub fn App.drop_lost_menu(mut a: App) { if a.menu == .DiffSettings && a.is_menu_pinned() && !a.pins_settings() { a.set_menu(.None) } }
+
+/// Turns from one file at a time to all of them, and back.
+pub fn single_button(a: App, l: Look, pinned: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let on = a.is_single()
+    let label = if on { "All files" } else { "Single file" }
+    if !pinned && a.is_up() && a.pins_single() { v.spacer("single-gap", .Fixed(button_w(mut v, .None, label, .None, .Ghost)), .Hug); return }
+    button(mut v, l, "single", .None, label, .None, .Ghost, .Plain { act: .SingleFile { on: !on } })
+}
+
+/// A button, and what it opens: how the lines are laid out, and what is left out.
+pub fn diff_settings(a: App, l: Look, pinned: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    // At the top of the window it may be beside the steps from file to file too.
+    let label = if a.diff_w() < (if pinned && a.is_single() { 760.0 } else { 480.0 }) { "View" } else { "Diff settings" }
+    let w = button_w(mut v, .None, label, .Some(.TriangleDown), .Ghost)
+    if !pinned && a.is_up(.DiffSettings) && a.pins_settings() { v.spacer("settings-gap", .Fixed(w), .Hug); return }
+    v.col("settings", ui.Box { w: .Fixed(w), h: .Fixed(32.0), align: .End }) { mut v =>
+        button(mut v, l, "Diff settings", .None, label, .Some(.TriangleDown), .Ghost, .Plain { act: .Pop { menu: .DiffSettings } })
+        if a.menu != .DiffSettings || !a.menu_visible() || a.is_menu_pinned() != pinned { return }
+        v.col("menu", ui.Box { w: .Fixed(220.0), pad: ui.Insets.all(8.0), style: menu_style(mut v, l) }) { mut v =>
+            setting(l, "Unified", !a.split, .Split { on: false }, mut v)
+            setting(l, "Split", a.split, .Split { on: true }, mut v)
+            v.spacer("g", .Fill, .Fixed(4.0))
+            rule(mut v, "r", l.soft)
+            v.spacer("g2", .Fill, .Fixed(4.0))
+            setting(l, "Hide whitespace", a.view.hide_blanks, .HideBlanks { on: !a.view.hide_blanks }, mut v)
+            setting(l, "Show comments", !a.view.hide_talks, .HideTalks { on: !a.view.hide_talks }, mut v)
+            setting(l, "Compact lines", a.view.compact, .CompactLines { on: !a.view.compact }, mut v)
+        }
+    }
+}
+
+priv fn setting(l: Look, name: str, on: bool, move act: Do, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.row(name, ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 }) }) { mut v =>
+        v.col("tick", ui.Box { w: .Fixed(16.0) }) { mut v => if on { icon(mut v, .Check, 16.0, l.fg) } }
+        line(mut v, "n", name, regular(14.0), l.fg, .Fill)
+    }
+    on_act(mut v, move act)
+    v.describe_label(name)
+    v.describe_switch(on)
+}
+
+/// What of Files changed stays at the top of the window, `w` wide and `top` down: how many files were seen, the files one
+/// by one, and the review. The tree of files stays beside the diff, or opens over it where the window is narrow.
+pub fn files_pin(a: App, l: Look, w: f32, top: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let .Thread { repo, number, .. } = a.page else { return }
+    let .Some(t) = a.store.thread(repo, number) else { return }
+    let .Some(p) = t.pull else { return }
+    let wide_ = a.w >= 1100.0
+    let solid = v.style(ui.Style { bg: .Some(l.canvas), overlay: true })
+    let room = a.h - top - a.lid()
+    // Under the bar, so that what opens from that is over it.
+    if wide_ {
+        v.col("tree-at", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0) }) { mut v =>
+            v.col("drop", ui.Box { w: .Fixed(24.0 + TREE + 15.0), h: .Fixed(FILES_BAR_H + room), gap: 8.0, pad: ui.Insets { left: 24.0, right: 15.0, top: FILES_BAR_H + 12.0, bottom: 0.0, specified: true }, style: solid }) { mut v => diff_tree_in(a, l, std.num.max(64.0, room - 84.0), mut v) }
+        }
+    }
+    v.row("files", ui.Box { w: .Fixed(w), h: .Fixed(FILES_BAR_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(24.0, 0.0), style: v.style(ui.Style { bg: .Some(l.canvas), overlay: true }) }) { mut v =>
+        if !wide_ {
+            let name = if a.diff_w() < 480.0 { "" } else { "Files" }
+            v.col("tree", ui.Box { w: .Fixed(button_w(mut v, .Some(.SidebarExpand), name, .None, .Ghost)), h: .Fixed(32.0) }) { mut v =>
+                button(mut v, l, "Files", .Some(.SidebarExpand), name, .None, .Ghost, .Plain { act: .Pop { menu: .FileTree } })
+                if a.menu == .FileTree && a.menu_visible() {
+                    v.col("menu", ui.Box { w: .Fixed(std.num.min(TREE + 24.0, w - 48.0)), gap: 8.0, pad: ui.Insets.all(12.0), style: menu_style(mut v, l) }) { mut v => diff_tree_in(a, l, std.num.max(64.0, room - 110.0), mut v) }
+                }
+            }
+        }
+        // Where there is little room, what isn't here is in the page.
+        if a.pins_progress() { progress(a, l, p, mut v) }
+        v.space()
+        file_steps(a, l, true, mut v)
+        if a.pins_single() { single_button(a, l, true, mut v) }
+        if a.pins_settings() { diff_settings(a, l, true, mut v) }
+        review_button(a, l, true, mut v, room + FILES_BAR_H - 40.0 - 16.0)
+    }
+    v.col("line", ui.Box { w: .Fixed(w), h: .Fixed(0.0), style: raised(mut v, true) }) { mut v => rule(mut v, "r", l.border) }
+}
