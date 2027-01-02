@@ -29,6 +29,10 @@ pub enum IssueAct {
     Check { part: u64, option: u64 }
     /// Whether to go on with another issue after this one.
     More
+    /// About an issue that GitHub couldn't make: send it again, open its form, or forget it.
+    Retry { id: u64 }
+    Mend { id: u64 }
+    Dismiss { id: u64 }
 }
 
 /// Markdown of a form, and where it goes.
@@ -261,7 +265,6 @@ pub fn App.issue_draft(a: App, repo: patch.RepoId) -> patch.IssueDraft {
 }
 
 pub fn App.issue_act(mut a: App, move act: IssueAct) {
-    if a.draft.sending { return }
     match move act {
         .Milestone { milestone: m } => { a.draft.milestone = if a.draft.milestone_id() == m.id { .None } else { .Some(m) }; a.set_menu(.None) }
         .Type { kind } => { a.draft.issue_type = if a.draft.issue_id() == kind.id { .None } else { .Some(kind) }; a.set_menu(.None) }
@@ -274,6 +277,9 @@ pub fn App.issue_act(mut a: App, move act: IssueAct) {
         }
         .Check { part: i, option: n } => if i < a.draft.answers.len() { turn(mut a.draft.answers[i].picks, n) }
         .More => a.draft.wants_more = !a.draft.wants_more
+        .Retry { id } => a.retry_create(id)
+        .Mend { id } => a.mend_create(id)
+        .Dismiss { id } => a.dismiss_create(id)
     }
 }
 
@@ -298,7 +304,7 @@ pub fn App.point_at_lacking(mut a: App, i: u64) {
 /// Whether a list on the page of a new issue can be open.
 pub fn App.issue_menu_visible(a: App) -> bool {
     let .NewIssue { repo, .. } = a.page else { return false }
-    if a.is_signed_out() || a.draft.sending || !a.is_form_drawn(repo) { return false }
+    if a.is_signed_out() || !a.is_form_drawn(repo) { return false }
     match a.menu {
         .Assignees | .Labels | .Milestone | .Type => a.can_tag(repo)
         .Status => a.can_tag(repo) && a.store.issue_meta(repo) is .Some(m) && open_statuses(m).len() > 0
@@ -412,14 +418,7 @@ pub fn issue_heading(a: App, l: Look, repo: patch.RepoId, view_: IssueView, mut 
             if !t.about.is_empty() { prose_in(mut v, "a", t.about, regular(14.0), l.muted, a.full()) }
         }
     }
-    if a.draft.created > 0 && view_ is .Blank | .Template {
-        let st = v.style(ui.Style { bg: .Some(l.success_tint), border: .Some(l.success), border_w: 1.0, radius: 6.0 })
-        v.row("created", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.all(12.0), style: st }) { mut v =>
-            icon(mut v, .CheckCircleFill, 16.0, l.success)
-            say(mut v, "Created", regular(14.0), l.fg)
-            link(mut v, "issue", "#${a.draft.created}", bold(14.0), l.accent, l.accent, .Hug, .Page { page: .Thread { repo: repo.clone(), number: a.draft.created, tab: .Talk, hint: patch.AN_ISSUE } })
-        }
-    }
+    if view_ is .Blank | .Template { create_status(a, l, repo, mut v) }
 }
 
 // Filling in.
@@ -441,7 +440,7 @@ priv fn form_part(a: App, l: Look, i: u64, mut v: ui.View<Do>) needs { Pictures,
     if !p.about.is_empty() { if has_markdown(p.about) { paper(a, Look { fg: l.muted, ..l.clone() }, mut v, doc_key(seq, i, "about")) } else { prose_in(mut v, "about", p.about, regular(12.0), l.muted, w) } }
     match p.kind {
         .Words => {}
-        .Input => { edit_field(mut v, l, "field", p.placeholder, d.answers[i].text, .Answer { i }, !d.sending); v.describe_label(p.label) }
+        .Input => { edit_field(mut v, l, "field", p.placeholder, d.answers[i].text, .Answer { i }, true); v.describe_label(p.label) }
         .Area => if p.render.is_empty() { write_box(a, l, .Area { i }, mut v) } else { code_box(a, l, i, mut v) }
         .Choice => choice(a, l, i, mut v)
         .Checks => for n in 0..p.options.len() { check_row(a, l, i, n, mut v) }
@@ -476,12 +475,12 @@ priv fn choice(a: App, l: Look, i: u64, mut v: ui.View<Do>) needs { Pictures, Ta
     let picks = d.answers[i].picks
     let is_open = a.menu == .Choice { part: i } && a.issue_menu_visible()
     let words = std.text.join([p.options[n].label.clone() for n in 0..p.options.len() if picks.contains(n)], ", ")
-    let st = v.style(ui.Style { bg: .Some(if d.sending { l.inset } else { l.canvas }), hover_bg: if d.sending { .None } else { .Some(l.hover) }, border: .Some(if is_open { l.accent } else { l.border }), border_w: 1.0, radius: 6.0, overlay: is_open })
+    let st = v.style(ui.Style { bg: .Some(l.canvas), hover_bg: .Some(l.hover), border: .Some(if is_open { l.accent } else { l.border }), border_w: 1.0, radius: 6.0, overlay: is_open })
     v.row("field", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
         line(mut v, "n", if words.is_empty() { "None" } else { words }, regular(14.0), if words.is_empty() { l.muted } else { l.fg }, .Fill)
         icon(mut v, .TriangleDown, 16.0, l.muted)
     }
-    if !d.sending { on_act(mut v, .Pop { menu: .Choice { part: i } }) }
+    on_act(mut v, .Pop { menu: .Choice { part: i } })
     v.describe_click_label("${p.label}: ${if words.is_empty() { "None" } else { words }}")
     if !is_open { return }
     let st = v.style(ui.Style { border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true, overlay: true })
@@ -505,7 +504,7 @@ priv fn check_row(a: App, l: Look, i: u64, n: u64, mut v: ui.View<Do>) needs { P
     // A link in the words has a press of its own.
     v.row("check$n", ui.Box { gap: 4.0, align: .Start }) { mut v =>
         v.row("box", ui.Box { w: .Fixed(24.0), h: .Fixed(21.0), align: .Center }) { mut v => tick_box(mut v, l, "b", if on { 1 } else { 0 }) }
-        if !d.sending { on_act(mut v, act.clone()) }
+        on_act(mut v, act.clone())
         v.describe_switch(on)
         v.describe_click_label(o.label)
         if is_doc {
@@ -513,7 +512,7 @@ priv fn check_row(a: App, l: Look, i: u64, n: u64, mut v: ui.View<Do>) needs { P
             if o.is_required { say(mut v, "*", regular(14.0), l.danger) }
         } else {
             v.col("words", ui.Box {}) { mut v => marked(mut v, l, "n", o.label, regular(14.0), o.is_required, a.main_w() - CHECK_INSET) }
-            if !d.sending { on_act(mut v, move act) }
+            on_act(mut v, move act)
         }
     }
 }
