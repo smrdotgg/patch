@@ -87,7 +87,7 @@ fn Desk.opens(mut d: Desk, menu: patch_gui.Menu) needs { ui.WindowHost } { d.a.a
 
 fn Desk.texts(d: Desk) -> Vec<str> { texts(d.w.slab.v.decl) }
 fn Desk.says(d: Desk, words: str) -> bool { d.texts().any { x => x == words } }
-fn Desk.mentions(d: Desk, words: str) -> bool { d.texts().any { x => x.contains(words) } || d.a.laid.values_view().any { x => x.words.contains(words) } }
+fn Desk.mentions(d: Desk, words: str) -> bool { d.texts().any { x => x.contains(words) } }
 
 fn texts(t: ui.engine.Decl) -> Vec<str> {
     let out: Vec<str> = []
@@ -96,7 +96,49 @@ fn texts(t: ui.engine.Decl) -> Vec<str> {
         let at = t.text_at[i].to_u64()
         out.push(std.text.from_utf8_lossy(t.bytes.slice(at, at + t.text_len[i].to_u64())))
     }
+    for p in t.paint_texts {
+        if p.byte_len == 0 { continue }
+        let at = p.byte_off.to_u64()
+        out.push(std.text.from_utf8_lossy(t.bytes.slice(at, at + p.byte_len.to_u64())))
+    }
+    for m in t.marks {
+        if m.extra != ui.engine.MARK_LABEL || m.value_len == 0 { continue }
+        let at = m.value_at.to_u64()
+        out.push(std.text.from_utf8_lossy(t.bytes.slice(at, at + m.value_len.to_u64())))
+    }
     out
+}
+
+fn Desk.click_xy(mut d: Desk, x: f32, y: f32) needs { ui.WindowHost } {
+    for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] {
+        let (drv, first) = ui.engine.InputDriver.begin_input(mut d.w, ev, 0)
+        let pump = first
+        loop {
+            match move pump {
+                .Done => break
+                .Draw => { draw(d.a, mut d.w.draft); pump = drv.after_draw(mut d.w) }
+                .On { msg } => {
+                    let sink = ui.dispatch_prepare(mut d.w)
+                    d.a.step(move msg, mut sink)
+                    ui.dispatch_enqueue(mut d.w, move sink)
+                    pump = drv.after_on(mut d.w)
+                }
+            }
+        }
+    }
+    d.show()
+}
+
+fn Desk.menu_box(d: Desk) -> Option<ui.Rect> {
+    let t = d.w.slab.v.decl
+    for i in 0..t.len() {
+        let r = d.w.slab.laid.target[i]
+        if r.w >= 120.0 && r.h >= 40.0 && r.w < 500.0 {
+            let st = t.styles[t.style[i].to_u64()]
+            if st.overlay && st.border_w > 0.0 { return .Some(r) }
+        }
+    }
+    .None
 }
 
 /// Something in the page, by the names on the way to it.
@@ -245,8 +287,11 @@ test "a menu is empty under its search field until what is in it is there, and s
             let before = d.texts().len()
             d.opens(menu)
             f.need(d.a.menu_visible() && d.texts().len() > before, "the menu on ${page.url()} isn't open")
+            f.need(d.menu_box() is .Some(r) && r.w >= 120.0 && r.h >= 40.0, "the menu on ${page.url()} collapsed")
             f.need(!d.says("Nothing to show") && !d.mentions("Couldn't load"), "the menu on ${page.url()} says something before it knows")
             f.is_clean(d, "the menu on ${page.url()}")
+            d.click_xy(4.0, 4.0)
+            f.need(!d.a.menu_visible(), "clicking outside didn't close the menu on ${page.url()}")
             let e = open(page, .Most, 1280.0, true, .Some(.Refused { why: "Not today." }))
             e.opens(menu)
             f.need(e.says(failed), "the menu on ${page.url()} doesn't say $failed")
@@ -257,9 +302,11 @@ test "a menu is empty under its search field until what is in it is there, and s
             let d = open(thread(6), .Most, 1280.0, true, if fails { .Some(.Refused { why: "Not today." }) } else { .None })
             d.land(.ThreadProjects { repo: repo(), number: 6 }, .Ok(.ThreadProjects { projects: [] }))
             d.opens(.Project { part: .AddTo })
-            f.need(d.a.menu_visible(), "the menu of projects isn't open")
+            f.need(d.a.menu_visible() && d.menu_box() is .Some(_), "the menu of projects isn't open")
             f.need(d.says("Couldn't load them. Not today.") == fails && !d.says("Nothing to show"), "the menu of projects says something else")
             f.is_clean(d, "the menu of projects")
+            d.click_xy(4.0, 4.0)
+            f.need(!d.a.menu_visible(), "clicking outside didn't close the menu of projects")
         }
     }
     f.end()
@@ -321,4 +368,64 @@ test "a day of someone's has a box once GitHub says what they did, or why it won
         }
     }
     f.end()
+}
+
+test "ScrollRestore waits passively while an uncached page is still loading and restores once results land" {
+    provide { ui.WindowHost } {
+        let a = patch_gui.App.new(.Home { search: "" }, true, NOW)
+        a.w = 1280.0
+        a.h = 400.0
+        for q in a.store.take_jobs() {
+            if q is .MyRepos { continue }
+            match q {
+                .Me => a.land(patch.Landed { key: q.key(), result: .Ok(.Me { me: patch.Actor { login: "mona", avatar: "" } }), gen: a.store.account_gen })
+                _ => a.land(patch.Landed { key: q.key(), result: .Err(.NotFound), gen: a.store.account_gen })
+            }
+        }
+        // Keep only MyRepos in flight while the page is short.
+        assert a.store.flying == 1
+
+        let r = ui.app.Runner.open_headless<ui.app.Main, patch_gui.Do>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let _ = r.next(mut a,
+            { s, mut sh => sh.window_with(ui.app.MAIN, "Patch", patch_gui.window_spec(false, s.w, s.h, s.dark, patch_gui.Scale.default())) },
+            { _, s, mut v => draw(s, mut v) },
+            { mut s, move act, mut c => s.step(move act, mut c) })
+        if !r.is_open(ui.app.MAIN) { return }
+        r.invalidate(ui.app.MAIN)
+        let _ = r.next(mut a,
+            { s, mut sh => sh.window_with(ui.app.MAIN, "Patch", patch_gui.window_spec(false, s.w, s.h, s.dark, patch_gui.Scale.default())) },
+            { _, s, mut v => draw(s, mut v) },
+            { mut s, move act, mut c => s.step(move act, mut c) })
+        let sr = patch_gui.ScrollRestore {}
+        sr.arm(a.visit, 320.0)
+        // Run 20 ticks while the list is still loading; ScrollRestore must stay active without burning tries or waking.
+        for _ in 0..20u64 {
+            let _ = sr.step(mut r, a)
+            assert sr.active && sr.waiting && !sr.needs_wake()
+        }
+        // Now land enough repos to exceed the target scroll offset, draw the new layout, and step again.
+        let repos: Vec<patch.RepoCard> = [patch.RepoCard {
+            id: patch.RepoId { owner: "o", name: "r$i" }, about: "Repo $i", language: "Blood", language_color: 0,
+            stars: i, forks: 0, is_private: false, is_fork: false, is_archived: false, pushed: NOW,
+        } for i in 0..40u64]
+        a.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Ok(.Repos { repos }), gen: a.store.account_gen })
+        assert a.store.flying == 0
+        // Transition frame before the newly landed content is drawn: requests one wake rather than cancelling.
+        assert sr.step(mut r, a) && sr.active && !sr.waiting && sr.needs_wake()
+        // Draw the newly landed repos so the pane grows past 320pt.
+        r.invalidate(ui.app.MAIN)
+        let _ = r.next(mut a,
+            { s, mut sh => sh.window_with(ui.app.MAIN, "Patch", patch_gui.window_spec(false, s.w, s.h, s.dark, patch_gui.Scale.default())) },
+            { _, s, mut v => draw(s, mut v) },
+            { mut s, move act, mut c => s.step(move act, mut c) })
+        assert sr.step(mut r, a) && !sr.active
+        let got: f32 = 0.0
+        if r.find_slot(ui.app.MAIN) is .Some(ix) && move (r.take_slot(ix)) is .Some(lw) {
+            got = lw.session.scene.eph.scroll_of(patch_gui.pane(a.visit))
+            r.restore_slot(ix, move lw)
+        }
+        assert std.f32.abs(got - 320.0) < 1.0
+    }
 }

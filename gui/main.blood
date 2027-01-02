@@ -607,9 +607,9 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         }
         // Nothing moves in a window that somebody works beside.
         if anims.play(mut r, now_ms(), a.window_focused, changed) { changed = true }
-        if changed || restoring.active || a.chores.len() > 0 {
+        if changed || restoring.needs_wake() || a.chores.len() > 0 {
             r.invalidate(ui.app.MAIN)
-            if restoring.active || a.chores.len() > 0 || (changed && (!a.pending_file_jump.is_empty() || a.reveal_pin is .Some(_))) { r.wake_now() }
+            if restoring.needs_wake() || a.chores.len() > 0 || (changed && (!a.pending_file_jump.is_empty() || a.reveal_pin is .Some(_))) { r.wake_now() }
         }
         if !flags.shot.is_empty() {
             quiet = if changed || scrolling || a.chores.len() > 0 || a.store.flying > 0 || a.store.next_retry_ms() is .Some(_) || a.running > 0 || painting > 0 || !a.auth_switching.is_empty() { 0 } else { quiet + 1 }
@@ -710,6 +710,8 @@ pub fn pane_drawn(mut r: ui.app.Runner<ui.app.Main, Do>, visit: u64) -> bool {
 /// Bounded retry controller for restoring saved scroll offsets after a navigated pane finishes laying out.
 pub struct ScrollRestore {
     pub active: bool = false
+    /// Waiting passively for in-flight queries to grow the page enough to reach `offset`.
+    pub waiting: bool = false
     pub visit: u64 = 0
     pub offset: f32 = 0.0
     pub tries: u8 = 0
@@ -718,6 +720,7 @@ pub struct ScrollRestore {
 pub fn ScrollRestore.arm(mut sr: ScrollRestore, visit: u64, offset: f32) {
     if offset <= 0.0 { sr.cancel(); return }
     sr.active = true
+    sr.waiting = false
     sr.visit = visit
     sr.offset = offset
     sr.tries = 8
@@ -725,14 +728,19 @@ pub fn ScrollRestore.arm(mut sr: ScrollRestore, visit: u64, offset: f32) {
 
 pub fn ScrollRestore.cancel(mut sr: ScrollRestore) {
     sr.active = false
+    sr.waiting = false
     sr.tries = 0
 }
 
+/// Whether the main loop should wake immediately for another layout/measure pass.
+pub fn ScrollRestore.needs_wake(sr: ScrollRestore) -> bool { sr.active && !sr.waiting }
+
 /// Attempts to apply a pending scroll restoration once the recreated pane has measured scrollable
-/// height, retrying for a bounded number of frames so short/empty lists never spin forever.
+/// height, waiting passively while queries are in flight and retrying for a bounded number of
+/// frames afterward so short/empty lists never spin forever.
 pub fn ScrollRestore.step(mut sr: ScrollRestore, mut r: ui.app.Runner<ui.app.Main, Do>, a: App) -> bool {
     if !sr.active { return false }
-    if sr.visit != a.visit || sr.offset <= 0.0 {
+    if sr.visit != a.visit || sr.offset <= 0.0 || a.user_scrolled.get() {
         sr.cancel()
         return false
     }
@@ -746,6 +754,7 @@ pub fn ScrollRestore.step(mut sr: ScrollRestore, mut r: ui.app.Runner<ui.app.Mai
         r.restore_slot(ix, move lw)
     }
     let .Some((most, cur)) = ready else {
+        sr.waiting = false
         if sr.tries == 0 { sr.cancel(); return false }
         sr.tries -= 1
         return true
@@ -756,15 +765,33 @@ pub fn ScrollRestore.step(mut sr: ScrollRestore, mut r: ui.app.Runner<ui.app.Mai
         return false
     }
     if most > 0.0 {
-        scroll_to(mut r, sr.visit, sr.offset)
-        if most + 0.5 >= sr.offset || a.store.flying == 0 || sr.tries == 0 {
+        if most + 0.5 >= sr.offset {
+            scroll_to(mut r, sr.visit, sr.offset)
             sr.cancel()
+            return true
+        }
+        if a.store.flying > 0 {
+            if !sr.waiting || std.f32.abs(cur - most) > 1.0 { scroll_to(mut r, sr.visit, sr.offset) }
+            sr.waiting = true
+            return false
+        }
+        let was_waiting = sr.waiting
+        sr.waiting = false
+        scroll_to(mut r, sr.visit, sr.offset)
+        if was_waiting {
+            if sr.tries > 2 { sr.tries = 2 }
+            if sr.tries == 0 { sr.cancel() } else { sr.tries -= 1 }
         } else {
-            sr.tries -= 1
+            sr.cancel()
         }
         return true
     }
-    if a.store.flying == 0 && sr.tries > 2 { sr.tries = 2 }
+    if a.store.flying > 0 {
+        sr.waiting = true
+        return false
+    }
+    sr.waiting = false
+    if sr.tries > 2 { sr.tries = 2 }
     if sr.tries == 0 {
         sr.cancel()
         return false
@@ -794,7 +821,7 @@ pub fn page_chores(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut change
 
 /// Like `page_chores`, while also coordinating deferred `RestoreScroll` retries with `restoring`.
 pub fn page_chores_restoring(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut changed: bool, mut restoring: ScrollRestore) -> Vec<Chore> needs { ui.WindowHost } {
-    let _ = a.consume_user_scroll()
+    if a.consume_user_scroll() { restoring.cancel() }
     if a.heed_press() { changed = true }
     let stale = changed || !pane_drawn(mut r, a.visit)
     let rest: Vec<Chore> = []
