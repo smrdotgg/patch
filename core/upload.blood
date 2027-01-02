@@ -86,6 +86,8 @@ priv fn u32_be(b: [u8], at: u64) -> u32 {
     (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
 }
 
+priv fn u64_be(b: [u8], at: u64) -> u64 { (u32_be(b, at).to_u64() << 32) | u32_be(b, at + 4).to_u64() }
+
 priv fn u32_le(b: [u8], at: u64) -> u32 {
     b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
 }
@@ -226,19 +228,36 @@ priv fn is_other_brand(b: [u8], at: u64) -> bool {
     }
 }
 
-/// An MP4 or a QuickTime movie by the brands in its `ftyp` box, which is the first one.
+/// An MP4 or a QuickTime movie by the brands in its `ftyp` box, which is the first one. That has a brand and its version,
+/// and then any number of other brands, each of four bytes.
 priv fn sniff_ftyp(b: [u8]) -> Option<VideoInfo> {
-    if b.len() < 12 || !match4(b, 4, 'f', 't', 'y', 'p') { return .None }
+    if b.len() < 16 || !match4(b, 4, 'f', 't', 'y', 'p') { return .None }
     let size = u32_be(b, 0).to_u64()
-    if size < 12 || size > b.len() { return .None }
-    if match4(b, 8, 'q', 't', ' ', ' ') { return .Some(VideoInfo { mime: "video/quicktime", ext: "mov" }) }
-    let is_mp4 = is_mp4_brand(b, 8)
-    if !is_mp4 && !is_other_brand(b, 8) {
+    let head: u64 = 8
+    // A size of 1 says that the real one is in the next eight bytes.
+    if size == 1 { size = u64_be(b, 8); head = 16 }
+    if size < head + 8 || size > b.len() || (size - head) % 4 != 0 { return .None }
+    if match4(b, head, 'q', 't', ' ', ' ') { return .Some(VideoInfo { mime: "video/quicktime", ext: "mov" }) }
+    let is_mp4 = is_mp4_brand(b, head)
+    if !is_mp4 && !is_other_brand(b, head) {
         // A camera's own brand, with those that it goes by as well after the version.
-        let at: u64 = 16
+        let at = head + 8
         while at + 4 <= size && !is_mp4 { is_mp4 = is_mp4_brand(b, at); at += 4 }
     }
     if is_mp4 { .Some(VideoInfo { mime: "video/mp4", ext: "mp4" }) } else { .None }
+}
+
+/// Whether a `moov` whose content is between `from` and `end` has a box in it that belongs there.
+priv fn has_movie_part(b: [u8], from: u64, end: u64) -> bool {
+    let at = from
+    while at + 8 <= end {
+        let size = u32_be(b, at).to_u64()
+        if size < 8 || size > end - at { return false }
+        let kind = std.text.from_utf8_slice(b[at + 4..at + 8]) catch { _ => return false }
+        if kind is "mvhd" | "trak" | "cmov" | "rmra" | "udta" | "iods" | "meta" | "clip" | "ctab" | "free" | "skip" { return true }
+        at += size
+    }
+    false
 }
 
 /// A QuickTime movie from before there was a `ftyp` box. Nothing at its start says what it is, so its boxes are followed
@@ -258,7 +277,7 @@ priv fn sniff_old_mov(b: [u8]) -> Option<VideoInfo> {
             least = 16
         }
         if size < least || size > b.len() - at { return .None }
-        if is_moov { return if size > least { .Some(VideoInfo { mime: "video/quicktime", ext: "mov" }) } else { .None } }
+        if is_moov { return if has_movie_part(b, at + least, at + size) { .Some(VideoInfo { mime: "video/quicktime", ext: "mov" }) } else { .None } }
         at += size
     }
     .None
@@ -408,13 +427,46 @@ priv fn is_safe_asset_url(url: str) -> bool {
     true
 }
 
+/// The words of `s` in lower case with a space around each, and nothing else that was between them.
+priv fn spaced_words(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(' ')
+    let low = std.text.ascii_lower_str(s)
+    let was_space = true
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        let is_space = !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b >= 0x80u8)
+        if !is_space { out.push_byte(b) } else if !was_space { out.push_byte(' ') }
+        was_space = is_space
+    }
+    if !was_space { out.push_byte(' ') }
+    out.to_str() ?? ""
+}
+
+/// Whether any of `these` is in what `spaced_words` made.
+priv fn says_any(words: str, these: Vec<str>) -> bool {
+    for x in these { if words.contains(" $x ") { return true } }
+    false
+}
+
+/// Whether nothing in it says what was wrong.
+priv fn says_nothing(words: str) -> bool {
+    for x in words.split(" ") {
+        if !(x is "" | "gh" | "http" | "422" | "validation" | "failed" | "unprocessable" | "entity" | "content" | "invalid" | "bad" | "request" | "error" | "errors") { return false }
+    }
+    true
+}
+
 /// What to say when GitHub didn't take a file. Only GitHub knows how large a video it takes there, and it doesn't say
-/// what the limit is.
+/// what the limit is. It answers 422 to other things that are wrong with a file too, as its name, and those it does say.
 priv fn refused_upload(e: ApiError, info: MediaInfo, size: u64) -> ApiError {
     let .Refused { why } = e else { return e.clone() }
-    let low = std.text.ascii_lower_str(why)
-    let is_size = low.contains("http 413") || low.contains("http 422") && (low.contains("too large") || low.contains("too big") || low.contains("size"))
-    if info.is_video() && size > FREE_UPLOAD_VIDEO_BYTES && (is_size || low.contains("http 422")) {
+    let words = spaced_words(why)
+    let is_invalid = says_any(words, ["http 422"])
+    let is_other = says_any(words, ["filename", "file name", "name is", "name has", "content type", "mime type"])
+    let is_size = says_any(words, ["http 413"]) || is_invalid && (says_any(words, ["too large", "too big", "size is"]) || !is_other && says_any(words, ["size", "large", "larger", "big", "bigger"]))
+    let is_limit = is_invalid && (says_nothing(words) || !is_other && says_any(words, ["limit", "limits", "plan", "plans", "mb", "10mb", "maximum", "exceeds"]))
+    if info.is_video() && size > FREE_UPLOAD_VIDEO_BYTES && (is_size || is_limit) {
         return .Refused { why: "GitHub didn't take this video. Videos over 10 MB need a paid plan. GitHub said: $why" }
     }
     if is_size { .Refused { why: "This ${if info.is_video() { "video" } else { "image" }} is too large for GitHub. GitHub said: $why" } } else { e.clone() }
@@ -422,8 +474,8 @@ priv fn refused_upload(e: ApiError, info: MediaInfo, size: u64) -> ApiError {
 
 /// Validates and uploads an image or a video to GitHub's `user-attachments` endpoint for `repo`.
 /// Resolves the numeric `repository_id` via `GET repos/{owner}/{repo}`, uploads the raw bytes,
-/// and returns `(asset_url, info)`.
-pub fn upload_media(repo: RepoId, name: str, bytes: Vec<u8>) -> (str, MediaInfo) needs { GitHub } fails { ApiError } {
+/// and returns `(asset_url, info)`. It takes the bytes, as they are too many to have twice.
+pub fn upload_media(repo: RepoId, name: str, move bytes: Vec<u8>) -> (str, MediaInfo) needs { GitHub } fails { ApiError } {
     let .Some(info) = sniff_media(name, bytes) else {
         fail .Refused { why: "Only PNG, JPEG, GIF, and WebP images and MP4, MOV, and WebM videos can be attached." }
     }
@@ -448,7 +500,8 @@ pub fn upload_media(repo: RepoId, name: str, bytes: Vec<u8>) -> (str, MediaInfo)
     let enc_mime = ""
     std.url.encode_component(mut enc_mime, info.mime())
     let url = "https://uploads.github.com/user-attachments/assets?name=$enc_name&content_type=$enc_mime&repository_id=$repo_id"
-    let resp_raw = GitHub.send(.Upload { url, content_type: info.mime(), bytes: bytes.clone() }) catch { e => fail refused_upload(e, info, bytes.len()) }
+    let size = bytes.len()
+    let resp_raw = GitHub.send(.Upload { url, content_type: info.mime(), bytes: move bytes }) catch { e => fail refused_upload(e, info, size) }
     let resp_json = std.json.Value.parse_bytes(resp_raw) catch {
         _ => fail .Refused { why: "GitHub returned an unreadable upload response." }
     }

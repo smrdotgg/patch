@@ -1157,6 +1157,111 @@ test "a video that was deleted meanwhile doesn't come back" {
     }
 }
 
+/// A pad with `before` and `after` in it, and the caret between them.
+fn between(target: patch_gui.PadTarget, before: str, after: str) -> patch_gui.App {
+    let a = open(target)
+    insert(mut a, target, "$before$after")
+    let w = a.swap_writing(target, patch_gui.Writing {})
+    w.body.anchor = before.len()
+    w.body.caret = before.len()
+    let _ = a.swap_writing(target, move w)
+    move a
+}
+
+test "what is typed right after a video is another paragraph, also when the empty line was there" {
+    // What there was after the caret, and what there is between the video and what is typed, and after that.
+    for x in [("", "\n\n", ""), ("\n", "\n\n", ""), ("\n\n", "\n\n", ""), ("\n\ntwo", "\n\n", "two"), ("\ntwo", "\n\n", "two"), (" \n\t\n\ntwo", " \n\t\n", "\ntwo"), ("\n\n    two", "\n\n", "    two"), (" two", "\n\n", " two")] {
+        for t in PADS {
+            for is_late in [false, true] {
+                let a = between(t, "one", x.0)
+                let up = pick_video(mut a, t)
+                if is_late { work(mut a, up[0]) }
+                insert(mut a, t, "more")
+                if !is_late { assert text(a, t) == "one\n\n$FILM${x.1}more${x.2}"; work(mut a, up[0]) }
+                assert text(a, t) == "one\n\n$URL${x.1}more${x.2}" && is_ready(a, t)
+                // Nothing but the typing is undone by the first step.
+                undo(mut a, t)
+                assert text(a, t) == "one\n\n$URL${x.1}${x.2}"
+                undo(mut a, t)
+                assert text(a, t) == "one${x.0}"
+            }
+        }
+    }
+}
+
+test "videos that follow each other are a paragraph each" {
+    for after in ["", "\n\ntwo"] {
+        for first in 0..2u64 {
+            let a = between(.Reply, "one", after)
+            let up = [pick_video(mut a, .Reply)[0].clone(), pick_video(mut a, .Reply)[0].clone()]
+            let second = "![Uploading clip.mp4 (2)…]()"
+            let end = if after.is_empty() { "" } else { "two" }
+            assert text(a, .Reply) == "one\n\n$FILM\n\n$second\n\n$end"
+            work(mut a, up[first])
+            assert !is_ready(a, .Reply)
+            work(mut a, up[1 - first])
+            insert(mut a, .Reply, "more")
+            assert text(a, .Reply) == "one\n\n$URL\n\n$URL\n\nmore$end" && is_ready(a, .Reply)
+        }
+    }
+}
+
+test "nothing sends a text while a file is being picked for it" {
+    for t in PADS {
+        for x in [patch.FilePick.Cancelled, .NoDialog, .BadName, .Unsupported { name: "x.txt" }, .TooLarge { name: "x.mp4", is_video: true }, .Video { video: video() }, .Image { image: picture() }] {
+            let a = open(t)
+            insert(mut a, t, "words")
+            assert is_ready(a, t)
+            a.act(.Attach { target: t })
+            assert a.writing(t).is_waiting() && !is_ready(a, t) && a.writing(t).upload_note() == ""
+            send_all(mut a, t)
+            assert !a.is_locked(t) && a.errands.len() == 1 && a.errands[0].work is .PickFile { .. }
+            // Only the text that it is for waits.
+            if t == .Edit { insert(mut a, .Reply, "another"); assert is_ready(a, .Reply) }
+            pick(mut a, x)
+            let is_sent = x is .Video { .. } | .Image { .. }
+            assert a.writing(t).picking == 0 && is_ready(a, t) != is_sent && a.errands.len() == (if is_sent { 1 } else { 0 })
+            for e in a.take_errands() { work(mut a, e) }
+            assert is_ready(a, t) && text(a, t).contains(URL) == is_sent
+            send(mut a, t)
+            assert a.is_locked(t)
+        }
+    }
+}
+
+test "a file that is picked for a note that was put aside goes there, and the open one doesn't wait" {
+    for x in [patch.FilePick.Cancelled, .Unsupported { name: "x.txt" }, .Video { video: video() }] {
+        let a = open(.Reply)
+        a.notes.line = patch_gui.Note { key: "first", text: a.new_writing() }
+        insert(mut a, .LineNote, "words")
+        a.act(.Attach { target: .LineNote })
+        assert a.picking != 0 && !a.notes.line.is_ready()
+        // Another one is opened, as `open_note` does it.
+        let was = std.mem.replace(mut a.notes.line, patch_gui.Note { key: "second", text: a.new_writing() })
+        a.notes.kept.push(move was)
+        insert(mut a, .LineNote, "other")
+        assert a.notes.line.is_ready() && !a.notes.kept[0].is_ready()
+        pick(mut a, x)
+        for e in a.take_errands() { work(mut a, e) }
+        let kept = a.notes.kept[0]
+        let here = a.notes.line
+        assert a.picking == 0 && here.key == "second" && here.text.body.text == "other" && here.error == "" && here.is_ready()
+        assert a.notes.kept.len() == 1 && kept.key == "first" && kept.is_ready() && kept.text.body.text == (if x is .Video { .. } { "words\n\n$URL\n\n" } else { "words" })
+        assert kept.error == (if x is .Unsupported { .. } { patch_gui.ATTACH_FAILED } else { "" })
+    }
+}
+
+test "a file goes to GitHub the same way when its errand gives it up" {
+    for why in [Option<patch.ApiError>.None, .Some(.Offline)] {
+        let a = open(.Reply)
+        let up = pick_video(mut a, .Reply)
+        let (one, two) = provide { Holding(.Empty), Host(why.clone()) } { (up[0].run(), up[0].clone().run_once()) }
+        assert one.id == two.id && one.gen == two.gen && two.outcome is .MediaUploaded { target: .Reply, seq: n, result } && n == seq(a, .Reply) && (result is .Ok(_)) == (why is .None)
+        a.report(move two)
+        assert text(a, .Reply).contains(URL) == (why is .None) && is_ready(a, .Reply) == (why is .None)
+    }
+}
+
 test "what is on its way is called what it is" {
     for x in [(0u64, 0u64, ""), (1, 0, "Uploading image…"), (2, 0, "Uploading 2 images…"), (1, 1, "Uploading video…"), (3, 3, "Uploading 3 videos…"), (2, 1, "Uploading 2 files…")] { assert patch_gui.uploads_note(x.0, x.1) == x.2 }
     let a = open(.Reply)

@@ -286,7 +286,7 @@ fn run_upload(
     let ch = std.sync.Channel.new<patch.RecordedReply>(8)
     for rep in replies { let _ = ch.try_send(rep.clone()) }
     let got: Result<(str, patch.MediaInfo), patch.ApiError> = provide { ScriptedUploadHub(seen, ch) } {
-        try patch.upload_media(r, name, bytes)
+        try patch.upload_media(r, name, bytes.clone())
     }
     let reqs = std.sync.Channel.into_vec(move seen)
     let _ = std.sync.Channel.into_vec(move ch)
@@ -718,7 +718,7 @@ fn join(parts: Vec<Vec<u8>>) -> Vec<u8> {
 }
 
 /// The start of a movie of `brand` that also goes by `others`, and the movie's own box.
-fn movie(brand: str, others: str = "") -> Vec<u8> { join([atom("ftyp", word("$brand\0\0\u{2}\0$others")), atom("moov", word("mvhd"))]) }
+fn movie(brand: str, others: str = "") -> Vec<u8> { join([atom("ftyp", word("$brand\0\0\u{2}\0$others")), atom("moov", atom("mvhd", []))]) }
 
 /// An EBML header that says it is `kind`, after an element that says something else.
 fn ebml(kind: str) -> Vec<u8> {
@@ -740,14 +740,43 @@ test "an MP4, a MOV and a WebM are known by their headers, whatever they are cal
     assert patch.sniff_media("x", movie("isom")) == .Some(.Video { video: MP4 }) && patch.sniff_media("x.mp4", make_png(3, 2)) is .Some(.Image { image }) && image.width == 3
 }
 
+/// An `ftyp` box whose size is in eight bytes, which says that it has `size` of them.
+fn long_ftyp(size: u8, brands: str) -> Vec<u8> { join([[0, 0, 0, 1], word("ftyp"), [0, 0, 0, 0, 0, 0, 0, size], word(brands)]) }
+
+test "the size of an ftyp box is read both ways, and only whole brands are in it" {
+    for x in [(24u8, "isom\0\0\u{2}\0", MP4), (24, "qt  \0\0\u{2}\0", MOV), (32, "XAVC\0\0\0\0XAVCmp42", MP4)] {
+        let (b, info) = (long_ftyp(x.0, x.1), x.2.clone())
+        for whole in [b.clone(), join([b.clone(), atom("moov", [])])] { assert patch.sniff_video("x", whole) is .Some(got) && got == info }
+        for cut in 0..b.len() { assert patch.sniff_video("x.mov", b.slice(0, cut)) is .None }
+    }
+    // Too short for a brand and its version, not at the end of a brand, longer than the file, and not even close.
+    for size in [0u8, 1, 16, 20, 23, 25, 26, 27, 99] { assert patch.sniff_video("x.mp4", join([long_ftyp(size, "isom\0\0\u{2}\0"), word("and more")])) is .None }
+    let far = long_ftyp(24, "isom\0\0\u{2}\0")
+    for i in 8..12u64 { let b = far.clone(); b[i] = 0xFF; assert patch.sniff_video("x.mp4", b) is .None }
+    // A brand that is past the end of the box isn't one of its own.
+    assert patch.sniff_video("x.mp4", long_ftyp(24, "XAVC\0\0\0\0mp42")) is .None
+    // The same for a size in four bytes, where 12 has no room for a version.
+    for size in [8u8, 12, 15, 17, 18, 19, 21] { assert patch.sniff_video("x.mp4", join([[0, 0, 0, size], word("ftypisom\0\0\u{2}\0mp42more")])) is .None }
+    for size in [16u8, 20, 24] { assert patch.sniff_video("x.mp4", join([[0, 0, 0, size], word("ftypisom\0\0\u{2}\0mp42more")])) == .Some(MP4) }
+    assert patch.sniff_video("x.mp4", join([[0, 0, 0, 12], word("ftypisom")])) is .None
+}
+
 test "a movie from before ftyp is known by its boxes, when it is called .mov" {
-    let moov = atom("moov", word("mvhd"))
+    let moov = atom("moov", atom("mvhd", []))
     let large = join([[0, 0, 0, 1], word("mdat"), [0, 0, 0, 0, 0, 0, 0, 20], word("film")])
     for x in [moov.clone(), join([atom("wide", []), atom("mdat", word("film")), moov.clone()]), join([atom("free", []), atom("skip", word("x")), atom("pnot", word("x")), moov.clone()]), join([large, moov.clone()])] {
         assert patch.sniff_video("Clip.MOV", x) == .Some(MOV)
         assert patch.sniff_video("clip.mp4", x) is .None && patch.sniff_video("clip", x) is .None
         // Without its last byte, it isn't whole.
         assert patch.sniff_video("clip.mov", x.slice(0, x.len() - 1)) is .None
+    }
+    // Older ones have their parts packed, or only say where the movie is. What nobody knows is passed over.
+    for part in ["mvhd", "trak", "cmov", "rmra", "udta"] {
+        for inner in [atom(part, word("film")), join([atom("????", word("x")), atom(part, [])])] { assert patch.sniff_video("clip.mov", atom("moov", inner)) == .Some(MOV) }
+    }
+    // A `moov` is none without a part that fits in it.
+    for inner in [word("x"), word("mvhd"), atom("????", word("mvhd")), join([[0, 0, 0, 7], word("mvhd")]), join([[0, 0, 0, 9], word("mvhd")]), join([[0, 0, 0, 0], word("mvhd")]), join([atom("????", []), [0, 0, 0, 99], word("trak")])] {
+        assert patch.sniff_video("clip.mov", join([atom("moov", inner), atom("free", word("more"))])) is .None
     }
     // Without a movie in it, or with something else.
     for x in [atom("mdat", word("film")), atom("moov", []), join([atom("wide", []), atom("text", word("x")), moov.clone()]), join([[0, 0, 0, 0], word("free"), moov.clone()]), join([[0, 0, 0, 1], word("mdat"), [0, 0, 0, 1, 0, 0, 0, 20], word("film"), moov.clone()]), word("a free moov for everybody"), word("aaaamoovaaaa")] {
@@ -801,7 +830,7 @@ test "a video may be ten times as large as an image, and GitHub's own limit is t
     let (reqs, got) = run_upload(repo(), "x.mp4", filled(movie("isom"), patch.MAX_UPLOAD_VIDEO_BYTES + 1), [])
     assert reqs.len() == 0 && got == .Err(.Refused { why: "Videos up to 100 MB can be attached." })
     // GitHub's own words stay in it.
-    for why in ["HTTP 413", "Validation Failed: size is invalid (HTTP 422)", "Validation Failed (HTTP 422)"] {
+    for why in ["HTTP 413", "Validation Failed: size is invalid (HTTP 422)", "Validation Failed (HTTP 422)", "HTTP 422", "Unprocessable Entity (HTTP 422)", "File is too large (HTTP 422)", "File size must be less than 10MB (HTTP 422)", "Files over 10 MB aren't allowed (HTTP 422)", "Your plan doesn't include this (HTTP 422)", "Over the limit (HTTP 422)", "Validation Failed: content_type is invalid; size is invalid (HTTP 422)"] {
         let (_, got) = run_upload(repo(), "x.mp4", large, [said("{\"id\":1}"), .Err { err: .Refused { why: why.clone() } }])
         assert got == .Err(.Refused { why: "GitHub didn't take this video. Videos over 10 MB need a paid plan. GitHub said: $why" })
     }
@@ -809,8 +838,11 @@ test "a video may be ten times as large as an image, and GitHub's own limit is t
     assert got == .Err(.Refused { why: "This video is too large for GitHub. GitHub said: HTTP 413" })
     let (_, got) = run_upload(repo(), "x.png", make_png(2, 2), [said("{\"id\":1}"), .Err { err: .Refused { why: "HTTP 413" } }])
     assert got == .Err(.Refused { why: "This image is too large for GitHub. GitHub said: HTTP 413" })
-    // Anything else is what it was.
-    for e in [patch.ApiError.Offline, .Refused { why: "Forbidden (HTTP 403)" }] {
+    // Anything else is what it was, also another thing that is wrong with the file.
+    let others = ["Forbidden (HTTP 403)", "Validation Failed: name is invalid (HTTP 422)", "Invalid filename (HTTP 422)", "Invalid filename: a big plan.mp4 (HTTP 422)", "Validation Failed: name is too long (maximum is 255 characters) (HTTP 422)", "Validation Failed: content_type is invalid (HTTP 422)", "Unsupported content type video/mp4 (HTTP 422)", "Content-Type isn't in the list (HTTP 422)", "Validation Failed: repository_id is invalid (HTTP 422)"]
+    let same: Vec<patch.ApiError> = [.Offline]
+    for why in others { same.push(.Refused { why: why.clone() }) }
+    for e in same {
         let (_, got) = run_upload(repo(), "x.mp4", large, [said("{\"id\":1}"), .Err { err: e.clone() }])
         assert got == .Err(e.clone())
     }
@@ -831,6 +863,14 @@ test "a large upload has the time that it needs, and what GitHub answers to it i
             let got = provide { patch.GitHub.Cli(gh.clone()) } { try patch.GitHub.send(.Upload { url: "https://uploads.github.com/x", content_type: "video/mp4", bytes: movie("isom") }) }
             assert got is .Err(.Refused { why }) && why == x.1
         }
+        // An answer has an end. One of just that size is still read.
+        for x in [(patch.MAX_UPLOAD_ANSWER_BYTES, true), (patch.MAX_UPLOAD_ANSWER_BYTES + 1, false), (8 * patch.MAX_UPLOAD_ANSWER_BYTES, false)] {
+            let gh = stand_in_gh("head -c ${x.0} /dev/zero")
+            assert !gh.is_empty()
+            defer remove_stand_in(gh)
+            let got = provide { patch.GitHub.Cli(gh.clone()) } { try patch.GitHub.send(.Upload { url: "https://uploads.github.com/x", content_type: "video/mp4", bytes: movie("isom") }) }
+            assert if x.1 { got is .Ok(b) && b.len() == x.0 } else { got == .Err(.Refused { why: "GitHub returned an unreadable upload response." }) }
+        }
     }
 }
 
@@ -839,7 +879,7 @@ test "a picked file is an image or a video by what is in it, each up to its own 
         let .Ok(dir) = try std.r#test.TempDir.with_prefix("patch-films-") else { assert false; return }
         defer dir.close_quiet()
         let put = [
-            ("clip.mp4", movie("isom")), ("clip.MOV", movie("qt  ")), ("clip.webm", ebml("webm")), ("old.mov", atom("moov", word("mvhd"))), ("shot.png", make_png(64, 48)),
+            ("clip.mp4", movie("isom")), ("clip.MOV", movie("qt  ")), ("clip.webm", ebml("webm")), ("old.mov", atom("moov", atom("mvhd", []))), ("shot.png", make_png(64, 48)),
             ("film.mkv", ebml("matroska")), ("notes.mp4", word("just text")), ("long.mp4", filled(movie("isom"), patch.MAX_UPLOAD_IMAGE_BYTES + 1)), ("big.png", filled(make_png(64, 48), patch.MAX_UPLOAD_IMAGE_BYTES + 1)),
         ]
         for x in put { let _ = try std.sys.Fs.write(std.path.join(dir.path(), x.0), x.1.clone()) }
