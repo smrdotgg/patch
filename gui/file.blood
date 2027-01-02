@@ -238,7 +238,7 @@ priv fn tree(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui
     // Shown: what is in the root, and in each folder that is open.
     v.col("t", ui.Box {}) { mut v =>
         let n: u64 = 0
-        for p in in_tree_order(paths, "", a.open) {
+        for p in visible_tree_rows(paths, path, a.open, TREE_LIMIT) {
             let is_dir = p.ends_with("/")
             let bare = if is_dir { p[0..(p.len() - 1)].clone() } else { p.clone() }
             let depth: u64 = 0
@@ -260,13 +260,21 @@ priv fn tree(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui
             }
             on_link(mut v, .Page { page: if is_dir { patch.Page.Code { repo: repo.clone(), rev: rev.clone(), path: bare } } else { patch.Page.File { repo: repo.clone(), rev: rev.clone(), path: bare } }, prefetch: .Force { mode: .None } })
             n += 1
-            if n > 1500 { break }
         }
     }
 }
 
 /// What the key of a folder in the tree starts with. Its path comes after that, ending in `/`.
 priv const FOLDER: str = "tree/"
+priv const TREE_LIMIT: u64 = 1500
+
+/// Clears cached folder expansion when a repository's default branch changes.
+pub fn App.reset_tree_for(mut a: App, repo: patch.RepoId) {
+    if a.tree_of is .Some(of) && of.0.is_same(repo) {
+        a.open.retain { key => !key.starts_with(FOLDER) }
+        a.tree_of = .None
+    }
+}
 
 /// Opens the folders above the page's file or folder in the tree, and that folder itself, so that it shows there. All
 /// others stay as they are, until the page is of another repository or revision, which starts with none open.
@@ -276,15 +284,65 @@ pub fn App.unfold_to_page(mut a: App) {
         .Code { repo, rev, path } => (repo.clone(), rev.clone(), if path.is_empty() { "" } else { "$path/" })
         _ => return
     }
-    if !(a.tree_of is .Some(of) && of.0.is_same(repo) && of.1 == rev) {
+    let default_branch = if a.store.repo(repo) is .Some(info) { info.branch.clone() } else { "" }
+    let eff = if !rev.is_empty() { rev.clone() } else { default_branch.clone() }
+    let same = a.tree_of is .Some(of) && of.0.is_same(repo) && (
+        of.1 == eff
+        || (of.1.is_empty() && !default_branch.is_empty() && eff == default_branch)
+        || (eff.is_empty() && default_branch.is_empty())
+    )
+    if !same {
         a.open.retain { key => !key.starts_with(FOLDER) }
-        a.tree_of = .Some((repo, rev))
+        a.tree_of = .Some((repo, eff))
+    } else if !eff.is_empty() && a.tree_of is .Some(of) && of.1.is_empty() {
+        a.tree_of = .Some((repo, eff))
     }
     for i in 0..path.len() { if path.byte(i) == '/' { let _ = a.open.insert("$FOLDER${path[0..(i + 1)]}") } }
 }
 
 /// Whether a folder (ending in `/`) shows its contents.
 pub fn is_unfolded(dir: str, open: Set<str>) -> bool { open.contains("$FOLDER$dir") }
+
+/// Visible tree rows capped to `limit`, ensuring `path` and its ancestors are never pushed past the limit.
+pub fn visible_tree_rows(paths: Vec<str>, path: str, open: Set<str>, limit: u64) -> Vec<str> {
+    let all = in_tree_order(paths, "", open)
+    if all.len() <= limit { return all }
+    if path.is_empty() { return [all[i].clone() for i in 0..limit] }
+    let dir_path = "$path/"
+    for i in 0..limit {
+        if all[i] == path || all[i] == dir_path { return [all[k].clone() for k in 0..limit] }
+    }
+    // An unrelated open folder pushed `path` past `limit`; narrow to `path`'s ancestors.
+    let only: Set<str> = Set.new()
+    for i in 0..path.len() { if path.byte(i) == '/' { let _ = only.insert("$FOLDER${path[0..(i + 1)]}") } }
+    if paths.any({ x => x == dir_path }) { let _ = only.insert("$FOLDER$dir_path") }
+    let slim = in_tree_order(paths, "", only)
+    if slim.len() <= limit { return slim }
+    for i in 0..limit {
+        if slim[i] == path || slim[i] == dir_path { return [slim[k].clone() for k in 0..limit] }
+    }
+    // Even with only ancestors open, `path` sits past `limit`: include ancestors and `path` itself.
+    let target: Option<u64> = .None
+    for i in 0..slim.len() {
+        if slim[i] == path || slim[i] == dir_path { target = .Some(i); break }
+    }
+    let .Some(at) = target else { return [slim[k].clone() for k in 0..limit] }
+    let must: Vec<str> = []
+    for i in 0..=at {
+        let p = slim[i]
+        if i == at || (p.ends_with("/") && "$path/".starts_with(p)) { must.push(p.clone()) }
+    }
+    let room = if limit > must.len() { limit - must.len() } else { 0 }
+    let out: Vec<str> = []
+    for i in 0..slim.len() {
+        let p = slim[i]
+        let is_must = i == at || (p.ends_with("/") && "$path/".starts_with(p))
+        if is_must { out.push(p.clone()) }
+        else if room > 0 { out.push(p.clone()); room -= 1 }
+        if out.len() >= limit { break }
+    }
+    out
+}
 
 /// The visible part of the tree under `dir`: folders before files, each open folder's contents after it.
 pub fn in_tree_order(paths: Vec<str>, dir: str, open: Set<str>) -> Vec<str> {
