@@ -1,0 +1,426 @@
+/// Issues that GitHub is still making, or couldn't make. Nobody waits for one: its page shows at once as it was sent, or
+/// the form is there for the next one. What was written stays until GitHub has the issue.
+namespace patch_gui
+
+/// An issue on its way to GitHub, or with an `error` one that didn't get there.
+pub struct PendingCreate {
+    /// What `Page.Creating` calls it. It stays the same when it is sent again.
+    pub id: u64
+    /// The errand whose answer it waits for.
+    pub errand: u64
+    pub repo: patch.RepoId
+    /// The form that it was written in, and everything in that, to go on with when it fails.
+    pub page: patch.Page
+    pub draft: Draft
+    pub issue: patch.IssueDraft
+    /// How it shows until GitHub says how it is. Its number is 0, and nobody can change anything about it.
+    pub thread: patch.Thread
+    pub error: str = ""
+}
+
+/// How long nobody may have pressed to send it before a draft that came back can be sent as it is, in milliseconds. Longer
+/// than a double click, or a key that is held takes to repeat.
+pub const HOLD_MS: u64 = 1_000
+
+/// How many of the issues that were just created a form has links to.
+priv const MOST_CREATED: u64 = 5
+
+priv fn PendingCreate.is_out(c: PendingCreate) -> bool { c.error.is_empty() }
+
+priv fn is_creating(p: patch.Page, id: u64) -> bool { p is .Creating { id: x, .. } && x == id }
+
+pub fn App.create_named(a: App, id: u64) -> Option<view PendingCreate> {
+    for i in 0..a.creates.len() { if a.creates[i].id == id { return .Some(a.creates[i]) } }
+    .None
+}
+
+/// Which of them an errand is for.
+priv fn App.create_for(a: App, errand: u64) -> Option<u64> {
+    for i in 0..a.creates.len() { if a.creates[i].errand == errand && a.creates[i].is_out() { return .Some(i) } }
+    .None
+}
+
+/// How many are on their way to a repository.
+pub fn App.creates_out(a: App, repo: patch.RepoId) -> u64 {
+    let n: u64 = 0
+    for c in a.creates { if c.is_out() && c.repo.is_same(repo) { n += 1 } }
+    n
+}
+
+/// The thread that the page is about, also when GitHub doesn't have it yet.
+pub fn App.shown_thread(a: App) -> Option<view patch.Thread> {
+    match a.page {
+        .Thread { repo, number, .. } => a.store.thread(repo, number)
+        .Creating { id, .. } => if a.create_named(id) is .Some(c) { .Some(c.thread) } else { .None }
+        _ => .None
+    }
+}
+
+// Sending one.
+
+/// Has GitHub make an issue of what is in the form, and goes on at once: to the issue as it will be, or to the next one.
+pub fn App.create(mut a: App) {
+    let .NewIssue { repo, .. } = a.page else { return }
+    let repo = repo.clone()
+    if a.draft.is_held(a.now_ms) { a.draft.held_ms = .Some(a.now_ms); return }
+    if !a.draft.is_ready() || a.form_state(repo) != .Open || !a.is_form_drawn(repo) { return }
+    let lacking = a.draft.lacking()
+    if lacking.len() > 0 { a.point_at_lacking(lacking[0]); return }
+    let issue = a.issue_draft(repo)
+    if issue.assignees.len() > patch.MAX_ASSIGNEES {
+        a.draft.error = too_many(issue.assignees.len())
+        a.draft.upload_error = ""
+        return
+    }
+    a.set_menu(.None)
+    let thread = a.thread_of(repo, issue)
+    let errand = a.run(.Create { issue: issue.clone() })
+    let created = a.draft.created.clone()
+    let draft = std.mem.replace(mut a.draft, Draft {})
+    draft.rest()
+    let goes_on = draft.wants_more
+    let file = draft.template.clone()
+    a.creates.push(PendingCreate { id: errand, errand, repo: repo.clone(), page: a.page.clone(), draft: move draft, issue, thread })
+    if goes_on { a.start_next(repo, file, created); return }
+    a.close_form(repo)
+    a.page = .Creating { repo, id: errand }
+    // The form went from between its neighbours.
+    a.join_pages()
+    a.arrive()
+}
+
+/// Whether it just came back in the place of one that was sent. Somebody may have begun it and not finished, so a press that
+/// was for the other one, or is repeated, doesn't send it: only one after a pause, or after something was done to it.
+pub fn Draft.is_held(d: Draft, now_ms: u64) -> bool { d.held_ms is .Some(t) && now_ms < t + HOLD_MS }
+
+/// Lets go of what only counts while the draft is on the page.
+priv fn Draft.rest(mut d: Draft) {
+    d.error = ""
+    d.upload_error = ""
+    d.find = ""
+    d.created = []
+    d.text.rest()
+    for w in mut d.areas { w.rest() }
+}
+
+priv fn Writing.rest(mut w: Writing) {
+    w.body.focused = false
+    // Whatever brings these asks for the pad on the page.
+    w.draw_id = 0
+    w.readings.clear()
+}
+
+/// The form for another issue from the same template, once one was sent: the one that made way for that, as it was, or a new
+/// one. What the address said was for the one that was sent.
+priv fn App.start_next(mut a: App, repo: patch.RepoId, file: str, move created: Vec<u64>) {
+    let template = if a.page is .NewIssue { template: x, .. } { x.clone() } else { file.clone() }
+    a.page = .NewIssue { repo: repo.clone(), template }
+    if a.take_aside(repo, file) { a.draft.held_ms = .Some(a.now_ms) } else {
+        a.new_draft(repo.clone())
+        a.fill_draft(repo.clone(), file.clone(), patch.IssueFill {})
+        a.draft.wants_more = true
+        a.draft.is_next = true
+    }
+    a.focus = .Title
+    a.tag_draft(repo)
+    a.draft.created = created
+    // Its previews are called the same as the last one's.
+    a.laid.clear()
+    a.rows.clear()
+    a.mark_layout_dirty()
+    a.chores.push(.Top { offset: 0.0 })
+    a.ask()
+}
+
+/// The issue as GitHub will have it, as far as that is known here.
+priv fn App.thread_of(a: App, repo: patch.RepoId, issue: patch.IssueDraft) -> patch.Thread {
+    let me: patch.Actor = if a.store.look(.Me) is .Some(.Me { me }) { me.clone() } else { patch.Actor { login: a.active_account(), avatar: "" } }
+    let out = patch.Thread {
+        number: 0, title: issue.title.clone(), state: .Open,
+        opening: patch.Comment { by: me.clone(), role: "", at: a.now, body: patch.render_markdown_local(repo, issue.body), reactions: [], is_mine: true },
+        labels: [], assignees: [], milestone: "", milestone_done: 0, participants: [me], participant_count: 1, comments: 0, linked: [], pull: .None, events: [], more: "",
+    }
+    let (labels, people) = (issue.labels.clone(), issue.assignees.clone())
+    // For someone who may not say them, GitHub takes those of the template that it knows.
+    if !a.can_tag(repo) && !issue.template.is_empty() && a.issue_template() is .Some(t) { labels = t.labels.clone(); people = t.assignees.clone() }
+    out.labels = [a.label_of(repo, out, x) for x in labels]
+    out.assignees = [a.actor_of(repo, out, x) for x in people]
+    if !issue.milestone.is_empty() && a.draft.milestone is .Some(m) {
+        out.milestone = m.title.clone()
+        // This one is open in it.
+        out.milestone_done = m.closed * 100 / (m.open + m.closed + 1)
+        out.milestone_due = m.due
+        out.milestone_closed = m.is_closed
+    }
+    if !issue.issue_type.is_empty() && a.draft.issue_type is .Some(x) { out.issue_type = x.name.clone(); out.issue_type_color = x.color.clone() }
+    if !issue.status.is_empty() { out.status = a.draft_status(repo) }
+    out
+}
+
+// What came of it.
+
+/// Takes what an errand brought for one of them. False when it wasn't for any.
+pub fn App.report_create(mut a: App, errand: u64, outcome: Outcome) -> bool {
+    let .Some(i) = a.create_for(errand) else { return false }
+    match outcome {
+        .Created { result: .Ok(number), .. } => a.end_create(i, number)
+        .Created { result: .Err(e), .. } => a.fail_create(i, e.message())
+        // The token changed before anybody sent it, so the same account's new one has to.
+        _ => a.send_create(i)
+    }
+    true
+}
+
+priv fn App.send_create(mut a: App, i: u64) {
+    let issue = a.creates[i].issue.clone()
+    a.creates[i].errand = a.run(.Create { issue })
+}
+
+/// Sends those again that nobody has started, for the same account with another token.
+pub fn App.resend_creates(mut a: App, unsent: Vec<u64>) {
+    for id in unsent { if a.create_for(id) is .Some(i) { a.send_create(i) } }
+}
+
+/// The issue is there. Wherever its page is, it is the real one from now on, and shows what was sent until GitHub answers.
+priv fn App.end_create(mut a: App, i: u64, number: u64) {
+    let .Ok(c) = move (try a.creates.remove(i)) else { return }
+    let PendingCreate { id, repo, issue, thread, .. } = move c
+    a.store.drop_issues(repo)
+    thread.number = number
+    thread.opening.raw = issue.body.clone()
+    a.store.seed_thread(repo, move thread, a.now_ms)
+    let to = patch.Page.Thread { repo: repo.clone(), number, tab: .Talk, hint: patch.AN_ISSUE }
+    a.back = [if is_creating(p, id) { to.clone() } else { p.clone() } for p in a.back]
+    a.forward = [if is_creating(p, id) { to.clone() } else { p.clone() } for p in a.forward]
+    if is_creating(a.page, id) {
+        // In place: whoever reads it stays where they are.
+        a.page = to
+        a.start_thread()
+        a.mark_layout_dirty()
+    } else if a.page is .NewIssue { repo: r, .. } && r.is_same(repo) {
+        a.draft.created.push(number)
+        if a.draft.created.len() > MOST_CREATED { let _ = try a.draft.created.remove(0) }
+        a.mark_layout_dirty()
+    }
+    a.join_pages()
+    a.ask()
+}
+
+/// It isn't there. Whoever looks at it is back in its form. Anywhere else, a notice says so, and keeps what was written.
+priv fn App.fail_create(mut a: App, i: u64, why: str) {
+    let id = a.creates[i].id
+    a.creates[i].error = why.clone()
+    let is_here = is_creating(a.page, id)
+    if is_here { a.open_failed(i) }
+    a.drop_creating(id)
+    if is_here { a.arrive() } else { a.mark_layout_dirty(); a.ask() }
+}
+
+/// Puts the draft of one that failed in the form, and its page in the place of this one. What is in the form waits for its own.
+priv fn App.open_failed(mut a: App, i: u64) {
+    a.keep_draft()
+    let .Ok(c) = move (try a.creates.remove(i)) else { return }
+    let PendingCreate { page, draft, error, .. } = move c
+    a.page = page
+    a.draft = move draft
+    a.draft.error = error
+    a.settle_pads()
+}
+
+/// Goes on with one that failed for this form. False when there is none.
+pub fn App.take_failed(mut a: App, repo: patch.RepoId, file: str, fill: patch.IssueFill) -> bool {
+    let i = a.creates.len()
+    while i > 0 {
+        i -= 1
+        let c = a.creates[i]
+        if c.is_out() || !c.repo.is_same(repo) || !c.draft.is_from(file, fill) { continue }
+        let here = a.page.clone()
+        a.open_failed(i)
+        a.page = here
+        a.laid.clear()
+        a.rows.clear()
+        return true
+    }
+    false
+}
+
+/// Takes the page of one that is no longer on its way out of those to go back and forward to.
+priv fn App.drop_creating(mut a: App, id: u64) {
+    a.drop_pages({ p => is_creating(p, id) })
+    a.join_pages()
+}
+
+/// Leaves one of two same pages next to each other, which happens when the one between them goes: going back from a page
+/// leads to another one.
+priv fn App.join_pages(mut a: App) {
+    while a.back.len() > 0 && a.back[a.back.len() - 1] == a.page { let _ = try a.back.pop(); let _ = try a.back_scroll.pop() }
+    while a.forward.len() > 0 && a.forward[a.forward.len() - 1] == a.page { let _ = try a.forward.pop(); let _ = try a.forward_scroll.pop() }
+    let i: u64 = 1
+    while i < a.back.len() { if a.back[i] == a.back[i - 1] { let _ = try a.back.remove(i); if i < a.back_scroll.len() { let _ = try a.back_scroll.remove(i) } } else { i += 1 } }
+    i = 1
+    while i < a.forward.len() { if a.forward[i] == a.forward[i - 1] { let _ = try a.forward.remove(i); if i < a.forward_scroll.len() { let _ = try a.forward_scroll.remove(i) } } else { i += 1 } }
+}
+
+// After one failed.
+
+priv fn App.failed_at(a: App, id: u64) -> Option<u64> {
+    for i in 0..a.creates.len() { if a.creates[i].id == id && !a.creates[i].is_out() { return .Some(i) } }
+    .None
+}
+
+/// Sends one again as it was. On the form of that repository the next one is being written, which goes on. Elsewhere its
+/// page shows how it goes, unless something is being written: that stays where it is.
+pub fn App.retry_create(mut a: App, id: u64) {
+    let .Some(i) = a.failed_at(id) else { return }
+    a.creates[i].error = ""
+    a.creates[i].thread.opening.at = a.now
+    a.send_create(i)
+    a.mark_layout_dirty()
+    let repo = a.creates[i].repo.clone()
+    if a.page is .NewIssue { repo: r, .. } && r.is_same(repo) { return }
+    let page = patch.Page.Creating { repo, id }
+    if !a.would_lose(page) && !a.is_writing() { a.go(page) }
+}
+
+/// Whether something is written or chosen on this page that isn't sent or saved, or for the thread that was opened last,
+/// beside what `would_lose` knows of.
+priv fn App.is_writing(a: App) -> bool {
+    let f = a.form
+    if f.renaming is .Some(_) || f.merging || f.sub_issue is .Some(_) || f.new_branch is .Some(_) { return true }
+    match a.page {
+        .NewIssue { .. } => a.draft.is_written() || a.draft.is_waiting()
+        .NewPull { .. } => a.pull.is_written() || a.pull.text.is_waiting()
+        .Settings { .. } => a.settings.edits.len() > 0 || a.settings.open is .Some(_)
+        .Project { .. } => a.is_item_unsaved() || !a.projects.status.project.is_empty() || a.projects.adding is .Some(_)
+        .Projects { .. } | .Profile { .. } => a.projects.naming
+        _ => false
+    }
+}
+
+/// Opens the form of one that failed, with everything in it.
+pub fn App.mend_create(mut a: App, id: u64) {
+    let .Some(i) = a.failed_at(id) else { return }
+    let here = a.page.clone()
+    a.draft.is_aside = here is .NewIssue { .. }
+    a.open_failed(i)
+    let to = std.mem.replace(mut a.page, move here)
+    if to == a.page { a.arrive() } else { a.go(to) }
+}
+
+pub fn App.dismiss_create(mut a: App, id: u64) {
+    let .Some(i) = a.failed_at(id) else { return }
+    let _ = try a.creates.remove(i)
+    a.mark_layout_dirty()
+}
+
+// When what they are for changes.
+
+/// Forgets all of them, and leaves their pages: another account has nothing to do with them.
+pub fn App.forget_creates(mut a: App) {
+    a.creates.clear()
+    if a.page is .Creating { repo, .. } { a.page = .Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 } }
+    a.drop_pages({ p => p is .Creating { .. } })
+    a.join_pages()
+}
+
+/// The same with those of a repository that is gone. The page is left to whoever does that.
+pub fn App.forget_creates_in(mut a: App, repo: patch.RepoId) {
+    a.creates.retain { c => !c.repo.is_same(repo) }
+    a.drop_pages({ p => p is .Creating { repo: r, .. } && r.is_same(repo) })
+    a.join_pages()
+}
+
+pub fn App.move_creates(mut a: App, old: patch.RepoId, to: patch.RepoId) {
+    for c in mut a.creates {
+        if !c.repo.is_same(old) { continue }
+        c.repo = to.clone()
+        c.page = c.page.moved(old, to)
+        c.draft.repo = .Some(to.clone())
+        c.issue.repo = to.clone()
+    }
+    // What nobody has sent yet goes to the new name, too.
+    let errands: Vec<Errand> = []
+    for e in move std.mem.take(mut a.errands) {
+        let Errand { id, gen, work } = move e
+        let next: Work = match move work {
+            .Create { issue } => { if issue.repo.is_same(old) { issue.repo = to.clone() }; .Create { issue: move issue } }
+            other => move other
+        }
+        errands.push(Errand { id, gen, work: move next })
+    }
+    a.errands = move errands
+}
+
+// Drawing.
+
+/// The issue as it will be, with the same places for everything.
+pub fn creating_issue(a: App, l: Look, repo: patch.RepoId, id: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let .Some(c) = a.create_named(id) else { return }
+    v.col("thread", ui.Box { w: .Fixed(a.full()), gap: 16.0, align: .Start, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
+        v.col("top", ui.Box { w: .Fixed(a.full()), gap: 16.0 }) { mut v =>
+            thread_title(a, l, a.full(), repo, c.thread, mut v)
+            rule(mut v, "r", l.border)
+        }
+        talk_cols(a, l, repo, c.thread, mut v)
+    }
+}
+
+/// In the place of the state, and of its size: the issue isn't open before it is there.
+pub fn creating_pill(mut v: ui.View<Do>, l: Look) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(if l.dark { rgb(0x656C76) } else { rgb(0x59636E) }), radius: 16.0, pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("state", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 4.0, align: .Center, style: st }) { mut v =>
+        icon(mut v, .Clock, 16.0, rgb(0xFFFFFF))
+        say(mut v, "Creating issue…", medium(14.0), rgb(0xFFFFFF))
+    }
+}
+
+/// On the page of an issue that was just created, when GitHub couldn't say more of it: what can't be done about it here yet.
+pub fn seeded_trouble(l: Look, e: patch.ApiError, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(l.danger_tint), border: .Some(l.danger), border_w: 1.0, radius: 6.0 })
+    v.row("seeded", ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        v.row("sign", ui.Box { w: .Fixed(16.0), h: .Fixed(20.0), align: .Center }) { mut v => icon(mut v, .Alert, 16.0, l.danger) }
+        v.col("words", ui.Box {}) { mut v => prose(mut v, "why", "Issue created, but couldn't load full details. ${e.message()}", regular(14.0), l.fg) }
+        button(mut v, l, "Retry", .Some(.Sync), "Retry", .None, .Small, .Plain { act: .Refresh })
+    }
+}
+
+/// On the form: the last issues that were created from it, and how many are on their way. One line for both, so that
+/// nothing under it moves when an issue is there.
+pub fn create_status(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let d = a.draft
+    let has_any = d.created.len() > 0
+    let n = a.creates_out(repo)
+    if !has_any && n == 0 { return }
+    let st = v.style(ui.Style { bg: .Some(if has_any { l.success_tint } else { l.subtle }), border: .Some(if has_any { l.success } else { l.border }), border_w: 1.0, radius: 6.0 })
+    v.row("created", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        if has_any {
+            icon(mut v, .CheckCircleFill, 16.0, l.success)
+            say(mut v, "Created", regular(14.0), l.fg)
+            for number in d.created { link(mut v, "issue$number", "#$number", bold(14.0), l.accent, l.accent, .Hug, .Page { page: .Thread { repo: repo.clone(), number, tab: .Talk, hint: patch.AN_ISSUE } }) }
+        } else { icon(mut v, .Clock, 16.0, l.muted) }
+        if n > 0 { line(mut v, "out", "Creating ${patch.plural(n, "issue", "issues")}…", regular(14.0), l.muted, .Fill) }
+    }
+}
+
+/// On every page: the issues that GitHub couldn't make, each with what can be done about it.
+pub fn failed_creates(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    if !a.creates.any({ c => !c.is_out() }) { return }
+    v.col("failed_creates", ui.Box { w: .Fixed(a.full()), gap: 8.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 16.0, bottom: 0.0, specified: true } }) { mut v =>
+        for c in a.creates {
+            if c.is_out() { continue }
+            let st = v.style(ui.Style { bg: .Some(l.danger_tint), border: .Some(l.danger), border_w: 1.0, radius: 6.0 })
+            v.row("f${c.id}", ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+                v.row("sign", ui.Box { w: .Fixed(16.0), h: .Fixed(20.0), align: .Center }) { mut v => icon(mut v, .Alert, 16.0, l.danger) }
+                v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                    line(mut v, "what", "Couldn't create “${c.issue.title}” in ${c.repo.slug()}", bold(14.0), l.fg, .Fill)
+                    prose(mut v, "why", c.error, regular(14.0), l.fg)
+                    v.row("acts", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 6.0, bottom: 0.0, specified: true } }) { mut v =>
+                        button(mut v, l, "Retry", .Some(.Sync), "Retry", .None, .Small, .Plain { act: .Issue { act: .Retry { id: c.id } } })
+                        button(mut v, l, "Edit", .Some(.Pencil), "Edit", .None, .Small, .Plain { act: .Issue { act: .Mend { id: c.id } } })
+                    }
+                }
+                button(mut v, l, "Dismiss", .Some(.X), "", .None, .Ghost, .Plain { act: .Issue { act: .Dismiss { id: c.id } } })
+            }
+        }
+    }
+}

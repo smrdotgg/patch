@@ -10,13 +10,10 @@ pub struct Draft {
     pub assignees: Vec<str> = []
     /// What is typed in the open list of people or labels.
     pub find: str = ""
-    pub sending: bool = false
     /// Why it wasn't created the last time.
     pub error: str = ""
     /// What its banner says when that is about an attachment instead.
     pub upload_error: str = ""
-    /// The errand whose answer it waits for. Others are late, and for an older draft.
-    pub create_id: u64 = 0
     pub milestone: Option<patch.MilestoneRef> = .None
     pub issue_type: Option<patch.IssueType> = .None
     /// Where in the workflow it starts, when the person says so.
@@ -40,9 +37,15 @@ pub struct Draft {
     pub given_labels: Vec<str> = []
     pub given_people: Vec<str> = []
     pub given_type: str = ""
-    /// Whether to go on with another one, and the last one that was created that way.
+    /// Whether to go on with another one, and the last ones that were created while this was on the page.
     pub wants_more: bool = false
-    pub created: u64 = 0
+    pub created: Vec<u64> = []
+    /// Whether it came in the place of one that was just sent. A second press isn't meant for it.
+    pub is_next: bool = false
+    /// Whether it made way for one that failed, and is next after that.
+    pub is_aside: bool = false
+    /// When it came back from that, or was last pressed to be sent too soon after it. See `Draft.is_held`.
+    pub held_ms: Option<u64> = .None
     priv was_title: str = ""
     priv was_body: str = ""
     priv was_answers: Vec<patch.FormAnswer> = []
@@ -258,8 +261,8 @@ pub fn Errand.run(e: Errand) -> Report needs { patch.GitHub, Clipboard } {
     Report { id: e.id, gen: e.gen, outcome }
 }
 
-/// Whether there is enough to create it, all of it is there, and nobody is doing that already.
-pub fn Draft.is_ready(d: Draft) -> bool { !d.sending && !d.is_waiting() && !d.title.trim().is_empty() }
+/// Whether there is enough to create it, all of it is there, and somebody has written it: some templates have a title.
+pub fn Draft.is_ready(d: Draft) -> bool { !d.is_waiting() && !d.title.trim().is_empty() && (!d.is_next || d.is_written()) }
 
 /// Whether a picture that belongs in it is still on its way.
 pub fn Draft.is_waiting(d: Draft) -> bool { d.text.is_waiting() || d.areas.any({ w => w.is_waiting() }) }
@@ -284,7 +287,7 @@ pub fn App.start_draft(mut a: App) {
     }
     a.draft.text.body.focused = false
     for w in mut a.draft.areas { w.body.focused = false }
-    a.draft.created = 0
+    a.draft.created = []
     a.begin_draft(true)
 }
 
@@ -323,30 +326,14 @@ pub fn App.recall(mut a: App, errands: std.sync.Channel<Errand>) {
     while move (errands.try_recv()) is .Ok(e) { a.errands.push(move e) }
 }
 
-pub fn App.create(mut a: App) {
-    let .NewIssue { repo, .. } = a.page else { return }
-    if !a.draft.is_ready() || a.form_state(repo) != .Open || !a.is_form_drawn(repo) { return }
-    let lacking = a.draft.lacking()
-    if lacking.len() > 0 { a.point_at_lacking(lacking[0]); return }
-    let issue = a.issue_draft(repo)
-    if issue.assignees.len() > patch.MAX_ASSIGNEES {
-        a.draft.error = too_many(issue.assignees.len())
-        a.draft.upload_error = ""
-        return
-    }
-    a.draft.sending = true
-    a.draft.error = ""
-    a.draft.upload_error = ""
-    a.set_menu(.None)
-    let id = a.run(.Create { issue })
-    a.draft.create_id = id
-}
-
 /// Takes what came of an errand.
 pub fn App.report(mut a: App, move r: Report) {
     if a.running > 0 { a.running -= 1 }
     let Report { id, gen, outcome } = move r
     if id == a.picking { a.picking = 0 }
+    // The same account may have another token by now. With another account there are none of these.
+    if gen == a.store.account_gen && outcome is .Created { result: .Err(e), .. } { a.store.note_global_error(e, a.now_ms) }
+    if a.report_create(id, outcome) { return }
     // Nothing of it is for whoever is signed in now, not even that it failed.
     if gen != a.store.account_gen { return }
     // Also when the answer comes too late to show.
@@ -357,28 +344,8 @@ pub fn App.report(mut a: App, move r: Report) {
     if a.kept_for(id, outcome) is .Some(i) { a.report_kept(i, id, move outcome); return }
     match move outcome {
         .Drawn { target, result } => a.show_drawn(target, id, move result)
-        .Created { repo, result } => {
-            if id != a.draft.create_id { a.ask(); return }
-            a.draft.sending = false
-            match move result {
-                .Err(e) => a.draft.error = e.message()
-                .Ok(number) => {
-                    let is_here = a.page is .NewIssue { .. }
-                    // The page may write its name in another way by now.
-                    if is_here && a.page.repo() is .Some(r) { repo = r }
-                    if is_here && a.draft.wants_more && a.is_form_drawn(repo) { a.start_next(repo, number); return }
-                    let file = a.draft.template.clone()
-                    a.draft = Draft {}
-                    // Whoever is choosing another template by now goes on with that.
-                    if is_here && a.issue_view() is .Chooser { .. } { a.forget_form(repo, file); a.ask(); return }
-                    a.close_form(repo)
-                    if is_here {
-                        a.page = .Thread { repo, number, tab: .Talk, hint: patch.AN_ISSUE }
-                        a.arrive()
-                    } else { a.ask() }
-                }
-            }
-        }
+        // For nobody who still waits.
+        .Created { .. } => a.ask()
         .PullCreated { repo, base, head, result } => a.report_pull(id, base, head, repo, move result)
         .NotificationRead { id: item, result } => a.report_notification(.Read, item, move result)
         .NotificationDone { id: item, result } => a.report_notification(.Done, item, move result)
@@ -397,22 +364,6 @@ pub fn App.report(mut a: App, move r: Report) {
         .VideoSigned { result } => a.open_signed(id, move result)
         other => a.report_thread(id, move other)
     }
-}
-
-/// On the form that an issue was just created from: another one from the same template. What the address said was for
-/// the first one.
-priv fn App.start_next(mut a: App, repo: patch.RepoId, number: u64) {
-    let file = a.draft.template.clone()
-    let template = if a.page is .NewIssue { template: x, .. } { x.clone() } else { file.clone() }
-    a.page = .NewIssue { repo: repo.clone(), template }
-    a.new_draft(repo.clone())
-    a.draft.wants_more = true
-    a.fill_draft(repo.clone(), file, patch.IssueFill {})
-    a.focus = .Title
-    a.tag_draft(repo)
-    a.draft.created = number
-    a.chores.push(.Top { offset: 0.0 })
-    a.ask()
 }
 
 /// Back to the list of issues, without what was written.
@@ -457,7 +408,7 @@ pub fn App.drop_pages(mut a: App, is_gone: (patch.Page) -> bool) {
 
 /// Takes a repository's form out of the pages to go back and forward to. When it is the page that
 /// is shown, the list of issues comes before it.
-priv fn App.close_form(mut a: App, repo: patch.RepoId) {
+pub fn App.close_form(mut a: App, repo: patch.RepoId) {
     a.drop_pages({ p => is_issue_form(p, repo) })
     if !is_issue_form(a.page, repo) { return }
     let n = a.back.len()
@@ -582,13 +533,12 @@ priv fn issue_acts(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) need
         tick_box(mut v, l, "b", if d.wants_more { 1 } else { 0 })
         say(mut v, "Create more", regular(14.0), l.fg)
     }
-    if !d.sending { on_act(mut v, .Issue { act: .More }) }
+    on_act(mut v, .Issue { act: .More })
     v.describe_switch(d.wants_more)
     v.describe_click_label("Create more")
-    if d.sending { button_face(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, false) } else { button(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, .Plain { act: .Discard, prefetch: .Page { page: a.discard_target(repo) } }) }
-    let name = if d.sending { "Creating…" } else { "Create" }
+    button(mut v, l, "Cancel", .None, "Cancel", .None, .Plain, .Plain { act: .Discard, prefetch: .Page { page: a.discard_target(repo) } })
     let ready = d.is_ready() && a.form_state(repo) == .Open
-    if ready { button(mut v, l, "Create", .None, name, .None, .Primary, .Plain { act: .Create }) } else { button_face(mut v, l, "Create", .None, name, .None, .Primary, false) }
+    if ready { button(mut v, l, "Create", .None, "Create", .None, .Primary, .Plain { act: .Create }) } else { button_face(mut v, l, "Create", .None, "Create", .None, .Primary, false) }
 }
 
 /// Whether the form's buttons stay at the bottom of the window. In a low one that would leave too little of the form.
@@ -647,17 +597,15 @@ priv fn pickers(a: App, l: Look, repo: patch.RepoId, w: f32, mut v: ui.View<Do>)
             v.row(login, ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 avatar(mut v, l, "p", known(meta, me, login), 20.0)
                 line(mut v, "n", login, bold(12.0), l.fg, .Hug)
-                if !d.sending {
-                    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
-                    v.row("x", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, .X, 16.0, l.muted) }
-                    on_act(mut v, .Assign { login: login.clone() })
-                    v.describe_click_label("Remove $login")
-                }
+                let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+                v.row("x", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, .X, 16.0, l.muted) }
+                on_act(mut v, .Assign { login: login.clone() })
+                v.describe_click_label("Remove $login")
             }
         }
         if d.assignees.len() == 0 {
             v.row("none", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-                if me is .Some(x) && !d.sending {
+                if me is .Some(x) {
                     say(mut v, "No one —", regular(12.0), l.muted)
                     let st = v.style(ui.Style { font: regular(12.0), color: .Some(l.muted), hover_color: .Some(l.accent) })
                     v.text("self", "assign yourself", st)
@@ -729,7 +677,7 @@ priv fn issue_part(a: App, l: Look, menu: Menu, hint: str, mut v: ui.View<Do>, r
     // The lists open in the page. While one is, its whole section and the others' openers stay in reach.
     let any = a.menu.part() is .Some(_) && a.issue_menu_visible()
     let is_open = any && a.menu == menu
-    picker(mut v, l, part.label(), menu != .Assignees, menu, !a.draft.sending, is_open, any) { mut v =>
+    picker(mut v, l, part.label(), menu != .Assignees, menu, true, is_open, any) { mut v =>
         if is_open { pick_list(a, l, hint, mut v) { mut v => rows(mut v) } }
         body(mut v)
     }

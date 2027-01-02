@@ -477,6 +477,8 @@ pub struct App {
     pub draft: Draft
     /// Others that were begun before it, which wait for their forms to be opened again.
     pub drafts: Vec<Draft>
+    /// The issues that GitHub is making of those that were sent, and the ones it couldn't.
+    pub creates: Vec<PendingCreate>
     /// The same with a pull request, and what couldn't be set on the last one.
     pub pull: PullForm
     pub pull_notice: Option<PullNotice>
@@ -642,7 +644,7 @@ pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: 
         now, now_ms, visit_epoch: 1, window_focused: false, has_focused: false, last_focus_refetch_ms: .None, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), diff_filter: "", methods: Map.new(), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
         scroll: 0.0, scrolled: 0.0, long_top: 0.0, long_measured: false, layout_gen: 0, drawn_gen: std.cell.Cell.new(0), laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, auth_scope_refused: false, adv: 7.2, chores: [], visit: 0, copied: "", copied_code: ("", ""), copied_until_ms: 0, is_production: !patch.is_non_production(),
-        draft: Draft {}, drafts: [], pull: PullForm {}, pull_notice: .None, errands: [], running: 0, errand: 0, focus: .None,
+        draft: Draft {}, drafts: [], creates: [], pull: PullForm {}, pull_notice: .None, errands: [], running: 0, errand: 0, focus: .None,
         compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], hiding: [], pinning: [], dup: TicketSearch {}, milestones: [], react_pointed: "", edits: [], turns: [], changes: [], change_troubles: [], form: ThreadForm {}, notes: Notes {}, suggest: Suggest {}, view: FilesView {}, resolving: [], viewing: [], review_trouble: ReviewTrouble {}, picks: Picks {}, trouble: Trouble {}, inbox: Inbox.new(), pad_seq: 0, mention: MentionState {}, pad_room: .None, setting_at: std.cell.Cell.new(ui.Id.none()), setting_room: .None, selection: Selection {}, let_go_of: .None, bar: Bar {}, bar_drawn: std.cell.Cell.new(0.0), roll: Roll {}, follows: [], follow_trouble: FollowTrouble {}, day_pointed: "", day_kept: "",
         repos: [], repos_found: 0, repo_at: .None, repo_held: false, pressed_search: std.cell.Cell.new(false), keymap: Keymap.default(), recording: .None, held_mods: ui.Mods {}, record_error: .None, pad_behind: .None,
         focused_field: .None, from_notification: .None, from_notification_page: .None, from_notification_scroll: 0.0, pending_target: initial_target, highlighted_comment_id: 0, reveal_pin: .None, user_scrolled: std.cell.Cell.new(false), pending_release_tag: "", highlighted_release_tag: "", pending_file_jump: "", pending_talk_ix: .None,
@@ -669,6 +671,7 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     let _ = a.take_errands()
     a.draft = Draft {}
     a.drafts.clear()
+    a.forget_creates()
     a.picking = 0
     a.openings.clear()
     a.pull = PullForm {}
@@ -764,7 +767,9 @@ pub fn App.reset_for_token_refresh(mut a: App, mut asked: Set<str>) {
     // They are of answers that are gone, and have the addresses that were signed for the token before.
     a.laid.clear()
     a.rows.clear()
+    let unsent = [e.id for e in a.errands if e.work is .Create { .. }]
     let _ = a.take_errands()
+    a.resend_creates(unsent)
     a.openings.clear()
     a.toggles.clear()
     a.deleting.clear()
@@ -1396,6 +1401,8 @@ pub fn App.act(mut a: App, move act: Do) {
     let was = std.mem.replace(mut a.let_go_of, .None)
     if act is .Select { pick: .Clear } && a.selection.is_on() { a.let_go_of = .Some(std.mem.replace(mut a.selection, Selection {})) }
     if act is .GrabBar { .. } | .StartRoll { .. } | .StopRoll | .SpendPress { .. } | .Select { pick: .Press { extend: true, .. } } && move was is .Some(s) { a.selection = move s }
+    // Whoever goes on with the draft means it from then on.
+    if act is .Type { field: .Title | .Answer { .. }, .. } | .Write { target: .NewIssue | .Area { .. }, stroke: .Insert { .. } | .Edit { .. } | .Compose { .. } | .Press { .. } } | .Format { .. } | .Label { .. } | .Assign { .. } | .Issue { .. } { a.draft.held_ms = .None }
     match move act {
         .Go { page } => a.go(move page)
         .Back => {
@@ -1447,7 +1454,6 @@ pub fn App.act(mut a: App, move act: Do) {
         }
         .Browse { url } => a.browse_to(url)
         .Pop { menu } => {
-            if a.draft.sending && a.page is .NewIssue { .. } && menu is .Assignees | .Labels | .Milestone | .Type | .Status | .Choice { .. } { return }
             a.set_menu(if a.menu == menu { .None } else { menu })
             a.confirm = false
             if a.menu == .App { a.chores.push(.RefreshAuth) }
@@ -1554,7 +1560,7 @@ pub fn App.act(mut a: App, move act: Do) {
                     a.ask()
                 }
             }
-            .Title => if !a.draft.sending { a.draft.title = text }
+            .Title => a.draft.title = text
             .Pick => {
                 a.draft.find = text
                 if a.menu.picks_issue() { a.look_for_duplicate() }
@@ -1575,7 +1581,7 @@ pub fn App.act(mut a: App, move act: Do) {
             .SubIssueTitle => if a.form.sub_issue is .Some(_) && !(a.open_thread() is .Some(at) && a.changing(at.repo, at.number, .SubIssues) is .Some(_)) { a.form.sub_issue = .Some(text) }
             .BranchName => a.type_branch(text)
             .Setting { field } => a.type_setting(field, text)
-            .Answer { i } => if !a.draft.sending && i < a.draft.answers.len() { a.draft.answers[i].text = text }
+            .Answer { i } => if i < a.draft.answers.len() { a.draft.answers[i].text = text }
             .Project { part } => a.type_project(part, move text)
         } }
         .Submit { field } => a.submit(field)
@@ -1678,13 +1684,13 @@ pub fn App.act(mut a: App, move act: Do) {
         .Write { target, stroke } => a.write(target, move stroke)
         .Format { target, what } => { a.write(target, .Format { what }); a.focus = .Pad { target } }
         .Preview { target, on } => a.preview(target, on)
-        .Label { name } => if !a.draft.sending { toggle(mut a.draft.labels, name) }
-        .Assign { login } => if !a.draft.sending && (!a.draft.is_full() || a.draft.assignees.contains(login)) { toggle(mut a.draft.assignees, login) }
+        .Label { name } => toggle(mut a.draft.labels, name)
+        .Assign { login } => if !a.draft.is_full() || a.draft.assignees.contains(login) { toggle(mut a.draft.assignees, login) }
         .Create => a.create()
         .Issue { act } => a.issue_act(move act)
         .Attach { target } => a.attach(target)
         .Pull { act } => a.pull_act(move act)
-        .Discard => if !a.draft.sending { a.discard() }
+        .Discard => a.discard()
         .PopOn { menu, mark } => {
             a.set_menu(if a.menu == menu && a.menu_on == mark { .None } else { menu })
             a.menu_on = mark
