@@ -66,9 +66,12 @@ Windows and Linux:
 | Go Home | `⌘ ⇧ H` |
 | Back, Forward | `⌘ [` or `⌥ ←`, `⌘ ]` or `⌥ →` |
 | Refresh | `⌘ R` |
+| Code, Issues, Pull requests, Actions, Projects, Settings of a repository | `⌘ 1` to `⌘ 6` |
 | Zoom in, Zoom out, Reset zoom | as above |
 | Submit issue or comment | `⌘ ↩` |
 | Keyboard shortcuts | `⌘ /` |
+
+While ⌘ or Ctrl is held, the tabs of a repository show their shortcuts above them.
 
 Patch remembers them in `patch/shortcuts` in the config folder, a line for each, like `go_home=cmd+shift+h`, `back=alt+b` or
 `refresh=none`. Until that file is there, Go Home has the keys in `patch/home_shortcut`, where older versions kept them.

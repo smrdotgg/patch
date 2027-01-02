@@ -8,6 +8,20 @@ pub enum ThreadTab { Talk, Commits, Checks, Files }
 @derive(Copy, Eq, Hash, Show)
 pub enum ProfileTab { Overview, Repositories, Projects, Stars, People }
 
+/// What a link says the thread it leads to is, before GitHub answers: a pull request, an issue, or nothing. It is only
+/// about which tab is lit meanwhile, so it is no part of which page that is: all of them are equal. Ask `Store.is_pull`.
+@derive(Copy, Show)
+pub struct ThreadHint { pub is_pull: Option<bool> = .None }
+
+impl std.Eq for ThreadHint { fn eq(_a: ThreadHint, _b: ThreadHint) -> bool { true } }
+impl std.Hash for ThreadHint { fn hash(_v: ThreadHint) -> u64 { 0 } }
+
+pub const A_PULL: ThreadHint = ThreadHint { is_pull: .Some(true) }
+pub const AN_ISSUE: ThreadHint = ThreadHint { is_pull: .Some(false) }
+
+/// The same for whatever knows which of the two it is.
+pub fn hint_of(is_pull: bool) -> ThreadHint { if is_pull { A_PULL } else { AN_ISSUE } }
+
 @derive(Eq, Hash)
 pub enum Page {
     Home { search: str }
@@ -61,8 +75,8 @@ pub enum Page {
     NewPull { repo: RepoId, base: str = "", head: str = "", expand: bool = false }
     /// `commit` narrows the changed files to those of one commit, or to what changed from one commit to another where
     /// it is `from..to`, with `PULL_BASE` for where the branch started, and the checks to those on it. Empty means all of the files, and the checks of the last commit.
-    /// `job` is the one that is open on the Checks tab, or 0.
-    Thread { repo: RepoId, number: u64, tab: ThreadTab, target: NotificationTarget = .None, commit: str = "", job: u64 = 0 }
+    /// `job` is the one that is open on the Checks tab, or 0. `hint` is what the way here said it is.
+    Thread { repo: RepoId, number: u64, tab: ThreadTab, target: NotificationTarget = .None, commit: str = "", job: u64 = 0, hint: ThreadHint = ThreadHint {} }
     Actions { repo: RepoId, workflow: u64, page: u64 }
     /// A run; `job` 0 is its summary.
     Run { repo: RepoId, id: u64, job: u64 }
@@ -114,7 +128,7 @@ pub fn Page.moved(p: Page, from: RepoId, to: RepoId) -> Page {
         .Milestone { number, closed, .. } => .Milestone { repo: to.clone(), number, closed }
         .NewIssue { choose, template, fill, .. } => .NewIssue { repo: to.clone(), choose, template: template.clone(), fill: fill.clone() }
         .NewPull { base, head, expand, .. } => .NewPull { repo: to.clone(), base: base.clone(), head: head.clone(), expand }
-        .Thread { number, tab, target, commit, job, .. } => .Thread { repo: to.clone(), number, tab, target, commit: commit.clone(), job }
+        .Thread { number, tab, target, commit, job, hint, .. } => .Thread { repo: to.clone(), number, tab, target, commit: commit.clone(), job, hint }
         .Actions { workflow, page, .. } => .Actions { repo: to.clone(), workflow, page }
         .Run { id, job, .. } => .Run { repo: to.clone(), id, job }
         .Settings { tab, sub, .. } => .Settings { repo: to.clone(), tab, sub: sub.clone() }
@@ -122,6 +136,12 @@ pub fn Page.moved(p: Page, from: RepoId, to: RepoId) -> Page {
         .Broken { url, .. } => .Broken { repo: .Some(to.clone()), url: url.clone() }
         .Home { .. } | .Notifications { .. } | .Profile { .. } | .Project { .. } => p.clone()
     }
+}
+
+/// Whether the page is about a pull request, as far as it says so itself. Only those have other tabs and reviews.
+pub fn Page.says_pull(p: Page) -> Option<bool> {
+    let .Thread { tab, target, hint, .. } = p else { return .None }
+    if tab != .Talk || target is .PullReview { .. } | .PullReviewComment { .. } { .Some(true) } else { hint.is_pull }
 }
 
 /// Short human-readable title for the page.
@@ -203,7 +223,7 @@ pub fn Page.url(p: Page) -> str {
             "$site/${repo.slug()}/issues/new${if choose { "/choose" } else { "" }}${if parts.len() == 0 { "" } else { "?${std.text.join(parts, "&")}" }}"
         }
         .NewPull { repo, base, head, expand } => compare_url(repo, base, head, expand)
-        .Thread { repo, number, tab, target, commit, job } => {
+        .Thread { repo, number, tab, target, commit, job, hint } => {
             let anchor = match target {
                 .IssueComment { id } => "#issuecomment-$id"
                 .PullReview { id } => "#pullrequestreview-$id"
@@ -212,7 +232,7 @@ pub fn Page.url(p: Page) -> str {
                 .None => ""
             }
             let sub = match tab {
-                .Talk => return "$site/${repo.slug()}/issues/$number$anchor"
+                .Talk => return "$site/${repo.slug()}/${if hint.is_pull == .Some(true) { "pull" } else { "issues" }}/$number$anchor"
                 .Commits => "commits"
                 .Checks => {
                     let asks: Vec<str> = []
@@ -440,11 +460,11 @@ pub fn Page.profile_url(p: Page, is_org: bool) -> str {
 /// are neither, so ask `is_section` first.
 pub fn Page.follow(from: Page, href: str) -> Option<Page> {
     if href.starts_with("#") {
-        if from is .Thread { repo, number, tab, .. } {
+        if from is .Thread { repo, number, tab, hint, .. } {
             let target = parse_thread_anchor(href)
             if target != .None {
                 let next_tab: ThreadTab = if target is .PullReviewComment { .. } && tab == .Files { .Files } else { .Talk }
-                return .Some(.Thread { repo: repo.clone(), number, tab: next_tab, target })
+                return .Some(.Thread { repo: repo.clone(), number, tab: next_tab, target, hint: if tab == .Talk { hint } else { A_PULL } })
             }
         }
         let .Some(repo) = from.repo() else { return .None }
@@ -1010,7 +1030,7 @@ priv fn read_address(tail: str) -> Option<Page> {
         "issues" => {
             if p.len() == 3 { return .Some(read_tickets_address(repo, false, query_of(tail))) }
             if p[3] == "new" && (p.len() == 4 || p.len() == 5 && p[4] == "choose") { return .Some(read_new_issue(repo, p.len() == 5, query_of(tail))) }
-            if p.len() == 4 && number > 0 { return .Some(.Thread { repo, number, tab: .Talk, target }) }
+            if p.len() == 4 && number > 0 { return .Some(.Thread { repo, number, tab: .Talk, target, hint: AN_ISSUE }) }
             read_people_list(repo, false, p, query_of(tail))
         }
         "milestone" => if p.len() == 4 && number > 0 { Option.Some(Page.Milestone { repo, number, closed: query_of(tail).split("&").contains("closed=1") }) } else { .None }
@@ -1037,7 +1057,7 @@ priv fn read_address(tail: str) -> Option<Page> {
                     if one.starts_with("sha=") && is_commit_sha(one[4..one.len()]) { commit = one[4..one.len()].clone() }
                 }
             }
-            .Some(.Thread { repo, number, tab, target, commit, job })
+            .Some(.Thread { repo, number, tab, target, commit, job, hint: A_PULL })
         }
         "settings" => .Some(read_settings_address(repo, after_parts(tail, 3)))
         "projects" => if p.len() == 3 { Option.Some(Page.Projects { repo, search: ProjectSearch.parse(profile_query_params("?${query_of(tail)}").search).text() }) } else { .None }
