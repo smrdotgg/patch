@@ -2756,31 +2756,136 @@ pub fn Store.known_pull(s: Store, repo: RepoId, number: u64) -> Option<TicketSta
     if s.known_kind(repo, number) is .Some(state) { state } else { .None }
 }
 
-/// Whether the thread on a page is a pull request. Once it is loaded, it says so itself. Until then the lists that are here
-/// do, or the link that led to it. `.None` when nothing does.
-pub fn Store.is_pull(s: Store, p: Page) -> Option<bool> {
-    let .Thread { repo, number, .. } = p else { return .None }
-    if s.thread(repo, number) is .Some(t) { return .Some(t.pull is .Some(_)) }
-    let said = p.says_pull()
-    // An address of an issue can be a pull request's, as GitHub goes on to that. The other way round it never is.
-    if said == .Some(true) { return said }
-    if s.known_kind(repo, number) is .Some(state) { return .Some(state is .Some(_)) }
-    for q in [unread_notifications_query(), all_notifications_query()] {
-        let .Some(.Notifications { items, .. }) = s.look(q) else { continue }
-        for n in items {
-            if n.subject_number == number && n.subject_kind is .Issue | .PullRequest && n.repo.is_same(repo) { return .Some(n.subject_kind == .PullRequest) }
+/// Authoritative loaded thread state for `repo#number` (case-insensitive on repository slug):
+/// `.Some(.Some(state))` for a loaded PR, `.Some(.None)` for a loaded issue, `.None` if not loaded.
+priv fn Store.loaded_thread_state(s: Store, repo: RepoId, number: u64) -> Option<Option<TicketState>> {
+    if number == 0 { return .None }
+    if s.thread(repo, number) is .Some(t) {
+        return .Some(if t.pull is .Some(_) { .Some(t.state) } else { .None })
+    }
+    let slug = repo.slug()
+    let found: Option<Option<TicketState>> = .None
+    s.answers.for_each { key, ans =>
+        if found is .Some(_) { return }
+        if ans is .Thread { thread } && thread.number == number && is_key_of(key, slug) {
+            found = .Some(if thread.pull is .Some(_) { .Some(thread.state) } else { .None })
         }
     }
-    said
+    found
+}
+
+/// Whether the thread on a page is a pull request. Once it is loaded, it says so itself. Until then whatever else names it
+/// does, and only then the link that led to it: GitHub goes on from an issue's address to the pull request with that number,
+/// and the other way round. `.None` when nothing does.
+pub fn Store.is_pull(s: Store, p: Page) -> Option<bool> {
+    let .Thread { repo, number, .. } = p else { return .None }
+    if s.loaded_thread_state(repo, number) is .Some(state) { return .Some(state is .Some(_)) }
+    if s.known_kind(repo, number) is .Some(state) { return .Some(state is .Some(_)) }
+    if s.named_kind(repo, number) is .Some(is_pull) { return .Some(is_pull) }
+    p.says_pull()
+}
+
+/// The same from answers that only name it in passing, also those about other repositories.
+priv fn Store.named_kind(s: Store, repo: RepoId, number: u64) -> Option<bool> {
+    let found: Option<bool> = .None
+    s.answers.for_each { key, ans =>
+        if found is .Some(_) { return }
+        found = match ans {
+            .Tickets { pinned, .. } => if pinned.any({ t => t.number == number }) && is_key_about(key, repo) { .Some(false) } else { .None }
+            .TicketRefs { items } => {
+                let out: Option<bool> = .None
+                for x in items { if x.number == number && (if x.repo.is_empty() { is_key_about(key, repo) } else { is_slug_of(x.repo, repo) }) { out = .Some(x.is_pull) } }
+                out
+            }
+            .Thread { thread } => {
+                let out = kind_in_events(thread.events, key, repo, number)
+                if thread.parent is .Some(x) && is_link_to(x, key, repo, number) { out = .Some(x.is_pull) }
+                if thread.duplicate_of is .Some(x) && is_link_to(x, key, repo, number) { out = .Some(x.is_pull) }
+                kind_in_links(thread.linked, key, repo, number, mut out)
+                kind_in_links(thread.sub_issues, key, repo, number, mut out)
+                kind_in_links(thread.blocked_by, key, repo, number, mut out)
+                kind_in_links(thread.blocking, key, repo, number, mut out)
+                kind_in_links(thread.related, key, repo, number, mut out)
+                out
+            }
+            .Events { events, .. } => kind_in_events(events, key, repo, number)
+            .Stack { entries } => if entries.any({ e => e.number == number }) && is_key_about(key, repo) { .Some(true) } else { .None }
+            .PullOffer { offer } => if offer.existing is .Some(x) && x.number == number && is_key_about(key, repo) { .Some(true) } else { .None }
+            .ProjectItems { items, .. } => {
+                let out: Option<bool> = .None
+                for x in items { if x.number == number && x.kind is .Issue | .Pull && is_slug_of(x.repo, repo) { out = .Some(x.kind == .Pull) } }
+                out
+            }
+            .Notifications { items, .. } => {
+                let out: Option<bool> = .None
+                for n in items { if n.subject_number == number && n.subject_kind is .Issue | .PullRequest && n.repo.is_same(repo) { out = .Some(n.subject_kind == .PullRequest) } }
+                out
+            }
+            _ => .None
+        }
+    }
+    found
+}
+
+/// What the events of a thread say that `#number` is, where they name it. `key` is the question they answer.
+priv fn kind_in_events(events: Vec<Event>, key: str, repo: RepoId, number: u64) -> Option<bool> {
+    for e in events {
+        if e is .Note { tally: .Some(t), .. } && t is .Mention { from: x } | .Relation { issue: x, .. } && is_link_to(x, key, repo, number) { return .Some(x.is_pull) }
+    }
+    .None
+}
+
+/// The same where one of `links` is that one.
+priv fn kind_in_links(links: Vec<Linked>, key: str, repo: RepoId, number: u64, mut out: Option<bool>) {
+    for x in links { if is_link_to(x, key, repo, number) { out = .Some(x.is_pull) } }
+}
+
+/// Whether `x`, from the answer to `key`, is that one.
+priv fn is_link_to(x: Linked, key: str, repo: RepoId, number: u64) -> bool {
+    x.number == number && if x.repo.is_empty() { is_key_about(key, repo) } else { is_slug_of(x.repo, repo) }
+}
+
+priv fn is_key_about(key: str, repo: RepoId) -> bool {
+    let p = key.split(" ")
+    p.len() > 1 && is_slug_of(p[1], repo)
+}
+
+priv fn is_slug_of(slug: str, repo: RepoId) -> bool { std.text.ascii_lower_str(slug) == std.text.ascii_lower_str(repo.slug()) }
+
+/// A workflow's name and its file, from the list of them or from the newest matching run of it. Empty while neither is here.
+pub fn Store.workflow_named(s: Store, repo: RepoId, id: u64) -> (str, str) {
+    if s.look(.Workflows { repo: repo.clone() }) is .Some(.Workflows { workflows }) { for w in workflows { if w.id == id { return (w.name.clone(), w.path.clone()) } } }
+    let slug = repo.slug()
+    let found: (str, str) = ("", "")
+    let best_created: i64 = -1
+    let best_id: u64 = 0
+    s.answers.for_each { key, ans =>
+        if !is_key_of(key, slug) { return }
+        match ans {
+            .Workflows { workflows } => for w in workflows { if w.id == id && !w.name.is_empty() { found = (w.name.clone(), w.path.clone()); best_created = 9_223_372_036_854_775_807 } }
+            .Run { run } => if run.workflow_id == id && !run.workflow.is_empty() && (found.0.is_empty() || run.created > best_created || (run.created == best_created && run.id > best_id)) {
+                found = (run.workflow.clone(), run.file.clone())
+                best_created = run.created
+                best_id = run.id
+            }
+            .Runs { runs, .. } => for r in runs {
+                if r.workflow_id == id && !r.workflow.is_empty() && (found.0.is_empty() || r.created > best_created || (r.created == best_created && r.id > best_id)) {
+                    found = (r.workflow.clone(), r.file.clone())
+                    best_created = r.created
+                    best_id = r.id
+                }
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// What the answers about `repo` say that `#number` is: a pull request with its state, or an issue without one. `.None`
 /// when none of them has it.
 priv fn Store.known_kind(s: Store, repo: RepoId, number: u64) -> Option<Option<TicketState>> {
     if number == 0 { return .None }
-    if s.thread(repo, number) is .Some(t) {
-        return .Some(if t.pull is .Some(_) { .Some(t.state) } else { .None })
-    }
+    if s.loaded_thread_state(repo, number) is .Some(state) { return .Some(state) }
     let slug = repo.slug()
     let has_ticket = false
     let ticket_at: u64 = 0
@@ -2790,7 +2895,7 @@ priv fn Store.known_kind(s: Store, repo: RepoId, number: u64) -> Option<Option<T
     let linked_pull: Option<TicketState> = .None
     let from_run = false
     s.answers.for_each { key, ans =>
-        if key_repo_is(key, slug) {
+        if is_key_of(key, slug) {
             let fetched_at = if s.asked.lookup(key) is .Some(a) { a.fetched_at_ms } else { 0 }
             match ans {
                 .Tickets { tickets, .. } => {
@@ -2804,7 +2909,7 @@ priv fn Store.known_kind(s: Store, repo: RepoId, number: u64) -> Option<Option<T
                 }
                 .Thread { thread } => {
                     for l in thread.linked {
-                        if l.number == number && (l.repo.is_empty() || l.repo == slug) && (!has_linked || fetched_at >= linked_at) {
+                        if l.number == number && (l.repo.is_empty() || is_slug_of(l.repo, repo)) && (!has_linked || fetched_at >= linked_at) {
                             has_linked = true
                             linked_at = fetched_at
                             linked_pull = if l.is_pull { .Some(l.state) } else { .None }
