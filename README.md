@@ -97,6 +97,9 @@ Pages can load before you open them. The account's menu has the choice under Pre
 Prefetches wait until the open page has loaded, run up to six at a time, and stop for a minute when GitHub's request limit is
 used up. The last two choices make at most 30 requests a visit.
 
+Whatever the choice, when you create or change an issue or a pull request, Patch loads the lists it is in again behind the page
+you are on, so that they have it when you go back.
+
 ## Releases and updates
 
 [apps.yml](.github/workflows/apps.yml) checks, tests, and builds every pushed branch for macOS, Windows and Linux,

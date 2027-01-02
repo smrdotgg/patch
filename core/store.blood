@@ -18,6 +18,9 @@
 /// waits for nothing, and nobody hears of them: not in `flying`, not when they fail. When the view
 /// turns out to want a question that is already out, it takes that one over.
 ///
+/// What the person changes puts lists out of date that are not on screen. Those don't wait for somebody to come back to them:
+/// `renew_lists` has them asked for again in the same quiet way, before anything else that is prefetched.
+///
 /// A repository's answer and its whole lists both say how many issues and pull requests are open. `agree` keeps them
 /// saying the same.
 ///
@@ -44,6 +47,9 @@ pub const PREFETCH_BACKOFF_MS: u64 = 60_000
 pub const MAX_PREFETCH_INFLIGHT: u64 = 6
 pub const MAX_PREFETCH_QUEUE: u64 = 24
 
+/// How many lists of one kind load again behind the page after one change in their repository.
+pub const MAX_RENEWED_LISTS: u64 = 3
+
 pub struct Store {
     priv answers: Map<str, Answer>
     /// Why the last request for a question failed. An older answer stays.
@@ -61,6 +67,8 @@ pub struct Store {
     pub flying: u64
     /// What to ask ahead of time, once nothing else is going on.
     priv prefetch_queue: Vec<Query>
+    /// What a change put out of date, to ask again at the same time. Unlike `prefetch_queue` it outlasts the page.
+    priv renewals: Vec<Query>
     /// Keys of prefetches that are out. None of them is in `inflight` or `active`.
     priv prefetch_inflight: Set<str>
     /// Those among them whose answer will be out of date when it lands.
@@ -193,7 +201,7 @@ pub fn Store.new() -> Store {
     Store {
         answers: Map.new(), errors: Map.new(), asked: Map.new(), active: Set.new(),
         inflight: Map.new(), retrying: Map.new(), jobs: [], turn: 0, flying: 0,
-        prefetch_queue: [], prefetch_inflight: Set.new(), prefetch_stale: Set.new(), prefetch_failed: Map.new(), prefetch_paused_until_ms: 0, prefetch_flying: 0,
+        prefetch_queue: [], renewals: [], prefetch_inflight: Set.new(), prefetch_stale: Set.new(), prefetch_failed: Map.new(), prefetch_paused_until_ms: 0, prefetch_flying: 0,
         account_gen: 0, disk: Map.new(), hydrated: Set.new(), seeded: Set.new(), disk_loads: [], disk_saves: [], disk_deletes: [], disk_delete_files: [],
         pending_comments: Map.new(), cache_disabled: false, epoch: 0, clock: 0, sent: Map.new(), touched: 0,
     }
@@ -254,6 +262,7 @@ pub fn Store.set_cache_disabled(mut s: Store, disabled: bool) {
     if !disabled { return }
     s.disk_loads.clear()
     s.prefetch_queue.clear()
+    s.renewals.clear()
     for item in move std.mem.take(mut s.disk_saves) {
         let (key, saved) = move item
         s.disk_delete_files.push(move saved.file)
@@ -398,6 +407,7 @@ pub fn Store.reset_for_account_switch(mut s: Store, keep_me: Option<Answer>, now
     s.jobs.clear()
     s.flying = 0
     s.prefetch_queue.clear()
+    s.renewals.clear()
     s.prefetch_inflight.clear()
     s.prefetch_stale.clear()
     s.prefetch_failed.clear()
@@ -639,10 +649,58 @@ priv fn Store.may_prefetch(s: Store, key: str, now_ms: u64) -> bool {
     !s.has_cached(key, now_ms)
 }
 
-/// The prefetches to hand to their workers: none while the view waits for anything, a retry included.
+/// Queues the lists of a kind that a change in `repo` put out of date: that of everything open, whether or not it was there,
+/// and those used last. `pulls` is the kind, and `.None` is both. With `counts`, how many are open changed too.
+priv fn Store.renew_lists(mut s: Store, repo: RepoId, pulls: Option<bool>, counts: bool) {
+    if s.cache_disabled { return }
+    let slug = repo.slug()
+    let old: Vec<(u64, Query)> = []
+    s.asked.for_each { key, a =>
+        if a.invalidated && s.answers.contains(key) && ticket_list_of(key) is .Some(q) && q is .Tickets { repo: of, .. } && is_same_key(of.slug(), slug) { old.push((a.used, q)) }
+    }
+    old.sort_by { a, b => b.0.cmp(a.0) }
+    for kind in [false, true] {
+        if pulls is .Some(only) && only != kind { continue }
+        let first = Query.Tickets { repo: repo.clone(), pulls: kind, search: OPEN, page: 1 }
+        let lists: Vec<Query> = []
+        for o in old {
+            if is_same_key(o.1.key(), first.key()) { first = o.1.clone() }
+            else if lists.len() + 1 < MAX_RENEWED_LISTS && o.1 is .Tickets { pulls: p, mixed, .. } && (mixed || p == kind) { lists.push(o.1.clone()) }
+        }
+        s.renew(first)
+        for q in lists { s.renew(q) }
+    }
+    if counts { s.renew(.Repo { repo: repo.clone() }) }
+}
+
+priv fn Store.renew(mut s: Store, q: Query) {
+    let key = q.key()
+    if !s.renewals.any({ x => x.key() == key }) { s.renewals.push(q.clone()) }
+}
+
+/// Hands out a question that the view doesn't wait for.
+priv fn Store.send_ahead(mut s: Store, move q: Query, mut out: Vec<Query>) {
+    let key = q.key()
+    s.note_sent(key)
+    let _ = s.prefetch_inflight.insert(key)
+    s.prefetch_flying += 1
+    out.push(move q)
+}
+
+/// The prefetches to hand to their workers: none while the view waits for anything, a retry included. What a change put out
+/// of date goes first.
 pub fn Store.take_prefetch_jobs(mut s: Store, now_ms: u64) -> Vec<Query> {
     let out: Vec<Query> = []
     if s.cache_disabled || s.flying > 0 || s.jobs.len() > 0 || s.retrying.len() > 0 || s.is_prefetch_paused(now_ms) { return out }
+    for q in move std.mem.take(mut s.renewals) {
+        let key = q.key()
+        // The view has asked for it itself, or it came anew in another way.
+        if s.active.contains(key) || s.has_cached(key, now_ms) && !(s.asked.lookup(key) is .Some(a) && a.invalidated) { continue }
+        // One that is out from before the change has to come back first.
+        if s.prefetch_inflight.contains(key) { if s.prefetch_stale.contains(key) { s.renewals.push(move q) }; continue }
+        if s.prefetch_flying >= MAX_PREFETCH_INFLIGHT { s.renewals.push(move q); continue }
+        s.send_ahead(move q, mut out)
+    }
     let taken: u64 = 0
     while s.prefetch_flying < MAX_PREFETCH_INFLIGHT && taken < s.prefetch_queue.len() {
         let q = s.prefetch_queue[taken].clone()
@@ -650,10 +708,7 @@ pub fn Store.take_prefetch_jobs(mut s: Store, now_ms: u64) -> Vec<Query> {
         let key = q.key()
         // It may have been asked, or answered, since it was queued.
         if !s.may_prefetch(key, now_ms) { continue }
-        s.note_sent(key)
-        let _ = s.prefetch_inflight.insert(key)
-        s.prefetch_flying += 1
-        out.push(move q)
+        s.send_ahead(move q, mut out)
     }
     if taken > 0 { s.prefetch_queue = s.prefetch_queue.slice(taken, s.prefetch_queue.len()) }
     out
@@ -699,7 +754,7 @@ priv fn Store.land_prefetch(mut s: Store, move l: Landed, now_ms: u64) {
             let stale_ms = stale_time_for_key(key)
             let fresh_until_ms: u64 = if stale_ms > 0 { now_ms + stale_ms } else { 0 }
             s.reconcile_pending(key, answer)
-            s.asked.insert(key.clone(), Asked { loading: false, used: s.turn, fetched_at_ms: now_ms, fresh_until_ms, unused_since: .Some(now_ms), on_disk, landed: s.clock })
+            s.asked.insert(key.clone(), Asked { loading: false, used: s.turn, fetched_at_ms: now_ms, fresh_until_ms, validated_epoch: s.epoch, unused_since: .Some(now_ms), on_disk, landed: s.clock })
             s.answers.insert(key.clone(), move answer)
             s.agree(key, sent, false)
             s.make_room()
@@ -929,12 +984,13 @@ pub fn Store.next_gc_ms(s: Store) -> Option<u64> {
 }
 
 /// After an issue was made in `repo`: its lists of issues are out of date, and so is its count of
-/// open ones. The next `sync` that wants them asks for them again. Until then the lists show what they did, also to
-/// whoever comes back to one. So does the repository's old answer while active; inactive repository answers are removed
+/// open ones. They load again behind the page, or with the next `sync` that wants them. Until then the lists show what they
+/// did, also to whoever comes back to one. So does the repository's old answer while active; inactive repository answers are removed
 /// so they cannot be orphaned. Nothing of either stays on disk.
 /// Prefetches of either are dropped, or their answers are once they land.
 pub fn Store.drop_issues(mut s: Store, repo: RepoId) {
     s.drop_tickets(repo, false, true)
+    s.renew_lists(repo, .Some(false), true)
 }
 
 /// Has an issue that was just made here show as it was sent, until GitHub says how it is. The next `sync` that wants it asks.
@@ -961,13 +1017,17 @@ pub fn Store.is_seeded(s: Store, q: Query) -> bool {
 /// out of date too.
 pub fn Store.drop_pulls(mut s: Store, repo: RepoId, base: str, head: str) {
     s.drop_tickets(repo, true, true)
+    s.renew_lists(repo, .Some(true), true)
     s.outdate(.PullOffer { repo: repo.clone(), base: base.clone(), head: head.clone() })
 }
 
 /// Invalidates cached `Thread`, `Events`, `ReviewThreads`, and `OwnReview` entries for `repo#number` (and
 /// ticket lists for `repo`; when `state_changed` is true, also invalidates `Repo` open counts).
-/// Active answers, and all lists, stay visible while marked invalidated until the background refresh lands.
+/// Active answers, and all lists, stay visible while marked invalidated until the background refresh lands. Lists of its
+/// own kind load again even when nobody comes back to them.
 pub fn Store.invalidate_thread(mut s: Store, repo: RepoId, number: u64, state_changed: bool) {
+    // Before what says so is gone.
+    let is_pull = s.is_pull(.Thread { repo: repo.clone(), number, tab: .Talk })
     let slug = repo.slug()
     s.cancel_disk_saves_if { key => is_thread_key(key, slug, number) }
     let old: Vec<(str, Asked)> = []
@@ -1003,6 +1063,7 @@ pub fn Store.invalidate_thread(mut s: Store, repo: RepoId, number: u64, state_ch
         }
     }
     s.drop_tickets(repo, true, state_changed)
+    s.renew_lists(repo, is_pull, state_changed)
 }
 
 /// Immediately updates `reactions` on the matching `Thread.opening`, timeline `Event.Comment` /
@@ -1974,6 +2035,18 @@ priv fn Store.drop_tickets(mut s: Store, repo: RepoId, pulls_too: bool, drop_rep
     }
 }
 
+/// The question for a list of issues or pull requests, by its key. None for any other key.
+priv fn ticket_list_of(key: str) -> Option<Query> {
+    let p = key.split(" ")
+    if p.len() < 3 || !p[0].starts_with("tickets") { return .None }
+    let page: Option<u64> = try std.num.parse_u64(p[0]["tickets".len()..p[0].len()])
+    let .Some(page) = page else { return .None }
+    let .Some(repo) = RepoId.parse(p[1]) else { return .None }
+    let from = std.num.min(p[0].len() + p[1].len() + p[2].len() + 3, key.len())
+    let q = Query.Tickets { repo, pulls: p[2] == "true", mixed: p[2] == "mixed", search: key[from..key.len()].clone(), page }
+    if q.key() == key { .Some(q) } else { .None }
+}
+
 /// The repository and the kind (pull requests or issues) whose open ones a list counts, by its key. None for a list of
 /// both kinds or of only some, and for any other key.
 priv fn counted_by(key: str) -> Option<(str, bool)> {
@@ -2238,6 +2311,7 @@ pub fn Store.forget_repo(mut s: Store, repo: RepoId) {
     }
     s.disk_loads = [q.clone() for q in s.disk_loads if !is_key_of(q.key(), slug)]
     s.prefetch_queue = [q.clone() for q in s.prefetch_queue if !is_key_of(q.key(), slug)]
+    s.renewals = [q.clone() for q in s.renewals if !is_key_of(q.key(), slug)]
     for key in s.prefetch_inflight.items_view() { if is_key_of(key, slug) { let _ = s.prefetch_stale.insert(key.clone()) } }
 }
 
