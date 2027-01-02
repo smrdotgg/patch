@@ -631,10 +631,10 @@ test "a cached Repo is never prefetched while unexpired, even past staleTime, an
     s.prefetch([q.clone()], 43_200_000)
     assert s.take_prefetch_jobs(43_200_000).len() == 0
 
-    // After invalidation via drop_issues -> zero cache -> prefetches again.
+    // After invalidation via drop_issues -> zero cache -> prefetches again, once, along with the issues.
     s.drop_issues(r)
     s.prefetch([q.clone()], 43_200_001)
-    assert keys(s.take_prefetch_jobs(43_200_001)) == [q.key()]
+    assert keys(s.take_prefetch_jobs(43_200_001)) == [tickets_q(false).key(), q.key()]
     s.land(patch.Landed { key: q.key(), result: .Ok(.Repo { info: repo_info(r, 2) }) }, 43_200_010)
 
     // After 24h GC expiry -> zero cache -> prefetches again.
@@ -829,10 +829,10 @@ test "a new issue drops prefetches that its repository makes stale" {
     let pulls = patch.Query.Tickets { repo: r.clone(), pulls: true, search: patch.OPEN, page: 1 }
     let other = patch.Query.Tickets { repo: repo("c"), pulls: false, search: patch.OPEN, page: 1 }
 
-    // Still queued.
-    s.prefetch([list.clone(), about.clone(), pulls.clone(), other.clone()], 0)
+    // Still queued: they go out once, before the others.
+    s.prefetch([pulls.clone(), list.clone(), about.clone(), other.clone()], 0)
     s.drop_issues(r)
-    assert keys(s.take_prefetch_jobs(0)) == keys([pulls.clone(), other.clone()])
+    assert keys(s.take_prefetch_jobs(0)) == keys([list.clone(), about.clone(), pulls.clone(), other.clone()])
 
     // Out already: what comes back is from before the issue.
     let s = patch.Store.new()
@@ -1302,6 +1302,178 @@ test "#105: what was asked before the change is thrown away, and the list from b
         s.sync([q.clone()], 3, 3_100)
         assert open_in(s, q) == .Some(3) && keys(s.take_jobs()) == [q.key()]
     }
+}
+
+/// A store that has these lists and the repository, and has left them for a thread which is there too.
+fn away(lists: Vec<patch.Query>) -> patch.Store {
+    let s = patch.Store.new()
+    s.sync([about_q()], 1, 0)
+    let _ = s.take_jobs()
+    s.land(landed(about_q(), about(3, 3)), 5)
+    for q in lists {
+        s.sync([q.clone()], 1, 10)
+        let _ = s.take_jobs()
+        s.land(landed(q, tickets_answer(3)), 20)
+    }
+    s.sync([thread_q(9)], 2, 30)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: thread_q(9).key(), result: .Err(.NotFound) }, 40)
+    s
+}
+
+/// A store that knows #7 as an issue or a pull request, and nothing else.
+fn knowing(is_pull: bool) -> patch.Store {
+    let s = away([tickets_q(false), tickets_q(true)])
+    let refs = patch.Query.TicketRefs { repo: repo() }
+    s.sync([refs.clone(), thread_q(9)], 2, 50)
+    let _ = s.take_jobs()
+    s.land(landed(refs, .TicketRefs { items: [patch.TicketRef { number: 7, title: "N", is_pull, state: .Open }] }), 60)
+    s
+}
+
+test "#105: what was created loads the list and the numbers again behind the page, once the page has what it needs" {
+    for pulls in [false, true] {
+        let s = away([tickets_q(pulls)])
+        let q = tickets_q(pulls)
+        if pulls { s.drop_pulls(repo(), "main", "x") } else { s.drop_issues(repo()) }
+        // The page of what was created comes first, and going there doesn't cost the list its turn.
+        s.clear_prefetch_queue()
+        s.sync([thread_q(10)], 3, 100)
+        assert keys(s.take_jobs()) == [thread_q(10).key()] && s.take_prefetch_jobs(100).len() == 0
+        s.land(patch.Landed { key: thread_q(10).key(), result: .Err(.NotFound) }, 110)
+        assert keys(s.take_prefetch_jobs(110)) == [q.key(), about_q().key()] && s.flying == 0 && s.take_prefetch_jobs(110).len() == 0
+        // Meanwhile it is what it was.
+        assert open_in(s, q) == .Some(3) && !s.is_settled(q)
+        s.land(kept(q, tickets_answer(4), "new.bin"), 120)
+        s.land(landed(about_q(), about(3, 3)), 130)
+        assert open_in(s, q) == .Some(4) && s.is_settled(q) && tabs(s) == (if pulls { (3, 4) } else { (4, 3) })
+        assert [x.0.clone() for x in s.take_disk_saves()] == [q.key()] && s.take_prefetch_jobs(130).len() == 0
+        // Whoever comes back has it at once. Only the list is looked at again behind that, as at every visit.
+        s.sync([about_q(), q.clone()], 4, 10_000)
+        assert open_in(s, q) == .Some(4) && keys(s.take_jobs()) == [q.key()]
+    }
+}
+
+test "#105: coming back while the list loads behind the page takes that over" {
+    let s = away([tickets_q(false)])
+    let q = tickets_q(false)
+    s.drop_issues(repo())
+    assert keys(s.take_prefetch_jobs(100)) == [q.key(), about_q().key()]
+    s.sync([about_q(), q.clone()], 3, 110)
+    assert s.take_jobs().len() == 0 && s.flying == 2 && s.prefetch_flying == 0 && open_in(s, q) == .Some(3)
+    s.land(landed(q, tickets_answer(4)), 120)
+    s.land(landed(about_q(), about(4, 3)), 130)
+    s.sync([about_q(), q.clone()], 3, 140)
+    assert open_in(s, q) == .Some(4) && s.is_settled(q) && s.take_jobs().len() == 0 && s.take_prefetch_jobs(140).len() == 0
+}
+
+test "#105: a change loads the lists of its own kind again, and the numbers only when those changed" {
+    for is_pull in [false, true] { for turned in [false, true] {
+        let s = knowing(is_pull)
+        s.invalidate_thread(repo(), 7, turned)
+        let want: Vec<str> = [tickets_q(is_pull).key()]
+        if turned { want.push(about_q().key()) }
+        assert keys(s.take_prefetch_jobs(100)) == want
+    } }
+    // Nothing says what #8 is, so it may be in either.
+    let s = knowing(false)
+    s.invalidate_thread(repo(), 8, false)
+    assert keys(s.take_prefetch_jobs(100)) == [tickets_q(false).key(), tickets_q(true).key()]
+}
+
+test "#105: a change leaves a list of the other kind that is on its way alone" {
+    for is_pull in [false, true] { for change in 0..3 {
+        let s = knowing(is_pull)
+        let (own, other) = (tickets_q(is_pull), tickets_q(!is_pull))
+        if is_pull { s.drop_issues(repo()) } else { s.drop_pulls(repo(), "main", "x") }
+        assert keys(s.take_prefetch_jobs(100)) == [other.key(), about_q().key()]
+        s.land(landed(about_q(), about(3, 3)), 110)
+
+        if change < 2 { s.invalidate_thread(repo(), 7, change == 1) } else if is_pull { s.drop_pulls(repo(), "main", "y") } else { s.drop_issues(repo()) }
+        let want: Vec<str> = [own.key()]
+        if change > 0 { want.push(about_q().key()) }
+        assert keys(s.take_prefetch_jobs(120)) == want
+        s.land(kept(other, tickets_answer(4), "other.bin"), 130)
+        assert open_in(s, other) == .Some(4) && s.is_settled(other) && [x.0.clone() for x in s.take_disk_saves()] == [other.key()]
+        s.land(landed(own, tickets_answer(5)), 140)
+        assert open_in(s, own) == .Some(5) && s.is_settled(own) && open_in(s, other) == .Some(4) && s.take_prefetch_jobs(150).len() == 0
+    } }
+    // One of both kinds may have either in it, so that loads once more.
+    let both = tickets_q(false, "is:open x", 1, true)
+    let s = away([both.clone()])
+    s.drop_issues(repo())
+    assert keys(s.take_prefetch_jobs(100)).contains(both.key())
+    s.drop_pulls(repo(), "main", "x")
+    let _ = s.take_prefetch_jobs(110)
+    s.land(landed(both, tickets_answer(4)), 120)
+    assert open_in(s, both) == .Some(3) && keys(s.take_prefetch_jobs(120)) == [both.key()]
+}
+
+test "#105: of many lists only the one of everything open and those used last load again" {
+    let words = "is:open label:\"good first issue\" a  b"
+    let s = away([tickets_q(false), tickets_q(false, "is:closed"), tickets_q(false, patch.OPEN, 2), tickets_q(false, words), tickets_q(true, "is:closed"), tickets_q(false, "is:open x", 1, true)])
+    s.drop_issues(repo())
+    assert keys(s.take_prefetch_jobs(100)) == keys([tickets_q(false), tickets_q(false, "is:open x", 1, true), tickets_q(false, words), about_q()])
+    // However the name is written, it is one list.
+    let s = away([tickets_q(false)])
+    s.drop_issues(patch.RepoId { owner: "A", name: "B" })
+    assert s.take_prefetch_jobs(100)[0].key() == tickets_q(false).key()
+}
+
+test "#105: a list on screen loads for the view, and the others behind it" {
+    let s = away([tickets_q(false, "is:closed"), tickets_q(false)])
+    s.sync([tickets_q(false)], 2, 50)
+    s.drop_issues(repo())
+    s.sync([tickets_q(false)], 2, 60)
+    assert keys(s.take_jobs()) == [tickets_q(false).key()] && s.take_prefetch_jobs(60).len() == 0
+    s.land(landed(tickets_q(false), tickets_answer(4)), 70)
+    assert keys(s.take_prefetch_jobs(70)) == [tickets_q(false, "is:closed").key(), about_q().key()]
+}
+
+test "#105: another change while the list loads behind the page has it load once more after that" {
+    let s = away([tickets_q(false)])
+    let q = tickets_q(false)
+    s.drop_issues(repo())
+    assert s.take_prefetch_jobs(100).len() == 2
+    s.drop_issues(repo())
+    s.drop_issues(repo())
+    assert s.take_prefetch_jobs(110).len() == 0
+    s.land(landed(q, tickets_answer(4)), 120)
+    assert open_in(s, q) == .Some(3) && keys(s.take_prefetch_jobs(120)) == [q.key()]
+    s.land(landed(about_q(), about(4, 3)), 130)
+    assert keys(s.take_prefetch_jobs(130)) == [about_q().key()]
+    s.land(landed(q, tickets_answer(5)), 140)
+    assert open_in(s, q) == .Some(5) && s.take_prefetch_jobs(140).len() == 0
+}
+
+test "#105: nothing loads again behind the page without a cache, for another account, or while GitHub turns requests down" {
+    let s = away([tickets_q(false)])
+    s.set_cache_disabled(true)
+    s.drop_issues(repo())
+    assert s.take_prefetch_jobs(100).len() == 0
+    s.set_cache_disabled(false)
+    assert s.take_prefetch_jobs(100).len() == 0
+    s.drop_issues(repo())
+    s.set_cache_disabled(true)
+    s.set_cache_disabled(false)
+    assert s.take_prefetch_jobs(100).len() == 0
+    s.drop_issues(repo())
+    s.forget_repo(repo())
+    assert s.take_prefetch_jobs(100).len() == 0
+    s.drop_issues(repo())
+    s.reset_for_account_switch(.None, 100)
+    assert s.take_prefetch_jobs(100).len() == 0
+
+    let s = away([tickets_q(false)])
+    s.note_global_error(.RateLimited, 100)
+    s.drop_issues(repo())
+    assert s.take_prefetch_jobs(100 + patch.PREFETCH_BACKOFF_MS - 1).len() == 0
+    assert keys(s.take_prefetch_jobs(100 + patch.PREFETCH_BACKOFF_MS)) == [tickets_q(false).key(), about_q().key()]
+    // One that fails isn't tried again by itself. What was there stays, to load when somebody comes back.
+    s.land(patch.Landed { key: tickets_q(false).key(), result: .Err(.Offline) }, 70_000)
+    assert open_in(s, tickets_q(false)) == .Some(3) && s.take_prefetch_jobs(200_000).len() == 0
+    s.sync([tickets_q(false)], 3, 200_000)
+    assert keys(s.take_jobs()) == [tickets_q(false).key()]
 }
 
 test "#105: without a cache a list that nobody looks at isn't kept when it is out of date" {
